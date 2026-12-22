@@ -41,6 +41,11 @@
     hosted: false,
     /** 管理员用户面板的数据。 */
     adminUsers: [],
+    /** 管理员生图记录列表的数据。 */
+    adminRuns: [],
+    adminRunsMatched: 0,
+    adminRunsSpend: 0,
+    adminRunsHasMore: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -74,6 +79,16 @@
 
   function money(value) {
     return `¥${Number(value).toFixed(2)}`;
+  }
+
+  /** ISO 时间 → 本地 `YYYY-MM-DD HH:mm:ss`；空值或非法值原样/占位返回。 */
+  function formatDateTime(iso) {
+    if (!iso) return '—';
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return String(iso);
+    const pad = (value) => String(value).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} `
+      + `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
   }
 
   function showError(message) {
@@ -136,6 +151,7 @@
     document.body.classList.add('auth-locked');
     $('login-form').hidden = mode !== 'login';
     $('password-change-form').hidden = mode !== 'password';
+    $('auth-pane-title').textContent = mode === 'password' ? '设置密码' : '登录';
     setFormError('login-error', '');
     setFormError('password-change-error', '');
     if (mode === 'password') {
@@ -255,15 +271,17 @@
     void logout();
   });
 
-  /** 托管模式下隐藏本机模型设置、显示用户名与管理员入口。 */
+  /** 托管模式下普通用户隐藏模型设置（管理员可配置全站共享中转参数），显示用户名与管理员入口。 */
   function applyHostedVisibility() {
     const me = state.me;
     state.hosted = Boolean(me);
-    $('relay-settings-open').hidden = state.hosted;
+    $('relay-settings-open').hidden = state.hosted && !me.isAdmin;
     $('user-box').hidden = !state.hosted;
+    renderUserModelPicker();
     if (!me) return;
     $('user-name').textContent = me.username;
     $('admin-users-open').hidden = !me.isAdmin;
+    $('admin-runs-open').hidden = !me.isAdmin;
   }
 
   // ---------- 品类 ----------
@@ -301,16 +319,79 @@
 
   // ---------- 顶栏与花费 ----------
 
+  /** 托管普通用户顶部模型下拉：选项来自管理员配置的模型名列表；选择按账号保存，'' 表示跟随管理员默认。 */
+  function renderUserModelPicker() {
+    const picker = $('relay-model-picker');
+    const select = $('relay-model-select');
+    const errorEl = $('relay-model-error');
+    const relay = state.relay;
+    const models = Array.isArray(relay?.models) ? relay.models.filter((name) => typeof name === 'string') : [];
+    const visible = Boolean(state.hosted && state.me && !state.me.isAdmin && relay && models.length > 0);
+    picker.hidden = !visible;
+    if (!visible) {
+      select.textContent = '';
+      errorEl.hidden = true;
+      errorEl.textContent = '';
+      return;
+    }
+    const names = [...models];
+    if (relay.model && !names.includes(relay.model)) names.unshift(relay.model);
+    select.textContent = '';
+    const defaultOption = document.createElement('option');
+    defaultOption.value = '';
+    defaultOption.textContent = `跟随管理员默认（当前：${relay.defaultModel ?? relay.model}）`;
+    select.append(defaultOption);
+    for (const name of names) {
+      const option = document.createElement('option');
+      option.value = name;
+      option.textContent = name;
+      select.append(option);
+    }
+    select.value = typeof relay.preferredModel === 'string' ? relay.preferredModel : '';
+  }
+
+  /** 切换自己的 AI 模型：PUT /api/me/model；失败时恢复原选择并在旁边提示。 */
+  async function saveUserModel() {
+    const select = $('relay-model-select');
+    const errorEl = $('relay-model-error');
+    const previous = typeof state.relay?.preferredModel === 'string' ? state.relay.preferredModel : '';
+    if (!state.relay) return;
+    const model = select.value;
+    errorEl.hidden = true;
+    errorEl.textContent = '';
+    select.disabled = true;
+    try {
+      const response = await apiFetch('/api/me/model', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `切换模型失败 HTTP ${response.status}`);
+      if (data.relay) {
+        state.relay = data.relay;
+        renderHeader();
+      }
+    } catch (error) {
+      select.value = previous;
+      errorEl.textContent = error instanceof Error ? error.message : String(error);
+      errorEl.hidden = false;
+    } finally {
+      select.disabled = false;
+    }
+  }
+
   function renderHeader() {
     syncStudioOption();
     const relay = state.relay;
     if (relay && state.hosted) {
-      $('model-line').textContent = `试衣模型：${relay.model} · ${relay.version} · 每次预估 ${money(relay.unitCostCny)}`;
+      $('model-line').textContent = `当前模型：${relay.model} · ${relay.version} · 每次预估 ${money(relay.unitCostCny)}`;
     } else {
       $('model-line').textContent = relay
         ? `试衣模型：${relay.model} · ${relay.version} · 每次预估 ${money(relay.unitCostCny)} · ${relay.baseUrl}${relay.overrideActive ? ' · 本机设置' : ''}${relay.keyConfigured ? '' : ' · 中转 Key 未配置'}`
         : '正在读取配置…';
     }
+    renderUserModelPicker();
 
     const spent = state.budget?.reservedCny;
     const budgetEl = $('budget');
@@ -328,7 +409,8 @@
     }
 
     if (relay) {
-      const keyMissing = !state.hosted && !relay.keyConfigured;
+      // 托管模式只有管理员能拿到 keyConfigured；普通用户不提示配置入口。
+      const keyMissing = !relay.keyConfigured && (!state.hosted || Boolean(state.me?.isAdmin));
       costHint.textContent = keyMissing
         ? '中转 Key 未配置，无法试衣；请点右上角“模型设置”填写中转 API Key。'
         : `本次预估 ${money(relay.unitCostCny)}；失败调用也会按预估保守计入账本。`;
@@ -2113,6 +2195,169 @@
   const relaySettingsModal = $('relay-settings-modal');
   const relaySettingsForm = $('relay-settings-form');
   const relaySettingsError = $('relay-settings-error');
+  const relaySettingsHintLocal = $('relay-settings-hint').innerHTML;
+  /** AI 模型列表草稿与打开弹窗时的服务端快照（用于判断是否要提交 models）；条目为 { model, protocol }。 */
+  let relaySettingsModels = [];
+  let relaySettingsModelsOriginal = [];
+  /** 与服务端 settings.ts 保持一致（客户端先校验，服务端仍是最终权威）。 */
+  const RELAY_MODEL_MAX_LENGTH = 100;
+  const RELAY_MODELS_MAX_COUNT = 20;
+
+  function relayProtocolLabel(protocol) {
+    return protocol === 'gemini' ? 'Gemini' : '媒体';
+  }
+
+  /** 兼容旧服务端/旧缓存返回的字符串条目：按模型名推断协议。 */
+  function normalizeRelayModelEntry(item) {
+    if (typeof item === 'string') {
+      return { model: item, protocol: /banana/i.test(item) ? 'gemini' : 'media' };
+    }
+    if (item && typeof item === 'object' && typeof item.model === 'string') {
+      const protocol = item.protocol === 'media' || item.protocol === 'gemini'
+        ? item.protocol
+        : (/banana/i.test(item.model) ? 'gemini' : 'media');
+      return { model: item.model, protocol };
+    }
+    return null;
+  }
+
+  function cloneRelayModelEntries(entries) {
+    return entries.map((entry) => ({ model: entry.model, protocol: entry.protocol }));
+  }
+
+  function relayModelsChanged() {
+    if (relaySettingsModels.length !== relaySettingsModelsOriginal.length) return true;
+    return relaySettingsModels.some((entry, index) => {
+      const original = relaySettingsModelsOriginal[index];
+      return !original || entry.model !== original.model || entry.protocol !== original.protocol;
+    });
+  }
+
+  function selectedRelayModelEntry() {
+    const chosen = $('relay-settings-model').value;
+    return relaySettingsModels.find((entry) => entry.model === chosen);
+  }
+
+  function syncProtocolSelectToSelectedModel() {
+    const entry = selectedRelayModelEntry();
+    if (entry) $('relay-settings-protocol').value = entry.protocol;
+  }
+
+  /** 重建模型下拉与 AI 模型 chip 列表；options.syncProtocol 为 true 时把接口协议下拉同步为所选条目的协议。 */
+  function renderRelayModelEditor(selected, options = {}) {
+    const select = $('relay-settings-model');
+    const chosen = selected ?? select.value;
+    select.textContent = '';
+    for (const entry of relaySettingsModels) {
+      const option = document.createElement('option');
+      option.value = entry.model;
+      option.textContent = `${entry.model} · ${relayProtocolLabel(entry.protocol)}`;
+      select.append(option);
+    }
+    if (chosen && relaySettingsModels.some((entry) => entry.model === chosen)) select.value = chosen;
+    else if (relaySettingsModels.length > 0) select.value = relaySettingsModels[0].model;
+    if (options.syncProtocol) syncProtocolSelectToSelectedModel();
+
+    const chips = $('relay-settings-models');
+    chips.textContent = '';
+    for (const entry of relaySettingsModels) {
+      const chip = el('span', 'relay-model-chip');
+      chip.append(el('span', 'relay-model-name', entry.model));
+      const protocolBtn = el('button', 'relay-model-protocol', relayProtocolLabel(entry.protocol));
+      protocolBtn.type = 'button';
+      protocolBtn.classList.toggle('gemini', entry.protocol === 'gemini');
+      protocolBtn.title = '点击切换接口协议（中转媒体接口 / Gemini 接口）';
+      protocolBtn.setAttribute('aria-label', `切换模型 ${entry.model} 的接口协议，当前${relayProtocolLabel(entry.protocol)}`);
+      protocolBtn.addEventListener('click', () => {
+        const nextProtocol = entry.protocol === 'gemini' ? 'media' : 'gemini';
+        const model = entry.model;
+        relaySettingsModels = relaySettingsModels.map((item) =>
+          item.model === model ? { ...item, protocol: nextProtocol } : item);
+        showRelaySettingsError('');
+        const wasSelected = select.value === model;
+        renderRelayModelEditor(select.value);
+        if (wasSelected) {
+          $('relay-settings-protocol').value = nextProtocol;
+          updateRelayProtocolHint();
+        }
+      });
+      chip.append(protocolBtn);
+      const remove = el('button', 'relay-model-remove', '×');
+      remove.type = 'button';
+      remove.setAttribute('aria-label', `移除模型 ${entry.model}`);
+      remove.addEventListener('click', () => {
+        if (relaySettingsModels.length <= 1) {
+          showRelaySettingsError('至少保留一个可选模型');
+          return;
+        }
+        const wasSelected = select.value === entry.model;
+        relaySettingsModels = relaySettingsModels.filter((item) => item.model !== entry.model);
+        showRelaySettingsError('');
+        renderRelayModelEditor(wasSelected ? relaySettingsModels[0].model : select.value, {
+          syncProtocol: wasSelected,
+        });
+      });
+      chip.append(remove);
+      chips.append(chip);
+    }
+    $('relay-settings-models-reset').hidden = !state.relay?.modelsOverride;
+    updateRelayProtocolHint();
+  }
+
+  /** 当前模型与接口协议不匹配（banana 系列 + 中转媒体接口、或与列表标注不一致）时给出醒目提醒。 */
+  function updateRelayProtocolHint() {
+    const hint = $('relay-settings-protocol-hint');
+    if (!hint) return;
+    const protocol = $('relay-settings-protocol').value;
+    const model = $('relay-settings-model').value;
+    const entry = relaySettingsModels.find((item) => item.model === model);
+    const isBanana = /banana/i.test(model);
+    const mismatch = Boolean(entry && entry.protocol !== protocol);
+    hint.classList.toggle('warning', mismatch || (isBanana && protocol === 'media'));
+    if (mismatch) {
+      const entryLabel = entry.protocol === 'gemini' ? 'Gemini 接口' : '中转媒体接口';
+      const selectLabel = protocol === 'gemini' ? 'Gemini 接口' : '中转媒体接口';
+      hint.textContent = `列表里 ${model} 标注为${entryLabel}，当前协议下拉为${selectLabel}；可点该模型的协议标签或重新选择模型同步。`;
+    } else if (isBanana && protocol === 'media') {
+      hint.textContent = `当前模型 ${model} 属于 banana 系列，中转媒体接口可能不支持，请确认是否应选择 Gemini generateContent 接口（可点该模型的协议标签切换）。`;
+    } else if (isBanana) {
+      hint.textContent = `当前模型 ${model} 将调用 /v1beta/models/${model}:generateContent（x-goog-api-key），不使用版本参数。普通用户选择该模型时也按列表条目的协议调用。`;
+    } else {
+      hint.textContent = '当前默认模型使用此协议；普通用户选择其他模型时按各模型条目自己的协议调用。banana 系列（如 banana-3）选 Gemini 接口；tt-image 等选默认的中转媒体接口。';
+    }
+  }
+
+  function addRelaySettingsModel() {
+    const input = $('relay-settings-model-add');
+    const protocolSelect = $('relay-settings-model-add-protocol');
+    const raw = input.value.trim();
+    if (!raw) {
+      showRelaySettingsError('请输入要添加的模型名');
+      return;
+    }
+    if (/\s/.test(raw)) {
+      showRelaySettingsError('模型名不能包含空白字符');
+      return;
+    }
+    if (raw.length > RELAY_MODEL_MAX_LENGTH) {
+      showRelaySettingsError(`模型名不能超过 ${RELAY_MODEL_MAX_LENGTH} 个字符`);
+      return;
+    }
+    if (relaySettingsModels.some((entry) => entry.model === raw)) {
+      showRelaySettingsError(`AI 模型列表里已有 ${raw}`);
+      return;
+    }
+    if (relaySettingsModels.length >= RELAY_MODELS_MAX_COUNT) {
+      showRelaySettingsError(`AI 模型列表最多 ${RELAY_MODELS_MAX_COUNT} 个模型`);
+      return;
+    }
+    const protocol = protocolSelect.value === 'gemini' ? 'gemini' : 'media';
+    relaySettingsModels = [...relaySettingsModels, { model: raw, protocol }];
+    input.value = '';
+    protocolSelect.value = 'media';
+    showRelaySettingsError('');
+    renderRelayModelEditor($('relay-settings-model').value);
+  }
 
   function showRelaySettingsError(message) {
     relaySettingsError.textContent = message;
@@ -2145,6 +2390,15 @@
   function openRelaySettings() {
     const relay = state.relay;
     const keyInput = $('relay-settings-key');
+    const hosted = state.hosted;
+    if (hosted) {
+      $('relay-settings-hint').textContent =
+        '保存在服务器数据库，所有账号共享生效；保存后下一次试衣或生成姿势立即使用新配置。已保存的 Key 不回显明文。';
+      $('relay-settings-reset').textContent = '恢复 .env 默认';
+    } else {
+      $('relay-settings-hint').innerHTML = relaySettingsHintLocal;
+      $('relay-settings-reset').textContent = '恢复 .env 配置';
+    }
     setKeyVisible(false);
     keyInput.value = '';
     keyInput.placeholder = relay?.keyConfigured ? '已配置，留空保持不变' : '未配置，填写中转 API Key';
@@ -2152,7 +2406,20 @@
       ? `已配置${relay.keyHint ? `（${relay.keyHint}）` : ''}，留空保持不变。`
       : '未配置；填写后保存，下一次试衣立即生效。';
     $('relay-settings-base-url').value = relay?.baseUrl ?? '';
-    $('relay-settings-model').value = relay?.model ?? '';
+    $('relay-settings-protocol').value = relay?.protocol === 'gemini' ? 'gemini' : 'media';
+    const rawChoices = Array.isArray(relay?.models) ? relay.models : [];
+    const modelChoices = rawChoices.map(normalizeRelayModelEntry).filter(Boolean);
+    if (relay?.model && !modelChoices.some((entry) => entry.model === relay.model)) {
+      modelChoices.unshift({
+        model: relay.model,
+        protocol: relay.protocol === 'gemini' ? 'gemini' : 'media',
+      });
+    }
+    relaySettingsModels = cloneRelayModelEntries(modelChoices);
+    relaySettingsModelsOriginal = cloneRelayModelEntries(modelChoices);
+    $('relay-settings-model-add').value = '';
+    $('relay-settings-model-add-protocol').value = 'media';
+    renderRelayModelEditor(relay?.model);
     $('relay-settings-version').value = relay?.versionOverride ? relay.version : 'auto';
     showRelaySettingsError('');
     syncRelaySettingsButtons();
@@ -2186,19 +2453,58 @@
   }
 
   $('relay-settings-open').addEventListener('click', openRelaySettings);
+  $('relay-model-select').addEventListener('change', () => {
+    void saveUserModel();
+  });
+  $('relay-settings-model').addEventListener('change', () => {
+    syncProtocolSelectToSelectedModel();
+    updateRelayProtocolHint();
+  });
+  $('relay-settings-protocol').addEventListener('change', () => {
+    const protocol = $('relay-settings-protocol').value === 'gemini' ? 'gemini' : 'media';
+    const model = $('relay-settings-model').value;
+    if (model) {
+      relaySettingsModels = relaySettingsModels.map((entry) =>
+        entry.model === model ? { ...entry, protocol } : entry);
+      renderRelayModelEditor(model);
+    }
+    updateRelayProtocolHint();
+  });
 
   $('relay-settings-key-toggle').addEventListener('click', () => {
     setKeyVisible($('relay-settings-key').type === 'password');
   });
 
+  $('relay-settings-model-add-btn').addEventListener('click', addRelaySettingsModel);
+
+  $('relay-settings-model-add').addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+    addRelaySettingsModel();
+  });
+
+  $('relay-settings-models-reset').addEventListener('click', async () => {
+    if (!window.confirm('把 AI 模型列表恢复为默认列表？其他中转设置保持不变。')) return;
+    if (await saveRelaySettings('PUT', { models: [] })) openRelaySettings();
+  });
+
   relaySettingsForm.addEventListener('submit', async (event) => {
     event.preventDefault();
     const apiKey = $('relay-settings-key').value.trim();
+    const model = $('relay-settings-model').value;
+    if (!model) {
+      showRelaySettingsError('请先添加并选择一个模型');
+      return;
+    }
+    const protocol = $('relay-settings-protocol').value === 'gemini' ? 'gemini' : 'media';
     const payload = {
       baseUrl: $('relay-settings-base-url').value.trim(),
-      model: $('relay-settings-model').value.trim(),
+      model,
+      protocol,
       version: $('relay-settings-version').value,
     };
+    // 只有改动过 AI 模型列表才提交 models，避免仅改其他字段时写入多余的覆盖。
+    if (relayModelsChanged()) payload.models = relaySettingsModels;
     // Key 留空表示保持原值，不覆盖已保存的 Key。
     if (apiKey) payload.apiKey = apiKey;
     if (!(await saveRelaySettings('PUT', payload))) return;
@@ -2206,15 +2512,18 @@
   });
 
   $('relay-settings-clear-key').addEventListener('click', async () => {
-    const confirmed = window.confirm(
-      '清除中转 API Key 后，.env 里的 Key 也不会再使用，试衣和生成姿势会被拒绝，直到重新填写。确定清除？',
-    );
-    if (!confirmed) return;
+    const message = state.hosted
+      ? '清除共享中转 API Key 后，服务器 .env 里的 Key 也不会再使用，所有账号的试衣和生成姿势都会被拒绝，直到重新填写。确定清除？'
+      : '清除中转 API Key 后，.env 里的 Key 也不会再使用，试衣和生成姿势会被拒绝，直到重新填写。确定清除？';
+    if (!window.confirm(message)) return;
     if (await saveRelaySettings('PUT', { clearApiKey: true })) openRelaySettings();
   });
 
   $('relay-settings-reset').addEventListener('click', async () => {
-    if (!window.confirm('删除本机保存的中转设置，恢复 .env 里的配置？')) return;
+    const message = state.hosted
+      ? '清除服务器保存的共享中转设置，恢复 .env 里的默认配置（所有账号生效）？'
+      : '删除本机保存的中转设置，恢复 .env 里的配置？';
+    if (!window.confirm(message)) return;
     if (await saveRelaySettings('DELETE')) openRelaySettings();
   });
 
@@ -2368,6 +2677,171 @@
     } finally {
       submit.disabled = false;
     }
+  });
+
+  // ---------- 生图记录（管理员，仅托管模式） ----------
+
+  const ADMIN_RUNS_PAGE_SIZE = 50;
+  const adminRunsModal = $('admin-runs-modal');
+  let adminRunsSeq = 0;
+  let adminRunsTimer;
+
+  function showAdminRunsError(message) {
+    const node = $('admin-runs-error');
+    node.textContent = message || '';
+    node.hidden = !message;
+  }
+
+  function adminRunsStatusLabel(status) {
+    if (status === 'succeeded') return '成功';
+    if (status === 'reserved') return '进行中';
+    return '失败';
+  }
+
+  function renderAdminRuns() {
+    const list = $('admin-runs-list');
+    list.textContent = '';
+    const runs = state.adminRuns;
+    $('admin-runs-summary').textContent = runs.length === 0
+      ? '共 0 条匹配记录'
+      : `共 ${state.adminRunsMatched} 条匹配记录 · 合计预估 ${money(state.adminRunsSpend)}（含失败/进行中）`;
+    if (runs.length === 0) {
+      list.append(el('p', 'hint', '没有匹配的生图记录。'));
+      return;
+    }
+    for (const run of runs) {
+      const row = el('div', 'admin-run');
+      const thumb = el('div', 'admin-run-thumb');
+      if (run.resultUrl) {
+        const img = el('img');
+        img.src = run.resultUrl;
+        img.alt = run.summary || run.runId;
+        img.loading = 'lazy';
+        img.addEventListener('click', () => openLightbox(run.resultUrl));
+        img.addEventListener('error', () => {
+          img.remove();
+          thumb.textContent = '无图';
+        });
+        thumb.append(img);
+      } else {
+        thumb.textContent = '无图';
+      }
+
+      const info = el('div', 'admin-run-info');
+      const title = el('div', 'admin-run-title');
+      const statusClass = run.status === 'succeeded' ? 'ok' : run.status === 'reserved' ? 'muted' : 'fail';
+      title.append(
+        el('strong', null, run.username),
+        el('span', 'tag', run.kind === 'pose' ? '姿势' : '试衣'),
+        el('span', statusClass, adminRunsStatusLabel(run.status)),
+      );
+      info.append(title);
+      const modelLine = [run.model || '—', run.version].filter(Boolean).join(' · ');
+      const meta = [
+        formatDateTime(run.startedAt),
+        modelLine,
+        run.durationMs === undefined || run.durationMs === null ? null : `${(run.durationMs / 1000).toFixed(1)}s`,
+        money(run.estimatedCostCny),
+      ].filter(Boolean).join(' · ');
+      info.append(el('div', 'muted', meta));
+      info.append(el('div', 'muted', `任务 ${run.runId}`));
+      if (run.summary) info.append(el('div', 'admin-run-summary', run.summary));
+      if (run.error) info.append(el('div', 'fail admin-run-error', `失败：${run.error}`));
+
+      const actions = el('div', 'admin-run-actions');
+      if (run.resultUrl) {
+        const viewBtn = el('button', 'ghost small', '查看大图');
+        viewBtn.type = 'button';
+        viewBtn.addEventListener('click', () => openLightbox(run.resultUrl));
+        const download = el('a', 'admin-run-download', '下载原图');
+        download.href = run.downloadUrl ?? `${run.resultUrl}?download=1`;
+        download.setAttribute('download', '');
+        actions.append(viewBtn, download);
+      }
+      row.append(thumb, info, actions);
+      list.append(row);
+    }
+  }
+
+  async function loadAdminRuns(append = false) {
+    const seq = ++adminRunsSeq;
+    const params = new URLSearchParams();
+    const query = $('admin-runs-search').value.trim();
+    if (query) params.set('q', query);
+    const kind = $('admin-runs-kind').value;
+    if (kind) params.set('kind', kind);
+    const status = $('admin-runs-status').value;
+    if (status) params.set('status', status);
+    params.set('limit', String(ADMIN_RUNS_PAGE_SIZE));
+    if (append) {
+      const last = state.adminRuns[state.adminRuns.length - 1];
+      if (last) {
+        params.set('beforeStartedAt', last.startedAt);
+        params.set('beforeRunId', last.runId);
+      }
+    }
+    const more = $('admin-runs-more');
+    more.disabled = true;
+    showAdminRunsError('');
+    try {
+      const response = await apiFetch(`/api/admin/runs?${params.toString()}`);
+      if (seq !== adminRunsSeq) return;
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `加载失败 HTTP ${response.status}`);
+      if (adminRunsModal.hidden) return;
+      const incoming = Array.isArray(data.runs) ? data.runs : [];
+      const seen = new Set(append ? state.adminRuns.map((run) => run.runId) : []);
+      const merged = append ? [...state.adminRuns] : [];
+      for (const run of incoming) {
+        if (seen.has(run.runId)) continue;
+        seen.add(run.runId);
+        merged.push(run);
+      }
+      state.adminRuns = merged;
+      state.adminRunsMatched = Number(data.matched) || 0;
+      state.adminRunsSpend = Number(data.spendCny) || 0;
+      state.adminRunsHasMore = incoming.length >= ADMIN_RUNS_PAGE_SIZE && merged.length < state.adminRunsMatched;
+      renderAdminRuns();
+    } catch (error) {
+      if (seq !== adminRunsSeq) return;
+      showAdminRunsError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (seq === adminRunsSeq) {
+        more.disabled = false;
+        more.hidden = !state.adminRunsHasMore;
+      }
+    }
+  }
+
+  $('admin-runs-open').addEventListener('click', () => {
+    state.adminRuns = [];
+    state.adminRunsMatched = 0;
+    state.adminRunsSpend = 0;
+    state.adminRunsHasMore = false;
+    showAdminRunsError('');
+    renderAdminRuns();
+    adminRunsModal.hidden = false;
+    void loadAdminRuns(false);
+  });
+
+  $('admin-runs-search').addEventListener('input', () => {
+    clearTimeout(adminRunsTimer);
+    adminRunsTimer = setTimeout(() => {
+      if (adminRunsModal.hidden) return;
+      void loadAdminRuns(false);
+    }, 250);
+  });
+
+  $('admin-runs-kind').addEventListener('change', () => {
+    void loadAdminRuns(false);
+  });
+
+  $('admin-runs-status').addEventListener('change', () => {
+    void loadAdminRuns(false);
+  });
+
+  $('admin-runs-more').addEventListener('click', () => {
+    void loadAdminRuns(true);
   });
 
   // ---------- 启动 ----------

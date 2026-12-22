@@ -3,20 +3,32 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>M0 试衣预览</title>
+  <title>缪斯 MUSE · AI 试衣间</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23141310'/%3E%3Ctext x='31' y='46' font-family='Georgia,serif' font-style='italic' font-size='42' text-anchor='middle' fill='%23f4f0e6'%3EM%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-title">
-      <h1>更衣系统 · M0 预览</h1>
-      <p id="model-line" class="muted">正在读取配置…</p>
+      <div class="brand">
+        <h1 class="brand-name">缪斯 <span class="brand-latin">MUSE</span></h1>
+        <span class="brand-sub">AI 试衣间</span>
+      </div>
+      <div class="model-line-row">
+        <p id="model-line" class="muted">正在读取配置…</p>
+        <label id="relay-model-picker" class="relay-model-picker" hidden>
+          <span class="muted">AI 模型</span>
+          <select id="relay-model-select" aria-label="选择 AI 模型"></select>
+        </label>
+        <span id="relay-model-error" class="settings-field-hint warning" hidden></span>
+      </div>
     </div>
     <div class="topbar-actions">
       <div class="user-box" id="user-box" hidden>
         <span id="user-name" class="muted"></span>
         <button type="button" id="password-open" class="ghost small">改密码</button>
         <button type="button" id="admin-users-open" class="ghost small" hidden>用户管理</button>
+        <button type="button" id="admin-runs-open" class="ghost small" hidden>生图记录</button>
         <button type="button" id="logout-btn" class="ghost small">退出</button>
       </div>
       <div class="budget" id="budget">
@@ -29,7 +41,7 @@
   <main class="layout">
     <section class="panel">
       <div class="section-head">
-        <h2>1. 选择模特</h2>
+        <h2><span class="step-no">01</span>选择模特</h2>
         <button type="button" id="model-import-open" class="ghost small">+ 导入模特</button>
       </div>
       <p class="hint">导入一张自己的全身照即可当模特；选中模特后，在下方切换或生成姿势。</p>
@@ -45,7 +57,7 @@
       </div>
 
       <div class="section-head">
-        <h2>2. 选择衣服</h2>
+        <h2><span class="step-no">02</span>选择衣服</h2>
         <span class="hint" id="limit-hint">最多 3 件；连衣裙不能和其他衣服混选</span>
       </div>
 
@@ -92,7 +104,7 @@
         <div id="upload-preview" class="upload-preview" hidden></div>
       </div>
 
-      <h2>3. 确认组合</h2>
+      <h2><span class="step-no">03</span>确认组合</h2>
       <div class="combo" id="combo">
         <span class="muted">选择模特和衣服后显示组合预览</span>
       </div>
@@ -320,7 +332,7 @@
         <button type="button" class="ghost" data-close="relay-settings-modal">关闭</button>
       </div>
       <form id="relay-settings-form">
-        <p class="hint">保存在本机 <code>settings.local.json</code>，覆盖 <code>.env</code> 里的 <code>RELAY_*</code> 配置；保存后下一次试衣或生成姿势立即生效。Key 只存本机，已保存的 Key 不回显明文。</p>
+        <p class="hint" id="relay-settings-hint">保存在本机 <code>settings.local.json</code>，覆盖 <code>.env</code> 里的 <code>RELAY_*</code> 配置；保存后下一次试衣或生成姿势立即生效。Key 只存本机，已保存的 Key 不回显明文。</p>
         <label>API Key
           <span class="key-field">
             <input id="relay-settings-key" type="password" autocomplete="off" spellcheck="false" placeholder="未配置" />
@@ -330,11 +342,34 @@
         </label>
         <label>中转地址
           <input id="relay-settings-base-url" autocomplete="off" spellcheck="false" placeholder="https://api.lk888.ai" />
-          <span class="settings-field-hint">填中转根地址，自动补 /v1/media/generate；留空则用 .env 的值。</span>
+          <span class="settings-field-hint">填中转根地址，自动补接口路径（/v1/media/generate 或 /v1beta/models/{model}:generateContent）；留空则用 .env 的值。</span>
         </label>
         <label>模型
-          <input id="relay-settings-model" autocomplete="off" spellcheck="false" placeholder="tt-image-2.5" />
-          <span class="settings-field-hint">例如 tt-image-2.5、tt-image-2、gpt-image-1；留空则用 .env 的值。</span>
+          <select id="relay-settings-model"></select>
+          <span class="settings-field-hint">从下方 AI 模型列表选择管理员当前的全局默认模型；管理员自己的试衣/姿势使用此模型与接口协议，普通用户可在页面顶部自行选择。</span>
+        </label>
+        <div class="relay-models-editor">
+          <span class="relay-models-label">AI 模型列表（全站可选）</span>
+          <div id="relay-settings-models" class="relay-models-chips"></div>
+          <div class="relay-models-add">
+            <input id="relay-settings-model-add" autocomplete="off" spellcheck="false" placeholder="添加模型名，例如 gpt-image-1" />
+            <select id="relay-settings-model-add-protocol" aria-label="新模型的接口协议">
+              <option value="media">中转媒体接口</option>
+              <option value="gemini">Gemini 接口</option>
+            </select>
+            <button type="button" class="ghost small" id="relay-settings-model-add-btn">添加</button>
+          </div>
+          <div class="relay-models-foot">
+            <span class="settings-field-hint">非管理员可在页面顶部从此列表下拉选择自己使用的模型（按账号记住）；每个模型的协议可点击标签切换。默认列表：tt-image-2.5（媒体）、tt-image-3（媒体）、banana-3（Gemini）；增删改后点“保存”生效。</span>
+            <button type="button" class="ghost small" id="relay-settings-models-reset" hidden>恢复默认列表</button>
+          </div>
+        </div>
+        <label>接口协议
+          <select id="relay-settings-protocol">
+            <option value="media">中转媒体接口（/v1/media/generate，异步轮询）</option>
+            <option value="gemini">Gemini generateContent 接口（/v1beta/models/{model}:generateContent，同步）</option>
+          </select>
+          <span class="settings-field-hint" id="relay-settings-protocol-hint">当前模型的接口协议；普通用户选择其他模型时按各模型条目自己的协议调用。banana 系列（如 banana-3）选 Gemini 接口，tt-image 等选默认的中转媒体接口。</span>
         </label>
         <label>版本
           <select id="relay-settings-version">
@@ -342,7 +377,7 @@
             <option value="flare">flare 标准</option>
             <option value="sunburst">sunburst 增强</option>
           </select>
-          <span class="settings-field-hint">只有 tt-image 系列使用；banana 系列自动忽略。</span>
+          <span class="settings-field-hint">只有 tt-image 系列 + 中转媒体接口使用；banana 系列和 Gemini 接口自动忽略。</span>
         </label>
         <div id="relay-settings-error" class="error" hidden></div>
         <div class="relay-settings-foot">
@@ -357,32 +392,71 @@
   <!-- 登录 / 改密 -->
   <div id="auth-gate" class="auth-gate" hidden>
     <div class="auth-card">
-      <h1>更衣系统</h1>
-      <form id="login-form">
-        <p class="muted">请使用管理员分配的账号登录。</p>
-        <label>用户名
-          <input id="login-username" autocomplete="username" autocapitalize="off" spellcheck="false" required />
-        </label>
-        <label>密码
-          <input id="login-password" type="password" autocomplete="current-password" required />
-        </label>
-        <div id="login-error" class="error" hidden></div>
-        <button type="submit" class="primary" id="login-submit">登录</button>
-      </form>
-      <form id="password-change-form" hidden>
-        <p class="muted" id="password-change-hint">请先设置新密码。</p>
-        <label>当前密码
-          <input id="password-current" type="password" autocomplete="current-password" required />
-        </label>
-        <label>新密码（至少 8 位）
-          <input id="password-new" type="password" autocomplete="new-password" minlength="8" required />
-        </label>
-        <div id="password-change-error" class="error" hidden></div>
-        <div class="auth-actions">
-          <button type="button" class="ghost" id="password-cancel">取消</button>
-          <button type="submit" class="primary" id="password-change-submit">保存新密码</button>
-        </div>
-      </form>
+      <div class="auth-brand">
+        <p class="auth-kicker">AI Fitting Room</p>
+        <h1 class="auth-wordmark">缪斯<span class="auth-latin">MUSE</span></h1>
+        <span class="auth-rule" aria-hidden="true"></span>
+        <p class="auth-tagline">先看见，再拥有。</p>
+        <p class="auth-sub">AI 试衣间 · 私人衣橱</p>
+      </div>
+      <div class="auth-pane">
+        <p class="auth-pane-title" id="auth-pane-title">登录</p>
+        <form id="login-form">
+          <p class="auth-lead">请使用管理员分配的账号登录。</p>
+          <label>用户名
+            <input id="login-username" autocomplete="username" autocapitalize="off" spellcheck="false" required />
+          </label>
+          <label>密码
+            <input id="login-password" type="password" autocomplete="current-password" required />
+          </label>
+          <div id="login-error" class="error" hidden></div>
+          <button type="submit" class="primary" id="login-submit">登录</button>
+        </form>
+        <form id="password-change-form" hidden>
+          <p class="auth-lead" id="password-change-hint">请先设置新密码。</p>
+          <label>当前密码
+            <input id="password-current" type="password" autocomplete="current-password" required />
+          </label>
+          <label>新密码（至少 8 位）
+            <input id="password-new" type="password" autocomplete="new-password" minlength="8" required />
+          </label>
+          <div id="password-change-error" class="error" hidden></div>
+          <div class="auth-actions">
+            <button type="button" class="ghost" id="password-cancel">取消</button>
+            <button type="submit" class="primary" id="password-change-submit">保存新密码</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- 生图记录（管理员） -->
+  <div id="admin-runs-modal" class="modal" hidden>
+    <div class="modal-card admin-runs-card">
+      <div class="modal-head">
+        <h2>生图记录</h2>
+        <button type="button" class="ghost" data-close="admin-runs-modal">关闭</button>
+      </div>
+      <div class="admin-runs-toolbar">
+        <input type="search" id="admin-runs-search" placeholder="搜索用户名、任务 ID、模型、错误信息" autocomplete="off" spellcheck="false" />
+        <select id="admin-runs-kind" aria-label="类型">
+          <option value="">全部类型</option>
+          <option value="tryon">试衣</option>
+          <option value="pose">姿势</option>
+        </select>
+        <select id="admin-runs-status" aria-label="状态">
+          <option value="">全部状态</option>
+          <option value="succeeded">成功</option>
+          <option value="failed">失败</option>
+          <option value="reserved">进行中</option>
+        </select>
+      </div>
+      <p class="hint admin-runs-summary" id="admin-runs-summary"></p>
+      <div id="admin-runs-list" class="admin-runs-list"></div>
+      <div class="admin-runs-foot">
+        <button type="button" class="ghost small" id="admin-runs-more" hidden>加载更多</button>
+      </div>
+      <div id="admin-runs-error" class="error" hidden></div>
     </div>
   </div>
 
