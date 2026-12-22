@@ -1,0 +1,203 @@
+# M0 云端试衣验证
+
+这是独立于正式 App 的 TypeScript 验证工程：样图通过**外部中转的 OpenAI 兼容 images 接口**生成，试衣默认走**同一中转的多参考图能力**（`tt-image-2.5`），百炼 OutfitAnyone-Plus / Aidge 作为可选对比通道，最后记录效果、耗时和费用。它不是生产后端。
+
+图片以本地文件为准。中转通道直接读取本地模特图和衣服图，转成 Base64 data URL 放进请求，**不需要 OSS、不需要百炼 Key、不需要公网地址**。试衣和生图共用同一个中转 Key（`RELAY_API_KEY` 缺省回退到 `SAMPLE_API_KEY`）。
+
+当前状态：8 张样图候选已生成、筛选并入库；中转 4 个试衣用例已真实跑通（单件上装/下装、连衣裙、上装+下装），结果和费用见 `runs/report.md`。另外提供本机预览页 `npm run preview`：可以看已有结果、选模特和姿势、用内置样图或自己的衣柜试衣；可以把一张自己的全身照导入成模特，再按需生成其他姿势；衣柜支持品类细分、品牌型号等表单和搜索。
+
+## 目录
+
+```text
+src/cli.ts                       命令行入口
+src/web.ts                       本机预览服务（只监听 127.0.0.1）
+src/run-service.ts               试衣前的凭证检查与执行，CLI 和预览页共用
+src/settings.ts                  本机中转设置覆盖（settings.local.json，优先级高于 .env）
+src/models.ts                    模特库：内置模特、自定义模特、姿势存储和图片路径校验
+src/model-presets.ts             可生成的姿势预设和英文提示词
+src/pose-gen.ts                  姿势生成：请求体、提交轮询、费用记录和运行目录
+src/wardrobe.ts                  衣服品类表、衣柜条目存储和图片路径校验
+web/                             预览页静态文件（index.html / app.js / style.css）
+src/sample-prompts.ts            6 个样图单元、提示词、尺寸和检查项
+src/sample-gen.ts                样图生成、候选保存、promote 入库
+src/providers/openai-images.ts   外部中转生图适配器
+src/image-prep.ts                图片统一为 JPG 和指定尺寸；上传图规范化为 JPEG
+src/providers/relay-media.ts     中转 tt-image-2.5 试衣：Base64 内联、异步提交与轮询
+src/providers/bailian.ts         百炼 OutfitAnyone-Plus 异步提交与轮询（可选）
+src/providers/aidge.ts           Aidge AiTryOn 同步调用（可选）
+src/dashscope-temp.ts            百炼本地样图临时上传（无需自己的 OSS，可选）
+src/oss.ts                       可选：仅 Aidge 本地样图用的 OSS 上传与短时签名 URL
+src/runner.ts                    选择图片交付方式、执行试衣、下载结果、保存脱敏记录
+src/ledger.ts                    试衣和生图共用的保守花费账本
+src/report.ts                    生成 runs/report.md
+cases/                           11 个试衣用例（4 中转 + 4 百炼 + 3 Aidge）
+assets.json                      正式样图路径或公网 URL
+fixtures/_generated/             生图候选和选择记录（生成后出现）
+fixtures/models/poses.json       内置模特的备用姿势登记；只列人工筛选过的文件
+models/                          本机我的模特：library.json + images/<id>/source.jpg 和生成姿势
+wardrobe/                        本机衣柜：items.json + images/<id>/{front,back,detail-N}.jpg
+runs/                            每次运行的输入、脱敏请求、响应、结果、报告
+runs/uploads/                    预览页临时上传的衣服图（只在本机，试衣时 Base64 内联发给中转）
+```
+
+## 开始前准备
+
+1. 复制配置模板并填写。密钥只放在本机 `.env`，不要发到聊天或提交到仓库：
+
+   ```bash
+   cp .env.example .env
+   ```
+
+2. **外部中转生图（只用于生成样图）**：
+   - `SAMPLE_API_BASE_URL`：中转根地址、`/v1` 地址或完整 `/images/generations` 地址均可。根地址会自动补 `/v1/images/generations`。
+   - `SAMPLE_API_KEY`：中转 Key。
+   - `SAMPLE_GEN_MODEL`：模型名，例如 `gpt-image-1`；也可以用 `gen-samples --model <name>` 临时覆盖。
+   - `SAMPLE_UNIT_COST_CNY`：按你的中转账单填写每张图的人民币单价；不填会拒绝真实调用。支持 `${VAR}` 引用，例如 `${BAILIAN_UNIT_COST_CNY}` 会让生图单价跟随该配置。
+   - 所选模型必须支持 `size: 1024x1024` 和 `size: 1024x1536`，返回 `data[0].b64_json` 或 `data[0].url` 均可。
+3. **试衣与图片交付**：
+   - 中转（默认，推荐）：直接复用 `SAMPLE_API_KEY`；也可单独填 `RELAY_API_KEY`。模型默认 `tt-image-2.5`，可用 `RELAY_TRYON_MODEL` 或 `RELAY_VERSION`（`flare` / `sunburst`）调整。`RELAY_UNIT_COST_CNY` 只用于保守估算，默认 ¥0.05/次。中转的 Key、地址、模型和版本也可以在预览页右上角“模型设置”里改，保存到本机 `settings.local.json`，覆盖 `.env` 的 `RELAY_*` 字段，不用重启。
+   - 百炼（可选）：北京地域 API Key，填 `DASHSCOPE_API_KEY`。本地样图自动走百炼临时存储，无需配置 OSS。
+   - OSS（可选）：只有运行 Aidge 本地样图用例时才需要。华北 2（北京）Bucket，填 `OSS_BUCKET`、`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`；不跑 Aidge 可全部留空。
+   - Aidge（可选）：已开通并拿到 API Key 时填 `AIDGE_API_KEY`；未开通就跳过 `aidge-*` 用例。若没有 OSS，也可把对应样图改成公网 HTTPS URL。
+## 使用顺序
+
+### 本机预览页（先看效果）
+
+```bash
+npm run preview                      # 启动后打开 http://127.0.0.1:5173
+```
+
+- 只监听 `127.0.0.1`，不需要登录，也不对公网开放；按 `Ctrl+C` 停止。端口被占用时用 `M0_WEB_PORT=5174 npm run preview` 换端口。
+- 打开即可看到 `runs/` 里已有的试衣结果，不产生费用。
+- **模型设置**：顶栏右上角“模型设置”可填写中转 API Key、中转地址、模型名和版本（`自动` / `flare` / `sunburst`），保存在本机 `settings.local.json`（已 gitignore），优先级高于 `.env` 的 `RELAY_*` 配置，保存后下一次试衣或生成姿势立即生效，命令行同样读取这份覆盖。Key 输入框留空表示保持已保存的 Key，输入框旁的“显示 / 隐藏”按钮可切换正在输入的 Key 明文 / 掩码（默认掩码，每次打开弹窗都恢复掩码）；保存后只显示是否已配置和尾号，不回显已保存的明文；“清除 Key”会连 `.env` 里的 Key 一起停用（试衣会被拒绝，直到重新填写）；“恢复 .env 配置”删除本机覆盖文件。
+- **模特与姿势**：内置男女模特和自己导入的模特都按“模特 → 姿势”选择，试衣用选中的姿势图。点“导入模特”填名字并上传一张全身照（单人、头脚完整、正面、光线均匀，JPEG/PNG/WebP ≤10MB）。
+  - **不勾选“生成棚拍套图”**（默认）：保存后原图立刻能当“原图”姿势试衣，不自动生成、不产生费用。
+  - **勾选“生成棚拍套图”**：保存后自动依次生成 6 张白底姿势（白底标准正面、正面自然站姿、侧身 45°、自然行走、单手叉腰、重心偏一侧），服装统一换成纯白圆领 T 恤、深色直筒长裤和白鞋，背景换成纯白棚拍；上传原图只作为生成参考，不显示在姿势里。费用为 6 × `RELAY_UNIT_COST_CNY`（当前 ¥0.30），逐张记账，失败的那张可以单独重试。还没有生成出第一张时，卡片显示“等待生成”，不能用来试衣。
+  - **保真关键词（可选）**：导入时可以填写最多 200 字的补充要求，或点快捷词（不要改动脸型和五官、不要美颜磨皮、不要瘦脸瘦身、保持真实身材比例、保持原本肤色和年龄感）。保存后会附加到该模特每次生成姿势的提示词末尾，棚拍和原图模式都会带上；提示词本身也内置了锁定脸型五官、真实身材比例和禁止美颜磨皮的约束。通用编辑模型仍不能保证完全像本人，生成后请先看效果。
+- **生成姿势**：选中自己的模特后点“生成新姿势”，按需勾选姿势预设。棚拍模特提供 6 个棚拍预设（始终使用白底 + 统一基础装的提示词），原图模特沿用原来的 5 个预设（保持原服装和背景，只改站姿）。弹窗显示本次张数和预计费用，确认后逐张生成，每张单独计费、单独失败重试；同一预设已生成时需先删掉旧图再重生成。每张都从上传的原始全身照单独生成；中转模型是通用编辑模型，不能保证完全像本人，生成后请先看效果。生成图保存在本机 `models/`，原图不可删但棚拍模式不展示；删除自定义模特会连同私有原图和姿势一起删除。内置模特的备用姿势不由页面生成，见下方命令行。
+- 用**内置样图**或**我的衣柜**组合试衣；合计最多 3 件，连衣裙不能和其他衣服混选。
+- **衣柜**：点“导入衣服”填品类（上装/下装/连衣裙/鞋，含 T恤、衬衫、牛仔裤等细分）、品牌、型号、颜色、购买链接、备注；正面图必填，背面图和细节图可选（细节最多 4 张）。衣柜支持按关键词搜索和按大类筛选，卡片“详情”可看正背面和细节图、删除条目。
+  - **批量管理**：点工具栏“批量管理”进入批量模式，此时点击卡片或勾选框只切换批量选择，不影响试衣已选的衣服；可“全选当前结果”（只针对当前搜索/筛选后的条目），搜索词或大类筛选变化会清空本次批量选择。点“删除选中”并确认后一次删除多件，条目和对应图片目录一起删除。再点“退出批量”恢复普通的试衣选择。
+  - **编辑单条**：卡片“编辑”按钮或详情弹窗里的“编辑衣服”可修改品类、品牌、型号、颜色、购买链接和备注；图片区可替换正面图（正面图必填、只能替换不能删除）、新增/替换/移除背面图、逐张替换/移除或继续添加细节图（最多 4 张）。改动只在点“保存修改”后生效；保存失败会保留弹窗里的字段和图片草稿。替换后的图片地址带 `updatedAt` 版本参数，保存后缩略图和详情会刷新为新图。若把已选中的衣服改成连衣裙，会自动清掉其他冲突的试衣选择，只保留这一件。
+- 也可以临时上传一张衣服图（JPEG/PNG/WebP，≤10MB），不存衣柜，只用于本次试衣。
+- 上传和衣柜图片都会自动转 JPEG、长边 ≤2048；衣柜图存本机 `wardrobe/`，试衣时只把正面图按 Base64 内联发给中转。
+- 每次点击都记入同一套账本：预估 ¥0.05，只记录不设上限；失败调用同样保守计入。顶栏显示账本累计的已花预估。
+- 预览页只调用中转 `RELAY_TRYON_MODEL`，不涉及百炼 Key 或 OSS。
+
+### 命令行流程
+
+```bash
+npm test
+npm run m0 -- gen-samples            # 干跑：8 张候选、费用预估，不调用云端
+```
+
+确认模型和费用后，先只生成一张验证中转和响应解析：
+
+```bash
+npm run m0 -- gen-samples top-tee --execute
+```
+
+成功后生成剩余候选：
+
+```bash
+npm run m0 -- gen-samples --execute
+# 也可以指定模型
+npm run m0 -- gen-samples --model gpt-image-1 --execute
+```
+
+候选保存在 `fixtures/_generated/<unitId>/candidate-<n>.jpg`。人工检查通过后，用下面的命令复制到正式样图路径并写入 `fixtures/_generated/selection.json`：
+
+```bash
+npm run m0 -- promote-sample top-tee 1
+```
+
+不重新生成已有候选；需要额外候选时用 `--force`，新候选会追加编号，不覆盖旧候选：
+
+```bash
+npm run m0 -- gen-samples female-front --force --execute
+```
+
+样图就绪后继续试衣验证。默认先跑中转用例（不需要百炼 Key、不需要 OSS）：
+
+```bash
+npm run m0 -- doctor                 # 检查凭证和 11 个用例是否就绪，不调用云端
+npm run m0 -- plan                   # 全部用例预估合计 ¥3.40
+npm run m0 -- run relay-single-top --execute
+npm run m0 -- run relay-single-bottom relay-dress relay-outfit --execute
+```
+
+需要对比专用试衣模型时再跑百炼 / Aidge（各自需要 Key；Aidge 本地样图还需要 OSS 或公网 URL）：
+
+```bash
+npm run m0 -- run bailian-single-top bailian-single-bottom bailian-dress bailian-outfit --execute
+npm run m0 -- run aidge-single-top aidge-outfit-two-images aidge-outfit-composite --execute
+npm run m0 -- report                 # 汇总为 runs/report.md
+```
+
+## 样图单元
+
+| 单元 | 候选数 | 尺寸 | 正式输出 |
+| --- | ---: | --- | --- |
+| `female-front` | 2 | 1024×1536 | `fixtures/models/female-front.jpg` |
+| `male-front` | 2 | 1024×1536 | `fixtures/models/male-front.jpg` |
+| `top-tee` | 1 | 1024×1024 | `fixtures/garments/top-tee.jpg` |
+| `bottom-jeans` | 1 | 1024×1024 | `fixtures/garments/bottom-jeans.jpg` |
+| `dress` | 1 | 1024×1024 | `fixtures/garments/dress.jpg` |
+| `outfit-top-bottom-shoes` | 1 | 1024×1024 | `fixtures/garments/outfit-top-bottom-shoes.jpg` |
+
+共 8 张候选，生图费用 = 8 × `SAMPLE_UNIT_COST_CNY`。也可以不使用生图命令，直接按 `fixtures/README.md` 手动放入正式样图。
+
+### 给内置模特补备用姿势
+
+和自定义模特用同一套姿势生成逻辑，但先出候选、人工筛选后再入库：
+
+```bash
+npm run m0 -- gen-poses --model female side-45 walking   # 干跑，只显示姿势和费用
+npm run m0 -- gen-poses --model female --execute          # 生成全部 5 个预设候选，默认干跑需显式加
+```
+
+候选在 `fixtures/_generated/model-poses/<modelId>/<presetId>/`，每次调用按 `RELAY_UNIT_COST_CNY` 计入同一账本。看过后把选中的图复制到 `fixtures/models/`，再按下面的格式登记到 `fixtures/models/poses.json`；未登记或文件不存在的候选不会出现在页面。
+
+```json
+{
+  "modelFemale": [
+    { "presetId": "side-45", "file": "fixtures/models/female-side-45.jpg" }
+  ]
+}
+```
+
+`modelId` 用 `modelFemale` 或 `modelMale`，`presetId` 取自 `src/model-presets.ts`；登记文件必须放在 `fixtures/models/` 下。
+
+## 试衣用例与预估
+
+| 用例 | 目的 | 预估费用 |
+| --- | --- | ---: |
+| `relay-single-top` | 中转单件上装：通用编辑模型能否保脸、保姿势并贴合衣服 | ¥0.05 |
+| `relay-single-bottom` | 中转单件下装：上装是否被改动、裤型是否贴合 | ¥0.05 |
+| `relay-dress` | 中转连衣裙：整件替换，腿部和鞋子是否自然 | ¥0.05 |
+| `relay-outfit` | 中转上装 + 下装：多参考图融合的整套搭配 | ¥0.05 |
+| `bailian-single-top` | 单件上装基线，检查保脸与姿态（可选对比） | ¥0.50 |
+| `bailian-single-bottom` | 单件下装，检查上装是否被随机替换（可选对比） | ¥0.50 |
+| `bailian-dress` | 连衣裙只传 `top_garment_url` 的路径（可选对比） | ¥0.50 |
+| `bailian-outfit` | 上装 + 下装两张图组合（可选对比） | ¥0.50 |
+| `aidge-single-top` | 与百炼同图对比单件效果 | ¥0.40 |
+| `aidge-outfit-two-images` | 两张商品图、两件的多图多件 | ¥0.40 |
+| `aidge-outfit-composite` | 一张图三件（上装/下装/鞋） | ¥0.40 |
+
+## 接口边界
+
+- **外部中转生图**：`POST {SAMPLE_API_BASE_URL}/images/generations`，Bearer 鉴权，请求体 `{ model, prompt, size, n: 1 }`，不传 `response_format`。响应兼容 `b64_json` 和 `url`，图片立即下载并转成 JPG；不保存 Base64 原文，也不依赖中转图片 URL 的过期时间。
+- **中转试衣（relay）**：`POST {RELAY_BASE_URL}/v1/media/generate`，Bearer 鉴权，请求体 `{ model, prompt, params: { images: [dataUrl...], version, aspect_ratio, resolution, quality } }`；人物图是第 1 张，衣服图顺序排在后面，最多 3 件。衣柜条目会按“细分 + 颜色”生成英文描述写进提示词，例如 `Image 2: a black T-shirt.`。返回 `task_id` 后轮询 `GET /v1/media/status?task_id=...`（间隔不低于 5 秒），按 `state` / `is_final` / `result_url` 取结果，并记录 `cost`、`refunded`、`channel_group`。本地图片不落第三方存储，只内联进请求体；`runs/request.json` 只保存 `data:image/jpeg;base64,<N bytes>` 摘要。`tt-image-2.5` 是通用图像编辑模型而非专用试衣模型，保真度需看实际结果。
+- **百炼本地图片**：先 `GET {DASHSCOPE_BASE_URL}/uploads?action=getPolicy&model=aitryon-plus` 取上传凭证，再 `multipart/form-data` POST 到 `upload_host`，得到 `oss://` 临时 URL；调用试衣时带 `X-DashScope-OssResourceResolve: enable`。临时 URL 48 小时有效，上传和试衣必须使用同一模型（`aitryon-plus`）且属于同一账号。全程只由本机主动发起 HTTPS 请求，不需要服务器暴露公网端口。
+- **百炼**：`POST /services/aigc/image2image/image-synthesis`，Header 带 `X-DashScope-Async: enable`；轮询 `GET /tasks/{task_id}`。入参是 `person_image_url`、`top_garment_url`、`bottom_garment_url`，`restore_face` 控制保留人脸，`resolution` 支持 `-1/1024/1280`。每张衣服图只能是平铺单件；上装+下装是两张独立图。
+- **Aidge**：同步 `POST` 到 `aidge.cn-beijing.aliyuncs.com`，Bearer API Key，业务参数走 query。本次只验证 `Resolution=1K` 同步调用；2K 仅异步单件可用，不在此工具范围。标准版 `ClothImageUrl` 最多 2 张图，每张图可含多件，单次最多 6 件；`ClothType` 按类别列表传入。Aidge 没有接入临时上传，本地样图需要 OSS 签名 URL 或公网 HTTPS URL。
+
+## 记录与安全
+
+- 生图每次尝试写入 `runs/samples/<runId>/`：`request.json`、`response.json`、`summary.json`；成功候选写入 `fixtures/_generated/<unitId>/candidate-<n>.jpg` 和同名 JSON。
+- 试衣每次执行写入 `runs/<caseId>-<时间>/`：`case.json`、`request.json`、`response.json`、`result.*`、`summary.json`。
+- 姿势生成每次尝试写入 `runs/pose-<modelId>-<时间>-<后缀>/`：`request.json`（Base64 只留字节数）、`response.json`、`summary.json`、成功时的 `result.jpg`；`kind: "pose"` 记录同样写入账本，失败也按 `RELAY_UNIT_COST_CNY` 计入，不进入试衣报告。
+- 保存的 URL 会去掉签名查询串，请求头和鉴权信息不会落盘；控制台只打印凭证是否已配置，不打印值。百炼临时上传返回的 `policy`、`Signature` 和临时 AccessKey 只保存在内存，不写入 `runs/`。
+- `runs/ledger.jsonl` 同时记录样图和试衣，按预估费用记账；失败调用也保守计入。只记账，不设金额上限。
+- 本机预览页的 `POST /api/tryon` 与 CLI 共用凭证检查；上传图保存到 `runs/uploads/`，衣柜图保存到 `wardrobe/`，模特原图和生成姿势保存到 `models/`，`runs/request.json` 里同样只保留 `data:image/jpeg;base64,<N bytes>` 摘要，不落 Base64 原文。媒体接口只允许预览目录里的固定资源 ID、衣柜登记过的图片槽位、模特库登记过的姿势和 `runs/` 内的结果文件。自定义模特照片只存本机；棚拍模式的上传原图是私有参考文件，不登记成姿势，也不会通过媒体接口暴露。试衣或生成姿势时会按现有流程以 Base64 内联发给中转，不落第三方存储。
+- 衣柜数据只在本机：`wardrobe/items.json` 存品牌型号等字段，`wardrobe/images/<id>/` 存正面、背面和细节图；购买链接只保存不抓取。`wardrobe/`、`runs/`、`.env`、`settings.local.json` 已加入 `.gitignore`。中转 Key 在 `settings.local.json` 里是明文（和 `.env` 一样只存本机）；预览页和接口只返回是否已配置与尾号，不返回完整 Key。`result.*` 和候选图是云端生成图，演示前需人工检查质量和合规性。

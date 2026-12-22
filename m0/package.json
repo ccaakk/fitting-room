@@ -1,0 +1,23 @@
+{
+  "name": "fitting-room-m0",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "M0 cloud try-on provider validation for the fitting room project",
+  "scripts": {
+    "m0": "tsx src/cli.ts",
+    "preview": "tsx src/web.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/providers.test.ts tests/sample.test.ts tests/temp-upload.test.ts tests/relay.test.ts tests/web.test.ts tests/wardrobe.test.ts tests/models.test.ts tests/pose.test.ts tests/settings.test.ts"
+  },
+  "dependencies": {
+    "ali-oss": "^6.23.0",
+    "sharp": "^0.35.6"
+  },
+  "devDependencies": {
+    "@types/ali-oss": "^6.23.5",
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
+  }
+}

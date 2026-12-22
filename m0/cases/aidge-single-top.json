@@ -1,0 +1,19 @@
+{
+  "id": "aidge-single-top",
+  "provider": "aidge",
+  "mode": "single",
+  "person": "modelFemale",
+  "garmentImages": [
+    {
+      "asset": "topTee",
+      "categories": ["tops"],
+      "label": "上装平铺图"
+    }
+  ],
+  "options": {
+    "aidgeMode": "plus",
+    "quality": "high",
+    "tryonType": "singletryon"
+  },
+  "notes": "与 bailian-single-top 同图对比，确认 Aidge 单件质量与耗时"
+}

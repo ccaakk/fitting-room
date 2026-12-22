@@ -1,0 +1,19 @@
+{
+  "id": "aidge-outfit-composite",
+  "provider": "aidge",
+  "mode": "outfit",
+  "person": "modelFemale",
+  "garmentImages": [
+    {
+      "asset": "outfitTopBottomShoes",
+      "categories": ["tops", "bottoms", "shoes"],
+      "label": "上装+下装+鞋合拍图"
+    }
+  ],
+  "options": {
+    "aidgeMode": "plus",
+    "quality": "high",
+    "tryonType": "multitryon"
+  },
+  "notes": "Aidge 一张图三件搭配：验证“单张图多件”和鞋类配饰是否保留"
+}

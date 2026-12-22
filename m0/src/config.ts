@@ -1,0 +1,187 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { loadEnvFile } from 'node:process';
+import { fileURLToPath } from 'node:url';
+
+export const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const ENV_FILE = join(ROOT, '.env');
+
+if (existsSync(ENV_FILE)) {
+  loadEnvFile(ENV_FILE);
+}
+
+export interface OssConfig {
+  region: string;
+  bucket: string;
+  accessKeyId: string;
+  accessKeySecret: string;
+  stsToken?: string;
+  prefix: string;
+}
+
+export type RelayVersion = 'flare' | 'sunburst';
+
+export interface RelayConfig {
+  apiKey?: string;
+  baseUrl: string;
+  model: string;
+  version: RelayVersion;
+  unitCostCny: number;
+}
+
+export interface AppConfig {
+  sampleApiBaseUrl?: string;
+  sampleApiKey?: string;
+  sampleModel: string;
+  sampleUnitCostCny?: number;
+  relay: RelayConfig;
+  dashscopeApiKey?: string;
+  dashscopeBaseUrl: string;
+  bailianModel: string;
+  aidgeApiKey?: string;
+  aidgeEndpoint: string;
+  oss?: OssConfig;
+  signedUrlTtlSeconds: number;
+  pollIntervalMs: number;
+  pollTimeoutMs: number;
+  costs: {
+    bailianUnitCny: number;
+    aidge1kUnitCny: number;
+    aidge2kUnitCny: number;
+  };
+}
+
+export function expandEnvReferences(
+  raw: string,
+  lookup: (name: string) => string | undefined = (name) => process.env[name],
+): string {
+  return raw.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_match: string, reference: string) => {
+    return lookup(reference)?.trim() ?? '';
+  });
+}
+
+function optionalEnv(name: string): string | undefined {
+  const raw = process.env[name]?.trim();
+  if (!raw) return undefined;
+  const expanded = expandEnvReferences(raw).trim();
+  return expanded ? expanded : undefined;
+}
+
+function numberEnv(name: string, fallback: number, options?: { positive?: boolean }): number {
+  const raw = optionalEnv(name);
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || (options?.positive && value <= 0)) {
+    throw new Error(`环境变量 ${name} 不是有效数字`);
+  }
+  return value;
+}
+
+/** Relay root URL: explicit value, else the origin of SAMPLE_API_BASE_URL, else lk888. */
+export function resolveRelayBaseUrl(explicit: string | undefined, sampleApiBaseUrl: string | undefined): string {
+  if (explicit) return explicit.replace(/\/+$/, '');
+  if (sampleApiBaseUrl) {
+    try {
+      return new URL(sampleApiBaseUrl).origin;
+    } catch {
+      // Fall through to the default below.
+    }
+  }
+  return 'https://api.lk888.ai';
+}
+
+/** Enhanced/standard variant names differ between relay model families. */
+export function resolveRelayVersion(raw: string | undefined, model: string): RelayVersion {
+  if (raw === 'flare' || raw === 'sunburst') return raw;
+  if (raw) throw new Error('RELAY_VERSION 只允许 flare 或 sunburst');
+  return /banana/i.test(model) ? 'sunburst' : 'flare';
+}
+
+/** Only the tt-image family exposes a flare/sunburst `version` parameter. */
+export function relayVersionParam(model: string, version: RelayVersion): RelayVersion | undefined {
+  return /banana/i.test(model) ? undefined : version;
+}
+
+export function loadConfig(): AppConfig {
+  const bucket = optionalEnv('OSS_BUCKET');
+  const accessKeyId = optionalEnv('OSS_ACCESS_KEY_ID');
+  const accessKeySecret = optionalEnv('OSS_ACCESS_KEY_SECRET');
+
+  let oss: OssConfig | undefined;
+  if (bucket && accessKeyId && accessKeySecret) {
+    oss = {
+      region: optionalEnv('OSS_REGION') ?? 'oss-cn-beijing',
+      bucket,
+      accessKeyId,
+      accessKeySecret,
+      stsToken: optionalEnv('OSS_STS_TOKEN'),
+      prefix: (optionalEnv('OSS_PREFIX') ?? 'fitting-room-m0').replace(/^\/+|\/+$/g, ''),
+    };
+  }
+
+  const sampleUnitCostRaw = optionalEnv('SAMPLE_UNIT_COST_CNY');
+  let sampleUnitCostCny: number | undefined;
+  if (sampleUnitCostRaw !== undefined) {
+    sampleUnitCostCny = Number(sampleUnitCostRaw);
+    if (!Number.isFinite(sampleUnitCostCny) || sampleUnitCostCny <= 0) {
+      throw new Error('环境变量 SAMPLE_UNIT_COST_CNY 必须大于 0');
+    }
+  }
+
+  const sampleApiBaseUrl = optionalEnv('SAMPLE_API_BASE_URL');
+  const sampleApiKey = optionalEnv('SAMPLE_API_KEY');
+  const relayBaseUrl = resolveRelayBaseUrl(optionalEnv('RELAY_BASE_URL'), sampleApiBaseUrl);
+  const relayModel = optionalEnv('RELAY_TRYON_MODEL') ?? 'tt-image-2.5';
+  const relayVersion = resolveRelayVersion(optionalEnv('RELAY_VERSION'), relayModel);
+  const relayUnitCostRaw = optionalEnv('RELAY_UNIT_COST_CNY');
+  let relayUnitCostCny = 0.05;
+  if (relayUnitCostRaw !== undefined) {
+    relayUnitCostCny = Number(relayUnitCostRaw);
+    if (!Number.isFinite(relayUnitCostCny) || relayUnitCostCny <= 0) {
+      throw new Error('环境变量 RELAY_UNIT_COST_CNY 必须大于 0');
+    }
+  }
+
+  return {
+    sampleApiBaseUrl,
+    sampleApiKey,
+    sampleModel: optionalEnv('SAMPLE_GEN_MODEL') ?? 'gpt-image-1',
+    sampleUnitCostCny,
+    relay: {
+      apiKey: optionalEnv('RELAY_API_KEY') ?? sampleApiKey,
+      baseUrl: relayBaseUrl,
+      model: relayModel,
+      version: relayVersion,
+      unitCostCny: relayUnitCostCny,
+    },
+    dashscopeApiKey: optionalEnv('DASHSCOPE_API_KEY'),
+    dashscopeBaseUrl: (optionalEnv('DASHSCOPE_BASE_URL') ?? 'https://dashscope.aliyuncs.com/api/v1').replace(/\/+$/, ''),
+    bailianModel: optionalEnv('BAILIAN_TRYON_MODEL') ?? 'aitryon-plus',
+    aidgeApiKey: optionalEnv('AIDGE_API_KEY'),
+    aidgeEndpoint: optionalEnv('AIDGE_ENDPOINT') ?? 'https://aidge.cn-beijing.aliyuncs.com/',
+    oss,
+    signedUrlTtlSeconds: numberEnv('M0_SIGNED_URL_TTL_SECONDS', 3600, { positive: true }),
+    pollIntervalMs: numberEnv('M0_POLL_INTERVAL_MS', 5000, { positive: true }),
+    pollTimeoutMs: numberEnv('M0_POLL_TIMEOUT_MS', 300_000, { positive: true }),
+    costs: {
+      bailianUnitCny: numberEnv('BAILIAN_UNIT_COST_CNY', 0.5),
+      aidge1kUnitCny: numberEnv('AIDGE_1K_UNIT_COST_CNY', 0.4),
+      aidge2kUnitCny: numberEnv('AIDGE_2K_UNIT_COST_CNY', 0.5),
+    },
+  };
+}
+
+/** Presence-only view, safe to print. Never returns key values. */
+export function credentialPresence(config: AppConfig): Record<string, boolean | string> {
+  return {
+    SAMPLE_API: Boolean(config.sampleApiBaseUrl && config.sampleApiKey),
+    SAMPLE_GEN_MODEL: config.sampleModel,
+    SAMPLE_UNIT_COST_CNY:
+      config.sampleUnitCostCny === undefined ? false : `¥${config.sampleUnitCostCny.toFixed(2)}/张`,
+    RELAY_API_KEY: Boolean(config.relay.apiKey),
+    RELAY_TRYON_MODEL: `${config.relay.model} · ${config.relay.version} · ¥${config.relay.unitCostCny.toFixed(2)}/次`,
+    DASHSCOPE_API_KEY: Boolean(config.dashscopeApiKey),
+    AIDGE_API_KEY: Boolean(config.aidgeApiKey),
+    OSS: config.oss ? `${config.oss.region}/${config.oss.bucket}` : false,
+  };
+}

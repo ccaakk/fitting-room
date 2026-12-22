@@ -1,0 +1,24 @@
+{
+  "id": "aidge-outfit-two-images",
+  "provider": "aidge",
+  "mode": "outfit",
+  "person": "modelFemale",
+  "garmentImages": [
+    {
+      "asset": "topTee",
+      "categories": ["tops"],
+      "label": "上装平铺图"
+    },
+    {
+      "asset": "bottomJeans",
+      "categories": ["bottoms"],
+      "label": "下装平铺图"
+    }
+  ],
+  "options": {
+    "aidgeMode": "plus",
+    "quality": "high",
+    "tryonType": "multitryon"
+  },
+  "notes": "Aidge 两张商品图、两件搭配：验证多图多件与 ClothType 映射"
+}

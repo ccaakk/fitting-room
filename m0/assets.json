@@ -1,0 +1,26 @@
+{
+  "modelMale": {
+    "file": "fixtures/models/male-front.jpg",
+    "note": "固定男模特：全身正面、单人、手脚完整"
+  },
+  "modelFemale": {
+    "file": "fixtures/models/female-front.jpg",
+    "note": "固定女模特：全身正面、单人、手脚完整"
+  },
+  "topTee": {
+    "file": "fixtures/garments/top-tee.jpg",
+    "note": "上装：单件平铺、干净背景"
+  },
+  "bottomJeans": {
+    "file": "fixtures/garments/bottom-jeans.jpg",
+    "note": "下装：单件平铺、干净背景"
+  },
+  "dress": {
+    "file": "fixtures/garments/dress.jpg",
+    "note": "连衣裙：单件平铺、干净背景"
+  },
+  "outfitTopBottomShoes": {
+    "file": "fixtures/garments/outfit-top-bottom-shoes.jpg",
+    "note": "整套：同一张图里摆好上装、下装、鞋，供 Aidge 多件测试"
+  }
+}

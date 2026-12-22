@@ -1,0 +1,18 @@
+{
+  "id": "relay-single-bottom",
+  "provider": "relay",
+  "mode": "single",
+  "person": "modelFemale",
+  "garmentImages": [
+    {
+      "asset": "bottomJeans",
+      "categories": ["bottoms"],
+      "label": "下装平铺图"
+    }
+  ],
+  "options": {
+    "relayAspectRatio": "2:3",
+    "relayResolution": "1K"
+  },
+  "notes": "中转单件下装：检查上装是否被随机改动以及裤型是否贴合"
+}

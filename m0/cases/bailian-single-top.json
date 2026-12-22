@@ -1,0 +1,18 @@
+{
+  "id": "bailian-single-top",
+  "provider": "bailian",
+  "mode": "single",
+  "person": "modelFemale",
+  "garmentImages": [
+    {
+      "asset": "topTee",
+      "categories": ["tops"],
+      "label": "上装平铺图"
+    }
+  ],
+  "options": {
+    "restoreFace": true,
+    "resolution": 1024
+  },
+  "notes": "百炼单件上装基线：确认能否保留模特脸部与姿态"
+}

@@ -1,0 +1,118 @@
+export type ProviderName = 'bailian' | 'aidge' | 'relay';
+
+export type Category =
+  | 'tops'
+  | 'outwear'
+  | 'bottoms'
+  | 'dresses'
+  | 'tops_and_bottoms'
+  | 'socks'
+  | 'shoes'
+  | 'hats'
+  | 'earrings'
+  | 'necklaces'
+  | 'scarves'
+  | 'bags'
+  | 'glasses';
+
+export interface InlineAsset {
+  url: string;
+}
+
+export type AssetRef = string | InlineAsset;
+
+export interface AssetDefinition {
+  file?: string;
+  url?: string;
+  note?: string;
+}
+
+export type AssetMap = Record<string, AssetDefinition>;
+
+/** One garment image. Aidge allows one image to contain several items, hence categories[]. */
+export interface GarmentImageSpec {
+  asset: AssetRef;
+  categories: Category[];
+  label?: string;
+  /** 试衣提示词里的英文描述，例如 "a black T-shirt"；目前只有 relay 使用。 */
+  detail?: string;
+}
+
+export interface CaseOptions {
+  model?: string;
+  restoreFace?: boolean;
+  /** Bailian: -1 (original size), 1024, or 1280. */
+  resolution?: number;
+  aidgeMode?: 'lite' | 'plus';
+  aidgeResolution?: '1K' | '2K';
+  quality?: 'low' | 'high';
+  ratio?: '1:1' | '2:3' | '3:4' | '9:16';
+  tryonType?: 'singletryon' | 'multitryon';
+  /** Relay: model override, output aspect ratio, and version. */
+  relayModel?: string;
+  relayAspectRatio?: string;
+  relayVersion?: 'flare' | 'sunburst';
+  relayResolution?: '1K' | '2K' | '4K';
+}
+
+export interface TestCase {
+  id: string;
+  provider: ProviderName;
+  mode: 'single' | 'outfit';
+  person: AssetRef;
+  garmentImages: GarmentImageSpec[];
+  options?: CaseOptions;
+  notes?: string;
+}
+
+export type RunStatus = 'succeeded' | 'failed';
+
+export interface ProviderRunResult {
+  status: RunStatus;
+  providerTaskId?: string;
+  resultUrl?: string;
+  submitLatencyMs?: number;
+  totalLatencyMs: number;
+  rawSubmit?: unknown;
+  rawFinal?: unknown;
+  usage?: unknown;
+  error?: string;
+}
+
+export interface RunRecord {
+  kind?: 'tryon';
+  runId: string;
+  caseId: string;
+  provider: ProviderName;
+  mode: 'single' | 'outfit';
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  status: RunStatus;
+  estimatedCostCny: number;
+  providerTaskId?: string;
+  resultFile?: string;
+  error?: string;
+  estimatedSummary: string;
+  notes?: string;
+}
+
+/** 姿势生成一次尝试的记录；和试衣记录共用账本。 */
+export interface PoseRunRecord {
+  kind: 'pose';
+  runId: string;
+  modelId: string;
+  presetId: string;
+  /** 记录当时使用的生成风格，便于区分保留原图和白底棚拍。 */
+  style?: 'original' | 'studio';
+  provider: 'relay';
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  status: RunStatus;
+  estimatedCostCny: number;
+  providerTaskId?: string;
+  resultFile?: string;
+  error?: string;
+  estimatedSummary: string;
+}

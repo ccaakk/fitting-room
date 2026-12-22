@@ -1,0 +1,297 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import sharp from 'sharp';
+import {
+  categoryOfSubcategory,
+  describeGarmentDetail,
+  findGroupOfSubcategory,
+  findSubcategory,
+  GARMENT_TAXONOMY,
+  isWardrobeSlot,
+  normalizeWardrobeInput,
+  validateWardrobeImageChanges,
+  validateWardrobeImages,
+  WardrobeStore,
+  wardrobeDisplayName,
+} from '../src/wardrobe.ts';
+
+async function jpeg(color = '#123456'): Promise<Buffer> {
+  return sharp({ create: { width: 16, height: 16, channels: 3, background: color } }).jpeg().toBuffer();
+}
+
+async function imageFiles(details = 0): Promise<{ front: Buffer; back: Buffer; details: Buffer[] }> {
+  return {
+    front: await jpeg(),
+    back: await jpeg(),
+    details: await Promise.all(Array.from({ length: details }, () => jpeg())),
+  };
+}
+
+test('taxonomy maps subcategories to provider categories', () => {
+  assert.equal(categoryOfSubcategory('tshirt'), 'tops');
+  assert.equal(categoryOfSubcategory('outerwear'), 'outwear');
+  assert.equal(categoryOfSubcategory('jeans'), 'bottoms');
+  assert.equal(categoryOfSubcategory('skirt'), 'bottoms');
+  assert.equal(categoryOfSubcategory('dress'), 'dresses');
+  assert.equal(categoryOfSubcategory('shoes'), 'shoes');
+  assert.throws(() => categoryOfSubcategory('unknown'), /未知/);
+
+  assert.equal(findGroupOfSubcategory('outerwear')?.id, 'tops');
+  assert.equal(findSubcategory('jeans')?.name, '牛仔裤');
+  assert.ok(GARMENT_TAXONOMY.every((group) => group.subcategories.length > 0));
+});
+
+test('garment detail produces English prompt fragments', () => {
+  assert.equal(describeGarmentDetail('tshirt'), 'a T-shirt');
+  assert.equal(describeGarmentDetail('jeans', 'black'), 'a black jeans');
+  assert.match(describeGarmentDetail('dress', '藏青'), /in "藏青"/);
+  assert.equal(describeGarmentDetail('unknown'), 'a garment');
+});
+
+test('wardrobe display name prefers brand and model', () => {
+  assert.equal(wardrobeDisplayName({ brand: 'UNIQLO', model: '455359', subcategory: 'tshirt' }), 'UNIQLO 455359');
+  assert.equal(wardrobeDisplayName({ brand: 'UNIQLO', subcategory: 'tshirt' }), 'UNIQLO');
+  assert.equal(wardrobeDisplayName({ subcategory: 'jeans' }), '牛仔裤');
+});
+
+test('wardrobe input validation rejects bad fields', () => {
+  assert.throws(() => normalizeWardrobeInput({}), /品类/);
+  assert.throws(() => normalizeWardrobeInput({ subcategory: 'unknown' }), /未知/);
+  assert.throws(() => normalizeWardrobeInput({ subcategory: 'tshirt', link: 'javascript:x' }), /http/);
+  assert.throws(() => normalizeWardrobeInput({ subcategory: 'tshirt', brand: 'x'.repeat(61) }), /60/);
+
+  const ok = normalizeWardrobeInput({
+    subcategory: 'tshirt',
+    brand: '  UNIQLO  ',
+    link: 'https://example.com/item',
+    notes: '',
+  });
+  assert.equal(ok.brand, 'UNIQLO');
+  assert.equal(ok.link, 'https://example.com/item');
+  assert.equal(ok.notes, undefined);
+});
+
+test('wardrobe image validation requires front, back is optional', async () => {
+  assert.throws(
+    () => validateWardrobeImages({ front: Buffer.alloc(0), back: Buffer.from('x') }),
+    /正面/,
+  );
+  assert.throws(
+    () => validateWardrobeImages({ front: Buffer.alloc(0) }),
+    /正面/,
+  );
+  assert.throws(
+    () => validateWardrobeImages({ front: Buffer.from('x'), back: Buffer.alloc(0) }),
+    /背面/,
+  );
+  assert.throws(
+    () => validateWardrobeImages({ front: Buffer.from('x'), back: Buffer.from('x'), details: Array(5).fill(Buffer.from('x')) }),
+    /细节图最多/,
+  );
+  // 背面图缺省也能通过，细节 4 张仍允许。
+  validateWardrobeImages({ front: Buffer.from('x') });
+  validateWardrobeImages({ front: Buffer.from('x'), details: [Buffer.from('x')] });
+  validateWardrobeImages(await imageFiles(4));
+});
+
+test('wardrobe slots are whitelisted', () => {
+  assert.equal(isWardrobeSlot('front'), true);
+  assert.equal(isWardrobeSlot('back'), true);
+  assert.equal(isWardrobeSlot('detail-1'), true);
+  assert.equal(isWardrobeSlot('detail-4'), true);
+  assert.equal(isWardrobeSlot('detail-5'), false);
+  assert.equal(isWardrobeSlot('detail-0'), false);
+  assert.equal(isWardrobeSlot('../items'), false);
+});
+
+test('wardrobe image changes validate slots, types and front removal', () => {
+  validateWardrobeImageChanges({ front: Buffer.from('x'), back: null, 'detail-4': Buffer.from('y') });
+  assert.throws(() => validateWardrobeImageChanges({ 'detail-5': Buffer.from('x') }), /未知的图片槽位/);
+  assert.throws(() => validateWardrobeImageChanges({ '../items': Buffer.from('x') } as never), /未知的图片槽位/);
+  assert.throws(() => validateWardrobeImageChanges({ front: null }), /正面图不能删除/);
+  assert.throws(() => validateWardrobeImageChanges({ back: Buffer.alloc(0) }), /不能为空/);
+  assert.throws(() => validateWardrobeImageChanges({ back: 'not-a-buffer' as unknown as Buffer }), /图片数据不正确/);
+  assert.throws(() => validateWardrobeImageChanges({ details: Buffer.from('x') } as never), /未知的图片槽位/);
+});
+
+test('wardrobe store updates metadata and image slots', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-wardrobe-update-'));
+  try {
+    const store = new WardrobeStore(dir);
+    const created = await store.add(
+      { subcategory: 'tshirt', brand: 'UNIQLO', model: '455359', color: 'black', notes: '纯棉' },
+      await imageFiles(2),
+    );
+    const oldFrontPath = store.resolveImage(created.id, 'front')!;
+    const oldBackPath = store.resolveImage(created.id, 'back')!;
+    const oldDetail1Path = store.resolveImage(created.id, 'detail-1')!;
+    const oldDetail2Path = store.resolveImage(created.id, 'detail-2')!;
+    const oldFrontBytes = readFileSync(oldFrontPath);
+    const oldDetail1Bytes = readFileSync(oldDetail1Path);
+    const oldDetail2Bytes = readFileSync(oldDetail2Path);
+
+    const newFront = await jpeg('#ff0000');
+    const newDetail2 = await jpeg('#00ff00');
+    const newDetail4 = await jpeg('#0000ff');
+    const updated = await store.update(
+      created.id,
+      { subcategory: 'dress', brand: '  ', model: '', color: '黑色', notes: '' },
+      { front: newFront, back: null, 'detail-2': newDetail2, 'detail-4': newDetail4 },
+    );
+    assert.ok(updated);
+    assert.equal(updated.id, created.id);
+    assert.equal(updated.createdAt, created.createdAt);
+    assert.equal(updated.category, 'dresses');
+    assert.equal(updated.subcategory, 'dress');
+    assert.equal(updated.brand, undefined);
+    assert.equal(updated.model, undefined);
+    assert.equal(updated.notes, undefined);
+    assert.equal(updated.color, '黑色');
+    assert.ok(updated.updatedAt);
+    assert.equal(updated.images.back, undefined);
+    assert.ok(updated.images['detail-1']);
+    assert.ok(updated.images['detail-2']);
+    assert.equal(updated.images['detail-3'], undefined);
+    assert.ok(updated.images['detail-4']);
+
+    // 替换后的文件字节变化；移除的背面文件被删除；未改的细节 1 保留。
+    assert.notDeepEqual(readFileSync(store.resolveImage(created.id, 'front')!), oldFrontBytes);
+    assert.equal(existsSync(oldBackPath), false);
+    assert.equal(existsSync(oldDetail2Path), true);
+    assert.notDeepEqual(readFileSync(oldDetail2Path), oldDetail2Bytes);
+    assert.deepEqual(readFileSync(oldDetail1Path), oldDetail1Bytes);
+    assert.ok(existsSync(join(dir, 'images', created.id, 'detail-4.jpg')));
+
+    // 连续快速更新的 updatedAt 严格递增，保证图片缓存参数会变化。
+    const second = await store.update(created.id, { subcategory: 'dress', brand: 'ZARA' }, {});
+    assert.ok(second);
+    assert.ok(Date.parse(second.updatedAt!) > Date.parse(updated.updatedAt!));
+    assert.equal(second.brand, 'ZARA');
+
+    const reloaded = new WardrobeStore(dir);
+    const persisted = reloaded.get(created.id);
+    assert.equal(persisted?.category, 'dresses');
+    assert.equal(persisted?.brand, 'ZARA');
+    assert.equal(persisted?.updatedAt, second.updatedAt);
+    assert.equal(persisted?.images.back, undefined);
+    assert.ok(persisted?.images['detail-4']);
+
+    // 不存在的条目返回 undefined，不写任何东西。
+    assert.equal(await store.update('wd-missing', { subcategory: 'tshirt' }, {}), undefined);
+
+    // 非法变更在碰磁盘前拒绝，状态和文件保持原样。
+    const before = readFileSync(store.resolveImage(created.id, 'front')!);
+    await assert.rejects(store.update(created.id, { subcategory: 'tshirt' }, { front: null }), /正面图不能删除/);
+    await assert.rejects(
+      store.update(created.id, { subcategory: 'tshirt' }, { 'detail-5': await jpeg() }),
+      /未知的图片槽位/,
+    );
+    await assert.rejects(store.update(created.id, { subcategory: 'unknown' }, {}), /未知的衣服品类/);
+    assert.deepEqual(readFileSync(store.resolveImage(created.id, 'front')!), before);
+    assert.equal(store.get(created.id)?.category, 'dresses');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('wardrobe store rolls back image changes when saving JSON fails', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-wardrobe-rollback-'));
+  try {
+    const store = new WardrobeStore(dir);
+    const created = await store.add(
+      { subcategory: 'tshirt', brand: 'UNIQLO' },
+      await imageFiles(1),
+    );
+    const frontPath = store.resolveImage(created.id, 'front')!;
+    const oldFront = readFileSync(frontPath);
+    const newFront = await jpeg('#00ff00');
+    const newDetail4 = await jpeg('#0000ff');
+    const itemsFile = join(dir, 'items.json');
+
+    // 把 items.json 换成同名目录，让最后的原子写入失败。
+    rmSync(itemsFile, { force: true });
+    mkdirSync(itemsFile);
+    await assert.rejects(
+      store.update(created.id, { subcategory: 'dress' }, { front: newFront, 'detail-4': newDetail4 }),
+    );
+
+    // 覆盖的正面图恢复为旧字节，新建的细节 4 被删除，内存状态未变。
+    assert.deepEqual(readFileSync(frontPath), oldFront);
+    assert.equal(existsSync(join(dir, 'images', created.id, 'detail-4.jpg')), false);
+    assert.equal(store.get(created.id)?.subcategory, 'tshirt');
+    assert.equal(store.get(created.id)?.updatedAt, undefined);
+    assert.equal(store.resolveImage(created.id, 'detail-4'), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('wardrobe store removes many items once and reports missing ids', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-wardrobe-remove-many-'));
+  try {
+    const store = new WardrobeStore(dir);
+    const a = await store.add({ subcategory: 'tshirt', brand: 'A' }, await imageFiles(1));
+    const b = await store.add({ subcategory: 'jeans', brand: 'B' }, await imageFiles(0));
+    const c = await store.add({ subcategory: 'shoes', brand: 'C' }, await imageFiles(0));
+
+    const result = store.removeMany([b.id, 'wd-missing', b.id, a.id]);
+    assert.deepEqual(result.deleted, [b.id, a.id]);
+    assert.deepEqual(result.missing, ['wd-missing']);
+
+    assert.equal(store.get(a.id), undefined);
+    assert.equal(store.get(b.id), undefined);
+    assert.ok(store.get(c.id));
+    assert.equal(existsSync(join(dir, 'images', a.id)), false);
+    assert.equal(existsSync(join(dir, 'images', b.id)), false);
+    assert.ok(existsSync(join(dir, 'images', c.id)));
+
+    const reloaded = new WardrobeStore(dir);
+    assert.deepEqual(reloaded.list().map((item) => item.id), [c.id]);
+
+    // 重试同一批 id 幂等：全部归入 missing，不改变数据。
+    const retry = store.removeMany([a.id, b.id]);
+    assert.deepEqual(retry, { deleted: [], missing: [a.id, b.id] });
+    assert.deepEqual(new WardrobeStore(dir).list().map((item) => item.id), [c.id]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('wardrobe store persists, resolves and removes items', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-wardrobe-store-'));
+  try {
+    const store = new WardrobeStore(dir);
+    assert.deepEqual(store.list(), []);
+
+    const item = await store.add(
+      { subcategory: 'jeans', brand: 'Levi', model: '501', color: 'black' },
+      await imageFiles(2),
+    );
+    assert.equal(item.category, 'bottoms');
+    // 临时目录在 m0 之外，路径会存成绝对路径；真实衣柜在 m0 内则存相对路径。
+    assert.match(item.images.front ?? '', /[\\/]images[\\/].+[\\/]front\.jpg$/);
+    assert.ok(item.images['detail-2']);
+
+    // 重新实例化应读到同一份 JSON（原子写已落盘）。
+    const reloaded = new WardrobeStore(dir);
+    assert.equal(reloaded.list().length, 1);
+    assert.equal(reloaded.get(item.id)?.brand, 'Levi');
+    assert.ok(existsSync(join(dir, 'items.json')));
+    assert.ok(JSON.parse(readFileSync(join(dir, 'items.json'), 'utf8'))[0].id === item.id);
+
+    assert.ok(reloaded.resolveImage(item.id, 'front'));
+    assert.equal(reloaded.resolveImage(item.id, 'detail-9'), undefined);
+    assert.equal(reloaded.resolveImage(item.id, '../items.json'), undefined);
+    assert.equal(reloaded.resolveImage('missing', 'front'), undefined);
+
+    assert.equal(reloaded.remove(item.id), true);
+    assert.equal(reloaded.remove(item.id), false);
+    assert.equal(existsSync(join(dir, 'images', item.id)), false);
+    assert.deepEqual(new WardrobeStore(dir).list(), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

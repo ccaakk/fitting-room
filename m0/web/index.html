@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>M0 试衣预览</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-title">
+      <h1>更衣系统 · M0 预览</h1>
+      <p id="model-line" class="muted">正在读取配置…</p>
+    </div>
+    <div class="topbar-actions">
+      <div class="budget" id="budget">
+        <span class="muted">花费读取中…</span>
+      </div>
+      <button type="button" id="relay-settings-open" class="ghost small">模型设置</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel">
+      <div class="section-head">
+        <h2>1. 选择模特</h2>
+        <button type="button" id="model-import-open" class="ghost small">+ 导入模特</button>
+      </div>
+      <p class="hint">导入一张自己的全身照即可当模特；选中模特后，在下方切换或生成姿势。</p>
+      <div class="card-grid models" id="models"></div>
+
+      <div id="pose-panel" class="pose-panel" hidden>
+        <div class="pose-panel-head">
+          <span id="pose-panel-title"></span>
+          <button type="button" id="pose-open" class="ghost small" hidden>生成新姿势</button>
+        </div>
+        <div class="pose-strip" id="poses"></div>
+        <p class="hint pose-hint">点缩略图切换试衣用的姿势。</p>
+      </div>
+
+      <div class="section-head">
+        <h2>2. 选择衣服</h2>
+        <span class="hint" id="limit-hint">最多 3 件；连衣裙不能和其他衣服混选</span>
+      </div>
+
+      <div class="tabs">
+        <button type="button" class="tab active" data-tab="builtin">内置样图</button>
+        <button type="button" class="tab" data-tab="wardrobe">我的衣柜 <span id="wardrobe-count"></span></button>
+      </div>
+
+      <div id="tab-builtin">
+        <div class="card-grid garments" id="garments"></div>
+      </div>
+
+      <div id="tab-wardrobe" hidden>
+        <div class="wardrobe-toolbar">
+          <input type="search" id="wardrobe-search" placeholder="搜索品牌、型号、颜色、备注" />
+          <button type="button" id="wardrobe-batch-toggle" class="ghost small">批量管理</button>
+          <button type="button" id="wardrobe-import" class="primary small">导入衣服</button>
+        </div>
+        <div id="batch-bar" class="batch-bar" hidden>
+          <label class="batch-select-all">
+            <input type="checkbox" id="batch-select-all" />
+            全选当前结果
+          </label>
+          <span class="muted" id="batch-count">已选 0 件</span>
+          <button type="button" id="batch-delete" class="ghost small danger" disabled>删除选中</button>
+        </div>
+        <div class="chips" id="wardrobe-filters"></div>
+        <div id="wardrobe-error" class="error" hidden></div>
+        <div class="card-grid garments" id="wardrobe-grid"></div>
+        <p class="hint" id="wardrobe-empty" hidden>衣柜还是空的，点“导入衣服”添加第一件。</p>
+      </div>
+
+      <div class="upload-block">
+        <div class="upload-row">
+          <label class="upload-btn">
+            <input type="file" id="upload-input" accept="image/jpeg,image/png,image/webp" hidden />
+            临时上传衣服图
+          </label>
+          <select id="upload-subcategory" aria-label="上传图片品类"></select>
+          <button type="button" id="upload-clear" class="ghost" hidden>移除上传图</button>
+          <span id="upload-name" class="muted"></span>
+        </div>
+        <p class="hint">临时上传不存入衣柜，只用于本次试衣。</p>
+        <div id="upload-preview" class="upload-preview" hidden></div>
+      </div>
+
+      <h2>3. 确认组合</h2>
+      <div class="combo" id="combo">
+        <span class="muted">选择模特和衣服后显示组合预览</span>
+      </div>
+
+      <button id="start" class="primary" disabled>开始试衣</button>
+      <p class="hint" id="cost-hint"></p>
+    </section>
+
+    <section class="panel">
+      <h2>试衣结果</h2>
+      <div id="progress" class="progress" hidden>
+        <div class="spinner"></div>
+        <div>
+          <div id="progress-text">正在提交…</div>
+          <div class="muted" id="progress-sub">通常 30–90 秒，最多 5 分钟。</div>
+        </div>
+      </div>
+      <div id="error" class="error" hidden></div>
+      <div id="result" class="result" hidden>
+        <a id="result-link" target="_blank" rel="noopener"><img id="result-img" alt="试衣结果" /></a>
+        <div class="result-actions">
+          <a id="result-download" class="download-link" download hidden>下载原图</a>
+        </div>
+        <div class="result-meta" id="result-meta"></div>
+      </div>
+
+      <h2>历史结果</h2>
+      <p class="hint">本机 runs/ 下已有的记录，点击图片可放大查看，点「下载原图」保存完整分辨率图片。</p>
+      <div class="history" id="history"></div>
+    </section>
+  </main>
+
+  <div id="lightbox" class="lightbox" hidden>
+    <img id="lightbox-img" alt="放大查看" />
+  </div>
+
+  <!-- 导入衣柜 -->
+  <div id="import-modal" class="modal" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="import-modal-title">导入衣服到衣柜</h2>
+        <button type="button" class="ghost" data-close="import-modal">关闭</button>
+      </div>
+      <form id="import-form">
+        <div class="form-grid">
+          <label>大类
+            <select id="import-group"></select>
+          </label>
+          <label>细分
+            <select id="import-subcategory"></select>
+          </label>
+          <label>品牌
+            <input id="import-brand" maxlength="60" placeholder="例如 UNIQLO" />
+          </label>
+          <label>型号
+            <input id="import-model" maxlength="80" placeholder="例如 455359" />
+          </label>
+          <label>颜色
+            <input id="import-color" list="import-color-options" maxlength="40" placeholder="选择或输入，例如 黑色 / black" />
+            <datalist id="import-color-options">
+              <option value="黑色"></option>
+              <option value="白色"></option>
+              <option value="灰色"></option>
+              <option value="米白色"></option>
+              <option value="米色"></option>
+              <option value="杏色"></option>
+              <option value="卡其色"></option>
+              <option value="棕色"></option>
+              <option value="咖啡色"></option>
+              <option value="藏青色"></option>
+              <option value="深蓝色"></option>
+              <option value="蓝色"></option>
+              <option value="浅蓝色"></option>
+              <option value="牛仔蓝"></option>
+              <option value="绿色"></option>
+              <option value="军绿色"></option>
+              <option value="红色"></option>
+              <option value="酒红色"></option>
+              <option value="粉色"></option>
+              <option value="黄色"></option>
+              <option value="紫色"></option>
+              <option value="橙色"></option>
+              <option value="银色"></option>
+              <option value="金色"></option>
+              <option value="花色"></option>
+              <option value="条纹"></option>
+            </datalist>
+          </label>
+          <label>购买链接
+            <input id="import-link" maxlength="500" placeholder="https://…（只保存，不抓取）" />
+          </label>
+        </div>
+        <label class="full">备注
+          <textarea id="import-notes" maxlength="500" rows="2" placeholder="尺码、材质等"></textarea>
+        </label>
+
+        <div id="import-create-images">
+          <div class="image-pickers">
+            <label class="picker">正面图（必填）
+              <input type="file" id="import-front" accept="image/jpeg,image/png,image/webp" />
+            </label>
+            <label class="picker">背面图（可选）
+              <input type="file" id="import-back" accept="image/jpeg,image/png,image/webp" />
+            </label>
+            <label class="picker">细节图（可选，最多 4 张）
+              <input type="file" id="import-details" accept="image/jpeg,image/png,image/webp" multiple />
+            </label>
+          </div>
+          <div id="import-previews" class="import-previews"></div>
+          <p class="hint">正面图必填，背面和细节图可选；图片只存本机 wardrobe/，试衣时只用正面图。</p>
+        </div>
+        <div id="edit-images" class="edit-images" hidden>
+          <div class="edit-image-section">
+            <div class="edit-image-head"><span>正面图（必填，可替换）</span></div>
+            <div class="edit-image-row" id="edit-front-row"></div>
+          </div>
+          <div class="edit-image-section">
+            <div class="edit-image-head"><span>背面图（可选）</span></div>
+            <div class="edit-image-row" id="edit-back-row"></div>
+          </div>
+          <div class="edit-image-section">
+            <div class="edit-image-head">
+              <span id="edit-details-title">细节图（可选，最多 4 张）</span>
+              <button type="button" class="ghost small" id="edit-add-detail">+ 添加细节图</button>
+            </div>
+            <div class="edit-image-row" id="edit-details-row"></div>
+          </div>
+          <input type="file" id="edit-replace-input" accept="image/jpeg,image/png,image/webp" hidden />
+          <input type="file" id="edit-detail-input" accept="image/jpeg,image/png,image/webp" multiple hidden />
+          <p class="hint">正面图不可删除，只能替换；背面和细节图可移除或替换；细节图最多 4 张。图片只存本机 wardrobe/，试衣时只用正面图。</p>
+        </div>
+        <div id="import-error" class="error" hidden></div>
+        <button type="submit" class="primary" id="import-submit">保存到衣柜</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- 导入模特 -->
+  <div id="model-import-modal" class="modal" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>导入我的模特</h2>
+        <button type="button" class="ghost" data-close="model-import-modal">关闭</button>
+      </div>
+      <form id="model-import-form">
+        <label>名字
+          <input id="model-name" maxlength="30" placeholder="例如 我自己" />
+        </label>
+        <label class="model-photo-picker">全身照（必填）
+          <input type="file" id="model-photo" accept="image/jpeg,image/png,image/webp" />
+        </label>
+        <ul class="model-import-tips">
+          <li>单人、正面站立，从头顶到脚底完整入镜，不要裁掉手脚。</li>
+          <li>光线均匀、背景干净，照片越清晰越容易保持长相和体型。</li>
+          <li>JPEG / PNG / WebP，不超过 10MB。照片只存本机；试衣或生成姿势时会发给中转服务。</li>
+        </ul>
+        <div id="model-import-preview" class="model-import-preview" hidden></div>
+        <label class="model-preserve-field">保真关键词（可选）
+          <textarea id="model-preserve-prompt" maxlength="200" rows="2" placeholder="例如：不要改动脸型和五官；不要美颜磨皮；不要瘦脸瘦身；保持真实身材比例"></textarea>
+          <span class="preserve-hint">生成姿势时会附加到提示词里，用来强调保留真实脸型、五官、肤色和身材。不勾选棚拍时，之后手动生成姿势仍会带上。</span>
+        </label>
+        <div class="preserve-chips" id="preserve-chips" aria-label="保真关键词快捷添加">
+          <button type="button" class="chip" data-preserve="不要改动脸型和五官">不要改动脸型和五官</button>
+          <button type="button" class="chip" data-preserve="不要美颜磨皮">不要美颜磨皮</button>
+          <button type="button" class="chip" data-preserve="不要瘦脸瘦身">不要瘦脸瘦身</button>
+          <button type="button" class="chip" data-preserve="保持真实身材比例">保持真实身材比例</button>
+          <button type="button" class="chip" data-preserve="保持原本肤色和年龄感">保持原本肤色和年龄感</button>
+        </div>
+        <div class="studio-option" id="studio-option">
+          <label class="studio-check">
+            <input type="checkbox" id="model-studio" />
+            <span>
+              <strong>生成棚拍套图（6 张白底姿势）</strong>
+              <span class="studio-check-note">保存后自动生成白底标准正面、正面自然站姿、侧身 45°、自然行走、单手叉腰、重心偏一侧。统一换成纯白 T 恤、深色直筒长裤和白鞋，背景换成白底；上传原图只作参考，不显示在姿势里。生成需要几分钟，失败的可以单独重试。</span>
+            </span>
+          </label>
+          <p class="hint" id="model-studio-cost"></p>
+        </div>
+        <p class="hint">不勾选时只保存原照片：保存后原图直接作为第一个姿势试衣，不生成、不产生费用。</p>
+        <div id="model-import-error" class="error" hidden></div>
+        <button type="submit" class="primary" id="model-import-submit">保存到我的模特</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- 生成姿势 -->
+  <div id="pose-modal" class="modal" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="pose-modal-title">生成新姿势</h2>
+        <button type="button" class="ghost" data-close="pose-modal" id="pose-close">关闭</button>
+      </div>
+      <p class="hint" id="pose-modal-hint">每张都从原始全身照单独生成，保持脸、体型、衣服和背景不变，只改站姿。通用编辑模型不能保证完全像本人，生成后请先看效果再使用。</p>
+      <div class="preset-list" id="preset-list"></div>
+      <p class="hint">已生成的姿势不能重复勾选；想换一版，先删掉旧姿势。</p>
+      <div id="pose-error" class="error" hidden></div>
+      <div class="pose-modal-foot">
+        <span id="pose-cost" class="muted"></span>
+        <button type="button" class="primary small" id="pose-generate">开始生成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 衣柜条目详情 -->
+  <div id="detail-modal" class="modal" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="detail-title">衣服详情</h2>
+        <button type="button" class="ghost" data-close="detail-modal">关闭</button>
+      </div>
+      <div id="detail-body"></div>
+      <div id="detail-error" class="error" hidden></div>
+      <div class="detail-actions">
+        <button type="button" class="ghost" id="detail-edit">编辑衣服</button>
+        <button type="button" class="ghost danger" id="detail-delete">从衣柜删除</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 中转模型设置 -->
+  <div id="relay-settings-modal" class="modal" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>中转模型设置</h2>
+        <button type="button" class="ghost" data-close="relay-settings-modal">关闭</button>
+      </div>
+      <form id="relay-settings-form">
+        <p class="hint">保存在本机 <code>settings.local.json</code>，覆盖 <code>.env</code> 里的 <code>RELAY_*</code> 配置；保存后下一次试衣或生成姿势立即生效。Key 只存本机，已保存的 Key 不回显明文。</p>
+        <label>API Key
+          <span class="key-field">
+            <input id="relay-settings-key" type="password" autocomplete="off" spellcheck="false" placeholder="未配置" />
+            <button type="button" id="relay-settings-key-toggle" class="ghost small" aria-pressed="false" aria-label="显示 API Key">显示</button>
+          </span>
+          <span class="settings-field-hint" id="relay-settings-key-hint"></span>
+        </label>
+        <label>中转地址
+          <input id="relay-settings-base-url" autocomplete="off" spellcheck="false" placeholder="https://api.lk888.ai" />
+          <span class="settings-field-hint">填中转根地址，自动补 /v1/media/generate；留空则用 .env 的值。</span>
+        </label>
+        <label>模型
+          <input id="relay-settings-model" autocomplete="off" spellcheck="false" placeholder="tt-image-2.5" />
+          <span class="settings-field-hint">例如 tt-image-2.5、tt-image-2、gpt-image-1；留空则用 .env 的值。</span>
+        </label>
+        <label>版本
+          <select id="relay-settings-version">
+            <option value="auto">自动（按模型名推断）</option>
+            <option value="flare">flare 标准</option>
+            <option value="sunburst">sunburst 增强</option>
+          </select>
+          <span class="settings-field-hint">只有 tt-image 系列使用；banana 系列自动忽略。</span>
+        </label>
+        <div id="relay-settings-error" class="error" hidden></div>
+        <div class="relay-settings-foot">
+          <button type="button" class="ghost" id="relay-settings-clear-key">清除 Key</button>
+          <button type="button" class="ghost" id="relay-settings-reset">恢复 .env 配置</button>
+          <button type="submit" class="primary" id="relay-settings-save">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

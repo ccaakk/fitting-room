@@ -1,0 +1,1119 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { extname, join, resolve, sep } from 'node:path';
+import { loadAssets } from './assets.ts';
+import { loadConfig, ROOT, type AppConfig } from './config.ts';
+import { normalizeUploadImage, UPLOAD_MAX_BYTES } from './image-prep.ts';
+import { findPosePreset, POSE_PRESETS, type PosePreset } from './model-presets.ts';
+import {
+  ModelError,
+  ModelStore,
+  normalizePreservePrompt,
+  type ModelPose,
+  type ModelProfile,
+  type ModelStyle,
+} from './models.ts';
+import { assertPoseReady, runPoseGeneration } from './pose-gen.ts';
+import { budgetSnapshot, checkRunPrerequisites, RunBlockedError, runCaseChecked } from './run-service.ts';
+import { planCase, type CasePlan } from './plan.ts';
+import { loadRunRecords, writeReport } from './report.ts';
+import {
+  applyRelaySettings,
+  RelaySettingsError,
+  RelaySettingsStore,
+  SETTINGS_FILE,
+  type RelaySettingsPatch,
+} from './settings.ts';
+import { RUNS_DIR } from './ledger.ts';
+import {
+  categoryOfSubcategory,
+  describeGarmentDetail,
+  findSubcategory,
+  GARMENT_TAXONOMY,
+  isWardrobeSlot,
+  WARDROBE_MAX_DETAILS,
+  WardrobeStore,
+  wardrobeDisplayName,
+  type WardrobeImageChanges,
+  type WardrobeItem,
+  type WardrobeSlot,
+} from './wardrobe.ts';
+import type { AssetMap, Category, PoseRunRecord, RunRecord, TestCase } from './types.ts';
+
+export const WEB_HOST = '127.0.0.1';
+export const WEB_PORT = 5173;
+export const WEB_DIR = join(ROOT, 'web');
+export const UPLOADS_DIR = join(RUNS_DIR, 'uploads');
+/** 请求体上限：衣柜导入最多 6 张图，Base64 膨胀后留足余量。 */
+const MAX_BODY_BYTES = 30 * 1024 * 1024;
+/** 内置衣服 + 衣柜 + 上传图合计最多 3 件（人物图之外）。 */
+const MAX_TRYON_GARMENTS = 3;
+
+/** 网页目录只暴露这几个固定模特和内置衣服，不做任意资源读取。 */
+export interface WebPerson {
+  id: string;
+  name: string;
+  note: string;
+}
+
+export interface WebGarment {
+  id: string;
+  name: string;
+  note: string;
+  category: Category;
+  /** 细分 id，见 GARMENT_TAXONOMY；用于生成试衣提示词。 */
+  subcategory?: string;
+}
+
+export const WEB_PERSONS: WebPerson[] = [
+  { id: 'modelFemale', name: '女模特', note: '固定全身正面' },
+  { id: 'modelMale', name: '男模特', note: '固定全身正面' },
+];
+
+export const WEB_GARMENTS: WebGarment[] = [
+  { id: 'topTee', name: '白色 T 恤', note: '上装 · T恤', category: 'tops', subcategory: 'tshirt' },
+  { id: 'bottomJeans', name: '牛仔裤', note: '下装 · 牛仔裤', category: 'bottoms', subcategory: 'jeans' },
+  { id: 'dress', name: '藏青连衣裙', note: '连衣裙', category: 'dresses', subcategory: 'dress' },
+  { id: 'outfitTopBottomShoes', name: '整套搭配', note: '上装 + 下装 + 鞋', category: 'tops_and_bottoms' },
+];
+
+export interface UploadPayload {
+  dataUrl: string;
+  filename?: string;
+  /** 细分 id；服务端据此反推大类。 */
+  subcategory: string;
+}
+
+export interface TryonSelection {
+  personId: string;
+  poseId?: string;
+  garmentIds: string[];
+  wardrobeIds: string[];
+  upload?: UploadPayload;
+}
+
+/** 网页请求错误：status 直接映射为 HTTP 状态码。 */
+export class WebError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status = 400) {
+    super(message);
+    this.name = 'WebError';
+    this.status = status;
+  }
+}
+
+function asObject(value: unknown): Record<string, unknown> {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  throw new WebError('请求体必须是 JSON 对象');
+}
+
+/** 校验并整理网页提交的选择；不合法时抛 WebError(400)。 */
+export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, models?: ModelStore): TryonSelection {
+  const root = asObject(body);
+  const personId = typeof root.personId === 'string' ? root.personId : '';
+  if (models) {
+    const model = models.get(personId);
+    if (!model) throw new WebError('请选择一个有效的模特');
+    if (root.poseId !== undefined && root.poseId !== null && typeof root.poseId !== 'string') {
+      throw new WebError('poseId 必须是字符串');
+    }
+  } else if (!WEB_PERSONS.some((person) => person.id === personId)) {
+    throw new WebError('请选择一个有效的模特');
+  }
+
+  let poseId: string | undefined;
+  if (root.poseId !== undefined && root.poseId !== null) {
+    if (typeof root.poseId !== 'string' || !root.poseId) throw new WebError('poseId 必须是字符串');
+    poseId = root.poseId;
+    if (models && !models.getPose(personId, poseId)) {
+      throw new WebError('这个姿势不属于所选模特');
+    }
+  }
+
+  const rawIds = root.garmentIds === undefined ? [] : root.garmentIds;
+  if (!Array.isArray(rawIds) || rawIds.some((id) => typeof id !== 'string')) {
+    throw new WebError('garmentIds 必须是字符串数组');
+  }
+  const garmentIds = [...new Set(rawIds as string[])];
+  for (const id of garmentIds) {
+    if (!WEB_GARMENTS.some((garment) => garment.id === id)) {
+      throw new WebError(`未知的内置衣服：${id}`);
+    }
+  }
+
+  const rawWardrobeIds = root.wardrobeIds === undefined ? [] : root.wardrobeIds;
+  if (!Array.isArray(rawWardrobeIds) || rawWardrobeIds.some((id) => typeof id !== 'string')) {
+    throw new WebError('wardrobeIds 必须是字符串数组');
+  }
+  const wardrobeIds = [...new Set(rawWardrobeIds as string[])];
+  for (const id of wardrobeIds) {
+    if (!wardrobe?.get(id)) {
+      throw new WebError(`衣柜里没有这件衣服：${id}`);
+    }
+  }
+
+  let upload: UploadPayload | undefined;
+  if (root.upload !== undefined && root.upload !== null) {
+    const raw = asObject(root.upload);
+    const dataUrl = typeof raw.dataUrl === 'string' ? raw.dataUrl : '';
+    if (!dataUrl) throw new WebError('上传图片缺少 dataUrl');
+    const subcategory = typeof raw.subcategory === 'string' ? raw.subcategory : '';
+    if (!findSubcategory(subcategory)) {
+      throw new WebError('上传图片需要选择有效的衣服品类');
+    }
+    upload = {
+      dataUrl,
+      filename: typeof raw.filename === 'string' ? raw.filename : undefined,
+      subcategory,
+    };
+  }
+
+  const total = garmentIds.length + wardrobeIds.length + (upload ? 1 : 0);
+  if (total === 0) throw new WebError('请至少选择或上传 1 件衣服');
+  if (total > MAX_TRYON_GARMENTS) throw new WebError(`最多同时选择 ${MAX_TRYON_GARMENTS} 件衣服`);
+
+  // 连衣裙与其它衣服互斥；衣柜条目和上传图都按细分反推。
+  const categories: Category[] = [
+    ...garmentIds.map((id) => WEB_GARMENTS.find((garment) => garment.id === id)!.category),
+    ...wardrobeIds.map((id) => wardrobe!.get(id)!.category),
+    ...(upload ? [categoryOfSubcategory(upload.subcategory)] : []),
+  ];
+  if (categories.includes('dresses') && total > 1) {
+    throw new WebError('连衣裙不能和其他衣服一起选');
+  }
+
+  return { personId, poseId, garmentIds, wardrobeIds, upload };
+}
+
+/** 解析 data:image/...;base64,...，只接受常见图片类型和 10MB 以内。 */
+export function decodeUploadDataUrl(dataUrl: string): Buffer {
+  const match = /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl.trim());
+  if (!match) throw new WebError('上传图片必须是 JPEG、PNG 或 WebP 的 data URL');
+  const bytes = Buffer.from(match[2]!, 'base64');
+  if (bytes.length === 0) throw new WebError('上传图片内容为空');
+  if (bytes.length > UPLOAD_MAX_BYTES) throw new WebError('上传图片不能超过 10MB', 413);
+  return bytes;
+}
+
+function makeWebId(): string {
+  // executeCase 会在 caseId 后面再拼时间戳生成 runId，这里只保留短随机后缀避免重复。
+  return `web-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function safeFilename(name: string | undefined): string {
+  const base = (name ?? 'upload').replace(/[^A-Za-z0-9._-]/g, '_').slice(-40);
+  return base || 'upload';
+}
+
+export interface BuiltTryon {
+  testCase: TestCase;
+  /** 上传图/衣柜图会追加到这个 assets 副本里，供 plan/execute 读取本地文件。 */
+  assets: AssetMap;
+  uploadFile?: string;
+}
+
+/** 衣柜条目 → 试衣提示词里的英文描述，例如 "a black T-shirt"。 */
+function wardrobeDetail(item: WardrobeItem): string {
+  return describeGarmentDetail(item.subcategory, item.color);
+}
+
+/**
+ * 把网页选择转换成标准 TestCase：固定模特 + 内置衣服 + 衣柜条目 + 可选上传图。
+ * 上传图会先规范成 JPEG 写到 runs/uploads/；衣柜只用正面图，再以相对路径注册进 assets 副本。
+ */
+export async function buildTryonCase(
+  selection: TryonSelection,
+  assets: AssetMap,
+  wardrobe?: WardrobeStore,
+  models?: ModelStore,
+): Promise<BuiltTryon> {
+  const webId = makeWebId();
+  const caseId = webId;
+  const assetCopy: AssetMap = { ...assets };
+  const garments: TestCase['garmentImages'] = [];
+
+  for (const id of selection.garmentIds) {
+    const garment = WEB_GARMENTS.find((item) => item.id === id)!;
+    garments.push({
+      asset: id,
+      categories: [garment.category],
+      label: `${garment.name}（${garment.note}）`,
+      detail: garment.subcategory ? describeGarmentDetail(garment.subcategory) : undefined,
+    });
+  }
+
+  for (const id of selection.wardrobeIds) {
+    const item = wardrobe?.get(id);
+    if (!item) throw new WebError(`衣柜里没有这件衣服：${id}`);
+    const frontPath = wardrobe!.resolveImage(id, 'front');
+    if (!frontPath) throw new WebError(`衣柜条目 ${id} 缺少正面图`);
+    const assetId = `${webId}-wd-${id}`;
+    assetCopy[assetId] = { file: toRootRelative(frontPath), note: '衣柜正面图' };
+    const name = wardrobeDisplayName(item);
+    garments.push({
+      asset: assetId,
+      categories: [item.category],
+      label: `${name}（${findSubcategory(item.subcategory)?.name ?? '衣服'}${item.color ? ` · ${item.color}` : ''}）`,
+      detail: wardrobeDetail(item),
+    });
+  }
+
+  let uploadFile: string | undefined;
+  if (selection.upload) {
+    // 上传图固定放在 m0/runs/uploads/ 下，保证相对 ROOT 的路径能被 resolveAssetSource 接受。
+    mkdirSync(UPLOADS_DIR, { recursive: true });
+    const raw = decodeUploadDataUrl(selection.upload.dataUrl);
+    let normalized: Buffer;
+    try {
+      normalized = await normalizeUploadImage(raw);
+    } catch (error) {
+      throw new WebError((error as Error).message);
+    }
+    const filename = `${webId}-${safeFilename(selection.upload.filename).replace(/\.[^.]+$/, '')}.jpg`;
+    const absolute = join(UPLOADS_DIR, filename);
+    writeFileSync(absolute, normalized);
+    uploadFile = absolute;
+
+    const assetId = `${webId}-upload`;
+    assetCopy[assetId] = { file: toRootRelative(absolute), note: '网页上传的衣服图' };
+    const subcategory = findSubcategory(selection.upload.subcategory)!;
+    garments.push({
+      asset: assetId,
+      categories: [subcategory.category],
+      label: `上传图片（${subcategory.name}）`,
+      detail: describeGarmentDetail(selection.upload.subcategory),
+    });
+  }
+
+  let personRef = selection.personId;
+  let personName = WEB_PERSONS.find((item) => item.id === selection.personId)?.name ?? selection.personId;
+  let poseLabel = '';
+  if (models) {
+    const model = models.get(selection.personId);
+    if (!model) throw new WebError('请选择一个有效的模特');
+    const pose = models.getPose(selection.personId, selection.poseId);
+    if (!pose) throw new WebError('这个姿势不属于所选模特');
+    const posePath = models.resolveImage(selection.personId, pose.id);
+    if (!posePath) throw new WebError('所选姿势的图片不存在，请重新选择或生成');
+    const assetId = `${webId}-person`;
+    assetCopy[assetId] = { file: toRootRelative(posePath), note: `模特 ${model.name} · ${pose.label}` };
+    personRef = assetId;
+    personName = model.name;
+    poseLabel = pose.label;
+  }
+
+  const testCase: TestCase = {
+    id: caseId,
+    provider: 'relay',
+    mode: garments.length === 1 ? 'single' : 'outfit',
+    person: personRef,
+    garmentImages: garments,
+    options: { relayAspectRatio: '2:3', relayResolution: '1K' },
+    notes: `网页预览：${personName}${poseLabel ? `（${poseLabel}）` : ''} + ${garments.map((garment) => garment.label).join(' + ')}`,
+  };
+  return { testCase, assets: assetCopy, uploadFile };
+}
+
+function toRootRelative(absolute: string): string {
+  const rel = absolute.slice(resolve(ROOT).length + 1);
+  return rel.replaceAll('\\', '/');
+}
+
+export type PoseGenerateFn = (input: {
+  modelId: string;
+  preset: PosePreset;
+  source: Buffer;
+  style: ModelStyle;
+  preservePrompt: string;
+}) => Promise<{ record: PoseRunRecord; image?: Buffer }>;
+
+interface ServerDeps {
+  config: AppConfig;
+  assets: AssetMap;
+  /** 模特库；测试时可指向临时目录。 */
+  models?: ModelStore;
+  /** 衣柜存储；测试时可指向临时目录。 */
+  wardrobe?: WardrobeStore;
+  /** 本机中转设置覆盖（settings.local.json）；未注入时相关接口返回 500。 */
+  settings?: RelaySettingsStore;
+  listRuns?: () => RunRecord[];
+  /** 测试时注入假执行函数，默认走真实中转调用。 */
+  execute?: (plan: CasePlan, config: AppConfig, assets: AssetMap) => Promise<RunRecord>;
+  /** 测试时注入假姿势生成函数，默认走真实中转调用。 */
+  generatePose?: PoseGenerateFn;
+  /** 测试时注入空实现，避免改写真实 runs/report.md。 */
+  refreshReport?: () => unknown;
+}
+
+function requireWardrobe(deps: ServerDeps): WardrobeStore {
+  if (!deps.wardrobe) throw new WebError('衣柜未初始化', 500);
+  return deps.wardrobe;
+}
+
+function requireModels(deps: ServerDeps): ModelStore {
+  if (!deps.models) throw new WebError('模特库未初始化', 500);
+  return deps.models;
+}
+
+function requireSettings(deps: ServerDeps): RelaySettingsStore {
+  if (!deps.settings) throw new WebError('本机设置未初始化', 500);
+  return deps.settings;
+}
+
+/**
+ * 中转配置的网页展示对象。Key 只给"是否已配置 + 尾号"，绝不返回明文。
+ * overrideActive 表示 settings.local.json 里有覆盖 .env 的字段。
+ */
+function relayPayload(deps: ServerDeps): Record<string, unknown> {
+  const relay = deps.config.relay;
+  const key = relay.apiKey ?? '';
+  const override = deps.settings?.load() ?? {};
+  return {
+    model: relay.model,
+    version: relay.version,
+    baseUrl: relay.baseUrl,
+    keyConfigured: Boolean(relay.apiKey),
+    keyHint: key.length > 8 ? `尾号 ${key.slice(-4)}` : undefined,
+    unitCostCny: relay.unitCostCny,
+    overrideActive: Object.keys(override).length > 0,
+    versionOverride: Boolean(override.version),
+  };
+}
+
+function posePayload(modelId: string, pose: ModelPose): Record<string, unknown> {
+  return {
+    id: pose.id,
+    presetId: pose.presetId,
+    label: pose.label,
+    source: pose.source,
+    generated: pose.generated,
+    createdAt: pose.createdAt,
+    mediaUrl: `/media/model/${encodeURIComponent(modelId)}/${encodeURIComponent(pose.id)}`,
+  };
+}
+
+function modelPayload(model: ModelProfile): Record<string, unknown> {
+  return {
+    id: model.id,
+    name: model.name,
+    builtin: model.builtin,
+    style: model.style,
+    sourcePoseId: model.sourcePoseId,
+    preservePrompt: model.preservePrompt,
+    createdAt: model.createdAt,
+    poses: model.poses.map((pose) => posePayload(model.id, pose)),
+  };
+}
+
+/** 衣柜条目 → 前端展示对象，图片地址统一走 /media/wardrobe；编辑后用 updatedAt 刷新缓存。 */
+function wardrobePayload(item: WardrobeItem): Record<string, unknown> {
+  const slots = Object.keys(item.images) as WardrobeSlot[];
+  const version = item.updatedAt ? `?v=${encodeURIComponent(item.updatedAt)}` : '';
+  return {
+    id: item.id,
+    category: item.category,
+    subcategory: item.subcategory,
+    subcategoryName: findSubcategory(item.subcategory)?.name,
+    brand: item.brand,
+    model: item.model,
+    color: item.color,
+    link: item.link,
+    notes: item.notes,
+    name: wardrobeDisplayName(item),
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+    images: Object.fromEntries(
+      slots.map((slot) => [slot, `/media/wardrobe/${encodeURIComponent(item.id)}/${slot}${version}`]),
+    ),
+  };
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(payload);
+}
+
+function sendText(res: ServerResponse, status: number, text: string, type = 'text/plain; charset=utf-8'): void {
+  res.writeHead(status, { 'Content-Type': type });
+  res.end(text);
+}
+
+function mediaTypeFor(filePath: string): string {
+  switch (extname(filePath).toLowerCase()) {
+    case '.png':
+      return 'image/png';
+    case '.webp':
+      return 'image/webp';
+    case '.js':
+      return 'text/javascript; charset=utf-8';
+    case '.css':
+      return 'text/css; charset=utf-8';
+    case '.html':
+      return 'text/html; charset=utf-8';
+    default:
+      return 'image/jpeg';
+  }
+}
+
+function sendFile(
+  res: ServerResponse,
+  filePath: string,
+  options: { downloadFilename?: string; noStore?: boolean } = {},
+): void {
+  if (!existsSync(filePath) || !statSync(filePath).isFile()) {
+    sendText(res, 404, '文件不存在');
+    return;
+  }
+  const headers: Record<string, string | number> = {
+    'Content-Type': mediaTypeFor(filePath),
+    'Content-Length': statSync(filePath).size,
+  };
+  if (options.noStore) headers['Cache-Control'] = 'no-store';
+  if (options.downloadFilename) {
+    headers['Content-Disposition'] = `attachment; filename="${options.downloadFilename}"`;
+    headers['X-Content-Type-Options'] = 'nosniff';
+  }
+  res.writeHead(200, headers);
+  res.end(readFileSync(filePath));
+}
+
+async function readBody(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buffer = chunk as Buffer;
+    total += buffer.length;
+    if (total > MAX_BODY_BYTES) throw new WebError('请求体超过 20MB 限制', 413);
+    chunks.push(buffer);
+  }
+  if (total === 0) throw new WebError('请求体为空');
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new WebError('请求体不是合法 JSON');
+  }
+}
+
+/** 只允许读取 runs/ 内的文件，防止目录穿越。 */
+function safeRunFile(filePath: string): string | undefined {
+  const runsRoot = resolve(RUNS_DIR) + sep;
+  const absolute = resolve(filePath);
+  return absolute.startsWith(runsRoot) ? absolute : undefined;
+}
+
+/** 下载原图时的文件名：tryon-<runId>.<ext>；扩展名只认图片格式，runId 清洗为安全字符。 */
+export function resultDownloadFilename(record: Pick<RunRecord, 'runId' | 'resultFile'>): string {
+  const ext = extname(record.resultFile ?? '').toLowerCase();
+  const safeExt = ['.png', '.jpg', '.jpeg', '.webp'].includes(ext) ? ext : '.jpg';
+  const safeRunId = record.runId.replace(/[^A-Za-z0-9._-]/g, '_');
+  return `tryon-${safeRunId}${safeExt}`;
+}
+
+function historyItem(record: RunRecord): Record<string, unknown> {
+  return {
+    runId: record.runId,
+    caseId: record.caseId,
+    provider: record.provider,
+    mode: record.mode,
+    status: record.status,
+    durationMs: record.durationMs,
+    estimatedCostCny: record.estimatedCostCny,
+    startedAt: record.startedAt,
+    resultUrl: record.resultFile ? `/media/run/${encodeURIComponent(record.runId)}/result` : undefined,
+    downloadUrl: record.resultFile ? `/media/run/${encodeURIComponent(record.runId)}/result?download=1` : undefined,
+    error: record.error,
+    notes: record.notes,
+  };
+}
+
+function catalogPayload(assets: AssetMap, models?: ModelStore): Record<string, unknown> {
+  return {
+    models: (models?.list() ?? []).map(modelPayload),
+    presets: POSE_PRESETS,
+    // 兼容旧的固定人物字段；页面改用 models。
+    persons: WEB_PERSONS.map((person) => ({
+      ...person,
+      mediaUrl: `/media/fixture/${encodeURIComponent(person.id)}`,
+    })),
+    garments: WEB_GARMENTS.map((garment) => ({
+      ...garment,
+      mediaUrl: `/media/fixture/${encodeURIComponent(garment.id)}`,
+    })),
+    taxonomy: GARMENT_TAXONOMY,
+    maxGarments: MAX_TRYON_GARMENTS,
+    // 只给前端展示用；assets 里没有的资源会被标成不可用。
+    assetReady: Object.fromEntries(
+      [...WEB_PERSONS, ...WEB_GARMENTS].map((item) => [item.id, Boolean(assets[item.id])]),
+    ),
+  };
+}
+
+function bootstrap(deps: ServerDeps): Record<string, unknown> {
+  const listRuns = deps.listRuns ?? loadRunRecords;
+  const records = listRuns()
+    .filter((record) => record.kind === 'tryon')
+    .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
+    .slice(0, 60);
+  return {
+    catalog: catalogPayload(deps.assets, deps.models),
+    wardrobe: (deps.wardrobe?.list() ?? []).map(wardrobePayload),
+    relay: relayPayload(deps),
+    budget: budgetSnapshot(),
+    history: records.map(historyItem),
+  };
+}
+
+/** 处理 /media/fixture/:id，只认固定目录里的资源。 */
+function serveFixture(res: ServerResponse, assetId: string, assets: AssetMap): void {
+  const allowed = [...WEB_PERSONS, ...WEB_GARMENTS].some((item) => item.id === assetId);
+  if (!allowed) {
+    sendText(res, 404, '没有这个资源');
+    return;
+  }
+  const definition = assets[assetId];
+  if (!definition) {
+    sendText(res, 404, '资源未配置');
+    return;
+  }
+  if (definition.url) {
+    res.writeHead(302, { Location: definition.url });
+    res.end();
+    return;
+  }
+  if (!definition.file) {
+    sendText(res, 404, '资源未配置');
+    return;
+  }
+  sendFile(res, resolve(ROOT, definition.file));
+}
+
+function serveRunResult(res: ServerResponse, runId: string, deps: ServerDeps, download = false): void {
+  const listRuns = deps.listRuns ?? loadRunRecords;
+  const record = listRuns().find((item) => item.runId === runId && item.kind === 'tryon');
+  if (!record?.resultFile) {
+    sendText(res, 404, '结果图不存在');
+    return;
+  }
+  const filePath = safeRunFile(resolve(ROOT, record.resultFile));
+  if (!filePath) {
+    sendText(res, 404, '结果图不存在');
+    return;
+  }
+  sendFile(res, filePath, download ? { downloadFilename: resultDownloadFilename(record) } : {});
+}
+
+/** 处理衣柜图片：只认记录里登记过的槽位，路径必须落在衣柜目录内。 */
+function serveWardrobeImage(res: ServerResponse, id: string, slot: string, deps: ServerDeps): void {
+  const wardrobe = requireWardrobe(deps);
+  if (!isWardrobeSlot(slot)) {
+    sendText(res, 404, '没有这个图片');
+    return;
+  }
+  const filePath = wardrobe.resolveImage(id, slot);
+  if (!filePath) {
+    sendText(res, 404, '图片不存在');
+    return;
+  }
+  sendFile(res, filePath);
+}
+
+function wardrobeFields(root: Record<string, unknown>): Record<string, unknown> {
+  return {
+    subcategory: root.subcategory,
+    brand: root.brand,
+    model: root.model,
+    color: root.color,
+    link: root.link,
+    notes: root.notes,
+  };
+}
+
+function wardrobeSlotLabel(slot: WardrobeSlot): string {
+  if (slot === 'front') return '正面图';
+  if (slot === 'back') return '背面图';
+  return `细节图 ${slot.slice('detail-'.length)}`;
+}
+
+/** 解析衣柜导入请求：正面图必填，背面图可选，细节最多 4 张；字段与品类走 wardrobe.ts 校验。 */
+function parseWardrobeImport(body: unknown): { input: Record<string, unknown>; files: { front: Buffer; back?: Buffer; details: Buffer[] } } {
+  const root = asObject(body);
+  const images = asObject(root.images);
+  const dataUrl = (value: unknown, label: string): Buffer => {
+    if (typeof value !== 'string' || !value) throw new WebError(`请上传${label}`);
+    try {
+      return decodeUploadDataUrl(value);
+    } catch (error) {
+      throw new WebError(`${label}：${(error as Error).message}`, error instanceof WebError ? error.status : 400);
+    }
+  };
+
+  const front = dataUrl(images.front, '正面图');
+  // 背面图可选：缺省、null 或空字符串都视为没传。
+  const rawBack = images.back;
+  const back = typeof rawBack === 'string' && rawBack ? dataUrl(rawBack, '背面图') : undefined;
+  const rawDetails = images.details === undefined ? [] : images.details;
+  if (!Array.isArray(rawDetails)) throw new WebError('细节图必须是数组');
+  if (rawDetails.length > WARDROBE_MAX_DETAILS) {
+    throw new WebError(`细节图最多 ${WARDROBE_MAX_DETAILS} 张`);
+  }
+  const details = rawDetails.map((value, index) => dataUrl(value, `细节图 ${index + 1}`));
+
+  return {
+    input: wardrobeFields(root),
+    files: { front, back, details },
+  };
+}
+
+async function handleWardrobeImport(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
+  const wardrobe = requireWardrobe(deps);
+  const body = await readBody(req);
+  const { input, files } = parseWardrobeImport(body);
+  let item: WardrobeItem;
+  try {
+    item = await wardrobe.add(input, files);
+  } catch (error) {
+    throw new WebError((error as Error).message);
+  }
+  sendJson(res, 200, { item: wardrobePayload(item) });
+}
+
+/** 解析编辑请求：元数据全量，images 里省略=不变、null=删除、data URL=替换/新增。 */
+function parseWardrobeUpdate(body: unknown): { input: Record<string, unknown>; imageChanges: WardrobeImageChanges } {
+  const root = asObject(body);
+  const imageChanges: WardrobeImageChanges = {};
+  if (root.images !== undefined) {
+    if (!root.images || typeof root.images !== 'object' || Array.isArray(root.images)) {
+      throw new WebError('images 必须是对象');
+    }
+    for (const [slot, value] of Object.entries(root.images as Record<string, unknown>)) {
+      if (!isWardrobeSlot(slot)) throw new WebError(`未知的图片槽位：${slot}`);
+      if (value === null) {
+        if (slot === 'front') throw new WebError('正面图不能删除');
+        imageChanges[slot] = null;
+        continue;
+      }
+      if (typeof value !== 'string' || !value) {
+        throw new WebError(`${wardrobeSlotLabel(slot)}必须是图片 data URL 或 null`);
+      }
+      try {
+        imageChanges[slot] = decodeUploadDataUrl(value);
+      } catch (error) {
+        throw new WebError(
+          `${wardrobeSlotLabel(slot)}：${(error as Error).message}`,
+          error instanceof WebError ? error.status : 400,
+        );
+      }
+    }
+  }
+  return { input: wardrobeFields(root), imageChanges };
+}
+
+async function handleWardrobeUpdate(
+  req: IncomingMessage,
+  res: ServerResponse,
+  id: string,
+  deps: ServerDeps,
+): Promise<void> {
+  const wardrobe = requireWardrobe(deps);
+  if (!wardrobe.get(id)) throw new WebError('衣柜里没有这件衣服', 404);
+  const body = await readBody(req);
+  const { input, imageChanges } = parseWardrobeUpdate(body);
+  let item: WardrobeItem | undefined;
+  try {
+    item = await wardrobe.update(id, input, imageChanges);
+  } catch (error) {
+    throw new WebError((error as Error).message);
+  }
+  if (!item) throw new WebError('衣柜里没有这件衣服', 404);
+  sendJson(res, 200, { item: wardrobePayload(item) });
+}
+
+const WARDROBE_BATCH_DELETE_MAX = 500;
+
+function parseWardrobeBatchDelete(body: unknown): string[] {
+  const root = asObject(body);
+  const raw = root.ids;
+  if (!Array.isArray(raw) || raw.length === 0) throw new WebError('请选择要删除的衣服');
+  const ids: string[] = [];
+  for (const value of raw) {
+    if (typeof value !== 'string' || !value.trim()) throw new WebError('衣服 id 必须是非空字符串');
+    const id = value.trim();
+    if (!ids.includes(id)) ids.push(id);
+  }
+  if (ids.length > WARDROBE_BATCH_DELETE_MAX) {
+    throw new WebError(`一次最多删除 ${WARDROBE_BATCH_DELETE_MAX} 件衣服`);
+  }
+  return ids;
+}
+
+async function handleWardrobeBatchDelete(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: ServerDeps,
+): Promise<void> {
+  const wardrobe = requireWardrobe(deps);
+  const ids = parseWardrobeBatchDelete(await readBody(req));
+  const result = wardrobe.removeMany(ids);
+  sendJson(res, 200, result);
+}
+
+function handleWardrobeDelete(res: ServerResponse, id: string, deps: ServerDeps): void {
+  const wardrobe = requireWardrobe(deps);
+  if (!wardrobe.remove(id)) {
+    throw new WebError('衣柜里没有这件衣服', 404);
+  }
+  sendJson(res, 200, { ok: true });
+}
+
+/** 处理模特图片：只认模特库里登记过的姿势。 */
+function serveModelImage(res: ServerResponse, modelId: string, poseId: string, deps: ServerDeps): void {
+  const filePath = requireModels(deps).resolveImage(modelId, poseId);
+  if (!filePath) {
+    sendText(res, 404, '图片不存在');
+    return;
+  }
+  sendFile(res, filePath);
+}
+
+async function handleModelImport(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
+  const models = requireModels(deps);
+  const root = asObject(await readBody(req));
+  if (typeof root.dataUrl !== 'string' || !root.dataUrl) throw new WebError('请上传一张全身照');
+  if (root.studio !== undefined && typeof root.studio !== 'boolean') {
+    throw new WebError('studio 必须是布尔值');
+  }
+  const preservePrompt = normalizePreservePrompt(root.preservePrompt);
+  const bytes = decodeUploadDataUrl(root.dataUrl);
+  const model = await models.add({ name: root.name }, bytes, {
+    style: root.studio === true ? 'studio' : 'original',
+    preservePrompt,
+  });
+  sendJson(res, 200, { model: modelPayload(model) });
+}
+
+function handleModelDelete(res: ServerResponse, modelId: string, deps: ServerDeps): void {
+  const models = requireModels(deps);
+  if (!models.remove(modelId)) throw new WebError('模特库里没有这个模特', 404);
+  sendJson(res, 200, { ok: true });
+}
+
+async function handlePoseGenerate(
+  req: IncomingMessage,
+  res: ServerResponse,
+  modelId: string,
+  deps: ServerDeps,
+): Promise<void> {
+  const models = requireModels(deps);
+  const model = models.get(modelId);
+  if (!model) throw new WebError('模特库里没有这个模特', 404);
+  if (model.builtin) throw new WebError('内置模特的姿势由命令行生成候选后登记，不能在本机直接生成', 409);
+
+  const root = asObject(await readBody(req));
+  const presetId = typeof root.presetId === 'string' ? root.presetId : '';
+  const preset = findPosePreset(presetId);
+  if (!preset) throw new WebError('请选择有效的姿势预设');
+  if (preset.studioOnly && model.style !== 'studio') {
+    throw new WebError('这个姿势只适用于勾选“生成棚拍套图”的模特');
+  }
+  if (models.hasPreset(modelId, presetId)) {
+    throw new WebError('这个姿势已经生成过了，删掉旧图后可以重新生成', 409);
+  }
+
+  // 棚拍模特保存后还没有任何姿势，生成依据始终是私有原图，不是某个可见姿势。
+  const sourcePath = models.resolveReference(modelId);
+  if (!sourcePath) throw new WebError('原始全身照不存在，无法生成姿势');
+  const source = readFileSync(sourcePath);
+
+  // 付费前先做凭证检查；真实生成函数内部还会再检查一次。
+  assertPoseReady(deps.config);
+  const generate = deps.generatePose ?? ((input) => runPoseGeneration({
+    modelId: input.modelId,
+    preset: input.preset,
+    source: { bytes: input.source, mime: 'image/jpeg' },
+    style: input.style,
+    preservePrompt: input.preservePrompt,
+    config: deps.config,
+  }));
+  const outcome = await generate({
+    modelId,
+    preset,
+    source,
+    style: model.style,
+    preservePrompt: model.preservePrompt,
+  });
+  if (outcome.record.status !== 'succeeded' || !outcome.image) {
+    throw new WebError(`生成失败：${outcome.record.error ?? '没有返回图片'}`, 502);
+  }
+
+  const pose = models.addGeneratedPose(modelId, presetId, outcome.image);
+  const updated = models.get(modelId);
+  sendJson(res, 200, {
+    pose: posePayload(modelId, pose),
+    sourcePoseId: updated?.sourcePoseId ?? '',
+    record: outcome.record,
+    budget: budgetSnapshot(),
+  });
+}
+
+function handlePoseDelete(res: ServerResponse, modelId: string, poseId: string, deps: ServerDeps): void {
+  const models = requireModels(deps);
+  if (!models.removePose(modelId, poseId)) throw new WebError('找不到这个姿势', 404);
+  sendJson(res, 200, { ok: true, sourcePoseId: models.get(modelId)?.sourcePoseId ?? '' });
+}
+
+async function handleTryon(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
+  const body = await readBody(req);
+  const selection = parseTryonSelection(body, deps.wardrobe, deps.models);
+  const built = await buildTryonCase(selection, deps.assets, deps.wardrobe, deps.models);
+
+  const plan = planCase(built.testCase, built.assets, deps.config);
+  if (plan.errors.length > 0) {
+    throw new WebError(`用例未就绪：${plan.errors.join('；')}`);
+  }
+  checkRunPrerequisites([plan], deps.config, built.assets);
+
+  const execute = deps.execute ?? runCaseChecked;
+  const record = await execute(plan, deps.config, built.assets);
+  (deps.refreshReport ?? writeReport)();
+
+  sendJson(res, 200, {
+    record,
+    resultUrl: record.resultFile ? `/media/run/${encodeURIComponent(record.runId)}/result` : undefined,
+    downloadUrl: record.resultFile ? `/media/run/${encodeURIComponent(record.runId)}/result?download=1` : undefined,
+    budget: budgetSnapshot(),
+  });
+}
+
+function parseVersionPatch(raw: unknown): RelaySettingsPatch['version'] {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') throw new WebError('version 必须是 flare、sunburst 或 auto');
+  const value = raw.trim();
+  if (value === '' || value === 'auto') return '';
+  if (value === 'flare' || value === 'sunburst') return value;
+  throw new WebError('version 只允许 flare、sunburst 或 auto');
+}
+
+/** 保存本机中转设置：留空的 Key 保持原值，空串的地址/模型回退 .env。 */
+async function handleRelaySettingsSave(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
+  const store = requireSettings(deps);
+  const root = asObject(await readBody(req));
+  const patch: RelaySettingsPatch = {};
+
+  if (root.apiKey !== undefined) {
+    if (typeof root.apiKey !== 'string') throw new WebError('apiKey 必须是文本');
+    const key = root.apiKey.trim();
+    if (key) patch.apiKey = key;
+  }
+  if (root.clearApiKey !== undefined) {
+    if (typeof root.clearApiKey !== 'boolean') throw new WebError('clearApiKey 必须是布尔值');
+    if (root.clearApiKey) patch.apiKey = '';
+  }
+  if (root.baseUrl !== undefined) {
+    if (typeof root.baseUrl !== 'string') throw new WebError('baseUrl 必须是文本');
+    patch.baseUrl = root.baseUrl;
+  }
+  if (root.model !== undefined) {
+    if (typeof root.model !== 'string') throw new WebError('model 必须是文本');
+    patch.model = root.model;
+  }
+  const version = parseVersionPatch(root.version);
+  if (version !== undefined) patch.version = version;
+
+  // 校验失败抛 RelaySettingsError，不会落盘。
+  const next = store.update(patch);
+  Object.assign(deps.config.relay, next);
+  sendJson(res, 200, { relay: relayPayload(deps), budget: budgetSnapshot() });
+}
+
+/** 删除本机覆盖，恢复 .env 里的中转配置。 */
+function handleRelaySettingsReset(res: ServerResponse, deps: ServerDeps): void {
+  const store = requireSettings(deps);
+  Object.assign(deps.config.relay, store.clear());
+  sendJson(res, 200, { relay: relayPayload(deps), budget: budgetSnapshot() });
+}
+
+export function createPreviewServer(deps: ServerDeps): Server {
+  return createServer((req, res) => {
+    const url = new URL(req.url ?? '/', `http://${WEB_HOST}`);
+    const path = url.pathname;
+
+    void (async () => {
+      if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
+        sendFile(res, join(WEB_DIR, 'index.html'), { noStore: true });
+        return;
+      }
+      if (req.method === 'GET' && (path === '/app.js' || path === '/style.css')) {
+        sendFile(res, join(WEB_DIR, path.slice(1)), { noStore: true });
+        return;
+      }
+      if (req.method === 'GET' && path.startsWith('/media/model/')) {
+        const rest = path.slice('/media/model/'.length);
+        const match = /^([^/]+)\/([^/]+)$/.exec(rest);
+        if (!match) {
+          sendText(res, 404, '没有这个资源');
+          return;
+        }
+        serveModelImage(res, decodeURIComponent(match[1]!), decodeURIComponent(match[2]!), deps);
+        return;
+      }
+      if (req.method === 'GET' && path.startsWith('/media/fixture/')) {
+        serveFixture(res, decodeURIComponent(path.slice('/media/fixture/'.length)), deps.assets);
+        return;
+      }
+      if (req.method === 'GET' && path.startsWith('/media/run/')) {
+        const rest = path.slice('/media/run/'.length);
+        const match = /^([^/]+)\/result$/.exec(rest);
+        if (!match) {
+          sendText(res, 404, '没有这个资源');
+          return;
+        }
+        serveRunResult(res, decodeURIComponent(match[1]!), deps, url.searchParams.get('download') === '1');
+        return;
+      }
+      if (req.method === 'GET' && path.startsWith('/media/wardrobe/')) {
+        const rest = path.slice('/media/wardrobe/'.length);
+        const match = /^([^/]+)\/([^/]+)$/.exec(rest);
+        if (!match) {
+          sendText(res, 404, '没有这个资源');
+          return;
+        }
+        serveWardrobeImage(res, decodeURIComponent(match[1]!), decodeURIComponent(match[2]!), deps);
+        return;
+      }
+      if (req.method === 'POST' && path === '/api/models') {
+        await handleModelImport(req, res, deps);
+        return;
+      }
+      if (req.method === 'POST' && path.startsWith('/api/models/')) {
+        const rest = path.slice('/api/models/'.length);
+        const poseMatch = /^([^/]+)\/poses$/.exec(rest);
+        if (poseMatch) {
+          await handlePoseGenerate(req, res, decodeURIComponent(poseMatch[1]!), deps);
+          return;
+        }
+      }
+      if (req.method === 'DELETE' && path.startsWith('/api/models/')) {
+        const rest = path.slice('/api/models/'.length);
+        const poseMatch = /^([^/]+)\/poses\/([^/]+)$/.exec(rest);
+        if (poseMatch) {
+          handlePoseDelete(res, decodeURIComponent(poseMatch[1]!), decodeURIComponent(poseMatch[2]!), deps);
+          return;
+        }
+        const modelMatch = /^([^/]+)$/.exec(rest);
+        if (modelMatch) {
+          handleModelDelete(res, decodeURIComponent(modelMatch[1]!), deps);
+          return;
+        }
+      }
+      if (req.method === 'POST' && path === '/api/wardrobe/batch-delete') {
+        await handleWardrobeBatchDelete(req, res, deps);
+        return;
+      }
+      if (path === '/api/wardrobe') {
+        if (req.method === 'GET') {
+          sendJson(res, 200, { items: requireWardrobe(deps).list().map(wardrobePayload) });
+          return;
+        }
+        if (req.method === 'POST') {
+          await handleWardrobeImport(req, res, deps);
+          return;
+        }
+      }
+      if (path.startsWith('/api/wardrobe/')) {
+        const itemMatch = /^\/api\/wardrobe\/([^/]+)$/.exec(path);
+        if (itemMatch) {
+          const id = decodeURIComponent(itemMatch[1]!);
+          if (req.method === 'PUT') {
+            await handleWardrobeUpdate(req, res, id, deps);
+            return;
+          }
+          if (req.method === 'DELETE') {
+            handleWardrobeDelete(res, id, deps);
+            return;
+          }
+        }
+      }
+      if (path === '/api/settings/relay') {
+        if (req.method === 'PUT') {
+          await handleRelaySettingsSave(req, res, deps);
+          return;
+        }
+        if (req.method === 'DELETE') {
+          handleRelaySettingsReset(res, deps);
+          return;
+        }
+      }
+      if (req.method === 'GET' && path === '/api/bootstrap') {
+        sendJson(res, 200, bootstrap(deps));
+        return;
+      }
+      if (req.method === 'POST' && path === '/api/tryon') {
+        await handleTryon(req, res, deps);
+        return;
+      }
+      sendText(res, 404, '没有这个页面');
+    })().catch((error: unknown) => {
+      if (res.headersSent) {
+        res.end();
+        return;
+      }
+      const status = error instanceof WebError || error instanceof RunBlockedError || error instanceof ModelError || error instanceof RelaySettingsError ? error.status : 500;
+      const message = error instanceof Error ? error.message : String(error);
+      if (status >= 500) console.error(`[preview] ${message}`);
+      sendJson(res, status, { error: message });
+    });
+  });
+}
+
+async function main(): Promise<void> {
+  const config = loadConfig();
+  const assets = loadAssets();
+  // .env 解析结果作为默认值；settings.local.json（预览页“模型设置”保存）覆盖它。
+  const settings = new RelaySettingsStore(SETTINGS_FILE, { ...config.relay });
+  applyRelaySettings(config, settings);
+  const portRaw = process.env.M0_WEB_PORT?.trim();
+  const port = portRaw ? Number(portRaw) : WEB_PORT;
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    throw new Error('M0_WEB_PORT 必须是 1-65535 的整数');
+  }
+
+  const server = createPreviewServer({
+    config,
+    assets,
+    models: new ModelStore(),
+    wardrobe: new WardrobeStore(),
+    settings,
+  });
+  // 端口被占用时给出可操作的中文提示，而不是直接抛 EADDRINUSE。
+  server.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code === 'EADDRINUSE') {
+      console.error(`启动失败：端口 ${port} 已被占用。请先停止旧进程，或用 M0_WEB_PORT 换一个端口。`);
+    } else {
+      console.error(`启动失败：${error.message}`);
+    }
+    process.exitCode = 1;
+  });
+  server.listen(port, WEB_HOST, () => {
+    const budget = budgetSnapshot();
+    console.log(`M0 本地预览已启动：http://${WEB_HOST}:${port}`);
+    console.log(`试衣模型：${config.relay.model} · ${config.relay.version} · 每次预估 ¥${config.relay.unitCostCny.toFixed(2)}`);
+    console.log(`中转 Key：${config.relay.apiKey ? '已配置' : '未配置（试衣会被拒绝）'}`);
+    console.log(`账本累计预估花费：¥${budget.reservedCny.toFixed(2)}（只记录，不设上限）`);
+    console.log('只监听本机 127.0.0.1；按 Ctrl+C 停止。');
+  });
+}
+
+// 只有直接运行 src/web.ts 时才启动服务；被测试 import 时只导出函数。
+if (process.argv[1] && resolve(process.argv[1]) === resolve(join(ROOT, 'src/web.ts'))) {
+  main().catch((error) => {
+    console.error(`启动失败：${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  });
+}

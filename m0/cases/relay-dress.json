@@ -1,0 +1,18 @@
+{
+  "id": "relay-dress",
+  "provider": "relay",
+  "mode": "single",
+  "person": "modelFemale",
+  "garmentImages": [
+    {
+      "asset": "dress",
+      "categories": ["dresses"],
+      "label": "连衣裙平铺图"
+    }
+  ],
+  "options": {
+    "relayAspectRatio": "2:3",
+    "relayResolution": "1K"
+  },
+  "notes": "中转连衣裙：验证整件替换和腿部、鞋子的自然保留"
+}

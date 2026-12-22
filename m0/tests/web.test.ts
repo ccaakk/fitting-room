@@ -1,0 +1,1126 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { request } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import sharp from 'sharp';
+import { ROOT, type AppConfig } from '../src/config.ts';
+import { normalizeUploadImage } from '../src/image-prep.ts';
+import { RUNS_DIR } from '../src/ledger.ts';
+import { POSE_PRESETS } from '../src/model-presets.ts';
+import { ModelStore } from '../src/models.ts';
+import type { CasePlan } from '../src/plan.ts';
+import { RunBlockedError } from '../src/run-service.ts';
+import { RelaySettingsStore } from '../src/settings.ts';
+import type { AssetMap, PoseRunRecord, RunRecord } from '../src/types.ts';
+import { WardrobeStore } from '../src/wardrobe.ts';
+import {
+  buildTryonCase,
+  createPreviewServer,
+  decodeUploadDataUrl,
+  parseTryonSelection,
+  resultDownloadFilename,
+  WEB_HOST,
+  WebError,
+} from '../src/web.ts';
+
+const ASSETS: AssetMap = {
+  modelFemale: { file: 'fixtures/models/female-front.jpg' },
+  modelMale: { file: 'fixtures/models/male-front.jpg' },
+  topTee: { file: 'fixtures/garments/top-tee.jpg' },
+  bottomJeans: { file: 'fixtures/garments/bottom-jeans.jpg' },
+  dress: { file: 'fixtures/garments/dress.jpg' },
+  outfitTopBottomShoes: { file: 'fixtures/garments/outfit-top-bottom-shoes.jpg' },
+};
+
+function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
+  return {
+    sampleModel: 'gpt-image-1',
+    relay: {
+      apiKey: 'fake-key',
+      baseUrl: 'https://relay.invalid',
+      model: 'tt-image-2.5',
+      version: 'flare',
+      unitCostCny: 0.05,
+    },
+    dashscopeBaseUrl: 'https://dashscope.aliyuncs.com/api/v1',
+    bailianModel: 'aitryon-plus',
+    aidgeEndpoint: 'https://aidge.invalid/',
+    signedUrlTtlSeconds: 3600,
+    pollIntervalMs: 5000,
+    pollTimeoutMs: 300_000,
+    costs: { bailianUnitCny: 0.5, aidge1kUnitCny: 0.4, aidge2kUnitCny: 0.5 },
+    ...overrides,
+  };
+}
+
+async function tinyJpeg(color = '#ff0000'): Promise<Buffer> {
+  return sharp({ create: { width: 8, height: 8, channels: 3, background: color } }).jpeg().toBuffer();
+}
+
+async function jpegDataUrl(color = '#ff0000'): Promise<string> {
+  return `data:image/jpeg;base64,${(await tinyJpeg(color)).toString('base64')}`;
+}
+
+function jsonRequest(
+  port: number,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<{ status: number; json: any; headers: Record<string, string | string[] | undefined> }> {
+  return new Promise((resolve, reject) => {
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    const req = request(
+      {
+        host: WEB_HOST,
+        port,
+        method,
+        path,
+        headers: payload
+          ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
+          : undefined,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk) => chunks.push(chunk as Buffer));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json: any;
+          try {
+            json = JSON.parse(text);
+          } catch {
+            json = text;
+          }
+          resolve({ status: res.statusCode ?? 0, json, headers: res.headers });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+test('tryon selection requires a person and 1-3 garments', () => {
+  assert.throws(() => parseTryonSelection({ garmentIds: ['topTee'] }), /模特/);
+  assert.throws(() => parseTryonSelection({ personId: 'modelFemale', garmentIds: [] }), /至少/);
+  assert.throws(
+    () => parseTryonSelection({ personId: 'modelFemale', garmentIds: ['topTee', 'bottomJeans', 'dress'] }),
+    /连衣裙/,
+  );
+  assert.throws(
+    () => parseTryonSelection({ personId: 'modelFemale', garmentIds: ['topTee', 'dress'] }),
+    /连衣裙/,
+  );
+  assert.throws(
+    () => parseTryonSelection({ personId: 'modelFemale', garmentIds: ['unknown'] }),
+    /未知/,
+  );
+
+  const ok = parseTryonSelection({ personId: 'modelMale', garmentIds: ['topTee', 'bottomJeans'] });
+  assert.deepEqual(ok.garmentIds, ['topTee', 'bottomJeans']);
+  assert.deepEqual(ok.wardrobeIds, []);
+});
+
+test('tryon selection caps at three garments including uploads', () => {
+  const upload = { dataUrl: 'data:image/jpeg;base64,AAAA', subcategory: 'tshirt' };
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee', 'bottomJeans', 'outfitTopBottomShoes'],
+      upload,
+    }),
+    /最多/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      upload: { dataUrl: 'data:image/jpeg;base64,AAAA', subcategory: 'dress' },
+    }),
+    /连衣裙/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: [],
+      upload: { dataUrl: 'data:image/jpeg;base64,AAAA', subcategory: 'unknown' },
+    }),
+    /品类/,
+  );
+  const ok = parseTryonSelection({
+    personId: 'modelFemale',
+    garmentIds: ['topTee', 'bottomJeans'],
+    upload,
+  });
+  assert.ok(ok.upload);
+  assert.equal(ok.upload?.subcategory, 'tshirt');
+});
+
+test('upload data URLs accept images and reject anything else', () => {
+  const good = decodeUploadDataUrl('data:image/png;base64,iVBORw0KGgo=');
+  assert.ok(good.length > 0);
+  assert.throws(() => decodeUploadDataUrl('data:text/plain;base64,AAAA'), /JPEG/);
+  assert.throws(() => decodeUploadDataUrl('data:image/jpeg;base64,%%%%'), /JPEG/);
+  assert.throws(() => decodeUploadDataUrl('not-a-data-url'), /JPEG/);
+
+  const huge = `data:image/jpeg;base64,${Buffer.alloc(10 * 1024 * 1024 + 8).toString('base64')}`;
+  assert.throws(() => decodeUploadDataUrl(huge), /10MB/);
+});
+
+test('uploaded images are normalized to JPEG', async () => {
+  const png = await sharp({ create: { width: 3000, height: 1000, channels: 4, background: '#00ff00' } }).png().toBuffer();
+  const jpeg = await normalizeUploadImage(png);
+  const meta = await sharp(jpeg).metadata();
+  assert.equal(meta.format, 'jpeg');
+  assert.equal(meta.width, 2048);
+  assert.equal(meta.height, 683);
+  await assert.rejects(normalizeUploadImage(Buffer.from('not an image')), /不是可识别的图片/);
+});
+
+test('tryon case is built as a relay case with the right categories', async () => {
+  let uploadFile: string | undefined;
+  try {
+    const selection = parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      upload: { dataUrl: await jpegDataUrl(), filename: 'coat.png', subcategory: 'jeans' },
+    });
+    const built = await buildTryonCase(selection, ASSETS);
+    uploadFile = built.uploadFile;
+    assert.equal(built.testCase.provider, 'relay');
+    assert.equal(built.testCase.mode, 'outfit');
+    assert.equal(built.testCase.person, 'modelFemale');
+    assert.deepEqual(built.testCase.garmentImages.map((garment) => garment.categories), [['tops'], ['bottoms']]);
+    assert.ok(built.uploadFile);
+    assert.match(built.assets[built.testCase.garmentImages[1]!.asset as string]?.file ?? '', /^runs\/uploads\/.+\.jpg$/);
+    // 内置 T 恤和上传的牛仔裤都应带英文描述，供提示词使用。
+    assert.match(built.testCase.garmentImages[0]!.detail ?? '', /T-shirt/);
+    assert.match(built.testCase.garmentImages[1]!.detail ?? '', /jeans/);
+  } finally {
+    if (uploadFile) rmSync(uploadFile, { force: true });
+  }
+});
+
+test('preview server edits wardrobe items with cache-busted images', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-wardrobe-edit-'));
+  const store = new WardrobeStore(dir);
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    wardrobe: store,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const front = await jpegDataUrl('#ff0000');
+    const back = await jpegDataUrl('#00ff00');
+    const created = await jsonRequest(port, 'POST', '/api/wardrobe', {
+      subcategory: 'tshirt',
+      brand: 'UNIQLO',
+      model: '455359',
+      color: '黑色',
+      notes: '纯棉',
+      images: { front, back, details: [front, back] },
+    });
+    assert.equal(created.status, 200);
+    const id = created.json.item.id;
+    assert.equal(created.json.item.updatedAt, undefined);
+    assert.ok(!created.json.item.images.front.includes('?v='));
+    const oldFrontRes = await jsonRequest(port, 'GET', created.json.item.images.front);
+    assert.equal(oldFrontRes.status, 200);
+    assert.equal(typeof oldFrontRes.json, 'string');
+
+    const missing = await jsonRequest(port, 'PUT', '/api/wardrobe/wd-missing', { subcategory: 'tshirt' });
+    assert.equal(missing.status, 404);
+    const traversal = await jsonRequest(port, 'PUT', '/api/wardrobe/..%2Fitems.json', { subcategory: 'tshirt' });
+    assert.equal(traversal.status, 404);
+    const extraPath = await jsonRequest(port, 'PUT', `/api/wardrobe/${id}/extra`, { subcategory: 'tshirt' });
+    assert.equal(extraPath.status, 404);
+
+    const badBody = await jsonRequest(port, 'PUT', `/api/wardrobe/${id}`, {
+      subcategory: 'tshirt',
+      images: null,
+    });
+    assert.equal(badBody.status, 400);
+    assert.match(badBody.json.error, /images 必须是对象/);
+    const badSlot = await jsonRequest(port, 'PUT', `/api/wardrobe/${id}`, {
+      subcategory: 'tshirt',
+      images: { 'detail-5': front },
+    });
+    assert.equal(badSlot.status, 400);
+    assert.match(badSlot.json.error, /未知的图片槽位/);
+    const removeFront = await jsonRequest(port, 'PUT', `/api/wardrobe/${id}`, {
+      subcategory: 'tshirt',
+      images: { front: null },
+    });
+    assert.equal(removeFront.status, 400);
+    assert.match(removeFront.json.error, /正面图不能删除/);
+    const badImage = await jsonRequest(port, 'PUT', `/api/wardrobe/${id}`, {
+      subcategory: 'tshirt',
+      images: { back: 'not-a-data-url' },
+    });
+    assert.equal(badImage.status, 400);
+    assert.match(badImage.json.error, /背面图/);
+    const badLink = await jsonRequest(port, 'PUT', `/api/wardrobe/${id}`, {
+      subcategory: 'tshirt',
+      link: 'javascript:alert(1)',
+    });
+    assert.equal(badLink.status, 400);
+    // 以上失败请求都不应改变条目。
+    assert.equal(store.get(id)?.subcategory, 'tshirt');
+    assert.equal(store.get(id)?.updatedAt, undefined);
+    assert.ok(store.get(id)?.images.back);
+
+    const newFront = await jpegDataUrl('#0000ff');
+    const newDetail2 = await jpegDataUrl('#ffff00');
+    const newDetail4 = await jpegDataUrl('#00ffff');
+    const updated = await jsonRequest(port, 'PUT', `/api/wardrobe/${id}`, {
+      subcategory: 'dress',
+      brand: 'ZARA',
+      model: '',
+      color: '藏青',
+      link: 'https://example.com/item',
+      notes: '',
+      images: { front: newFront, back: null, 'detail-2': newDetail2, 'detail-4': newDetail4 },
+    });
+    assert.equal(updated.status, 200);
+    const item = updated.json.item;
+    assert.equal(item.id, id);
+    assert.equal(item.category, 'dresses');
+    assert.equal(item.subcategory, 'dress');
+    assert.equal(item.subcategoryName, '连衣裙');
+    assert.equal(item.brand, 'ZARA');
+    assert.equal(item.model, undefined);
+    assert.equal(item.color, '藏青');
+    assert.equal(item.link, 'https://example.com/item');
+    assert.equal(item.notes, undefined);
+    assert.equal(item.name, 'ZARA');
+    assert.equal(typeof item.updatedAt, 'string');
+    const version = `?v=${encodeURIComponent(item.updatedAt)}`;
+    assert.equal(item.images.front, `/media/wardrobe/${id}/front${version}`);
+    assert.equal(item.images.back, undefined);
+    assert.equal(item.images['detail-1'], `/media/wardrobe/${id}/detail-1${version}`);
+    assert.equal(item.images['detail-2'], `/media/wardrobe/${id}/detail-2${version}`);
+    assert.equal(item.images['detail-4'], `/media/wardrobe/${id}/detail-4${version}`);
+
+    // 新 URL 能拿到替换后的图片；被移除的背面 404；新细节 4 存在。
+    const newFrontRes = await jsonRequest(port, 'GET', item.images.front);
+    assert.equal(newFrontRes.status, 200);
+    assert.notDeepEqual(newFrontRes.json, oldFrontRes.json);
+    assert.equal((await jsonRequest(port, 'GET', `/media/wardrobe/${id}/back`)).status, 404);
+    assert.equal((await jsonRequest(port, 'GET', item.images['detail-4'])).status, 200);
+    assert.equal((await jsonRequest(port, 'GET', item.images['detail-3'] ?? `/media/wardrobe/${id}/detail-3`)).status, 404);
+    // 静态服务忽略查询参数，旧地址仍返回最新文件而不是旧字节。
+    assert.notDeepEqual((await jsonRequest(port, 'GET', `/media/wardrobe/${id}/front`)).json, oldFrontRes.json);
+
+    const persisted = new WardrobeStore(dir).get(id);
+    assert.equal(persisted?.category, 'dresses');
+    assert.equal(persisted?.brand, 'ZARA');
+    assert.equal(persisted?.updatedAt, item.updatedAt);
+    assert.equal(persisted?.images.back, undefined);
+
+    // 只改文字不传 images：图片槽位保持不变，updatedAt 继续递增。
+    const renamed = await jsonRequest(port, 'PUT', `/api/wardrobe/${id}`, {
+      subcategory: 'dress',
+      brand: 'H&M',
+      color: '藏青',
+      link: 'https://example.com/item',
+    });
+    assert.equal(renamed.status, 200);
+    assert.equal(renamed.json.item.brand, 'H&M');
+    assert.equal(renamed.json.item.name, 'H&M');
+    assert.ok(Date.parse(renamed.json.item.updatedAt) > Date.parse(item.updatedAt));
+    const renamedVersion = `?v=${encodeURIComponent(renamed.json.item.updatedAt)}`;
+    assert.equal(renamed.json.item.images.front, `/media/wardrobe/${id}/front${renamedVersion}`);
+    assert.equal(renamed.json.item.images['detail-4'], `/media/wardrobe/${id}/detail-4${renamedVersion}`);
+    assert.equal(renamed.json.item.images.back, undefined);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('preview server batch-deletes wardrobe items idempotently', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-wardrobe-batch-'));
+  const store = new WardrobeStore(dir);
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    wardrobe: store,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const front = await jpegDataUrl('#112233');
+    const a = (await jsonRequest(port, 'POST', '/api/wardrobe', {
+      subcategory: 'tshirt',
+      brand: 'A',
+      images: { front },
+    })).json.item;
+    const b = (await jsonRequest(port, 'POST', '/api/wardrobe', {
+      subcategory: 'jeans',
+      brand: 'B',
+      images: { front },
+    })).json.item;
+    const c = (await jsonRequest(port, 'POST', '/api/wardrobe', {
+      subcategory: 'shoes',
+      brand: 'C',
+      images: { front },
+    })).json.item;
+
+    const notArray = await jsonRequest(port, 'POST', '/api/wardrobe/batch-delete', { ids: 'x' });
+    assert.equal(notArray.status, 400);
+    const empty = await jsonRequest(port, 'POST', '/api/wardrobe/batch-delete', { ids: [] });
+    assert.equal(empty.status, 400);
+    assert.match(empty.json.error, /请选择/);
+    const blank = await jsonRequest(port, 'POST', '/api/wardrobe/batch-delete', { ids: ['  '] });
+    assert.equal(blank.status, 400);
+    const nonString = await jsonRequest(port, 'POST', '/api/wardrobe/batch-delete', { ids: [1] });
+    assert.equal(nonString.status, 400);
+    const tooMany = await jsonRequest(port, 'POST', '/api/wardrobe/batch-delete', {
+      ids: Array.from({ length: 501 }, (_, index) => `wd-${index}`),
+    });
+    assert.equal(tooMany.status, 400);
+    assert.match(tooMany.json.error, /500/);
+    assert.equal(store.list().length, 3);
+
+    const first = await jsonRequest(port, 'POST', '/api/wardrobe/batch-delete', {
+      ids: [b.id, 'wd-missing', b.id, a.id],
+    });
+    assert.equal(first.status, 200);
+    assert.deepEqual(first.json, { deleted: [b.id, a.id], missing: ['wd-missing'] });
+    assert.deepEqual(store.list().map((item) => item.id), [c.id]);
+    assert.equal((await jsonRequest(port, 'GET', a.images.front)).status, 404);
+    assert.equal((await jsonRequest(port, 'GET', b.images.front)).status, 404);
+    assert.equal((await jsonRequest(port, 'GET', c.images.front)).status, 200);
+    assert.equal(existsSync(join(dir, 'images', a.id)), false);
+    assert.equal(existsSync(join(dir, 'images', b.id)), false);
+    assert.equal(existsSync(join(dir, 'images', c.id)), true);
+    assert.equal(new WardrobeStore(dir).list().length, 1);
+
+    // 重试同一批 id 幂等。
+    const retry = await jsonRequest(port, 'POST', '/api/wardrobe/batch-delete', { ids: [a.id, b.id] });
+    assert.equal(retry.status, 200);
+    assert.deepEqual(retry.json, { deleted: [], missing: [a.id, b.id] });
+    assert.deepEqual(new WardrobeStore(dir).list().map((item) => item.id), [c.id]);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('preview server imports, lists and deletes wardrobe items', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-wardrobe-'));
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    wardrobe: new WardrobeStore(dir),
+    listRuns: () => [],
+    refreshReport: () => undefined,
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const front = await jpegDataUrl();
+    const back = await jpegDataUrl();
+    const missingFront = await jsonRequest(port, 'POST', '/api/wardrobe', {
+      subcategory: 'tshirt',
+      images: { back },
+    });
+    assert.equal(missingFront.status, 400);
+    assert.match(missingFront.json.error, /正面/);
+
+    const tooManyDetails = await jsonRequest(port, 'POST', '/api/wardrobe', {
+      subcategory: 'tshirt',
+      images: { front, back, details: [front, front, front, front, front] },
+    });
+    assert.equal(tooManyDetails.status, 400);
+    assert.match(tooManyDetails.json.error, /细节图最多/);
+
+    const badLink = await jsonRequest(port, 'POST', '/api/wardrobe', {
+      subcategory: 'tshirt',
+      link: 'javascript:alert(1)',
+      images: { front, back },
+    });
+    assert.equal(badLink.status, 400);
+    assert.match(badLink.json.error, /http/);
+
+    const created = await jsonRequest(port, 'POST', '/api/wardrobe', {
+      subcategory: 'tshirt',
+      brand: 'UNIQLO',
+      model: '455359',
+      color: 'black',
+      notes: '纯棉',
+      images: { front, back, details: [front] },
+    });
+    assert.equal(created.status, 200);
+    assert.equal(created.json.item.brand, 'UNIQLO');
+    assert.equal(created.json.item.name, 'UNIQLO 455359');
+    assert.equal(created.json.item.category, 'tops');
+    assert.ok(created.json.item.images.front);
+
+    const list = await jsonRequest(port, 'GET', '/api/wardrobe');
+    assert.equal(list.status, 200);
+    assert.equal(list.json.items.length, 1);
+
+    const image = await jsonRequest(port, 'GET', created.json.item.images.front);
+    assert.equal(image.status, 200);
+    const badSlot = await jsonRequest(port, 'GET', `/media/wardrobe/${created.json.item.id}/..%2Fitems.json`);
+    assert.equal(badSlot.status, 404);
+
+    // 只传正面图也能导入，条目不登记背面图、背面媒体路由 404。
+    const frontOnly = await jsonRequest(port, 'POST', '/api/wardrobe', {
+      subcategory: 'shoes',
+      images: { front },
+    });
+    assert.equal(frontOnly.status, 200);
+    assert.equal(frontOnly.json.item.images.front !== undefined, true);
+    assert.equal(frontOnly.json.item.images.back, undefined);
+    assert.equal((await jsonRequest(port, 'GET', frontOnly.json.item.images.front)).status, 200);
+    assert.equal((await jsonRequest(port, 'GET', `/media/wardrobe/${frontOnly.json.item.id}/back`)).status, 404);
+    assert.equal((await jsonRequest(port, 'DELETE', `/api/wardrobe/${frontOnly.json.item.id}`)).status, 200);
+
+    const id = created.json.item.id;
+    const removed = await jsonRequest(port, 'DELETE', `/api/wardrobe/${id}`);
+    assert.equal(removed.status, 200);
+    assert.equal((await jsonRequest(port, 'GET', '/api/wardrobe')).json.items.length, 0);
+    assert.equal((await jsonRequest(port, 'GET', created.json.item.images.front)).status, 404);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('preview server serves bootstrap, media whitelist and tryon', async () => {
+  const fakeRecord: RunRecord = {
+    kind: 'tryon',
+    runId: 'web-test-run',
+    caseId: 'web-test',
+    provider: 'relay',
+    mode: 'single',
+    startedAt: '2026-12-21T00:00:00.000Z',
+    finishedAt: '2026-12-21T00:00:30.000Z',
+    durationMs: 30_000,
+    status: 'succeeded',
+    estimatedCostCny: 0.05,
+    resultFile: 'runs/web-test-run/result.png',
+    estimatedSummary: '中转 single · 测试用例',
+  };
+  let executed = 0;
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    listRuns: () => [fakeRecord],
+    refreshReport: () => undefined,
+    execute: async (plan: CasePlan) => {
+      executed += 1;
+      return { ...fakeRecord, caseId: plan.testCase.id, notes: plan.testCase.notes };
+    },
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const bootstrap = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.equal(bootstrap.status, 200);
+    assert.equal(bootstrap.json.catalog.persons.length, 2);
+    assert.equal(bootstrap.json.catalog.garments.length, 4);
+    assert.equal(bootstrap.json.relay.keyConfigured, true);
+    assert.equal(typeof bootstrap.json.budget.reservedCny, 'number');
+    assert.equal(bootstrap.json.history.length, 1);
+    assert.equal(bootstrap.json.history[0].downloadUrl, '/media/run/web-test-run/result?download=1');
+    assert.equal(JSON.stringify(bootstrap.json).includes('fake-key'), false);
+
+    const person = await jsonRequest(port, 'GET', '/media/fixture/modelFemale');
+    assert.equal(person.status, 200);
+    const denied = await jsonRequest(port, 'GET', '/media/fixture/..%2F..%2F.env');
+    assert.equal(denied.status, 404);
+    const traversal = await jsonRequest(port, 'GET', '/media/run/..%2F..%2F.env/result');
+    assert.equal(traversal.status, 404);
+
+    const bad = await jsonRequest(port, 'POST', '/api/tryon', { personId: 'modelFemale', garmentIds: [] });
+    assert.equal(bad.status, 400);
+    assert.match(bad.json.error, /至少/);
+    assert.equal(executed, 0);
+
+    const ok = await jsonRequest(port, 'POST', '/api/tryon', { personId: 'modelFemale', garmentIds: ['dress'] });
+    assert.equal(ok.status, 200);
+    assert.equal(executed, 1);
+    assert.equal(ok.json.record.provider, 'relay');
+    assert.equal(ok.json.resultUrl, '/media/run/web-test-run/result');
+    assert.equal(ok.json.downloadUrl, '/media/run/web-test-run/result?download=1');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('result download filename sanitizes run id and extension', () => {
+  assert.equal(
+    resultDownloadFilename({ runId: 'relay-top-1', resultFile: 'runs/relay-top-1/result.png' }),
+    'tryon-relay-top-1.png',
+  );
+  assert.equal(
+    resultDownloadFilename({ runId: 'a b"c', resultFile: 'runs/x/result.jpg' }),
+    'tryon-a_b_c.jpg',
+  );
+  assert.equal(resultDownloadFilename({ runId: 'x', resultFile: 'runs/x/result.webp' }), 'tryon-x.webp');
+  assert.equal(resultDownloadFilename({ runId: 'x', resultFile: 'runs/x/result.txt' }), 'tryon-x.jpg');
+  assert.equal(resultDownloadFilename({ runId: 'x', resultFile: undefined }), 'tryon-x.jpg');
+});
+
+test('preview server serves result originals with download disposition', async () => {
+  const prefix = `web-test-download-${process.pid}`;
+  const pngRunId = `${prefix}-png`;
+  const jpgRunId = `${prefix}-jpg`;
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+  const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 4, 5, 6]);
+  const makeRecord = (id: string, resultFile: string): RunRecord => ({
+    kind: 'tryon',
+    runId: id,
+    caseId: 'web-test',
+    provider: 'relay',
+    mode: 'single',
+    startedAt: '2026-12-21T00:00:00.000Z',
+    finishedAt: '2026-12-21T00:00:30.000Z',
+    durationMs: 30_000,
+    status: 'succeeded',
+    estimatedCostCny: 0.05,
+    resultFile,
+    estimatedSummary: '中转 single · 测试用例',
+  });
+  mkdirSync(join(RUNS_DIR, pngRunId), { recursive: true });
+  mkdirSync(join(RUNS_DIR, jpgRunId), { recursive: true });
+  writeFileSync(join(RUNS_DIR, pngRunId, 'result.png'), pngBytes);
+  writeFileSync(join(RUNS_DIR, jpgRunId, 'result.jpg'), jpgBytes);
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    listRuns: () => [
+      makeRecord(pngRunId, `runs/${pngRunId}/result.png`),
+      makeRecord(jpgRunId, `runs/${jpgRunId}/result.jpg`),
+    ],
+    refreshReport: () => undefined,
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  const base = `http://${WEB_HOST}:${port}`;
+  try {
+    const inline = await fetch(`${base}/media/run/${pngRunId}/result`);
+    assert.equal(inline.status, 200);
+    assert.equal(inline.headers.get('content-type'), 'image/png');
+    assert.equal(inline.headers.get('content-disposition'), null);
+    assert.deepEqual(Buffer.from(await inline.arrayBuffer()), pngBytes);
+
+    const download = await fetch(`${base}/media/run/${pngRunId}/result?download=1`);
+    assert.equal(download.status, 200);
+    assert.equal(download.headers.get('content-type'), 'image/png');
+    assert.equal(download.headers.get('content-disposition'), `attachment; filename="tryon-${pngRunId}.png"`);
+    assert.equal(download.headers.get('x-content-type-options'), 'nosniff');
+    assert.deepEqual(Buffer.from(await download.arrayBuffer()), pngBytes);
+
+    const jpgDownload = await fetch(`${base}/media/run/${jpgRunId}/result?download=1`);
+    assert.equal(jpgDownload.status, 200);
+    assert.equal(jpgDownload.headers.get('content-type'), 'image/jpeg');
+    assert.equal(jpgDownload.headers.get('content-disposition'), `attachment; filename="tryon-${jpgRunId}.jpg"`);
+    assert.deepEqual(Buffer.from(await jpgDownload.arrayBuffer()), jpgBytes);
+
+    const off = await fetch(`${base}/media/run/${pngRunId}/result?download=0`);
+    assert.equal(off.status, 200);
+    assert.equal(off.headers.get('content-disposition'), null);
+
+    const missing = await fetch(`${base}/media/run/web-test-missing/result?download=1`);
+    assert.equal(missing.status, 404);
+
+    const bootstrap = await jsonRequest(port, 'GET', '/api/bootstrap');
+    const pngItem = bootstrap.json.history.find((item: any) => item.runId === pngRunId);
+    assert.equal(pngItem.downloadUrl, `/media/run/${pngRunId}/result?download=1`);
+    assert.equal(pngItem.resultUrl, `/media/run/${pngRunId}/result`);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(join(RUNS_DIR, pngRunId), { recursive: true, force: true });
+    rmSync(join(RUNS_DIR, jpgRunId), { recursive: true, force: true });
+  }
+});
+
+test('WebError and RunBlockedError expose status codes', () => {
+  assert.equal(new WebError('x').status, 400);
+  assert.equal(new WebError('x', 413).status, 413);
+  assert.equal(new RunBlockedError('x', 402).status, 402);
+});
+
+test('preview server imports models, generates poses and uses the selected pose for tryon', async () => {
+  mkdirSync(RUNS_DIR, { recursive: true });
+  // 模特目录放在 m0 内，试衣用例才会登记成相对路径。
+  const dir = mkdtempSync(join(RUNS_DIR, 'test-models-'));
+  const models = new ModelStore(dir, ASSETS, null);
+  const generateCalls: Array<{ modelId: string; presetId: string; sourceBytes: number }> = [];
+  const tryonCalls: Array<{ personFile?: string; notes?: string }> = [];
+  const fakeRecord: RunRecord = {
+    kind: 'tryon',
+    runId: 'web-pose-run',
+    caseId: 'web-pose',
+    provider: 'relay',
+    mode: 'single',
+    startedAt: '2026-12-21T00:00:00.000Z',
+    finishedAt: '2026-12-21T00:00:30.000Z',
+    durationMs: 30_000,
+    status: 'succeeded',
+    estimatedCostCny: 0.05,
+    estimatedSummary: '中转 single · 测试用例',
+  };
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    execute: async (plan, _config, assets) => {
+      const ref = plan.testCase.person;
+      const file = typeof ref === 'string' ? assets[ref]?.file : undefined;
+      tryonCalls.push({ personFile: file, notes: plan.testCase.notes });
+      return { ...fakeRecord, caseId: plan.testCase.id, notes: plan.testCase.notes };
+    },
+    generatePose: async ({ modelId, preset, source }) => {
+      generateCalls.push({ modelId, presetId: preset.id, sourceBytes: source.length });
+      const record: PoseRunRecord = {
+        kind: 'pose',
+        runId: `pose-test-${preset.id}`,
+        modelId,
+        presetId: preset.id,
+        provider: 'relay',
+        startedAt: '2026-12-21T00:00:00.000Z',
+        finishedAt: '2026-12-21T00:00:10.000Z',
+        durationMs: 10_000,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        estimatedSummary: '测试姿势',
+      };
+      return { record, image: await tinyJpeg() };
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const boot = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.equal(boot.json.catalog.models.length, 2);
+    assert.equal(boot.json.catalog.presets.length, 6);
+    assert.equal(boot.json.catalog.presets.find((preset: any) => preset.id === 'studio-front')?.studioOnly, true);
+    assert.equal(boot.json.catalog.models[0].style, 'studio');
+    assert.equal(boot.json.catalog.models[0].poses.length, 1);
+
+    const noName = await jsonRequest(port, 'POST', '/api/models', { name: ' ', dataUrl: await jpegDataUrl() });
+    assert.equal(noName.status, 400);
+    assert.match(noName.json.error, /名字/);
+
+    const created = await jsonRequest(port, 'POST', '/api/models', { name: '我自己', dataUrl: await jpegDataUrl() });
+    assert.equal(created.status, 200);
+    const model = created.json.model;
+    assert.equal(model.builtin, false);
+    assert.equal(model.style, 'original');
+    assert.equal(model.preservePrompt, '');
+    assert.equal(model.poses.length, 1);
+    assert.equal(model.poses[0].label, '原图');
+    assert.equal((await jsonRequest(port, 'GET', model.poses[0].mediaUrl)).status, 200);
+    assert.equal((await jsonRequest(port, 'GET', `/media/model/${model.id}/..%2Flibrary.json`)).status, 404);
+
+    const builtinPose = await jsonRequest(port, 'POST', '/api/models/modelFemale/poses', { presetId: 'side-45' });
+    assert.equal(builtinPose.status, 409);
+    const badPreset = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { presetId: 'nope' });
+    assert.equal(badPreset.status, 400);
+    assert.equal(generateCalls.length, 0);
+
+    const generated = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { presetId: 'side-45' });
+    assert.equal(generated.status, 200);
+    assert.equal(generated.json.pose.presetId, 'side-45');
+    assert.equal(generated.json.pose.label, '侧身 45°');
+    assert.equal(generateCalls.length, 1);
+    assert.equal(generateCalls[0]!.modelId, model.id);
+    assert.ok(generateCalls[0]!.sourceBytes > 0);
+    assert.equal((await jsonRequest(port, 'GET', generated.json.pose.mediaUrl)).status, 200);
+    assert.equal(models.get(model.id)?.poses.length, 2);
+
+    const duplicate = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { presetId: 'side-45' });
+    assert.equal(duplicate.status, 409);
+    assert.equal(generateCalls.length, 1);
+
+    const poseTryon = await jsonRequest(port, 'POST', '/api/tryon', {
+      personId: model.id,
+      poseId: generated.json.pose.id,
+      garmentIds: ['topTee'],
+    });
+    assert.equal(poseTryon.status, 200);
+    assert.equal(tryonCalls.length, 1);
+    assert.match(tryonCalls[0]!.personFile ?? '', new RegExp(`${generated.json.pose.id}\.jpg$`));
+    assert.match(tryonCalls[0]!.notes ?? '', /我自己（侧身 45°）/);
+
+    // 不传 poseId 的旧请求回退到原图。
+    const legacyTryon = await jsonRequest(port, 'POST', '/api/tryon', {
+      personId: model.id,
+      garmentIds: ['topTee'],
+    });
+    assert.equal(legacyTryon.status, 200);
+    assert.equal(tryonCalls.length, 2);
+    assert.match(tryonCalls[1]!.personFile ?? '', /source\.jpg$/);
+
+    const wrongPose = await jsonRequest(port, 'POST', '/api/tryon', {
+      personId: model.id,
+      poseId: 'front',
+      garmentIds: ['topTee'],
+    });
+    assert.equal(wrongPose.status, 400);
+    assert.match(wrongPose.json.error, /姿势/);
+    assert.equal(tryonCalls.length, 2);
+
+    const sourceDelete = await jsonRequest(port, 'DELETE', `/api/models/${model.id}/poses/source`);
+    assert.equal(sourceDelete.status, 409);
+    const poseDelete = await jsonRequest(port, 'DELETE', `/api/models/${model.id}/poses/${generated.json.pose.id}`);
+    assert.equal(poseDelete.status, 200);
+    assert.equal((await jsonRequest(port, 'GET', generated.json.pose.mediaUrl)).status, 404);
+
+    assert.equal((await jsonRequest(port, 'DELETE', '/api/models/modelFemale')).status, 409);
+    assert.equal((await jsonRequest(port, 'DELETE', `/api/models/${model.id}`)).status, 200);
+    assert.equal((await jsonRequest(port, 'GET', model.poses[0].mediaUrl)).status, 404);
+    assert.equal(models.get(model.id), undefined);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('preview server imports studio models and generates six white-background poses', async () => {
+  mkdirSync(RUNS_DIR, { recursive: true });
+  const dir = mkdtempSync(join(RUNS_DIR, 'test-studio-'));
+  const models = new ModelStore(dir, ASSETS, null);
+  const generateCalls: Array<{ modelId: string; presetId: string; style: string; sourceBytes: number; preservePrompt: string }> = [];
+  const tryonCalls: Array<{ personFile?: string }> = [];
+  const fakeRecord: RunRecord = {
+    kind: 'tryon',
+    runId: 'web-studio-run',
+    caseId: 'web-studio',
+    provider: 'relay',
+    mode: 'single',
+    startedAt: '2026-12-21T00:00:00.000Z',
+    finishedAt: '2026-12-21T00:00:30.000Z',
+    durationMs: 30_000,
+    status: 'succeeded',
+    estimatedCostCny: 0.05,
+    estimatedSummary: '中转 single · 棚拍测试',
+  };
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    execute: async (plan, _config, assets) => {
+      const ref = plan.testCase.person;
+      const file = typeof ref === 'string' ? assets[ref]?.file : undefined;
+      tryonCalls.push({ personFile: file });
+      return { ...fakeRecord, caseId: plan.testCase.id };
+    },
+    generatePose: async ({ modelId, preset, source, style, preservePrompt }) => {
+      generateCalls.push({ modelId, presetId: preset.id, style, sourceBytes: source.length, preservePrompt });
+      const record: PoseRunRecord = {
+        kind: 'pose',
+        runId: `pose-studio-${preset.id}`,
+        modelId,
+        presetId: preset.id,
+        style,
+        provider: 'relay',
+        startedAt: '2026-12-21T00:00:00.000Z',
+        finishedAt: '2026-12-21T00:00:10.000Z',
+        durationMs: 10_000,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        estimatedSummary: '棚拍测试姿势',
+      };
+      return { record, image: await tinyJpeg() };
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const invalidStudio = await jsonRequest(port, 'POST', '/api/models', {
+      name: '坏参数',
+      dataUrl: await jpegDataUrl(),
+      studio: 'yes',
+    });
+    assert.equal(invalidStudio.status, 400);
+    assert.match(invalidStudio.json.error, /布尔/);
+
+    const badPreserveType = await jsonRequest(port, 'POST', '/api/models', {
+      name: '坏保真类型',
+      dataUrl: await jpegDataUrl(),
+      preservePrompt: 123,
+    });
+    assert.equal(badPreserveType.status, 400);
+    assert.match(badPreserveType.json.error, /文本/);
+    const longPreserve = await jsonRequest(port, 'POST', '/api/models', {
+      name: '保真太长',
+      dataUrl: await jpegDataUrl(),
+      preservePrompt: '要'.repeat(201),
+    });
+    assert.equal(longPreserve.status, 400);
+    assert.match(longPreserve.json.error, /200/);
+    assert.ok(!models.list().some((item) => item.name === '坏保真类型' || item.name === '保真太长'));
+
+    const original = (await jsonRequest(port, 'POST', '/api/models', {
+      name: '原图模式',
+      dataUrl: await jpegDataUrl(),
+    })).json.model;
+    const studioFrontOnOriginal = await jsonRequest(port, 'POST', `/api/models/${original.id}/poses`, {
+      presetId: 'studio-front',
+    });
+    assert.equal(studioFrontOnOriginal.status, 400);
+    assert.match(studioFrontOnOriginal.json.error, /棚拍/);
+    assert.equal(generateCalls.length, 0);
+
+    const created = await jsonRequest(port, 'POST', '/api/models', {
+      name: '棚拍的我',
+      dataUrl: await jpegDataUrl(),
+      studio: true,
+      preservePrompt: ' 不要改动脸型和五官；保持真实身材比例 ',
+    });
+    assert.equal(created.status, 200);
+    const studioModel = created.json.model;
+    assert.equal(studioModel.style, 'studio');
+    assert.equal(studioModel.preservePrompt, '不要改动脸型和五官；保持真实身材比例');
+    assert.equal(studioModel.poses.length, 0);
+    assert.equal(studioModel.sourcePoseId, '');
+    const sourceRef = models.resolveReference(studioModel.id);
+    assert.ok(sourceRef && existsSync(sourceRef));
+    assert.equal((await jsonRequest(port, 'GET', `/media/model/${studioModel.id}/source`)).status, 404);
+    assert.equal((await jsonRequest(port, 'GET', `/media/model/${studioModel.id}/source.jpg`)).status, 404);
+
+    const noPoseTryon = await jsonRequest(port, 'POST', '/api/tryon', {
+      personId: studioModel.id,
+      garmentIds: ['topTee'],
+    });
+    assert.equal(noPoseTryon.status, 400);
+    assert.match(noPoseTryon.json.error, /姿势/);
+    const explicitSourceTryon = await jsonRequest(port, 'POST', '/api/tryon', {
+      personId: studioModel.id,
+      poseId: 'source',
+      garmentIds: ['topTee'],
+    });
+    assert.equal(explicitSourceTryon.status, 400);
+    assert.equal(tryonCalls.length, 0);
+
+    for (const preset of POSE_PRESETS) {
+      const generated = await jsonRequest(port, 'POST', `/api/models/${studioModel.id}/poses`, {
+        presetId: preset.id,
+      });
+      assert.equal(generated.status, 200, `generate ${preset.id}`);
+      assert.equal(generated.json.pose.presetId, preset.id);
+      assert.equal((await jsonRequest(port, 'GET', generated.json.pose.mediaUrl)).status, 200);
+      assert.equal(typeof generated.json.sourcePoseId, 'string');
+    }
+    assert.equal(generateCalls.length, 6);
+    assert.ok(generateCalls.every((call) => call.modelId === studioModel.id && call.style === 'studio' && call.sourceBytes > 0));
+    assert.ok(generateCalls.every((call) => call.preservePrompt === '不要改动脸型和五官；保持真实身材比例'));
+
+    const updated = models.get(studioModel.id)!;
+    assert.equal(updated.poses.length, 6);
+    assert.ok(updated.poses.every((pose) => !pose.source && pose.generated));
+    const frontPose = updated.poses.find((pose) => pose.presetId === 'studio-front')!;
+    assert.equal(updated.sourcePoseId, frontPose.id);
+
+    const sidePose = updated.poses.find((pose) => pose.presetId === 'side-45')!;
+    const tryonSide = await jsonRequest(port, 'POST', '/api/tryon', {
+      personId: studioModel.id,
+      poseId: sidePose.id,
+      garmentIds: ['topTee'],
+    });
+    assert.equal(tryonSide.status, 200);
+    assert.match(tryonCalls[0]!.personFile ?? '', new RegExp(`${sidePose.id}\\.jpg$`));
+    const tryonDefault = await jsonRequest(port, 'POST', '/api/tryon', {
+      personId: studioModel.id,
+      garmentIds: ['topTee'],
+    });
+    assert.equal(tryonDefault.status, 200);
+    assert.match(tryonCalls[1]!.personFile ?? '', new RegExp(`${frontPose.id}\\.jpg$`));
+
+    const deletedFront = await jsonRequest(port, 'DELETE', `/api/models/${studioModel.id}/poses/${frontPose.id}`);
+    assert.equal(deletedFront.status, 200);
+    assert.equal(typeof deletedFront.json.sourcePoseId, 'string');
+    assert.ok(deletedFront.json.sourcePoseId.length > 0);
+    assert.notEqual(deletedFront.json.sourcePoseId, frontPose.id);
+    assert.equal(deletedFront.json.sourcePoseId, models.get(studioModel.id)?.sourcePoseId);
+
+    const remaining = [...models.get(studioModel.id)!.poses];
+    for (let index = 0; index < remaining.length; index += 1) {
+      const deleted = await jsonRequest(port, 'DELETE', `/api/models/${studioModel.id}/poses/${remaining[index]!.id}`);
+      assert.equal(deleted.status, 200);
+      assert.equal(deleted.json.sourcePoseId, models.get(studioModel.id)?.sourcePoseId);
+      if (index === remaining.length - 1) assert.equal(deleted.json.sourcePoseId, '');
+    }
+    assert.equal(models.get(studioModel.id)?.poses.length, 0);
+    assert.equal(models.get(studioModel.id)?.sourcePoseId, '');
+    assert.ok(existsSync(models.resolveReference(studioModel.id)!));
+
+    const tryonEmpty = await jsonRequest(port, 'POST', '/api/tryon', {
+      personId: studioModel.id,
+      garmentIds: ['topTee'],
+    });
+    assert.equal(tryonEmpty.status, 400);
+    assert.match(tryonEmpty.json.error, /姿势/);
+
+    const regenerated = await jsonRequest(port, 'POST', `/api/models/${studioModel.id}/poses`, {
+      presetId: 'side-45',
+    });
+    assert.equal(regenerated.status, 200);
+    assert.equal(regenerated.json.sourcePoseId, regenerated.json.pose.id);
+    assert.equal(generateCalls.length, 7);
+    assert.equal(generateCalls[6]!.style, 'studio');
+
+    const sourceBeforeDelete = models.resolveReference(studioModel.id)!;
+    assert.equal((await jsonRequest(port, 'DELETE', `/api/models/${studioModel.id}`)).status, 200);
+    assert.equal(models.get(studioModel.id), undefined);
+    assert.equal(existsSync(sourceBeforeDelete), false);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('preview server persists relay settings and applies them to later tryons without restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-web-settings-'));
+  const file = join(dir, 'settings.local.json');
+  const config = makeConfig();
+  const settings = new RelaySettingsStore(file, { ...config.relay });
+  const seen: { apiKey?: string; baseUrl: string; model: string; version: string }[] = [];
+  const server = createPreviewServer({
+    config,
+    assets: ASSETS,
+    settings,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    execute: async (_plan, liveConfig) => {
+      seen.push({ ...liveConfig.relay });
+      return {
+        kind: 'tryon',
+        runId: 'web-settings-run',
+        caseId: 'web-settings',
+        provider: 'relay',
+        mode: 'single',
+        startedAt: '2026-12-21T00:00:00.000Z',
+        finishedAt: '2026-12-21T00:00:30.000Z',
+        durationMs: 30_000,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        estimatedSummary: '中转 single · 设置测试',
+      } satisfies RunRecord;
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const initial = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.equal(initial.status, 200);
+    assert.equal(initial.json.relay.model, 'tt-image-2.5');
+    assert.equal(initial.json.relay.baseUrl, 'https://relay.invalid');
+    assert.equal(initial.json.relay.overrideActive, false);
+    assert.equal(initial.json.relay.versionOverride, false);
+    assert.equal(JSON.stringify(initial.json).includes('fake-key'), false);
+
+    const saved = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      apiKey: 'key-from-settings-abcdef',
+      baseUrl: 'https://relay2.example/v1/',
+      model: 'nano-banana-pro',
+      version: 'auto',
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.json.relay.model, 'nano-banana-pro');
+    assert.equal(saved.json.relay.baseUrl, 'https://relay2.example');
+    assert.equal(saved.json.relay.version, 'sunburst');
+    assert.equal(saved.json.relay.keyConfigured, true);
+    assert.equal(saved.json.relay.keyHint, '尾号 cdef');
+    assert.equal(saved.json.relay.overrideActive, true);
+    assert.equal(saved.json.relay.versionOverride, false);
+    assert.equal(JSON.stringify(saved.json).includes('key-from-settings-abcdef'), false);
+
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), {
+      relay: {
+        apiKey: 'key-from-settings-abcdef',
+        baseUrl: 'https://relay2.example',
+        model: 'nano-banana-pro',
+      },
+    });
+
+    const tryon = await jsonRequest(port, 'POST', '/api/tryon', { personId: 'modelFemale', garmentIds: ['dress'] });
+    assert.equal(tryon.status, 200);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]!.apiKey, 'key-from-settings-abcdef');
+    assert.equal(seen[0]!.baseUrl, 'https://relay2.example');
+    assert.equal(seen[0]!.model, 'nano-banana-pro');
+    assert.equal(seen[0]!.version, 'sunburst');
+
+    // 留空 Key 保持原值；显式版本写入覆盖。
+    const second = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      apiKey: '',
+      model: 'tt-image-3',
+      version: 'flare',
+    });
+    assert.equal(second.status, 200);
+    assert.equal(second.json.relay.version, 'flare');
+    assert.equal(second.json.relay.versionOverride, true);
+    assert.equal(second.json.relay.keyConfigured, true);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).relay.apiKey, 'key-from-settings-abcdef');
+
+    // 非法输入返回 400 且不落盘。
+    const beforeInvalid = readFileSync(file, 'utf8');
+    for (const body of [{ baseUrl: 'ftp://relay.example' }, { baseUrl: 'https://relay.example/?x=1' }, { model: 'tt image' }, { version: 'turbo' }, { model: 42 }]) {
+      const bad = await jsonRequest(port, 'PUT', '/api/settings/relay', body);
+      assert.equal(bad.status, 400, JSON.stringify(body));
+    }
+    assert.equal(readFileSync(file, 'utf8'), beforeInvalid);
+    assert.equal(config.relay.model, 'tt-image-3');
+
+    // 清空 Key 后不回退 .env，试衣被拒绝。
+    const clearedKey = await jsonRequest(port, 'PUT', '/api/settings/relay', { clearApiKey: true });
+    assert.equal(clearedKey.status, 200);
+    assert.equal(clearedKey.json.relay.keyConfigured, false);
+    assert.equal(clearedKey.json.relay.keyHint, undefined);
+    const blocked = await jsonRequest(port, 'POST', '/api/tryon', { personId: 'modelFemale', garmentIds: ['dress'] });
+    assert.equal(blocked.status, 400);
+    assert.match(blocked.json.error, /RELAY_API_KEY/);
+    assert.equal(seen.length, 1);
+
+    // 恢复 .env 配置。
+    const reset = await jsonRequest(port, 'DELETE', '/api/settings/relay');
+    assert.equal(reset.status, 200);
+    assert.equal(reset.json.relay.model, 'tt-image-2.5');
+    assert.equal(reset.json.relay.baseUrl, 'https://relay.invalid');
+    assert.equal(reset.json.relay.version, 'flare');
+    assert.equal(reset.json.relay.keyConfigured, true);
+    assert.equal(reset.json.relay.overrideActive, false);
+    assert.equal(existsSync(file), false);
+
+    const afterReset = await jsonRequest(port, 'POST', '/api/tryon', { personId: 'modelFemale', garmentIds: ['dress'] });
+    assert.equal(afterReset.status, 200);
+    assert.equal(seen[1]!.apiKey, 'fake-key');
+    assert.equal(seen[1]!.baseUrl, 'https://relay.invalid');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('preview server rejects relay settings changes when no settings store is wired', async () => {
+  const server = createPreviewServer({ config: makeConfig(), assets: ASSETS, listRuns: () => [] });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const response = await jsonRequest(port, 'PUT', '/api/settings/relay', { model: 'tt-image-3' });
+    assert.equal(response.status, 500);
+    assert.match(response.json.error, /设置未初始化/);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

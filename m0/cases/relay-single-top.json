@@ -1,0 +1,18 @@
+{
+  "id": "relay-single-top",
+  "provider": "relay",
+  "mode": "single",
+  "person": "modelFemale",
+  "garmentImages": [
+    {
+      "asset": "topTee",
+      "categories": ["tops"],
+      "label": "上装平铺图"
+    }
+  ],
+  "options": {
+    "relayAspectRatio": "2:3",
+    "relayResolution": "1K"
+  },
+  "notes": "中转单件上装：验证通用编辑模型能否保脸、保姿势并贴合衣服"
+}

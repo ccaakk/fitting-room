@@ -1,0 +1,18 @@
+{
+  "id": "bailian-single-bottom",
+  "provider": "bailian",
+  "mode": "single",
+  "person": "modelMale",
+  "garmentImages": [
+    {
+      "asset": "bottomJeans",
+      "categories": ["bottoms"],
+      "label": "下装平铺图"
+    }
+  ],
+  "options": {
+    "restoreFace": true,
+    "resolution": 1024
+  },
+  "notes": "百炼单件下装基线：检查上装是否被随机替换以及裤型还原"
+}

@@ -1,0 +1,23 @@
+{
+  "id": "bailian-outfit",
+  "provider": "bailian",
+  "mode": "outfit",
+  "person": "modelFemale",
+  "garmentImages": [
+    {
+      "asset": "topTee",
+      "categories": ["tops"],
+      "label": "上装平铺图"
+    },
+    {
+      "asset": "bottomJeans",
+      "categories": ["bottoms"],
+      "label": "下装平铺图"
+    }
+  ],
+  "options": {
+    "restoreFace": true,
+    "resolution": 1024
+  },
+  "notes": "百炼上装+下装组合：验证整套能力的实际上限"
+}

@@ -1,0 +1,18 @@
+{
+  "id": "bailian-dress",
+  "provider": "bailian",
+  "mode": "single",
+  "person": "modelFemale",
+  "garmentImages": [
+    {
+      "asset": "dress",
+      "categories": ["dresses"],
+      "label": "连衣裙平铺图"
+    }
+  ],
+  "options": {
+    "restoreFace": true,
+    "resolution": 1024
+  },
+  "notes": "百炼连衣裙：按接口约定只传 top_garment_url，不传下装"
+}

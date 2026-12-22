@@ -1,0 +1,23 @@
+{
+  "id": "relay-outfit",
+  "provider": "relay",
+  "mode": "outfit",
+  "person": "modelFemale",
+  "garmentImages": [
+    {
+      "asset": "topTee",
+      "categories": ["tops"],
+      "label": "上装平铺图"
+    },
+    {
+      "asset": "bottomJeans",
+      "categories": ["bottoms"],
+      "label": "下装平铺图"
+    }
+  ],
+  "options": {
+    "relayAspectRatio": "2:3",
+    "relayResolution": "1K"
+  },
+  "notes": "中转上装+下装：验证多参考图融合的整套搭配能力"
+}
