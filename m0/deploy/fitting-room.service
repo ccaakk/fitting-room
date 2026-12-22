@@ -1,0 +1,28 @@
+# systemd 单元示例：放到 /etc/systemd/system/fitting-room.service。
+# 准备步骤：
+#   1. 代码放到 /opt/fitting-room（或改成你的路径），在 m0/ 下执行 npm ci；
+#   2. 建系统用户：useradd --system --home /var/lib/fitting-room fitting；
+#   3. 准备 /etc/fitting-room.env（权限 0600，owner root:root 或 fitting）：
+#        DATA_DIR=/var/lib/fitting-room/data
+#        RELAY_API_KEY=...  （以及需要的 RELAY_* 等厂商变量）
+#        APP_ORIGIN=https://fit.example.com
+#        COOKIE_SECURE=1
+#   4. mkdir -p /var/lib/fitting-room/data && chown -R fitting: /var/lib/fitting-room
+#   5. systemctl daemon-reload && systemctl enable --now fitting-room
+[Unit]
+Description=Fitting Room hosted web (M0)
+After=network.target
+
+[Service]
+Type=simple
+User=fitting
+Group=fitting
+WorkingDirectory=/opt/fitting-room/m0
+EnvironmentFile=/etc/fitting-room.env
+ExecStart=/opt/fitting-room/m0/node_modules/.bin/tsx src/server.ts
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

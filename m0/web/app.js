@@ -36,6 +36,11 @@
     poseStatus: {},
     poseErrors: {},
     generatingPose: false,
+    /** 托管模式的登录用户；本地预览没有。 */
+    me: undefined,
+    hosted: false,
+    /** 管理员用户面板的数据。 */
+    adminUsers: [],
   };
 
   const $ = (id) => document.getElementById(id);
@@ -91,6 +96,176 @@
     lightboxImg.removeAttribute('src');
   });
 
+  // ---------- 登录与账号（仅托管模式） ----------
+
+  /** 所有 API 调用走这里：非 GET 自动带 X-FR-Client；401 回登录页、403 待改密回改密页。 */
+  async function apiFetch(path, options = {}) {
+    const method = (options.method || 'GET').toUpperCase();
+    const headers = new Headers(options.headers || {});
+    if (method !== 'GET' && method !== 'HEAD') headers.set('X-FR-Client', 'web');
+    const response = await fetch(path, { ...options, headers });
+    if (response.status === 401 && path !== '/api/auth/login') {
+      showAuthGate('login');
+    } else if (response.status === 403 && path !== '/api/me/password') {
+      const data = await response.clone().json().catch(() => undefined);
+      if (data?.code === 'password_change_required') await handlePasswordRequired();
+    }
+    return response;
+  }
+
+  async function refreshMe() {
+    try {
+      const response = await fetch('/api/me');
+      if (!response.ok) return;
+      const data = await response.json();
+      if (data.user) state.me = data.user;
+    } catch {
+      // 读取身份失败时保持现状。
+    }
+  }
+
+  async function handlePasswordRequired() {
+    if (!state.me) await refreshMe();
+    if (state.me) state.me.mustChangePassword = true;
+    applyHostedVisibility();
+    showAuthGate('password');
+  }
+
+  function showAuthGate(mode) {
+    $('auth-gate').hidden = false;
+    document.body.classList.add('auth-locked');
+    $('login-form').hidden = mode !== 'login';
+    $('password-change-form').hidden = mode !== 'password';
+    setFormError('login-error', '');
+    setFormError('password-change-error', '');
+    if (mode === 'password') {
+      $('password-change-hint').textContent = state.me?.mustChangePassword
+        ? '首次登录请先设置新密码。'
+        : '修改登录密码；保存后其它设备上的登录会失效。';
+      $('password-change-submit').textContent = state.me?.mustChangePassword ? '保存新密码并进入' : '保存新密码';
+      $('password-current').focus();
+    } else {
+      $('login-username').focus();
+    }
+  }
+
+  function hideAuthGate() {
+    $('auth-gate').hidden = true;
+    document.body.classList.remove('auth-locked');
+    $('login-form').hidden = true;
+    $('password-change-form').hidden = true;
+  }
+
+  function setFormError(id, message) {
+    const node = $(id);
+    node.textContent = message || '';
+    node.hidden = !message;
+  }
+
+  async function logout() {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', headers: { 'X-FR-Client': 'web' } });
+    } catch {
+      // 网络失败也回到登录页。
+    }
+    window.location.reload();
+  }
+
+  $('login-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    setFormError('login-error', '');
+    const submit = $('login-submit');
+    submit.disabled = true;
+    submit.textContent = '登录中…';
+    try {
+      const response = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-FR-Client': 'web' },
+        body: JSON.stringify({
+          username: $('login-username').value.trim(),
+          password: $('login-password').value,
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `登录失败 HTTP ${response.status}`);
+      $('login-password').value = '';
+      state.me = data.user;
+      applyHostedVisibility();
+      if (data.user.mustChangePassword) {
+        showAuthGate('password');
+        return;
+      }
+      hideAuthGate();
+      await boot();
+    } catch (error) {
+      setFormError('login-error', error instanceof Error ? error.message : String(error));
+    } finally {
+      submit.disabled = false;
+      submit.textContent = '登录';
+    }
+  });
+
+  $('password-change-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    setFormError('password-change-error', '');
+    const newPassword = $('password-new').value;
+    if (newPassword.length < 8) {
+      setFormError('password-change-error', '新密码至少 8 位');
+      return;
+    }
+    const submit = $('password-change-submit');
+    submit.disabled = true;
+    try {
+      const response = await apiFetch('/api/me/password', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          currentPassword: $('password-current').value,
+          newPassword,
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `修改失败 HTTP ${response.status}`);
+      $('password-current').value = '';
+      $('password-new').value = '';
+      if (state.me) state.me.mustChangePassword = false;
+      hideAuthGate();
+      await boot();
+    } catch (error) {
+      setFormError('password-change-error', error instanceof Error ? error.message : String(error));
+    } finally {
+      submit.disabled = false;
+      submit.textContent = state.me?.mustChangePassword ? '保存新密码并进入' : '保存新密码';
+    }
+  });
+
+  $('password-cancel').addEventListener('click', () => {
+    if (state.me?.mustChangePassword) {
+      void logout();
+      return;
+    }
+    hideAuthGate();
+  });
+
+  $('password-open').addEventListener('click', () => {
+    showAuthGate('password');
+  });
+
+  $('logout-btn').addEventListener('click', () => {
+    void logout();
+  });
+
+  /** 托管模式下隐藏本机模型设置、显示用户名与管理员入口。 */
+  function applyHostedVisibility() {
+    const me = state.me;
+    state.hosted = Boolean(me);
+    $('relay-settings-open').hidden = state.hosted;
+    $('user-box').hidden = !state.hosted;
+    if (!me) return;
+    $('user-name').textContent = me.username;
+    $('admin-users-open').hidden = !me.isAdmin;
+  }
+
   // ---------- 品类 ----------
 
   function allSubcategories() {
@@ -129,19 +304,34 @@
   function renderHeader() {
     syncStudioOption();
     const relay = state.relay;
-    $('model-line').textContent = relay
-      ? `试衣模型：${relay.model} · ${relay.version} · 每次预估 ${money(relay.unitCostCny)} · ${relay.baseUrl}${relay.overrideActive ? ' · 本机设置' : ''}${relay.keyConfigured ? '' : ' · 中转 Key 未配置'}`
-      : '正在读取配置…';
+    if (relay && state.hosted) {
+      $('model-line').textContent = `试衣模型：${relay.model} · ${relay.version} · 每次预估 ${money(relay.unitCostCny)}`;
+    } else {
+      $('model-line').textContent = relay
+        ? `试衣模型：${relay.model} · ${relay.version} · 每次预估 ${money(relay.unitCostCny)} · ${relay.baseUrl}${relay.overrideActive ? ' · 本机设置' : ''}${relay.keyConfigured ? '' : ' · 中转 Key 未配置'}`
+        : '正在读取配置…';
+    }
 
     const spent = state.budget?.reservedCny;
     const budgetEl = $('budget');
     budgetEl.textContent = '';
-    budgetEl.append(el('span', 'muted', spent === undefined ? '花费读取中…' : `已花预估 ${money(spent)}`));
+    if (spent === undefined) {
+      budgetEl.append(el('span', 'muted', '花费读取中…'));
+    } else if (state.hosted) {
+      const cap = state.me?.monthlyCapCny;
+      const label = cap === null || cap === undefined
+        ? `本月已花预估 ${money(spent)}`
+        : `本月已花预估 ${money(spent)} / 上限 ${money(cap)}`;
+      budgetEl.append(el('span', 'muted', label));
+    } else {
+      budgetEl.append(el('span', 'muted', `已花预估 ${money(spent)}`));
+    }
 
     if (relay) {
-      costHint.textContent = relay.keyConfigured
-        ? `本次预估 ${money(relay.unitCostCny)}；失败调用也会按预估保守计入账本。`
-        : '中转 Key 未配置，无法试衣；请点右上角“模型设置”填写中转 API Key。';
+      const keyMissing = !state.hosted && !relay.keyConfigured;
+      costHint.textContent = keyMissing
+        ? '中转 Key 未配置，无法试衣；请点右上角“模型设置”填写中转 API Key。'
+        : `本次预估 ${money(relay.unitCostCny)}；失败调用也会按预估保守计入账本。`;
     }
     $('limit-hint').textContent = `最多 ${state.maxGarments} 件；连衣裙不能和其他衣服混选`;
   }
@@ -172,9 +362,11 @@
     const cost = (typeof unit === 'number' ? unit : 0) * count;
     let disabled = false;
     let text;
-    if (!relay || !relay.keyConfigured) {
+    if (!relay || (!state.hosted && !relay.keyConfigured)) {
       disabled = true;
-      text = '中转 Key 未配置，暂时不能生成棚拍套图；点右上角“模型设置”填写后即可（仍可不勾选保存原图）。';
+      text = state.hosted
+        ? '暂时不能生成棚拍套图；请联系管理员检查服务端配置（仍可不勾选保存原图）。'
+        : '中转 Key 未配置，暂时不能生成棚拍套图；点右上角“模型设置”填写后即可（仍可不勾选保存原图）。';
     } else if (typeof unit !== 'number') {
       disabled = true;
       text = '暂时不能生成棚拍套图；仍可不勾选保存原图。';
@@ -297,7 +489,7 @@
         remove.addEventListener('click', async () => {
           if (!window.confirm(`删除姿势“${pose.label}”？之后可以重新生成一版。`)) return;
           try {
-            const response = await fetch(`/api/models/${encodeURIComponent(model.id)}/poses/${encodeURIComponent(pose.id)}`, {
+            const response = await apiFetch(`/api/models/${encodeURIComponent(model.id)}/poses/${encodeURIComponent(pose.id)}`, {
               method: 'DELETE',
             });
             const data = await response.json().catch(() => ({}));
@@ -328,7 +520,7 @@
   async function deleteModel(model) {
     if (!window.confirm(`删除模特“${model.name}”？照片和已生成的姿势都会从本机删除，已有试衣结果不受影响。`)) return;
     try {
-      const response = await fetch(`/api/models/${encodeURIComponent(model.id)}`, { method: 'DELETE' });
+      const response = await apiFetch(`/api/models/${encodeURIComponent(model.id)}`, { method: 'DELETE' });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `删除失败 HTTP ${response.status}`);
       state.models = state.models.filter((item) => item.id !== model.id);
@@ -670,7 +862,7 @@
     renderWardrobe();
     updateStart();
     try {
-      const response = await fetch('/api/wardrobe/batch-delete', {
+      const response = await apiFetch('/api/wardrobe/batch-delete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids }),
@@ -1220,7 +1412,7 @@
         notes: $('import-notes').value,
       };
       if (Object.keys(images).length > 0) body.images = images;
-      const response = await fetch(`/api/wardrobe/${encodeURIComponent(id)}`, {
+      const response = await apiFetch(`/api/wardrobe/${encodeURIComponent(id)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -1278,7 +1470,7 @@
       const backUrl = back ? await readImageForUpload(back) : undefined;
       const detailUrls = [];
       for (const file of details) detailUrls.push(await readImageForUpload(file));
-      const response = await fetch('/api/wardrobe', {
+      const response = await apiFetch('/api/wardrobe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1459,7 +1651,7 @@
       const preservePrompt = preservePromptInput ? preservePromptInput.value.trim() : '';
       // 模特原图保留到 2048 长边，生成姿势时细节更多；服务端还会再规范化一次。
       const dataUrl = await readImageForUpload(file, 2048);
-      const response = await fetch('/api/models', {
+      const response = await apiFetch('/api/models', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, dataUrl, studio, preservePrompt }),
@@ -1629,7 +1821,7 @@
       updatePoseFooter();
       let stop = false;
       try {
-        const response = await fetch(`/api/models/${encodeURIComponent(model.id)}/poses`, {
+        const response = await apiFetch(`/api/models/${encodeURIComponent(model.id)}/poses`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ presetId }),
@@ -1757,7 +1949,7 @@
     renderWardrobe();
     updateStart();
     try {
-      const response = await fetch(`/api/wardrobe/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const response = await apiFetch(`/api/wardrobe/${encodeURIComponent(id)}`, { method: 'DELETE' });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `删除失败 HTTP ${response.status}`);
       removeWardrobeItemsLocally([id]);
@@ -1817,7 +2009,7 @@
     };
 
     try {
-      const response = await fetch('/api/tryon', {
+      const response = await apiFetch('/api/tryon', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -1905,7 +2097,7 @@
 
   async function refreshHistory() {
     try {
-      const response = await fetch('/api/bootstrap');
+      const response = await apiFetch('/api/bootstrap');
       if (!response.ok) return;
       const data = await response.json();
       state.budget = data.budget;
@@ -1975,7 +2167,7 @@
     $('relay-settings-reset').disabled = true;
     showRelaySettingsError('');
     try {
-      const response = await fetch('/api/settings/relay', {
+      const response = await apiFetch('/api/settings/relay', {
         method,
         headers: body ? { 'Content-Type': 'application/json' } : undefined,
         body: body ? JSON.stringify(body) : undefined,
@@ -2026,6 +2218,158 @@
     if (await saveRelaySettings('DELETE')) openRelaySettings();
   });
 
+  // ---------- 用户管理（管理员，仅托管模式） ----------
+
+  const adminModal = $('admin-modal');
+
+  function showAdminError(message) {
+    const node = $('admin-error');
+    node.textContent = message || '';
+    node.hidden = !message;
+  }
+
+  function showTempPassword(username, tempPassword) {
+    const box = $('admin-temp-password');
+    box.textContent = '';
+    box.append(
+      el('strong', null, `临时密码（只显示一次，请转交 ${username}）：`),
+      el('code', 'temp-password', tempPassword),
+    );
+    box.hidden = false;
+  }
+
+  async function adminRequest(path, method, body) {
+    const response = await apiFetch(path, {
+      method,
+      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `操作失败 HTTP ${response.status}`);
+    return data;
+  }
+
+  function renderAdminUsers() {
+    const list = $('admin-users-list');
+    list.textContent = '';
+    for (const user of state.adminUsers) {
+      const row = el('div', 'admin-user');
+      const info = el('div', 'admin-user-info');
+      const title = el('div', 'admin-user-name');
+      title.append(el('strong', null, user.username));
+      if (user.isAdmin) title.append(el('span', 'tag', '管理员'));
+      if (user.disabled) title.append(el('span', 'tag tag-danger', '已禁用'));
+      if (user.mustChangePassword) title.append(el('span', 'tag', '待改密'));
+      const cap = user.monthlyCapCny === null || user.monthlyCapCny === undefined
+        ? '月度不限'
+        : `月度上限 ${money(user.monthlyCapCny)}`;
+      info.append(
+        title,
+        el('div', 'muted', `本月 ${money(user.monthlySpendCny)} · 累计 ${money(user.totalSpendCny)} · ${cap}`),
+      );
+
+      const actions = el('div', 'admin-user-actions');
+      const resetBtn = el('button', 'ghost small', '重置密码');
+      resetBtn.type = 'button';
+      resetBtn.addEventListener('click', () => void adminResetPassword(user));
+      const capBtn = el('button', 'ghost small', '改配额');
+      capBtn.type = 'button';
+      capBtn.addEventListener('click', () => void adminSetCap(user));
+      actions.append(resetBtn, capBtn);
+      if (user.id !== state.me?.id) {
+        const toggleBtn = el('button', 'ghost small', user.disabled ? '启用' : '禁用');
+        toggleBtn.type = 'button';
+        toggleBtn.addEventListener('click', () => void adminToggleDisabled(user));
+        actions.append(toggleBtn);
+      }
+      row.append(info, actions);
+      list.append(row);
+    }
+  }
+
+  async function loadAdminUsers() {
+    try {
+      const data = await adminRequest('/api/admin/users', 'GET');
+      state.adminUsers = data.users ?? [];
+      renderAdminUsers();
+    } catch (error) {
+      showAdminError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  async function adminResetPassword(user) {
+    if (!window.confirm(`重置 ${user.username} 的密码？该用户所有已登录会话会被退出。`)) return;
+    showAdminError('');
+    try {
+      const data = await adminRequest(`/api/admin/users/${encodeURIComponent(user.id)}/reset-password`, 'POST', {});
+      showTempPassword(data.user.username, data.tempPassword);
+      await loadAdminUsers();
+    } catch (error) {
+      showAdminError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  async function adminSetCap(user) {
+    const current = user.monthlyCapCny === null || user.monthlyCapCny === undefined ? '' : String(user.monthlyCapCny);
+    const input = window.prompt(`设置 ${user.username} 的月度花费上限（元），留空表示不限：`, current);
+    if (input === null) return;
+    const trimmed = input.trim();
+    let cap = null;
+    if (trimmed !== '') {
+      cap = Number(trimmed);
+      if (!Number.isFinite(cap) || cap < 0) {
+        showAdminError('月度上限必须是不小于 0 的数字');
+        return;
+      }
+    }
+    showAdminError('');
+    try {
+      await adminRequest(`/api/admin/users/${encodeURIComponent(user.id)}`, 'PATCH', { monthlyCapCny: cap });
+      await loadAdminUsers();
+    } catch (error) {
+      showAdminError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  async function adminToggleDisabled(user) {
+    const next = !user.disabled;
+    if (next && !window.confirm(`禁用 ${user.username}？该用户将无法登录，已登录会话会立即失效。`)) return;
+    showAdminError('');
+    try {
+      await adminRequest(`/api/admin/users/${encodeURIComponent(user.id)}`, 'PATCH', { disabled: next });
+      await loadAdminUsers();
+    } catch (error) {
+      showAdminError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  $('admin-users-open').addEventListener('click', () => {
+    showAdminError('');
+    $('admin-temp-password').hidden = true;
+    adminModal.hidden = false;
+    void loadAdminUsers();
+  });
+
+  $('admin-create-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const input = $('admin-new-username');
+    const username = input.value.trim();
+    if (!username) return;
+    const submit = $('admin-create-submit');
+    submit.disabled = true;
+    showAdminError('');
+    try {
+      const data = await adminRequest('/api/admin/users', 'POST', { username });
+      input.value = '';
+      showTempPassword(data.user.username, data.tempPassword);
+      await loadAdminUsers();
+    } catch (error) {
+      showAdminError(error instanceof Error ? error.message : String(error));
+    } finally {
+      submit.disabled = false;
+    }
+  });
+
   // ---------- 启动 ----------
 
   // 颜色候选：默认颜色 + 当前衣柜里出现过的自定义颜色；删除/修改后重建，避免旧颜色残留。
@@ -2050,8 +2394,10 @@
 
   async function boot() {
     try {
-      const response = await fetch('/api/bootstrap');
-      const data = await response.json();
+      const response = await apiFetch('/api/bootstrap');
+      const data = await response.json().catch(() => ({}));
+      // 401 已在 apiFetch 里切到登录页；403 待改密也已在 apiFetch 里切到改密页。
+      if (response.status === 401 || data.code === 'password_change_required') return;
       if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
       state.models = data.catalog.models ?? [];
       state.presets = data.catalog.presets ?? [];
@@ -2061,6 +2407,9 @@
       state.wardrobe = data.wardrobe ?? [];
       state.relay = data.relay;
       state.budget = data.budget;
+      if (data.me) state.me = data.me;
+      applyHostedVisibility();
+      hideAuthGate();
 
       syncColorOptions();
       fillSubcategorySelect($('upload-subcategory'));

@@ -29,6 +29,15 @@ src/dashscope-temp.ts            百炼本地样图临时上传（无需自己�
 src/oss.ts                       可选：仅 Aidge 本地样图用的 OSS 上传与短时签名 URL
 src/runner.ts                    选择图片交付方式、执行试衣、下载结果、保存脱敏记录
 src/ledger.ts                    试衣和生图共用的保守花费账本
+src/db.ts                        SQLite 打开、PRAGMA、迁移和事务（node:sqlite）
+src/auth.ts                      密码哈希（scrypt）、会话 Cookie、登录限速
+src/users.ts                     用户管理与一次性临时密码
+src/run-store.ts                 runs 表：调用前预留、月度配额检查、调用后结算
+src/user-data.ts                 按用户的数据目录与模特/衣柜持久化
+src/server.ts                    托管网页端入口（多用户；只监听 127.0.0.1:8787）
+scripts/create-admin.ts          创建管理员账号并打印一次性初始密码
+scripts/import-legacy.ts         把旧本机数据导入到某个用户名下（可重复执行）
+deploy/                          托管部署示例：Caddyfile、systemd 单元
 src/report.ts                    生成 runs/report.md
 cases/                           11 个试衣用例（4 中转 + 4 百炼 + 3 Aidge）
 assets.json                      正式样图路径或公网 URL
@@ -83,6 +92,35 @@ npm run preview                      # 启动后打开 http://127.0.0.1:5173
 - 上传和衣柜图片都会自动转 JPEG、长边 ≤2048；衣柜图存本机 `wardrobe/`，试衣时只把正面图按 Base64 内联发给中转。
 - 每次点击都记入同一套账本：预估 ¥0.05，只记录不设上限；失败调用同样保守计入。顶栏显示账本累计的已花预估。
 - 预览页只调用中转 `RELAY_TRYON_MODEL`，不涉及百炼 Key 或 OSS。
+
+### 托管网页端（多用户）
+
+`npm run preview` 是不用登录的本机工具；`npm run serve` 是给几个熟人一起用的托管入口：独立账号 + 登录，每人各自的模特、衣柜、历史放在 `DATA_DIR` 下的 SQLite 和按用户分的图片目录里。中转 Key 只来自服务端环境变量，页面上不显示“模型设置”。不做公开注册、SSO、找回密码。
+
+1. **本机试跑**（http 调试必须关闭 Secure Cookie）：
+
+   ```bash
+   DATA_DIR=./data-dev COOKIE_SECURE=0 npm run create-admin -- admin   # 打印一次性初始密码
+   DATA_DIR=./data-dev COOKIE_SECURE=0 npm run serve                   # http://127.0.0.1:8787
+   ```
+
+   首次登录会强制修改密码；管理员在页面右上角“用户管理”里建号（生成一次性临时密码）、重置密码、禁用/启用、设每人月度花费上限（留空为不限）。每次试衣/生成姿势前会先检查该用户当月预估花费，超限直接拒绝，不会调用厂商；失败调用也保守计入。
+
+2. **旧本机数据归到管理员名下**（可选，可重复执行，旧目录不动）：
+
+   ```bash
+   DATA_DIR=./data npm run import-legacy -- admin
+   ```
+
+   默认从 `m0/` 顶层的 `models/`、`wardrobe/`、`runs/` 导入；`--legacy-dir <dir>` 可换来源。导入的模特、衣柜和账本记录归该用户名下，保留原 ID，已存在的跳过。
+
+3. **生产部署**：服务器上填好 `.env`（`RELAY_API_KEY` 等厂商变量、`DATA_DIR`、`APP_ORIGIN=https://你的域名`、`COOKIE_SECURE=1`），用 `deploy/fitting-room.service` 的 systemd 单元运行（只监听 `127.0.0.1:8787`），前面用 Caddy 反代 HTTPS（示例见 `deploy/Caddyfile`）。数据目录权限保持 0700，定期备份 `DATA_DIR/fr.sqlite` 和 `DATA_DIR/users/`；备份前先用 SQLite 的 `backup()` 或先停服务，不要直接拷贝正在写入的 WAL 文件。
+
+4. **安全注意**：
+   - 中转 Key 只在服务器环境文件里（建议权限 0600），不进数据库、不进日志、不进接口响应。开发机上曾经明文存过 Key 的 `.env` / `settings.local.json` 上线前请换新 Key，且不要复制进仓库或新的数据目录。
+   - 登录失败按“用户名 + 来源 IP”限速 5 次/15 分钟；Cookie `fr_session` 为 `HttpOnly; SameSite=Lax`（生产加 `Secure`），30 天绝对过期；退出、禁用、改密、管理员重置都会让该用户会话失效。
+   - 所有非 GET 请求要求 `X-FR-Client: web` 头，配置了 `APP_ORIGIN` 时还要求 `Origin` 一致。
+   - 托管入口不读取 `settings.local.json`；即便文件存在也不会生效。
 
 ### 命令行流程
 

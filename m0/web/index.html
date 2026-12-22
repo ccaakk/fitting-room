@@ -13,6 +13,12 @@
       <p id="model-line" class="muted">正在读取配置…</p>
     </div>
     <div class="topbar-actions">
+      <div class="user-box" id="user-box" hidden>
+        <span id="user-name" class="muted"></span>
+        <button type="button" id="password-open" class="ghost small">改密码</button>
+        <button type="button" id="admin-users-open" class="ghost small" hidden>用户管理</button>
+        <button type="button" id="logout-btn" class="ghost small">退出</button>
+      </div>
       <div class="budget" id="budget">
         <span class="muted">花费读取中…</span>
       </div>
@@ -345,6 +351,57 @@
           <button type="submit" class="primary" id="relay-settings-save">保存</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- 登录 / 改密 -->
+  <div id="auth-gate" class="auth-gate" hidden>
+    <div class="auth-card">
+      <h1>更衣系统</h1>
+      <form id="login-form">
+        <p class="muted">请使用管理员分配的账号登录。</p>
+        <label>用户名
+          <input id="login-username" autocomplete="username" autocapitalize="off" spellcheck="false" required />
+        </label>
+        <label>密码
+          <input id="login-password" type="password" autocomplete="current-password" required />
+        </label>
+        <div id="login-error" class="error" hidden></div>
+        <button type="submit" class="primary" id="login-submit">登录</button>
+      </form>
+      <form id="password-change-form" hidden>
+        <p class="muted" id="password-change-hint">请先设置新密码。</p>
+        <label>当前密码
+          <input id="password-current" type="password" autocomplete="current-password" required />
+        </label>
+        <label>新密码（至少 8 位）
+          <input id="password-new" type="password" autocomplete="new-password" minlength="8" required />
+        </label>
+        <div id="password-change-error" class="error" hidden></div>
+        <div class="auth-actions">
+          <button type="button" class="ghost" id="password-cancel">取消</button>
+          <button type="submit" class="primary" id="password-change-submit">保存新密码</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 用户管理（管理员） -->
+  <div id="admin-modal" class="modal" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>用户管理</h2>
+        <button type="button" class="ghost" data-close="admin-modal">关闭</button>
+      </div>
+      <div id="admin-temp-password" class="admin-temp-password" hidden></div>
+      <div id="admin-users-list" class="admin-users-list"></div>
+      <form id="admin-create-form" class="admin-create-form">
+        <label>新建用户
+          <input id="admin-new-username" placeholder="用户名（2-32 位字母、数字、下划线、点、连字符）" required />
+        </label>
+        <button type="submit" class="primary small" id="admin-create-submit">创建账号</button>
+      </form>
+      <div id="admin-error" class="error" hidden></div>
     </div>
   </div>
 

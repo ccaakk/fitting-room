@@ -1407,3 +1407,196 @@ button.ghost:disabled {
 #relay-settings-form .key-field button {
   flex: none;
 }
+
+/* ---------- 托管模式：登录 / 账号 ---------- */
+
+body.auth-locked .topbar-actions,
+body.auth-locked .layout {
+  display: none;
+}
+
+.auth-gate {
+  position: fixed;
+  inset: 0;
+  background: #101217;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  z-index: 100;
+  overflow-y: auto;
+}
+
+.auth-card {
+  width: min(380px, 100%);
+  background: #171a20;
+  border: 1px solid #2a2e38;
+  border-radius: 14px;
+  padding: 24px;
+}
+
+.auth-card h1 {
+  margin-bottom: 6px;
+  font-size: 20px;
+}
+
+.auth-card form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.auth-card form p {
+  margin: 0;
+  font-size: 13px;
+}
+
+.auth-card label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  color: #a9b0c1;
+}
+
+.auth-card input {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #333a48;
+  background: #12141a;
+  color: #e8eaf0;
+  font: inherit;
+  font-size: 14px;
+  width: 100%;
+}
+
+.auth-card .primary {
+  width: 100%;
+}
+
+.auth-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+}
+
+.user-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.user-box #user-name {
+  font-size: 13px;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 用户管理（管理员弹窗） */
+
+.admin-temp-password {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid #3a4a3f;
+  border-radius: 10px;
+  background: #16201a;
+  font-size: 13px;
+}
+
+.admin-temp-password code.temp-password {
+  font-size: 16px;
+  letter-spacing: 0.04em;
+  color: #7ee0a1;
+  user-select: all;
+}
+
+.admin-users-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.admin-user {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid #2a2e38;
+  border-radius: 10px;
+  background: #12141a;
+}
+
+.admin-user-info {
+  min-width: 0;
+  font-size: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.admin-user-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.tag {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid #333a48;
+  color: #a9b0c1;
+}
+
+.tag-danger {
+  border-color: #6a3333;
+  color: #f08a8a;
+}
+
+.admin-user-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.admin-create-form {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.admin-create-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-width: 200px;
+  font-size: 13px;
+  color: #a9b0c1;
+}
+
+.admin-create-form input {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #333a48;
+  background: #12141a;
+  color: #e8eaf0;
+  font: inherit;
+  font-size: 14px;
+  width: 100%;
+}
+
+#admin-error {
+  margin-top: 10px;
+}
