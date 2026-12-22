@@ -13,6 +13,8 @@ export const HOSTED_PORT = 8787;
 export interface HostedEnv {
   dataDir: string;
   port: number;
+  /** 监听地址；默认只监听回环 127.0.0.1，容器里由 HOST=0.0.0.0 覆盖。 */
+  host: string;
   appOrigin?: string;
   cookieSecure: boolean;
   trustProxy: boolean;
@@ -26,13 +28,17 @@ function readBoolean(raw: string | undefined, fallback: boolean, name: string): 
   return value === '1' || value === 'true';
 }
 
-/** 读取托管模式环境变量：DATA_DIR、PORT、APP_ORIGIN、COOKIE_SECURE、TRUST_PROXY。 */
+/** 读取托管模式环境变量：DATA_DIR、PORT、HOST、APP_ORIGIN、COOKIE_SECURE、TRUST_PROXY。 */
 export function readHostedEnv(env: NodeJS.ProcessEnv = process.env): HostedEnv {
   const dataDir = resolve(env.DATA_DIR?.trim() || join(ROOT, 'data'));
   const portRaw = (env.PORT?.trim() || String(HOSTED_PORT));
   const port = Number(portRaw);
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
     throw new Error('PORT 必须是 1-65535 的整数');
+  }
+  const host = env.HOST?.trim() || WEB_HOST;
+  if (/:\/\/|\/|\s/.test(host)) {
+    throw new Error('HOST 无效：只填监听地址（例如 0.0.0.0），不要带协议、路径或空白');
   }
 
   let appOrigin: string | undefined;
@@ -55,7 +61,7 @@ export function readHostedEnv(env: NodeJS.ProcessEnv = process.env): HostedEnv {
   // 默认不信任 X-Forwarded-For；放在 Caddy/nginx 后面时设 TRUST_PROXY=1，登录限速才按真实客户端 IP 计。
   const trustProxy = readBoolean(env.TRUST_PROXY, false, 'TRUST_PROXY');
 
-  return { dataDir, port, appOrigin, cookieSecure, trustProxy };
+  return { dataDir, port, host, appOrigin, cookieSecure, trustProxy };
 }
 
 async function main(): Promise<void> {
@@ -84,8 +90,8 @@ async function main(): Promise<void> {
     }
     process.exitCode = 1;
   });
-  server.listen(hostedEnv.port, WEB_HOST, () => {
-    console.log(`试衣间网页端已启动：http://${WEB_HOST}:${hostedEnv.port}`);
+  server.listen(hostedEnv.port, hostedEnv.host, () => {
+    console.log(`试衣间网页端已启动：http://${hostedEnv.host}:${hostedEnv.port}`);
     console.log(`数据目录：${hostedEnv.dataDir}`);
     console.log(`试衣模型：${config.relay.model} · ${config.relay.version} · 每次预估 ¥${config.relay.unitCostCny.toFixed(2)}`);
     console.log(`中转 Key：${config.relay.apiKey ? '已配置' : '未配置（试衣会被拒绝）'}`);
@@ -93,7 +99,11 @@ async function main(): Promise<void> {
     if (!hostedEnv.cookieSecure) console.log('警告：COOKIE_SECURE 已关闭，仅限本机 http 调试，不要用于线上。');
     if (!hostedEnv.appOrigin) console.log('提示：未设置 APP_ORIGIN，非 GET 请求只校验 X-FR-Client 头；反代上线时请设置站点地址。');
     if (hostedEnv.trustProxy) console.log('登录限速按 X-Forwarded-For 最右一项识别来源 IP（TRUST_PROXY=1）。');
-    console.log('只监听 127.0.0.1；生产环境请用 Caddy/nginx 反代 HTTPS。按 Ctrl+C 停止。');
+    if (hostedEnv.host !== WEB_HOST) {
+      console.log(`提示：正在监听 ${hostedEnv.host}（非回环）；请确认前面有反向代理且该端口未直接暴露公网。`);
+    } else {
+      console.log('只监听 127.0.0.1；生产环境请用 Caddy/nginx 反代 HTTPS。按 Ctrl+C 停止。');
+    }
   });
 }
 

@@ -1,0 +1,21 @@
+# 不进 Docker 构建上下文：依赖、密钥、本机数据、测试和非运行时目录。
+node_modules
+.env
+.env.*
+settings.local.json
+data
+data-dev
+data-host-tmp
+runs
+models
+wardrobe
+app
+tests
+fixtures/_generated
+deploy/fitting.env
+backups
+*.log
+.git
+.gitignore
+.dockerignore
+.superpowers

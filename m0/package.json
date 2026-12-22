@@ -13,14 +13,17 @@
     "typecheck": "tsc --noEmit",
     "test": "tsx --test tests/providers.test.ts tests/sample.test.ts tests/temp-upload.test.ts tests/relay.test.ts tests/web.test.ts tests/wardrobe.test.ts tests/models.test.ts tests/pose.test.ts tests/settings.test.ts tests/auth.test.ts tests/users.test.ts tests/store-db.test.ts tests/run-store.test.ts tests/web-hosted.test.ts tests/import-legacy.test.ts"
   },
+  "engines": {
+    "node": ">=22.13"
+  },
   "dependencies": {
     "ali-oss": "^6.23.0",
-    "sharp": "^0.35.6"
+    "sharp": "^0.35.6",
+    "tsx": "^4.23.16"
   },
   "devDependencies": {
     "@types/ali-oss": "^6.23.5",
     "@types/node": "^26.6.12",
-    "tsx": "^4.23.16",
     "typescript": "^7.1.2"
   }
 }

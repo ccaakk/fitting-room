@@ -761,6 +761,7 @@ test('sessions, spend and run history survive a restart', async () => {
 test('readHostedEnv parses and validates hosted environment', () => {
   const defaults = readHostedEnv({});
   assert.equal(defaults.port, 8787);
+  assert.equal(defaults.host, '127.0.0.1');
   assert.equal(defaults.cookieSecure, true);
   assert.equal(defaults.trustProxy, false);
   assert.equal(defaults.appOrigin, undefined);
@@ -769,18 +770,26 @@ test('readHostedEnv parses and validates hosted environment', () => {
   const env = readHostedEnv({
     DATA_DIR: './data-x',
     PORT: '9000',
+    HOST: '0.0.0.0',
     APP_ORIGIN: 'https://fit.example.com/some/path',
     COOKIE_SECURE: '0',
     TRUST_PROXY: '1',
   });
   assert.equal(env.dataDir, resolve('./data-x'));
   assert.equal(env.port, 9000);
+  assert.equal(env.host, '0.0.0.0');
   assert.equal(env.appOrigin, 'https://fit.example.com');
   assert.equal(env.cookieSecure, false);
   assert.equal(env.trustProxy, true);
 
+  assert.equal(readHostedEnv({ HOST: '   ' }).host, '127.0.0.1');
+  assert.equal(readHostedEnv({ HOST: '::' }).host, '::');
+
   assert.throws(() => readHostedEnv({ PORT: '0' }), /PORT/);
   assert.throws(() => readHostedEnv({ PORT: 'abc' }), /PORT/);
+  assert.throws(() => readHostedEnv({ HOST: 'http://0.0.0.0' }), /HOST/);
+  assert.throws(() => readHostedEnv({ HOST: '0.0.0.0/1' }), /HOST/);
+  assert.throws(() => readHostedEnv({ HOST: 'a b' }), /HOST/);
   assert.throws(() => readHostedEnv({ APP_ORIGIN: 'ftp://x' }), /APP_ORIGIN/);
   assert.throws(() => readHostedEnv({ APP_ORIGIN: 'not a url' }), /APP_ORIGIN/);
   assert.throws(() => readHostedEnv({ COOKIE_SECURE: 'maybe' }), /COOKIE_SECURE/);

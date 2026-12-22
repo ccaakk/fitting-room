@@ -1,0 +1,7 @@
+# Docker Compose 用的 Caddyfile：把 fit.example.com 换成你的域名，
+# 并且要和 deploy/fitting.env 里的 APP_ORIGIN 是同一个域名（https）。
+# Caddy 会自动申请并续期 HTTPS 证书，反代到 compose 网络里的 app:8787。
+fit.example.com {
+	encode zstd gzip
+	reverse_proxy app:8787
+}

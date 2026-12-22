@@ -114,7 +114,7 @@ npm run preview                      # 启动后打开 http://127.0.0.1:5173
 
    默认从 `m0/` 顶层的 `models/`、`wardrobe/`、`runs/` 导入；`--legacy-dir <dir>` 可换来源。导入的模特、衣柜和账本记录归该用户名下，保留原 ID，已存在的跳过。
 
-3. **生产部署**：服务器上填好 `.env`（`RELAY_API_KEY` 等厂商变量、`DATA_DIR`、`APP_ORIGIN=https://你的域名`、`COOKIE_SECURE=1`、`TRUST_PROXY=1`），用 `deploy/fitting-room.service` 的 systemd 单元运行（只监听 `127.0.0.1:8787`），前面用 Caddy 反代 HTTPS（示例见 `deploy/Caddyfile`）。数据目录权限保持 0700，定期备份 `DATA_DIR/fr.sqlite` 和 `DATA_DIR/users/`；备份前先用 SQLite 的 `backup()` 或先停服务，不要直接拷贝正在写入的 WAL 文件。
+3. **生产部署（Docker，推荐）**：按 `deploy/DEPLOY.md` 一步步做——`docker compose up -d` 起 `app`（Node 服务，只 `expose 8787`，不映射公网）和 `caddy`（80/443 自动 HTTPS），配置放 `deploy/fitting.env`（`APP_ORIGIN`、`RELAY_API_KEY` 等），数据在命名卷里，用 `deploy/backup.sh` 备份。裸机部署仍可用 `deploy/fitting-room.service` + `deploy/Caddyfile`：服务器上填好 `.env`（`RELAY_API_KEY` 等厂商变量、`DATA_DIR`、`APP_ORIGIN=https://你的域名`、`COOKIE_SECURE=1`、`TRUST_PROXY=1`），服务默认只监听 `127.0.0.1:8787`（可用 `HOST` 覆盖），前面用 Caddy 反代 HTTPS。数据目录权限保持 0700，定期备份 `DATA_DIR/fr.sqlite` 和 `DATA_DIR/users/`；备份前先用 SQLite 的 `backup()` / `VACUUM INTO` 或先停服务，不要直接拷贝正在写入的 WAL 文件。
 
 4. **安全注意**：
    - 中转 Key 只在服务器环境文件里（建议权限 0600），不进数据库、不进日志、不进接口响应。开发机上曾经明文存过 Key 的 `.env` / `settings.local.json` 上线前请换新 Key，且不要复制进仓库或新的数据目录。

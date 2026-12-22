@@ -1,0 +1,39 @@
+# 试衣间网页端 Docker Compose 编排：app（Node 服务）+ caddy（HTTPS 反代）。
+# 使用前：
+#   1. cp deploy/fitting.env.example deploy/fitting.env 并填 APP_ORIGIN / RELAY_API_KEY；
+#   2. 把 deploy/Caddyfile.compose 的域名改成与 APP_ORIGIN 一致；
+#   3. docker compose build && docker compose up -d；详细步骤见 deploy/DEPLOY.md。
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - ./deploy/fitting.env
+    environment:
+      DATA_DIR: /data
+      PORT: "8787"
+      HOST: 0.0.0.0
+      COOKIE_SECURE: "1"
+      TRUST_PROXY: "1"
+    volumes:
+      - fitting-data:/data
+    expose:
+      - "8787"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - app
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile.compose:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  fitting-data:
+  caddy-data:
+  caddy-config:
