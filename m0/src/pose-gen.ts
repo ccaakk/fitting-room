@@ -12,6 +12,7 @@ import {
   toDataUrl,
 } from './providers/relay-media.ts';
 import { RunBlockedError } from './run-service.ts';
+import type { RunRecorder } from './run-store.ts';
 import type { PoseRunRecord, ProviderRunResult } from './types.ts';
 
 export const POSE_ASPECT_RATIO = '2:3';
@@ -142,6 +143,8 @@ export interface PoseGenerationInput {
   /** 测试用：改写运行目录和账本写入，避免碰真实 runs/。 */
   runsDir?: string;
   recordLedger?: (record: PoseRunRecord) => void;
+  /** 托管模式的记账/配额钩子；设置后替代 recordLedger。 */
+  recorder?: RunRecorder;
 }
 
 export interface PoseGenerationOutcome {
@@ -160,14 +163,28 @@ export async function runPoseGeneration(input: PoseGenerationInput): Promise<Pos
   assertPoseReady(config);
 
   const runsRoot = input.runsDir ?? RUNS_DIR;
+  const runId = makePoseRunId(modelId);
+  const startedAtMs = Date.now();
+  const startedAt = new Date(startedAtMs).toISOString();
+  const estimatedCostCny = config.relay.unitCostCny;
+
+  // 付费前预留额度：超限时在这里抛出，厂商调用不会发生，也不建运行目录。
+  input.recorder?.reserve({
+    runId,
+    kind: 'pose',
+    provider: 'relay',
+    model: config.relay.model,
+    version: config.relay.version,
+    unitCostCny: estimatedCostCny,
+    estimatedCostCny,
+    startedAt,
+  });
+
   if (input.runsDir) mkdirSync(runsRoot, { recursive: true });
   else ensureRunsDir();
-  const runId = makePoseRunId(modelId);
   const runDir = join(runsRoot, runId);
   mkdirSync(runDir, { recursive: true });
 
-  const startedAtMs = Date.now();
-  const startedAt = new Date(startedAtMs).toISOString();
   let requestSnapshot: unknown;
   let result: ProviderRunResult = { status: 'failed', totalLatencyMs: 0, error: '未执行' };
   let image: Buffer | undefined;
@@ -225,7 +242,7 @@ export async function runPoseGeneration(input: PoseGenerationInput): Promise<Pos
     finishedAt: new Date().toISOString(),
     durationMs: Date.now() - startedAtMs,
     status: result.status,
-    estimatedCostCny: config.relay.unitCostCny,
+    estimatedCostCny,
     providerTaskId: result.providerTaskId,
     resultFile,
     error,
@@ -233,6 +250,7 @@ export async function runPoseGeneration(input: PoseGenerationInput): Promise<Pos
   };
 
   writeJson(join(runDir, 'summary.json'), record);
-  (input.recordLedger ?? appendLedger)(record);
+  if (input.recorder) input.recorder.settle(record);
+  else (input.recordLedger ?? appendLedger)(record);
   return { record, image };
 }

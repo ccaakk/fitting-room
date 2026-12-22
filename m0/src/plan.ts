@@ -1,4 +1,4 @@
-import { preflightAssets } from './assets.ts';
+import { preflightAssets, type AssetSourceOptions } from './assets.ts';
 import type { AppConfig } from './config.ts';
 import { estimateAidgeCost, planAidge } from './providers/aidge.ts';
 import { estimateBailianCost, planBailian } from './providers/bailian.ts';
@@ -12,8 +12,13 @@ export interface CasePlan {
   errors: string[];
 }
 
-export function planCase(testCase: TestCase, assets: AssetMap, config: AppConfig): CasePlan {
-  const errors = preflightAssets(testCase, assets);
+export function planCase(
+  testCase: TestCase,
+  assets: AssetMap,
+  config: AppConfig,
+  assetOptions: AssetSourceOptions = {},
+): CasePlan {
+  const errors = preflightAssets(testCase, assets, assetOptions);
   let estimatedCostCny = 0;
   let summary = '配置无效';
 

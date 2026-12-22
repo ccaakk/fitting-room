@@ -129,8 +129,15 @@ function loadBuiltinManifest(file: string): BuiltinPoseManifest {
   return parsed as BuiltinPoseManifest;
 }
 
+/** 自定义模特元数据的落盘方式：本地模式是 models/library.json，托管模式按用户写 SQLite。 */
+export interface ModelPersistence {
+  loadCustom(): ModelProfile[];
+  saveCustom(models: ModelProfile[]): void;
+}
+
 /**
- * 内置 + 自定义模特库。内置模特只读；自定义模特存在 models/ 下，图片路径按登记项解析。
+ * 内置 + 自定义模特库。内置模特只读；自定义模特元数据走 persistence（缺省是 models/ 下的 JSON），
+ * 图片始终落在 dir/images 下，按登记项解析。
  */
 export class ModelStore {
   private custom: ModelProfile[] = [];
@@ -140,9 +147,10 @@ export class ModelStore {
     readonly dir: string = MODELS_DIR,
     assets: AssetMap = loadAssets(),
     builtinManifestFile: string | null = BUILTIN_POSES_FILE,
+    private readonly persistence?: ModelPersistence,
   ) {
     this.builtins = this.loadBuiltins(assets, builtinManifestFile);
-    this.custom = this.loadCustom();
+    this.custom = persistence ? persistence.loadCustom() : this.loadCustom();
   }
 
   private get libraryFile(): string {
@@ -225,6 +233,10 @@ export class ModelStore {
   }
 
   private saveCustom(): void {
+    if (this.persistence) {
+      this.persistence.saveCustom(this.custom);
+      return;
+    }
     writeJsonAtomic(this.libraryFile, this.custom);
   }
 

@@ -1,0 +1,96 @@
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { loadAssets } from './assets.ts';
+import { LoginLimiter } from './auth.ts';
+import { loadConfig, ROOT } from './config.ts';
+import { openDb } from './db.ts';
+import { markInterruptedRuns } from './run-store.ts';
+import { createPreviewServer, WEB_HOST } from './web.ts';
+
+/** 托管网页端默认端口；由环境变量 PORT 覆盖。 */
+export const HOSTED_PORT = 8787;
+
+export interface HostedEnv {
+  dataDir: string;
+  port: number;
+  appOrigin?: string;
+  cookieSecure: boolean;
+}
+
+/** 读取托管模式环境变量：DATA_DIR、PORT、APP_ORIGIN、COOKIE_SECURE。 */
+export function readHostedEnv(env: NodeJS.ProcessEnv = process.env): HostedEnv {
+  const dataDir = resolve(env.DATA_DIR?.trim() || join(ROOT, 'data'));
+  const portRaw = (env.PORT?.trim() || String(HOSTED_PORT));
+  const port = Number(portRaw);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    throw new Error('PORT 必须是 1-65535 的整数');
+  }
+
+  let appOrigin: string | undefined;
+  const originRaw = env.APP_ORIGIN?.trim();
+  if (originRaw) {
+    let parsed: URL;
+    try {
+      parsed = new URL(originRaw);
+    } catch {
+      throw new Error('APP_ORIGIN 不是合法 URL，例如 https://fit.example.com');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('APP_ORIGIN 只支持 http:// 或 https://');
+    }
+    appOrigin = parsed.origin;
+  }
+
+  // 默认 Secure（生产 HTTPS）；只有显式写 0/false 才关闭，供本机 http 调试。
+  const secureRaw = (env.COOKIE_SECURE ?? '1').trim().toLowerCase();
+  if (!['0', '1', 'true', 'false'].includes(secureRaw)) {
+    throw new Error('COOKIE_SECURE 只接受 1/0/true/false');
+  }
+  const cookieSecure = secureRaw === '1' || secureRaw === 'true';
+
+  return { dataDir, port, appOrigin, cookieSecure };
+}
+
+async function main(): Promise<void> {
+  const hostedEnv = readHostedEnv();
+  const config = loadConfig();
+  const assets = loadAssets();
+  const db = openDb(join(hostedEnv.dataDir, 'fr.sqlite'));
+  const interrupted = markInterruptedRuns(db);
+  const server = createPreviewServer({
+    config,
+    assets,
+    hosted: {
+      db,
+      dataDir: hostedEnv.dataDir,
+      cookieSecure: hostedEnv.cookieSecure,
+      appOrigin: hostedEnv.appOrigin,
+      limiter: new LoginLimiter(),
+    },
+  });
+  server.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code === 'EADDRINUSE') {
+      console.error(`启动失败：端口 ${hostedEnv.port} 已被占用，请用 PORT 换一个端口。`);
+    } else {
+      console.error(`启动失败：${error.message}`);
+    }
+    process.exitCode = 1;
+  });
+  server.listen(hostedEnv.port, WEB_HOST, () => {
+    console.log(`试衣间网页端已启动：http://${WEB_HOST}:${hostedEnv.port}`);
+    console.log(`数据目录：${hostedEnv.dataDir}`);
+    console.log(`试衣模型：${config.relay.model} · ${config.relay.version} · 每次预估 ¥${config.relay.unitCostCny.toFixed(2)}`);
+    console.log(`中转 Key：${config.relay.apiKey ? '已配置' : '未配置（试衣会被拒绝）'}`);
+    if (interrupted > 0) console.log(`启动时把 ${interrupted} 条中断的预留标记为 interrupted。`);
+    if (!hostedEnv.cookieSecure) console.log('警告：COOKIE_SECURE 已关闭，仅限本机 http 调试，不要用于线上。');
+    console.log('只监听 127.0.0.1；生产环境请用 Caddy/nginx 反代 HTTPS。按 Ctrl+C 停止。');
+  });
+}
+
+// 只有直接运行 src/server.ts 时才启动服务；被测试 import 时只导出函数。
+if (process.argv[1] && resolve(process.argv[1]) === resolve(join(ROOT, 'src/server.ts'))) {
+  main().catch((error) => {
+    console.error(`启动失败：${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  });
+}

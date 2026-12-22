@@ -7,8 +7,11 @@
   "scripts": {
     "m0": "tsx src/cli.ts",
     "preview": "tsx src/web.ts",
+    "serve": "tsx src/server.ts",
+    "create-admin": "tsx scripts/create-admin.ts",
+    "import-legacy": "tsx scripts/import-legacy.ts",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/providers.test.ts tests/sample.test.ts tests/temp-upload.test.ts tests/relay.test.ts tests/web.test.ts tests/wardrobe.test.ts tests/models.test.ts tests/pose.test.ts tests/settings.test.ts"
+    "test": "tsx --test tests/providers.test.ts tests/sample.test.ts tests/temp-upload.test.ts tests/relay.test.ts tests/web.test.ts tests/wardrobe.test.ts tests/models.test.ts tests/pose.test.ts tests/settings.test.ts tests/auth.test.ts tests/users.test.ts tests/store-db.test.ts tests/run-store.test.ts tests/web-hosted.test.ts tests/import-legacy.test.ts"
   },
   "dependencies": {
     "ali-oss": "^6.23.0",

@@ -1,0 +1,128 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import sharp from 'sharp';
+import { openDb } from '../src/db.ts';
+import { ModelStore } from '../src/models.ts';
+import { createUserModelStore, createUserWardrobeStore, userPaths } from '../src/user-data.ts';
+import { createUserWithPassword } from '../src/users.ts';
+import { WardrobeStore } from '../src/wardrobe.ts';
+
+async function tinyJpeg(color = '#ff0000'): Promise<Buffer> {
+  return sharp({ create: { width: 8, height: 8, channels: 3, background: color } }).jpeg().toBuffer();
+}
+
+async function setup(): Promise<{
+  dir: string;
+  db: ReturnType<typeof openDb>;
+  alice: number;
+  bob: number;
+  cleanup: () => void;
+}> {
+  const dir = mkdtempSync(join(tmpdir(), 'fr-store-db-'));
+  const db = openDb(join(dir, 'test.sqlite'));
+  const alice = (await createUserWithPassword(db, { username: 'alice', password: 'secret-password' })).id;
+  const bob = (await createUserWithPassword(db, { username: 'bob', password: 'secret-password' })).id;
+  return {
+    dir,
+    db,
+    alice,
+    bob,
+    cleanup: () => {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test('userPaths lays out per-user directories under DATA_DIR/users/<id>', () => {
+  const paths = userPaths('/data', 7);
+  assert.equal(paths.modelsDir, join('/data', 'users', '7', 'models'));
+  assert.equal(paths.wardrobeDir, join('/data', 'users', '7', 'wardrobe'));
+  assert.equal(paths.runsDir, join('/data', 'users', '7', 'runs'));
+  assert.equal(paths.uploadsDir, join('/data', 'users', '7', 'runs', 'uploads'));
+});
+
+test('models persist to the database per user and isolate users', async () => {
+  const ctx = await setup();
+  try {
+    const aliceModels = createUserModelStore(ctx.db, ctx.dir, ctx.alice, {});
+    const model = await aliceModels.add({ name: '模特A' }, await tinyJpeg(), { style: 'original' });
+    assert.ok(model.poses[0]?.file.startsWith(userPaths(ctx.dir, ctx.alice).modelsDir));
+
+    // 新实例从数据库读回同一份数据。
+    const reloaded = createUserModelStore(ctx.db, ctx.dir, ctx.alice, {});
+    assert.equal(reloaded.get(model.id)?.name, '模特A');
+    const pose = reloaded.addGeneratedPose(model.id, 'hand-hip', await tinyJpeg('#00ff00'));
+    assert.ok(reloaded.get(model.id)?.poses.some((item) => item.id === pose.id));
+
+    // 另一个用户看不到、也读不到图片。
+    const bobModels = createUserModelStore(ctx.db, ctx.dir, ctx.bob, {});
+    assert.equal(bobModels.list().length, 0);
+    assert.equal(bobModels.get(model.id), undefined);
+    assert.equal(bobModels.resolveImage(model.id, 'source'), undefined);
+
+    // 删姿势、删模特都落到数据库。
+    assert.equal(reloaded.removePose(model.id, pose.id), true);
+    assert.equal(createUserModelStore(ctx.db, ctx.dir, ctx.alice, {}).get(model.id)?.poses.length, 1);
+
+    assert.equal(reloaded.remove(model.id), true);
+    assert.equal(createUserModelStore(ctx.db, ctx.dir, ctx.alice, {}).get(model.id), undefined);
+    const rows = ctx.db.prepare('SELECT COUNT(*) AS n FROM model_poses WHERE model_id = ?').get(model.id) as { n: number };
+    assert.equal(rows.n, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('wardrobe persists to the database per user and isolates users', async () => {
+  const ctx = await setup();
+  try {
+    const aliceWardrobe = createUserWardrobeStore(ctx.db, ctx.dir, ctx.alice);
+    const item = await aliceWardrobe.add(
+      { subcategory: 'tshirt', brand: 'Uniqlo', color: 'black' },
+      { front: await tinyJpeg(), details: [await tinyJpeg('#0000ff')] },
+    );
+    assert.ok(item.images.front?.startsWith(userPaths(ctx.dir, ctx.alice).wardrobeDir));
+
+    const reloaded = createUserWardrobeStore(ctx.db, ctx.dir, ctx.alice);
+    const found = reloaded.get(item.id);
+    assert.equal(found?.brand, 'Uniqlo');
+    assert.equal(found?.category, 'tops');
+    assert.deepEqual(Object.keys(found?.images ?? {}).sort(), ['detail-1', 'front']);
+    assert.ok(reloaded.resolveImage(item.id, 'front'));
+
+    const bobWardrobe = createUserWardrobeStore(ctx.db, ctx.dir, ctx.bob);
+    assert.equal(bobWardrobe.list().length, 0);
+    assert.equal(bobWardrobe.get(item.id), undefined);
+    assert.equal(bobWardrobe.resolveImage(item.id, 'front'), undefined);
+
+    const updated = await reloaded.update(item.id, { subcategory: 'shirt', brand: 'Muji' }, { 'detail-1': null });
+    assert.equal(updated?.brand, 'Muji');
+    const afterUpdate = createUserWardrobeStore(ctx.db, ctx.dir, ctx.alice).get(item.id);
+    assert.equal(afterUpdate?.subcategory, 'shirt');
+    assert.equal(afterUpdate?.images['detail-1'], undefined);
+
+    assert.equal(reloaded.remove(item.id), true);
+    assert.equal(createUserWardrobeStore(ctx.db, ctx.dir, ctx.alice).get(item.id), undefined);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('ModelStore and WardrobeStore without persistence keep the JSON files (local mode)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fr-store-json-'));
+  try {
+    const models = new ModelStore(join(dir, 'models'), {}, null);
+    const model = await models.add({ name: '本地模特' }, await tinyJpeg(), { style: 'original' });
+    assert.equal(new ModelStore(join(dir, 'models'), {}, null).get(model.id)?.name, '本地模特');
+
+    const wardrobe = new WardrobeStore(join(dir, 'wardrobe'));
+    const item = await wardrobe.add({ subcategory: 'tshirt' }, { front: await tinyJpeg() });
+    assert.equal(new WardrobeStore(join(dir, 'wardrobe')).get(item.id)?.id, item.id);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

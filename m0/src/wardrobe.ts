@@ -236,11 +236,20 @@ function writeJsonAtomic(path: string, value: unknown): void {
   renameSync(temp, path);
 }
 
+/** 衣柜元数据的落盘方式：本地模式是 wardrobe/items.json，托管模式按用户写 SQLite。 */
+export interface WardrobePersistence {
+  load(): WardrobeItem[];
+  save(items: WardrobeItem[]): void;
+}
+
 export class WardrobeStore {
   private items: WardrobeItem[];
 
-  constructor(readonly dir: string = WARDROBE_DIR) {
-    this.items = this.load();
+  constructor(
+    readonly dir: string = WARDROBE_DIR,
+    private readonly persistence?: WardrobePersistence,
+  ) {
+    this.items = persistence ? persistence.load() : this.load();
   }
 
   private get itemsFile(): string {
@@ -256,6 +265,15 @@ export class WardrobeStore {
     const parsed = JSON.parse(readFileSync(this.itemsFile, 'utf8')) as unknown;
     if (!Array.isArray(parsed)) throw new Error('wardrobe/items.json 必须是数组');
     return parsed as WardrobeItem[];
+  }
+
+  /** 元数据落盘：托管模式写 SQLite，本地模式原子写 JSON 文件。 */
+  private persist(items: WardrobeItem[]): void {
+    if (this.persistence) {
+      this.persistence.save(items);
+      return;
+    }
+    writeJsonAtomic(this.itemsFile, items);
   }
 
   list(): WardrobeItem[] {
@@ -317,7 +335,7 @@ export class WardrobeStore {
       createdAt: new Date().toISOString(),
     };
     this.items.push(item);
-    writeJsonAtomic(this.itemsFile, this.items);
+    this.persist(this.items);
     return item;
   }
 
@@ -388,7 +406,7 @@ export class WardrobeStore {
       };
       const nextItems = [...this.items];
       nextItems[currentIndex] = updated;
-      writeJsonAtomic(this.itemsFile, nextItems);
+      this.persist(nextItems);
       this.items = nextItems;
 
       // JSON 写成功后再清理被删除槽位的文件；清理失败只留下不可达文件。
@@ -427,7 +445,7 @@ export class WardrobeStore {
     if (deleted.length > 0) {
       const toDelete = new Set(deleted);
       const nextItems = this.items.filter((item) => !toDelete.has(item.id));
-      writeJsonAtomic(this.itemsFile, nextItems);
+      this.persist(nextItems);
       this.items = nextItems;
       for (const id of deleted) {
         rmSync(join(this.imagesDir, id), { recursive: true, force: true });
@@ -440,7 +458,7 @@ export class WardrobeStore {
     const index = this.items.findIndex((item) => item.id === id);
     if (index < 0) return false;
     const nextItems = this.items.filter((item) => item.id !== id);
-    writeJsonAtomic(this.itemsFile, nextItems);
+    this.persist(nextItems);
     this.items = nextItems;
     rmSync(join(this.imagesDir, id), { recursive: true, force: true });
     return true;

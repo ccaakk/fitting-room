@@ -1,0 +1,214 @@
+import type { Db } from './db.ts';
+import { transaction } from './db.ts';
+import type { PoseRunRecord, RunRecord, StoredRunRecord, StoredRunStatus } from './types.ts';
+
+/** 超过月度额度时抛出；status 映射为 HTTP 403。 */
+export class QuotaExceededError extends Error {
+  readonly status = 403;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'QuotaExceededError';
+  }
+}
+
+/** 一次付费调用开始前要预留的内容（不含用户和额度，由 recorder 绑定）。 */
+export interface RunReservation {
+  runId: string;
+  kind: 'tryon' | 'pose';
+  provider: string;
+  model?: string;
+  version?: string;
+  unitCostCny: number;
+  estimatedCostCny: number;
+  startedAt: string;
+}
+
+export interface ReserveRunInput extends RunReservation {
+  userId: number;
+  monthlyCapCny: number | null;
+}
+
+/**
+ * 付费调用的记账钩子：调用厂商前 reserve（含配额检查），结束后 settle。
+ * 本地模式不设置；托管模式用 dbRunRecorder 落到 runs 表。
+ */
+export interface RunRecorder {
+  reserve(input: RunReservation): void;
+  settle(record: RunRecord | PoseRunRecord): void;
+}
+
+/** 当前 UTC 自然月的 ISO 起止；started_at 都是 ISO 字符串，可直接按字典序比较。 */
+export function monthRangeIso(now: Date): { start: string; end: string } {
+  return {
+    start: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString(),
+    end: new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)).toISOString(),
+  };
+}
+
+/** 某用户某月的预估花费合计（含失败、预留、中断的尝试，保守记账）。 */
+export function monthlySpendCny(db: Db, userId: number, now: Date = new Date()): number {
+  const { start, end } = monthRangeIso(now);
+  const row = db
+    .prepare(
+      `SELECT COALESCE(SUM(estimated_cost_cny), 0) AS total FROM runs
+       WHERE user_id = ? AND started_at >= ? AND started_at < ?`,
+    )
+    .get(userId, start, end) as { total: number };
+  return row.total;
+}
+
+/**
+ * 预留一次调用：先开事务检查月度额度，超限直接抛 QuotaExceededError 且不落行；
+ * 未超则插入 status='reserved' 的 runs 行。并发请求靠 BEGIN IMMEDIATE 串行化。
+ */
+export function reserveRun(db: Db, input: ReserveRunInput): void {
+  transaction(db, () => {
+    if (input.monthlyCapCny !== null) {
+      const spent = monthlySpendCny(db, input.userId, new Date(input.startedAt));
+      const next = spent + input.estimatedCostCny;
+      if (next > input.monthlyCapCny + 1e-9) {
+        throw new QuotaExceededError(
+          `本月额度不足：上限 ¥${input.monthlyCapCny.toFixed(2)}，已用 ¥${spent.toFixed(2)}，本次预估 ¥${input.estimatedCostCny.toFixed(2)}`,
+        );
+      }
+    }
+    db.prepare(
+      `INSERT INTO runs (run_id, user_id, kind, provider, model, version, status, unit_cost_cny, estimated_cost_cny, started_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?)`,
+    ).run(
+      input.runId,
+      input.userId,
+      input.kind,
+      input.provider,
+      input.model ?? null,
+      input.version ?? null,
+      input.unitCostCny,
+      input.estimatedCostCny,
+      input.startedAt,
+    );
+  });
+}
+
+/** 结算一次调用：把完整记录写进 summary_json，并把状态/结果文件等列更新到位。 */
+export function settleRun(db: Db, record: RunRecord | PoseRunRecord): void {
+  db.prepare(
+    `UPDATE runs SET status = ?, finished_at = ?, duration_ms = ?, result_file = ?, error = ?,
+       estimated_cost_cny = ?, summary_json = ?
+     WHERE run_id = ?`,
+  ).run(
+    record.status,
+    record.finishedAt,
+    record.durationMs,
+    record.resultFile ?? null,
+    record.error ?? null,
+    record.estimatedCostCny,
+    JSON.stringify(record),
+    record.runId,
+  );
+}
+
+/**
+ * 进程启动时调用：把超过 olderThanMs 仍停在 reserved 的记录标成 interrupted。
+ * 它们多半是进程崩溃/重启留下的，仍计入花费。
+ */
+export function markInterruptedRuns(
+  db: Db,
+  now: Date = new Date(),
+  olderThanMs: number = 10 * 60 * 1000,
+): number {
+  const cutoff = new Date(now.getTime() - olderThanMs).toISOString();
+  const result = db
+    .prepare(
+      `UPDATE runs SET status = 'interrupted', error = COALESCE(error, '服务中断，本次调用没有完成'),
+         finished_at = COALESCE(finished_at, ?)
+       WHERE status = 'reserved' AND started_at < ?`,
+    )
+    .run(now.toISOString(), cutoff);
+  return Number(result.changes);
+}
+
+interface RunRow {
+  run_id: string;
+  kind: string;
+  provider: string | null;
+  model: string | null;
+  version: string | null;
+  status: string;
+  estimated_cost_cny: number;
+  started_at: string;
+  finished_at: string | null;
+  duration_ms: number | null;
+  result_file: string | null;
+  error: string | null;
+  summary_json: string | null;
+}
+
+function rowStatus(status: string): StoredRunStatus {
+  if (status === 'reserved' || status === 'succeeded') return status;
+  if (status === 'failed' || status === 'interrupted') return 'failed';
+  return 'failed';
+}
+
+/** 某用户的运行记录，按开始时间倒序；可选按 kind 过滤。 */
+export function listRuns(
+  db: Db,
+  userId: number,
+  options: { kind?: 'tryon' | 'pose'; limit?: number } = {},
+): StoredRunRecord[] {
+  const where = ['user_id = ?'];
+  const params: Array<string | number> = [userId];
+  if (options.kind) {
+    where.push('kind = ?');
+    params.push(options.kind);
+  }
+  const limit = options.limit ?? 60;
+  const rows = db
+    .prepare(
+      `SELECT run_id, kind, provider, model, version, status, estimated_cost_cny, started_at, finished_at,
+         duration_ms, result_file, error, summary_json
+       FROM runs WHERE ${where.join(' AND ')} ORDER BY started_at DESC, run_id DESC LIMIT ?`,
+    )
+    .all(...params, limit) as unknown as RunRow[];
+
+  return rows.map((row) => {
+    if (row.summary_json) {
+      const record = JSON.parse(row.summary_json) as StoredRunRecord;
+      return {
+        ...record,
+        status: rowStatus(row.status),
+        resultFile: row.result_file ?? undefined,
+        error: row.error ?? undefined,
+        finishedAt: row.finished_at ?? record.finishedAt,
+        durationMs: row.duration_ms ?? record.durationMs,
+        estimatedCostCny: row.estimated_cost_cny,
+      };
+    }
+    return {
+      kind: row.kind === 'pose' ? ('pose' as const) : ('tryon' as const),
+      runId: row.run_id,
+      caseId: '',
+      provider: (row.provider ?? 'relay') as RunRecord['provider'],
+      mode: 'single',
+      startedAt: row.started_at,
+      finishedAt: row.finished_at ?? row.started_at,
+      durationMs: row.duration_ms ?? 0,
+      status: rowStatus(row.status),
+      estimatedCostCny: row.estimated_cost_cny,
+      estimatedSummary: '',
+      error: row.error ?? undefined,
+    };
+  });
+}
+
+/** 绑定到某个用户的记账器：写入 runs 表并在预留时检查月度额度。 */
+export function dbRunRecorder(db: Db, userId: number, monthlyCapCny: number | null): RunRecorder {
+  return {
+    reserve(input: RunReservation): void {
+      reserveRun(db, { ...input, userId, monthlyCapCny });
+    },
+    settle(record: RunRecord | PoseRunRecord): void {
+      settleRun(db, record);
+    },
+  };
+}

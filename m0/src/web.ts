@@ -1,8 +1,22 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { extname, join, resolve, sep } from 'node:path';
+import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { loadAssets } from './assets.ts';
+import {
+  checkMutationGuards,
+  cleanupExpiredSessions,
+  clearSessionCookie,
+  createSession,
+  getSessionUser,
+  LoginLimiter,
+  parseCookies,
+  revokeSession,
+  sessionCookie,
+  SESSION_COOKIE,
+  type SessionUser,
+} from './auth.ts';
 import { loadConfig, ROOT, type AppConfig } from './config.ts';
+import type { Db } from './db.ts';
 import { normalizeUploadImage, UPLOAD_MAX_BYTES } from './image-prep.ts';
 import { findPosePreset, POSE_PRESETS, type PosePreset } from './model-presets.ts';
 import {
@@ -17,6 +31,13 @@ import { assertPoseReady, runPoseGeneration } from './pose-gen.ts';
 import { budgetSnapshot, checkRunPrerequisites, RunBlockedError, runCaseChecked } from './run-service.ts';
 import { planCase, type CasePlan } from './plan.ts';
 import { loadRunRecords, writeReport } from './report.ts';
+import { AssetUrlResolver, executeCase } from './runner.ts';
+import {
+  dbRunRecorder,
+  listRuns as listRunsFromDb,
+  monthlySpendCny,
+  QuotaExceededError,
+} from './run-store.ts';
 import {
   applyRelaySettings,
   RelaySettingsError,
@@ -25,6 +46,23 @@ import {
   type RelaySettingsPatch,
 } from './settings.ts';
 import { RUNS_DIR } from './ledger.ts';
+import {
+  createUserModelStore,
+  createUserWardrobeStore,
+  userPaths,
+} from './user-data.ts';
+import {
+  authenticate,
+  changePassword,
+  createUserWithTempPassword,
+  getUserById,
+  listUsers,
+  resetUserPassword,
+  setUserDisabled,
+  setUserMonthlyCap,
+  UserError,
+  type UserRecord,
+} from './users.ts';
 import {
   categoryOfSubcategory,
   describeGarmentDetail,
@@ -38,7 +76,14 @@ import {
   type WardrobeItem,
   type WardrobeSlot,
 } from './wardrobe.ts';
-import type { AssetMap, Category, PoseRunRecord, RunRecord, TestCase } from './types.ts';
+import type {
+  AssetMap,
+  Category,
+  PoseRunRecord,
+  RunRecord,
+  StoredRunRecord,
+  TestCase,
+} from './types.ts';
 
 export const WEB_HOST = '127.0.0.1';
 export const WEB_PORT = 5173;
@@ -229,6 +274,7 @@ export async function buildTryonCase(
   assets: AssetMap,
   wardrobe?: WardrobeStore,
   models?: ModelStore,
+  uploadsDir: string = UPLOADS_DIR,
 ): Promise<BuiltTryon> {
   const webId = makeWebId();
   const caseId = webId;
@@ -263,8 +309,8 @@ export async function buildTryonCase(
 
   let uploadFile: string | undefined;
   if (selection.upload) {
-    // 上传图固定放在 m0/runs/uploads/ 下，保证相对 ROOT 的路径能被 resolveAssetSource 接受。
-    mkdirSync(UPLOADS_DIR, { recursive: true });
+    // 上传图放在 uploadsDir（本地是 runs/uploads，托管是该用户的 runs/uploads）。
+    mkdirSync(uploadsDir, { recursive: true });
     const raw = decodeUploadDataUrl(selection.upload.dataUrl);
     let normalized: Buffer;
     try {
@@ -273,7 +319,7 @@ export async function buildTryonCase(
       throw new WebError((error as Error).message);
     }
     const filename = `${webId}-${safeFilename(selection.upload.filename).replace(/\.[^.]+$/, '')}.jpg`;
-    const absolute = join(UPLOADS_DIR, filename);
+    const absolute = join(uploadsDir, filename);
     writeFileSync(absolute, normalized);
     uploadFile = absolute;
 
@@ -318,8 +364,11 @@ export async function buildTryonCase(
 }
 
 function toRootRelative(absolute: string): string {
-  const rel = absolute.slice(resolve(ROOT).length + 1);
-  return rel.replaceAll('\\', '/');
+  const resolved = resolve(absolute);
+  const rel = relative(resolve(ROOT), resolved);
+  if (rel && !rel.startsWith('..') && !isAbsolute(rel)) return rel.replaceAll('\\', '/');
+  // 托管模式的用户目录可能在 m0 之外：保留绝对路径（正斜杠），由 allowedRoots 放行。
+  return resolved.replaceAll('\\', '/');
 }
 
 export type PoseGenerateFn = (input: {
@@ -330,6 +379,18 @@ export type PoseGenerateFn = (input: {
   preservePrompt: string;
 }) => Promise<{ record: PoseRunRecord; image?: Buffer }>;
 
+/** 托管模式配置：设置后启用登录、按用户隔离数据、关闭本机 relay 设置。 */
+export interface HostedConfig {
+  db: Db;
+  /** 所有用户的图片和运行产物根目录（DATA_DIR）。 */
+  dataDir: string;
+  /** 生产必须 true（HTTPS）；本地 http 调试用 false。 */
+  cookieSecure: boolean;
+  limiter: LoginLimiter;
+  /** 站点源，例如 https://fit.example.com；设置后非 GET 请求的 Origin 必须与它一致。 */
+  appOrigin?: string;
+}
+
 interface ServerDeps {
   config: AppConfig;
   assets: AssetMap;
@@ -339,13 +400,28 @@ interface ServerDeps {
   wardrobe?: WardrobeStore;
   /** 本机中转设置覆盖（settings.local.json）；未注入时相关接口返回 500。 */
   settings?: RelaySettingsStore;
-  listRuns?: () => RunRecord[];
+  listRuns?: () => StoredRunRecord[];
   /** 测试时注入假执行函数，默认走真实中转调用。 */
   execute?: (plan: CasePlan, config: AppConfig, assets: AssetMap) => Promise<RunRecord>;
   /** 测试时注入假姿势生成函数，默认走真实中转调用。 */
   generatePose?: PoseGenerateFn;
   /** 测试时注入空实现，避免改写真实 runs/report.md。 */
   refreshReport?: () => unknown;
+  /** 设置后进入托管（多用户）模式。 */
+  hosted?: HostedConfig;
+  // ---- 以下字段由托管模式按请求填充，本地模式不使用 ----
+  currentUser?: SessionUser;
+  uploadsDir?: string;
+  runsDir?: string;
+  /** 允许资源表引用的绝对路径根目录（该用户的 DATA_DIR 子目录）。 */
+  allowedRoots?: string[];
+  budget?: () => { reservedCny: number };
+  /** 当前用户的 /api/bootstrap 身份信息。 */
+  me?: () => Record<string, unknown>;
+}
+
+function budgetOf(deps: ServerDeps): { reservedCny: number } {
+  return (deps.budget ?? budgetSnapshot)();
 }
 
 function requireWardrobe(deps: ServerDeps): WardrobeStore {
@@ -380,6 +456,16 @@ function relayPayload(deps: ServerDeps): Record<string, unknown> {
     unitCostCny: relay.unitCostCny,
     overrideActive: Object.keys(override).length > 0,
     versionOverride: Boolean(override.version),
+  };
+}
+
+/** 托管模式给用户的安全模型信息：只有模型名、版本、单价，不含 Key/baseUrl/keyHint。 */
+function relayPublicPayload(deps: ServerDeps): Record<string, unknown> {
+  const relay = deps.config.relay;
+  return {
+    model: relay.model,
+    version: relay.version,
+    unitCostCny: relay.unitCostCny,
   };
 }
 
@@ -501,11 +587,11 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
   }
 }
 
-/** 只允许读取 runs/ 内的文件，防止目录穿越。 */
-function safeRunFile(filePath: string): string | undefined {
-  const runsRoot = resolve(RUNS_DIR) + sep;
+/** 只允许读取 runsRoot（本地 runs/，托管是该用户的 runs 目录）内的文件，防止目录穿越。 */
+function safeRunFile(filePath: string, runsRoot: string = RUNS_DIR): string | undefined {
+  const root = resolve(runsRoot) + sep;
   const absolute = resolve(filePath);
-  return absolute.startsWith(runsRoot) ? absolute : undefined;
+  return absolute.startsWith(root) ? absolute : undefined;
 }
 
 /** 下载原图时的文件名：tryon-<runId>.<ext>；扩展名只认图片格式，runId 清洗为安全字符。 */
@@ -516,7 +602,7 @@ export function resultDownloadFilename(record: Pick<RunRecord, 'runId' | 'result
   return `tryon-${safeRunId}${safeExt}`;
 }
 
-function historyItem(record: RunRecord): Record<string, unknown> {
+function historyItem(record: StoredRunRecord): Record<string, unknown> {
   return {
     runId: record.runId,
     caseId: record.caseId,
@@ -561,13 +647,15 @@ function bootstrap(deps: ServerDeps): Record<string, unknown> {
     .filter((record) => record.kind === 'tryon')
     .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
     .slice(0, 60);
-  return {
+  const payload: Record<string, unknown> = {
     catalog: catalogPayload(deps.assets, deps.models),
     wardrobe: (deps.wardrobe?.list() ?? []).map(wardrobePayload),
-    relay: relayPayload(deps),
-    budget: budgetSnapshot(),
+    relay: deps.currentUser ? relayPublicPayload(deps) : relayPayload(deps),
+    budget: budgetOf(deps),
     history: records.map(historyItem),
   };
+  if (deps.me) payload.me = deps.me();
+  return payload;
 }
 
 /** 处理 /media/fixture/:id，只认固定目录里的资源。 */
@@ -601,7 +689,7 @@ function serveRunResult(res: ServerResponse, runId: string, deps: ServerDeps, do
     sendText(res, 404, '结果图不存在');
     return;
   }
-  const filePath = safeRunFile(resolve(ROOT, record.resultFile));
+  const filePath = safeRunFile(resolve(ROOT, record.resultFile), deps.runsDir ?? RUNS_DIR);
   if (!filePath) {
     sendText(res, 404, '结果图不存在');
     return;
@@ -858,7 +946,7 @@ async function handlePoseGenerate(
     pose: posePayload(modelId, pose),
     sourcePoseId: updated?.sourcePoseId ?? '',
     record: outcome.record,
-    budget: budgetSnapshot(),
+    budget: budgetOf(deps),
   });
 }
 
@@ -871,9 +959,15 @@ function handlePoseDelete(res: ServerResponse, modelId: string, poseId: string, 
 async function handleTryon(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
   const body = await readBody(req);
   const selection = parseTryonSelection(body, deps.wardrobe, deps.models);
-  const built = await buildTryonCase(selection, deps.assets, deps.wardrobe, deps.models);
+  const built = await buildTryonCase(
+    selection,
+    deps.assets,
+    deps.wardrobe,
+    deps.models,
+    deps.uploadsDir ?? UPLOADS_DIR,
+  );
 
-  const plan = planCase(built.testCase, built.assets, deps.config);
+  const plan = planCase(built.testCase, built.assets, deps.config, { allowedRoots: deps.allowedRoots });
   if (plan.errors.length > 0) {
     throw new WebError(`用例未就绪：${plan.errors.join('；')}`);
   }
@@ -887,7 +981,7 @@ async function handleTryon(req: IncomingMessage, res: ServerResponse, deps: Serv
     record,
     resultUrl: record.resultFile ? `/media/run/${encodeURIComponent(record.runId)}/result` : undefined,
     downloadUrl: record.resultFile ? `/media/run/${encodeURIComponent(record.runId)}/result?download=1` : undefined,
-    budget: budgetSnapshot(),
+    budget: budgetOf(deps),
   });
 }
 
@@ -939,136 +1033,424 @@ function handleRelaySettingsReset(res: ServerResponse, deps: ServerDeps): void {
   sendJson(res, 200, { relay: relayPayload(deps), budget: budgetSnapshot() });
 }
 
+function round4(value: number): number {
+  return Math.round(value * 10000) / 10000;
+}
+
+function totalSpendCny(db: Db, userId: number): number {
+  const row = db
+    .prepare('SELECT COALESCE(SUM(estimated_cost_cny), 0) AS total FROM runs WHERE user_id = ?')
+    .get(userId) as { total: number };
+  return row.total;
+}
+
+/** /api/me、/api/auth/login、/api/bootstrap.me 共用的身份对象。 */
+function userPayload(
+  hosted: HostedConfig,
+  user: { id: number; username: string; isAdmin: boolean; mustChangePassword: boolean; monthlyCapCny: number | null },
+): Record<string, unknown> {
+  return {
+    id: user.id,
+    username: user.username,
+    isAdmin: user.isAdmin,
+    mustChangePassword: user.mustChangePassword,
+    monthlyCapCny: user.monthlyCapCny,
+    monthlySpendCny: round4(monthlySpendCny(hosted.db, user.id)),
+  };
+}
+
+/** 管理员用户列表里的展示对象：含禁用状态与本月/累计花费。 */
+function adminUserPayload(hosted: HostedConfig, user: UserRecord): Record<string, unknown> {
+  return {
+    ...userPayload(hosted, user),
+    disabled: Boolean(user.disabledAt),
+    createdAt: user.createdAt,
+    totalSpendCny: round4(totalSpendCny(hosted.db, user.id)),
+  };
+}
+
+/**
+ * 托管模式：把基础 deps 变成"当前用户"的作用域。
+ * 模特/衣柜/运行目录全部换成该用户的，记账器绑定该用户的月度额度，本机 relay 设置不再生效。
+ */
+function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
+  const hosted = deps.hosted!;
+  const paths = userPaths(hosted.dataDir, user.id);
+  const models = createUserModelStore(hosted.db, hosted.dataDir, user.id, deps.assets);
+  const wardrobe = createUserWardrobeStore(hosted.db, hosted.dataDir, user.id);
+  const recorder = dbRunRecorder(hosted.db, user.id, user.monthlyCapCny);
+  const allowedRoots = [paths.root];
+  const scoped: ServerDeps = {
+    ...deps,
+    hosted: undefined,
+    models,
+    wardrobe,
+    settings: undefined,
+    uploadsDir: paths.uploadsDir,
+    runsDir: paths.runsDir,
+    allowedRoots,
+    currentUser: user,
+    budget: () => ({ reservedCny: round4(monthlySpendCny(hosted.db, user.id)) }),
+    me: () => userPayload(hosted, user),
+    listRuns: () => listRunsFromDb(hosted.db, user.id, { kind: 'tryon' }),
+    refreshReport: () => undefined,
+  };
+  if (!deps.execute) {
+    scoped.execute = (plan, config, assets) =>
+      executeCase(plan, config, new AssetUrlResolver(config, assets, allowedRoots), {
+        runsDir: paths.runsDir,
+        recorder,
+      });
+  }
+  if (!deps.generatePose) {
+    scoped.generatePose = (input) =>
+      runPoseGeneration({
+        modelId: input.modelId,
+        preset: input.preset,
+        source: { bytes: input.source, mime: 'image/jpeg' },
+        style: input.style,
+        preservePrompt: input.preservePrompt,
+        config: deps.config,
+        runsDir: paths.runsDir,
+        recorder,
+      });
+  }
+  return scoped;
+}
+
+async function handleHostedLogin(req: IncomingMessage, res: ServerResponse, hosted: HostedConfig): Promise<void> {
+  const body = asObject(await readBody(req));
+  const username = typeof body.username === 'string' ? body.username.trim() : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+  if (!username || !password) throw new WebError('请输入用户名和密码');
+  const ip = req.socket.remoteAddress ?? 'unknown';
+  const key = `${ip}|${username.toLowerCase()}`;
+  if (hosted.limiter.isBlocked(key)) throw new WebError('登录失败次数过多，请稍后再试', 429);
+  const user = await authenticate(hosted.db, username, password);
+  if (!user) {
+    hosted.limiter.recordFailure(key);
+    throw new WebError('用户名或密码错误', 401);
+  }
+  hosted.limiter.reset(key);
+  cleanupExpiredSessions(hosted.db);
+  const { token } = createSession(hosted.db, user.id);
+  res.setHeader('Set-Cookie', sessionCookie(token, { secure: hosted.cookieSecure }));
+  sendJson(res, 200, { user: userPayload(hosted, user) });
+}
+
+function handleHostedLogout(req: IncomingMessage, res: ServerResponse, hosted: HostedConfig): void {
+  const token = parseCookies(req.headers.cookie)[SESSION_COOKIE];
+  if (token) revokeSession(hosted.db, token);
+  res.setHeader('Set-Cookie', clearSessionCookie({ secure: hosted.cookieSecure }));
+  sendJson(res, 200, { ok: true });
+}
+
+async function handlePasswordChange(
+  req: IncomingMessage,
+  res: ServerResponse,
+  user: SessionUser,
+  hosted: HostedConfig,
+): Promise<void> {
+  const body = asObject(await readBody(req));
+  const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+  const verified = await authenticate(hosted.db, user.username, currentPassword);
+  if (!verified) throw new WebError('当前密码不正确');
+  await changePassword(hosted.db, user.id, body.newPassword);
+  // changePassword 注销了该用户全部旧会话；给当前客户端补发一个新会话，避免改密后被立刻踢出。
+  const { token } = createSession(hosted.db, user.id);
+  res.setHeader('Set-Cookie', sessionCookie(token, { secure: hosted.cookieSecure }));
+  sendJson(res, 200, { ok: true });
+}
+
+async function handleAdmin(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  operator: SessionUser,
+  hosted: HostedConfig,
+): Promise<void> {
+  const method = req.method ?? 'GET';
+  const path = url.pathname;
+
+  if (method === 'GET' && path === '/api/admin/users') {
+    sendJson(res, 200, { users: listUsers(hosted.db).map((user) => adminUserPayload(hosted, user)) });
+    return;
+  }
+  if (method === 'POST' && path === '/api/admin/users') {
+    const body = asObject(await readBody(req));
+    if (body.isAdmin !== undefined && typeof body.isAdmin !== 'boolean') {
+      throw new WebError('isAdmin 必须是布尔值');
+    }
+    const { user, tempPassword } = await createUserWithTempPassword(hosted.db, {
+      username: body.username,
+      isAdmin: body.isAdmin === true,
+    });
+    sendJson(res, 200, { user: adminUserPayload(hosted, user), tempPassword });
+    return;
+  }
+  const resetMatch = /^\/api\/admin\/users\/(\d+)\/reset-password$/.exec(path);
+  if (method === 'POST' && resetMatch) {
+    const userId = Number(resetMatch[1]);
+    const { tempPassword } = await resetUserPassword(hosted.db, userId);
+    sendJson(res, 200, { user: adminUserPayload(hosted, getUserById(hosted.db, userId)!), tempPassword });
+    return;
+  }
+  const userMatch = /^\/api\/admin\/users\/(\d+)$/.exec(path);
+  if (method === 'PATCH' && userMatch) {
+    const userId = Number(userMatch[1]);
+    const body = asObject(await readBody(req));
+    if (body.disabled !== undefined) {
+      if (typeof body.disabled !== 'boolean') throw new WebError('disabled 必须是布尔值');
+      if (userId === operator.id && body.disabled) throw new WebError('不能禁用当前登录的管理员账号');
+      setUserDisabled(hosted.db, userId, body.disabled);
+    }
+    if (body.monthlyCapCny !== undefined) {
+      setUserMonthlyCap(hosted.db, userId, body.monthlyCapCny === null ? null : Number(body.monthlyCapCny));
+    }
+    sendJson(res, 200, { user: adminUserPayload(hosted, getUserById(hosted.db, userId)!) });
+    return;
+  }
+  if (method === 'GET' && path === '/api/admin/usage') {
+    const month = url.searchParams.get('month') ?? '';
+    const match = /^(\d{4})-(\d{2})$/.exec(month);
+    const monthIndex = match ? Number(match[2]) - 1 : -1;
+    if (!match || monthIndex < 0 || monthIndex > 11) throw new WebError('month 参数格式应为 YYYY-MM');
+    const start = new Date(Date.UTC(Number(match[1]), monthIndex, 1)).toISOString();
+    const end = new Date(Date.UTC(Number(match[1]), monthIndex + 1, 1)).toISOString();
+    const rows = hosted.db
+      .prepare(
+        `SELECT user_id, COUNT(*) AS runs, COALESCE(SUM(estimated_cost_cny), 0) AS spend FROM runs
+         WHERE started_at >= ? AND started_at < ? GROUP BY user_id`,
+      )
+      .all(start, end) as unknown as Array<{ user_id: number; runs: number; spend: number }>;
+    const byUser = new Map(rows.map((row) => [row.user_id, row]));
+    const users = listUsers(hosted.db).map((user) => ({
+      id: user.id,
+      username: user.username,
+      runs: byUser.get(user.id)?.runs ?? 0,
+      spendCny: round4(byUser.get(user.id)?.spend ?? 0),
+    }));
+    sendJson(res, 200, { month, users });
+    return;
+  }
+  sendText(res, 404, '没有这个接口');
+}
+
+/** 本地模式与托管模式共用的路由表；deps 在托管模式下已经是当前用户的作用域。 */
+async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps, url: URL): Promise<void> {
+  const path = url.pathname;
+  if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
+    sendFile(res, join(WEB_DIR, 'index.html'), { noStore: true });
+    return;
+  }
+  if (req.method === 'GET' && (path === '/app.js' || path === '/style.css')) {
+    sendFile(res, join(WEB_DIR, path.slice(1)), { noStore: true });
+    return;
+  }
+  if (req.method === 'GET' && path.startsWith('/media/model/')) {
+    const rest = path.slice('/media/model/'.length);
+    const match = /^([^/]+)\/([^/]+)$/.exec(rest);
+    if (!match) {
+      sendText(res, 404, '没有这个资源');
+      return;
+    }
+    serveModelImage(res, decodeURIComponent(match[1]!), decodeURIComponent(match[2]!), deps);
+    return;
+  }
+  if (req.method === 'GET' && path.startsWith('/media/fixture/')) {
+    serveFixture(res, decodeURIComponent(path.slice('/media/fixture/'.length)), deps.assets);
+    return;
+  }
+  if (req.method === 'GET' && path.startsWith('/media/run/')) {
+    const rest = path.slice('/media/run/'.length);
+    const match = /^([^/]+)\/result$/.exec(rest);
+    if (!match) {
+      sendText(res, 404, '没有这个资源');
+      return;
+    }
+    serveRunResult(res, decodeURIComponent(match[1]!), deps, url.searchParams.get('download') === '1');
+    return;
+  }
+  if (req.method === 'GET' && path.startsWith('/media/wardrobe/')) {
+    const rest = path.slice('/media/wardrobe/'.length);
+    const match = /^([^/]+)\/([^/]+)$/.exec(rest);
+    if (!match) {
+      sendText(res, 404, '没有这个资源');
+      return;
+    }
+    serveWardrobeImage(res, decodeURIComponent(match[1]!), decodeURIComponent(match[2]!), deps);
+    return;
+  }
+  if (req.method === 'POST' && path === '/api/models') {
+    await handleModelImport(req, res, deps);
+    return;
+  }
+  if (req.method === 'POST' && path.startsWith('/api/models/')) {
+    const rest = path.slice('/api/models/'.length);
+    const poseMatch = /^([^/]+)\/poses$/.exec(rest);
+    if (poseMatch) {
+      await handlePoseGenerate(req, res, decodeURIComponent(poseMatch[1]!), deps);
+      return;
+    }
+  }
+  if (req.method === 'DELETE' && path.startsWith('/api/models/')) {
+    const rest = path.slice('/api/models/'.length);
+    const poseMatch = /^([^/]+)\/poses\/([^/]+)$/.exec(rest);
+    if (poseMatch) {
+      handlePoseDelete(res, decodeURIComponent(poseMatch[1]!), decodeURIComponent(poseMatch[2]!), deps);
+      return;
+    }
+    const modelMatch = /^([^/]+)$/.exec(rest);
+    if (modelMatch) {
+      handleModelDelete(res, decodeURIComponent(modelMatch[1]!), deps);
+      return;
+    }
+  }
+  if (req.method === 'POST' && path === '/api/wardrobe/batch-delete') {
+    await handleWardrobeBatchDelete(req, res, deps);
+    return;
+  }
+  if (path === '/api/wardrobe') {
+    if (req.method === 'GET') {
+      sendJson(res, 200, { items: requireWardrobe(deps).list().map(wardrobePayload) });
+      return;
+    }
+    if (req.method === 'POST') {
+      await handleWardrobeImport(req, res, deps);
+      return;
+    }
+  }
+  if (path.startsWith('/api/wardrobe/')) {
+    const itemMatch = /^\/api\/wardrobe\/([^/]+)$/.exec(path);
+    if (itemMatch) {
+      const id = decodeURIComponent(itemMatch[1]!);
+      if (req.method === 'PUT') {
+        await handleWardrobeUpdate(req, res, id, deps);
+        return;
+      }
+      if (req.method === 'DELETE') {
+        handleWardrobeDelete(res, id, deps);
+        return;
+      }
+    }
+  }
+  if (path === '/api/settings/relay') {
+    if (req.method === 'PUT') {
+      await handleRelaySettingsSave(req, res, deps);
+      return;
+    }
+    if (req.method === 'DELETE') {
+      handleRelaySettingsReset(res, deps);
+      return;
+    }
+  }
+  if (req.method === 'GET' && path === '/api/bootstrap') {
+    sendJson(res, 200, bootstrap(deps));
+    return;
+  }
+  if (req.method === 'POST' && path === '/api/tryon') {
+    await handleTryon(req, res, deps);
+    return;
+  }
+  sendText(res, 404, '没有这个页面');
+}
+
+async function handleRequest(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
+  const url = new URL(req.url ?? '/', `http://${WEB_HOST}`);
+  const path = url.pathname;
+  const method = req.method ?? 'GET';
+
+  // 静态页面、静态资源和健康检查：两种模式都无需登录。
+  if (method === 'GET' && (path === '/' || path === '/index.html')) {
+    sendFile(res, join(WEB_DIR, 'index.html'), { noStore: true });
+    return;
+  }
+  if (method === 'GET' && (path === '/app.js' || path === '/style.css')) {
+    sendFile(res, join(WEB_DIR, path.slice(1)), { noStore: true });
+    return;
+  }
+  if (method === 'GET' && path === '/healthz') {
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  const hosted = deps.hosted;
+  if (!hosted) {
+    await route(req, res, deps, url);
+    return;
+  }
+
+  // 托管模式：非 GET 请求先过跨站防护，再查会话。
+  if (method !== 'GET' && method !== 'HEAD' && !checkMutationGuards(req.headers, hosted.appOrigin)) {
+    sendJson(res, 403, { error: '请求来源校验失败' });
+    return;
+  }
+  if (method === 'POST' && path === '/api/auth/login') {
+    await handleHostedLogin(req, res, hosted);
+    return;
+  }
+
+  const token = parseCookies(req.headers.cookie)[SESSION_COOKIE] ?? '';
+  const user = getSessionUser(hosted.db, token);
+  if (!user) {
+    sendJson(res, 401, { error: '请先登录' });
+    return;
+  }
+
+  if (method === 'POST' && path === '/api/auth/logout') {
+    handleHostedLogout(req, res, hosted);
+    return;
+  }
+  if (method === 'GET' && path === '/api/me') {
+    sendJson(res, 200, { user: userPayload(hosted, user) });
+    return;
+  }
+  if (method === 'PATCH' && path === '/api/me/password') {
+    await handlePasswordChange(req, res, user, hosted);
+    return;
+  }
+  if (path.startsWith('/api/admin/')) {
+    if (!user.isAdmin) {
+      sendJson(res, 403, { error: '需要管理员权限' });
+      return;
+    }
+    await handleAdmin(req, res, url, user, hosted);
+    return;
+  }
+  if (user.mustChangePassword) {
+    sendJson(res, 403, { error: '首次登录请先修改密码', code: 'password_change_required' });
+    return;
+  }
+  if (path === '/api/settings/relay') {
+    sendJson(res, 403, { error: '托管模式不支持修改模型设置' });
+    return;
+  }
+
+  await route(req, res, scopedDeps(deps, user), url);
+}
+
+function sendError(res: ServerResponse, error: unknown): void {
+  if (res.headersSent) {
+    res.end();
+    return;
+  }
+  const status =
+    error instanceof WebError ||
+    error instanceof RunBlockedError ||
+    error instanceof ModelError ||
+    error instanceof RelaySettingsError ||
+    error instanceof UserError ||
+    error instanceof QuotaExceededError
+      ? error.status
+      : 500;
+  const message = error instanceof Error ? error.message : String(error);
+  if (status >= 500) console.error(`[preview] ${message}`);
+  sendJson(res, status, { error: message });
+}
+
 export function createPreviewServer(deps: ServerDeps): Server {
   return createServer((req, res) => {
-    const url = new URL(req.url ?? '/', `http://${WEB_HOST}`);
-    const path = url.pathname;
-
-    void (async () => {
-      if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
-        sendFile(res, join(WEB_DIR, 'index.html'), { noStore: true });
-        return;
-      }
-      if (req.method === 'GET' && (path === '/app.js' || path === '/style.css')) {
-        sendFile(res, join(WEB_DIR, path.slice(1)), { noStore: true });
-        return;
-      }
-      if (req.method === 'GET' && path.startsWith('/media/model/')) {
-        const rest = path.slice('/media/model/'.length);
-        const match = /^([^/]+)\/([^/]+)$/.exec(rest);
-        if (!match) {
-          sendText(res, 404, '没有这个资源');
-          return;
-        }
-        serveModelImage(res, decodeURIComponent(match[1]!), decodeURIComponent(match[2]!), deps);
-        return;
-      }
-      if (req.method === 'GET' && path.startsWith('/media/fixture/')) {
-        serveFixture(res, decodeURIComponent(path.slice('/media/fixture/'.length)), deps.assets);
-        return;
-      }
-      if (req.method === 'GET' && path.startsWith('/media/run/')) {
-        const rest = path.slice('/media/run/'.length);
-        const match = /^([^/]+)\/result$/.exec(rest);
-        if (!match) {
-          sendText(res, 404, '没有这个资源');
-          return;
-        }
-        serveRunResult(res, decodeURIComponent(match[1]!), deps, url.searchParams.get('download') === '1');
-        return;
-      }
-      if (req.method === 'GET' && path.startsWith('/media/wardrobe/')) {
-        const rest = path.slice('/media/wardrobe/'.length);
-        const match = /^([^/]+)\/([^/]+)$/.exec(rest);
-        if (!match) {
-          sendText(res, 404, '没有这个资源');
-          return;
-        }
-        serveWardrobeImage(res, decodeURIComponent(match[1]!), decodeURIComponent(match[2]!), deps);
-        return;
-      }
-      if (req.method === 'POST' && path === '/api/models') {
-        await handleModelImport(req, res, deps);
-        return;
-      }
-      if (req.method === 'POST' && path.startsWith('/api/models/')) {
-        const rest = path.slice('/api/models/'.length);
-        const poseMatch = /^([^/]+)\/poses$/.exec(rest);
-        if (poseMatch) {
-          await handlePoseGenerate(req, res, decodeURIComponent(poseMatch[1]!), deps);
-          return;
-        }
-      }
-      if (req.method === 'DELETE' && path.startsWith('/api/models/')) {
-        const rest = path.slice('/api/models/'.length);
-        const poseMatch = /^([^/]+)\/poses\/([^/]+)$/.exec(rest);
-        if (poseMatch) {
-          handlePoseDelete(res, decodeURIComponent(poseMatch[1]!), decodeURIComponent(poseMatch[2]!), deps);
-          return;
-        }
-        const modelMatch = /^([^/]+)$/.exec(rest);
-        if (modelMatch) {
-          handleModelDelete(res, decodeURIComponent(modelMatch[1]!), deps);
-          return;
-        }
-      }
-      if (req.method === 'POST' && path === '/api/wardrobe/batch-delete') {
-        await handleWardrobeBatchDelete(req, res, deps);
-        return;
-      }
-      if (path === '/api/wardrobe') {
-        if (req.method === 'GET') {
-          sendJson(res, 200, { items: requireWardrobe(deps).list().map(wardrobePayload) });
-          return;
-        }
-        if (req.method === 'POST') {
-          await handleWardrobeImport(req, res, deps);
-          return;
-        }
-      }
-      if (path.startsWith('/api/wardrobe/')) {
-        const itemMatch = /^\/api\/wardrobe\/([^/]+)$/.exec(path);
-        if (itemMatch) {
-          const id = decodeURIComponent(itemMatch[1]!);
-          if (req.method === 'PUT') {
-            await handleWardrobeUpdate(req, res, id, deps);
-            return;
-          }
-          if (req.method === 'DELETE') {
-            handleWardrobeDelete(res, id, deps);
-            return;
-          }
-        }
-      }
-      if (path === '/api/settings/relay') {
-        if (req.method === 'PUT') {
-          await handleRelaySettingsSave(req, res, deps);
-          return;
-        }
-        if (req.method === 'DELETE') {
-          handleRelaySettingsReset(res, deps);
-          return;
-        }
-      }
-      if (req.method === 'GET' && path === '/api/bootstrap') {
-        sendJson(res, 200, bootstrap(deps));
-        return;
-      }
-      if (req.method === 'POST' && path === '/api/tryon') {
-        await handleTryon(req, res, deps);
-        return;
-      }
-      sendText(res, 404, '没有这个页面');
-    })().catch((error: unknown) => {
-      if (res.headersSent) {
-        res.end();
-        return;
-      }
-      const status = error instanceof WebError || error instanceof RunBlockedError || error instanceof ModelError || error instanceof RelaySettingsError ? error.status : 500;
-      const message = error instanceof Error ? error.message : String(error);
-      if (status >= 500) console.error(`[preview] ${message}`);
-      sendJson(res, status, { error: message });
-    });
+    void handleRequest(req, res, deps).catch((error: unknown) => sendError(res, error));
   });
 }
 

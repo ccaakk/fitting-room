@@ -7,6 +7,7 @@ import { DashScopeTempStore } from './dashscope-temp.ts';
 import { describeError, redactUrlsDeep, redactUrlsInText } from './http.ts';
 import { appendLedger, ensureRunsDir, RUNS_DIR } from './ledger.ts';
 import { OssAssetStore } from './oss.ts';
+import type { RunRecorder } from './run-store.ts';
 import type { CasePlan } from './plan.ts';
 import { estimateAidgeCost, buildAidgeQueryParams, runAidge } from './providers/aidge.ts';
 import {
@@ -43,7 +44,11 @@ export class AssetUrlResolver {
   private readonly store?: OssAssetStore;
   private readonly tempStore?: DashScopeTempStore;
 
-  constructor(config: AppConfig, readonly assets: AssetMap) {
+  constructor(
+    config: AppConfig,
+    readonly assets: AssetMap,
+    readonly allowedRoots: string[] = [],
+  ) {
     if (config.oss) this.store = new OssAssetStore(config.oss, config.signedUrlTtlSeconds);
     if (config.dashscopeApiKey) {
       this.tempStore = new DashScopeTempStore({
@@ -54,7 +59,7 @@ export class AssetUrlResolver {
   }
 
   async resolve(ref: AssetRef, target: AssetTarget): Promise<string> {
-    const source = resolveAssetSource(ref, this.assets);
+    const source = resolveAssetSource(ref, this.assets, { allowedRoots: this.allowedRoots });
     if (source.kind === 'url') return source.url!;
 
     const filePath = source.filePath;
@@ -129,29 +134,62 @@ async function downloadResult(url: string, runDir: string): Promise<string> {
   return filePath;
 }
 
-export async function executeCase(plan: CasePlan, config: AppConfig, resolver: AssetUrlResolver): Promise<RunRecord> {
+export interface ExecuteCaseOptions {
+  /** 运行产物目录；托管模式传该用户的 runs 目录，缺省 RUNS_DIR。 */
+  runsDir?: string;
+  /** 托管模式的记账/配额钩子；缺省写本地 ledger.jsonl。 */
+  recorder?: RunRecorder;
+}
+
+export async function executeCase(
+  plan: CasePlan,
+  config: AppConfig,
+  resolver: AssetUrlResolver,
+  options: ExecuteCaseOptions = {},
+): Promise<RunRecord> {
   if (plan.errors.length > 0) {
     throw new Error(`用例 ${plan.testCase.id} 尚未就绪，不能执行`);
   }
 
-  ensureRunsDir();
   const testCase = plan.testCase;
+  const runsRoot = options.runsDir ?? RUNS_DIR;
   const runId = makeRunId(testCase.id);
-  const runDir = join(RUNS_DIR, runId);
+  const startedAtMs = Date.now();
+  const startedAt = new Date(startedAtMs).toISOString();
+  const estimatedCostCny = estimateCaseCost(testCase, config);
+
+  // 付费前预留额度：超限时在这里抛出，厂商调用不会发生，也不建运行目录。
+  options.recorder?.reserve({
+    runId,
+    kind: 'tryon',
+    provider: testCase.provider,
+    model: testCase.provider === 'relay'
+      ? (testCase.options?.relayModel ?? config.relay.model)
+      : testCase.provider === 'bailian'
+        ? effectiveBailianModel(testCase, config)
+        : undefined,
+    version: testCase.provider === 'relay' ? config.relay.version : undefined,
+    unitCostCny: estimatedCostCny,
+    estimatedCostCny,
+    startedAt,
+  });
+
+  if (options.runsDir) mkdirSync(runsRoot, { recursive: true });
+  else ensureRunsDir();
+  const runDir = join(runsRoot, runId);
   mkdirSync(runDir, { recursive: true });
   writeJson(join(runDir, 'case.json'), testCase);
 
-  const startedAtMs = Date.now();
-  const startedAt = new Date(startedAtMs).toISOString();
   let result: ProviderRunResult = { status: 'failed', totalLatencyMs: 0, error: '未执行' };
   let requestSnapshot: unknown;
 
   try {
     if (testCase.provider === 'relay') {
       // relay 通道直接读取本地字节并内联，不经过 URL 解析。
+      const assetOptions = { allowedRoots: resolver.allowedRoots };
       const loaded = await Promise.all([
-        loadAssetBytes(testCase.person, resolver.assets),
-        ...testCase.garmentImages.map((garment) => loadAssetBytes(garment.asset, resolver.assets)),
+        loadAssetBytes(testCase.person, resolver.assets, assetOptions),
+        ...testCase.garmentImages.map((garment) => loadAssetBytes(garment.asset, resolver.assets, assetOptions)),
       ]);
       const images: RelayImage[] = loaded.map((asset) => ({
         label: asset.label,
@@ -228,7 +266,7 @@ export async function executeCase(plan: CasePlan, config: AppConfig, resolver: A
     finishedAt: new Date().toISOString(),
     durationMs: Date.now() - startedAtMs,
     status: result.status,
-    estimatedCostCny: estimateCaseCost(testCase, config),
+    estimatedCostCny,
     providerTaskId: result.providerTaskId,
     resultFile,
     error,
@@ -237,6 +275,7 @@ export async function executeCase(plan: CasePlan, config: AppConfig, resolver: A
   };
 
   writeJson(join(runDir, 'summary.json'), record);
-  appendLedger(record);
+  if (options.recorder) options.recorder.settle(record);
+  else appendLedger(record);
   return record;
 }

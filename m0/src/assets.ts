@@ -34,6 +34,11 @@ export function findCase(cases: TestCase[], id: string): TestCase {
   return found;
 }
 
+export interface AssetSourceOptions {
+  /** 额外允许的绝对路径根目录（托管模式的用户数据目录）；缺省只允许 m0 目录内的相对路径。 */
+  allowedRoots?: string[];
+}
+
 export interface ResolvedAssetSource {
   kind: 'file' | 'url';
   label: string;
@@ -42,7 +47,16 @@ export interface ResolvedAssetSource {
   note?: string;
 }
 
-export function resolveAssetSource(ref: AssetRef, assets: AssetMap): ResolvedAssetSource {
+function isInsideDir(root: string, target: string): boolean {
+  const rel = relative(resolve(root), resolve(target));
+  return rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+export function resolveAssetSource(
+  ref: AssetRef,
+  assets: AssetMap,
+  options: AssetSourceOptions = {},
+): ResolvedAssetSource {
   let definition: AssetDefinition;
   let label: string;
 
@@ -77,7 +91,11 @@ export function resolveAssetSource(ref: AssetRef, assets: AssetMap): ResolvedAss
 
   const relativePath = definition.file!;
   if (isAbsolute(relativePath)) {
-    throw new Error(`资源 "${label}" 的 file 必须使用相对 m0 目录的路径`);
+    // 托管模式的内存资源表会带上用户目录下的绝对路径；只放行显式允许的根目录。
+    const absolute = resolve(relativePath);
+    const allowed = [ROOT, ...(options.allowedRoots ?? [])].some((root) => isInsideDir(root, absolute));
+    if (!allowed) throw new Error(`资源 "${label}" 的 file 不能指向 m0 目录之外`);
+    return { kind: 'file', label, filePath: absolute, note: definition.note };
   }
   const filePath = resolve(ROOT, relativePath);
   const rootWithSep = ROOT.endsWith('\\') || ROOT.endsWith('/') ? ROOT : ROOT + (process.platform === 'win32' ? '\\' : '/');
@@ -135,8 +153,12 @@ async function downloadAssetBytes(url: string): Promise<Buffer> {
 }
 
 /** Read a local file or download a public URL for providers that inline image bytes. */
-export async function loadAssetBytes(ref: AssetRef, assets: AssetMap): Promise<AssetBytes> {
-  const source = resolveAssetSource(ref, assets);
+export async function loadAssetBytes(
+  ref: AssetRef,
+  assets: AssetMap,
+  options: AssetSourceOptions = {},
+): Promise<AssetBytes> {
+  const source = resolveAssetSource(ref, assets, options);
   if (source.kind === 'file' && source.filePath) {
     const bytes = readFileSync(source.filePath);
     if (bytes.length === 0) throw new Error(`资源 ${source.label} 的文件为空`);
@@ -153,11 +175,11 @@ export async function loadAssetBytes(ref: AssetRef, assets: AssetMap): Promise<A
   return { label: source.label, mime, bytes };
 }
 
-export function preflightAssets(testCase: TestCase, assets: AssetMap): string[] {
+export function preflightAssets(testCase: TestCase, assets: AssetMap, options: AssetSourceOptions = {}): string[] {
   const errors: string[] = [];
   for (const { ref, role } of caseAssetRefs(testCase)) {
     try {
-      const source = resolveAssetSource(ref, assets);
+      const source = resolveAssetSource(ref, assets, options);
       if (source.kind === 'file' && source.filePath && !existsSync(source.filePath)) {
         const shown = relative(ROOT, source.filePath).replaceAll('\\', '/');
         errors.push(`${role}: 缺少文件 ${shown}`);

@@ -1,0 +1,354 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { openDb } from '../src/db.ts';
+import { findPosePreset } from '../src/model-presets.ts';
+import { planCase } from '../src/plan.ts';
+import { runPoseGeneration } from '../src/pose-gen.ts';
+import { executeCase, AssetUrlResolver } from '../src/runner.ts';
+import {
+  dbRunRecorder,
+  listRuns,
+  markInterruptedRuns,
+  monthlySpendCny,
+  QuotaExceededError,
+  reserveRun,
+  settleRun,
+} from '../src/run-store.ts';
+import type { AppConfig } from '../src/config.ts';
+import type { AssetMap, PoseRunRecord, ProviderRunResult, RunRecord } from '../src/types.ts';
+import { createUserWithPassword } from '../src/users.ts';
+
+function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
+  return {
+    sampleModel: 'gpt-image-1',
+    relay: {
+      apiKey: 'fake-key',
+      baseUrl: 'https://relay.invalid',
+      model: 'tt-image-2.5',
+      version: 'flare',
+      unitCostCny: 0.05,
+    },
+    dashscopeBaseUrl: 'https://dashscope.aliyuncs.com/api/v1',
+    bailianModel: 'aitryon-plus',
+    aidgeEndpoint: 'https://aidge.invalid/',
+    signedUrlTtlSeconds: 3600,
+    pollIntervalMs: 5000,
+    pollTimeoutMs: 300_000,
+    costs: { bailianUnitCny: 0.5, aidge1kUnitCny: 0.4, aidge2kUnitCny: 0.5 },
+    ...overrides,
+  };
+}
+
+const ASSETS: AssetMap = {
+  modelFemale: { file: 'fixtures/models/female-front.jpg' },
+  topTee: { file: 'fixtures/garments/top-tee.jpg' },
+};
+
+async function setup(): Promise<{
+  dir: string;
+  db: ReturnType<typeof openDb>;
+  alice: number;
+  bob: number;
+  cleanup: () => void;
+}> {
+  const dir = mkdtempSync(join(tmpdir(), 'fr-runs-'));
+  const db = openDb(join(dir, 'test.sqlite'));
+  const alice = (await createUserWithPassword(db, { username: 'alice', password: 'secret-password' })).id;
+  const bob = (await createUserWithPassword(db, { username: 'bob', password: 'secret-password' })).id;
+  return {
+    dir,
+    db,
+    alice,
+    bob,
+    cleanup: () => {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function tryonRecord(runId: string, overrides: Partial<RunRecord> = {}): RunRecord {
+  const now = new Date().toISOString();
+  return {
+    kind: 'tryon',
+    runId,
+    caseId: 'case-1',
+    provider: 'relay',
+    mode: 'single',
+    startedAt: now,
+    finishedAt: now,
+    durationMs: 100,
+    status: 'succeeded',
+    estimatedCostCny: 0.05,
+    estimatedSummary: 'test summary',
+    ...overrides,
+  };
+}
+
+test('reserveRun inserts a reserved row and settleRun completes it', async () => {
+  const ctx = await setup();
+  try {
+    const record = tryonRecord('run-1');
+    reserveRun(ctx.db, {
+      runId: record.runId,
+      userId: ctx.alice,
+      kind: 'tryon',
+      provider: 'relay',
+      model: 'tt-image-2.5',
+      version: 'flare',
+      unitCostCny: 0.05,
+      estimatedCostCny: 0.05,
+      startedAt: record.startedAt,
+      monthlyCapCny: null,
+    });
+    const reserved = listRuns(ctx.db, ctx.alice);
+    assert.equal(reserved.length, 1);
+    assert.equal(reserved[0]!.status, 'reserved');
+
+    settleRun(ctx.db, record);
+    const settled = listRuns(ctx.db, ctx.alice);
+    assert.equal(settled[0]!.status, 'succeeded');
+    assert.equal(settled[0]!.runId, 'run-1');
+    assert.equal(monthlySpendCny(ctx.db, ctx.alice), 0.05);
+
+    // 别的用户看不到。
+    assert.equal(listRuns(ctx.db, ctx.bob).length, 0);
+    assert.equal(monthlySpendCny(ctx.db, ctx.bob), 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('quota blocks the reservation that would exceed the monthly cap', async () => {
+  const ctx = await setup();
+  try {
+    const now = new Date().toISOString();
+    const base = {
+      userId: ctx.alice,
+      kind: 'tryon' as const,
+      provider: 'relay',
+      unitCostCny: 0.05,
+      estimatedCostCny: 0.05,
+      startedAt: now,
+      monthlyCapCny: 0.1,
+    };
+    reserveRun(ctx.db, { ...base, runId: 'run-a' });
+    reserveRun(ctx.db, { ...base, runId: 'run-b' });
+    assert.throws(
+      () => reserveRun(ctx.db, { ...base, runId: 'run-c' }),
+      (error: unknown) => error instanceof QuotaExceededError && error.status === 403,
+    );
+    // 被拒绝的请求没有插入行，也没有占用额度。
+    assert.equal(listRuns(ctx.db, ctx.alice).length, 2);
+    assert.equal(monthlySpendCny(ctx.db, ctx.alice), 0.1);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('monthly spend only counts the current month and includes failed runs', async () => {
+  const ctx = await setup();
+  try {
+    const now = new Date();
+    const lastMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 15)).toISOString();
+    reserveRun(ctx.db, {
+      runId: 'old',
+      userId: ctx.alice,
+      kind: 'tryon',
+      provider: 'relay',
+      unitCostCny: 0.5,
+      estimatedCostCny: 0.5,
+      startedAt: lastMonth,
+      monthlyCapCny: null,
+    });
+    const thisMonth = new Date().toISOString();
+    reserveRun(ctx.db, {
+      runId: 'new',
+      userId: ctx.alice,
+      kind: 'tryon',
+      provider: 'relay',
+      unitCostCny: 0.05,
+      estimatedCostCny: 0.05,
+      startedAt: thisMonth,
+      monthlyCapCny: null,
+    });
+    settleRun(ctx.db, tryonRecord('new', { status: 'failed', error: 'boom', startedAt: thisMonth }));
+    assert.equal(monthlySpendCny(ctx.db, ctx.alice), 0.05);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('markInterruptedRuns flags stale reservations but not fresh ones', async () => {
+  const ctx = await setup();
+  try {
+    const old = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const fresh = new Date().toISOString();
+    reserveRun(ctx.db, {
+      runId: 'stale',
+      userId: ctx.alice,
+      kind: 'tryon',
+      provider: 'relay',
+      unitCostCny: 0.05,
+      estimatedCostCny: 0.05,
+      startedAt: old,
+      monthlyCapCny: null,
+    });
+    reserveRun(ctx.db, {
+      runId: 'fresh',
+      userId: ctx.alice,
+      kind: 'tryon',
+      provider: 'relay',
+      unitCostCny: 0.05,
+      estimatedCostCny: 0.05,
+      startedAt: fresh,
+      monthlyCapCny: null,
+    });
+    markInterruptedRuns(ctx.db);
+    const rows = listRuns(ctx.db, ctx.alice);
+    const stale = rows.find((row) => row.runId === 'stale')!;
+    const freshRow = rows.find((row) => row.runId === 'fresh')!;
+    assert.equal(stale.status, 'failed');
+    assert.match(stale.error ?? '', /中断/);
+    assert.equal(freshRow.status, 'reserved');
+    // 中断的预留和还在预留中的那一笔都计入花费（保守记账）。
+    assert.equal(monthlySpendCny(ctx.db, ctx.alice), 0.1);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('executeCase reserves before calling the provider and settles the outcome', async () => {
+  const ctx = await setup();
+  try {
+    const config = makeConfig();
+    const testCase = {
+      id: 'case-web',
+      provider: 'relay' as const,
+      mode: 'single' as const,
+      person: 'modelFemale',
+      garmentImages: [{ asset: 'topTee', categories: ['tops' as const] }],
+    };
+    const plan = planCase(testCase, ASSETS, config);
+    const runsDir = join(ctx.dir, 'users', String(ctx.alice), 'runs');
+    let reservedBeforeCall = false;
+
+    // 额度为 0：预留阶段就被拒绝，不应走到厂商调用。
+    const recorder = dbRunRecorder(ctx.db, ctx.alice, 0);
+    await assert.rejects(
+      () =>
+        executeCase(plan, config, new AssetUrlResolver(config, ASSETS), {
+          runsDir,
+          recorder: {
+            reserve(input) {
+              reservedBeforeCall = true;
+              recorder.reserve(input);
+            },
+            settle(record) {
+              recorder.settle(record);
+            },
+          },
+        }),
+      (error: unknown) => error instanceof QuotaExceededError && error.status === 403,
+    );
+    assert.equal(reservedBeforeCall, true);
+    assert.equal(listRuns(ctx.db, ctx.alice).length, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('runPoseGeneration reserves before executing and settles the pose record', async () => {
+  const ctx = await setup();
+  try {
+    const config = makeConfig();
+    const preset = findPosePreset('hand-hip')!;
+    const runsDir = join(ctx.dir, 'users', String(ctx.alice), 'runs');
+    let executed = false;
+    const execute = async (): Promise<ProviderRunResult> => {
+      executed = true;
+      return { status: 'failed', totalLatencyMs: 5, error: 'fake failure' };
+    };
+
+    const recorder = dbRunRecorder(ctx.db, ctx.alice, 0);
+    await assert.rejects(
+      () =>
+        runPoseGeneration({
+          modelId: 'md-test',
+          preset,
+          source: { bytes: Buffer.from('not-a-real-image'), mime: 'image/jpeg' },
+          config,
+          runsDir,
+          execute,
+          recorder,
+        }),
+      (error: unknown) => error instanceof QuotaExceededError,
+    );
+    assert.equal(executed, false);
+
+    // 放开额度后正常预留并结算（失败也记账）。
+    const okRecorder = dbRunRecorder(ctx.db, ctx.alice, null);
+    const outcome = await runPoseGeneration({
+      modelId: 'md-test',
+      preset,
+      source: { bytes: Buffer.from('not-a-real-image'), mime: 'image/jpeg' },
+      config,
+      runsDir,
+      execute,
+      recorder: okRecorder,
+    });
+    assert.equal(outcome.record.status, 'failed');
+    const rows = listRuns(ctx.db, ctx.alice);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.status, 'failed');
+    assert.equal(rows[0]!.runId, outcome.record.runId);
+    assert.equal(monthlySpendCny(ctx.db, ctx.alice), 0.05);
+    const stored = ctx.db.prepare('SELECT kind, error FROM runs WHERE run_id = ?').get(outcome.record.runId) as {
+      kind: string;
+      error: string;
+    };
+    assert.equal(stored.kind, 'pose');
+    assert.match(stored.error, /fake failure/);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('listRuns reconstructs records from summary_json including pose records', async () => {
+  const ctx = await setup();
+  try {
+    const poseRecord: PoseRunRecord = {
+      kind: 'pose',
+      runId: 'pose-1',
+      modelId: 'md-1',
+      presetId: 'hand-hip',
+      provider: 'relay',
+      startedAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+      durationMs: 10,
+      status: 'succeeded',
+      estimatedCostCny: 0.05,
+      estimatedSummary: '姿势生成',
+    };
+    reserveRun(ctx.db, {
+      runId: poseRecord.runId,
+      userId: ctx.alice,
+      kind: 'pose',
+      provider: 'relay',
+      unitCostCny: 0.05,
+      estimatedCostCny: 0.05,
+      startedAt: poseRecord.startedAt,
+      monthlyCapCny: null,
+    });
+    settleRun(ctx.db, poseRecord);
+    const all = listRuns(ctx.db, ctx.alice);
+    assert.equal(all.length, 1);
+    assert.equal(all[0]!.kind, 'pose');
+    assert.equal(listRuns(ctx.db, ctx.alice, { kind: 'tryon' }).length, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});

@@ -67,6 +67,15 @@ export interface TestCase {
 
 export type RunStatus = 'succeeded' | 'failed';
 
+/** 托管模式 runs 表里的状态：reserved 表示已预留额度、调用尚未结束。 */
+export type StoredRunStatus = RunStatus | 'reserved';
+
+/** 从 runs 表读出的记录：预留中/中断的尝试没有完整 summary，只保证这几个基础字段。 */
+export type StoredRunRecord = Omit<RunRecord, 'kind' | 'status'> & {
+  kind?: 'tryon' | 'pose';
+  status: StoredRunStatus;
+};
+
 export interface ProviderRunResult {
   status: RunStatus;
   providerTaskId?: string;
