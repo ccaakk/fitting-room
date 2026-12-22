@@ -191,7 +191,7 @@ export class LoginLimiter {
   private readonly failures = new Map<string, number[]>();
 
   constructor(
-    private readonly options: { maxFailures?: number; windowMs?: number; now?: () => number } = {},
+    private readonly options: { maxFailures?: number; windowMs?: number; maxKeys?: number; now?: () => number } = {},
   ) {}
 
   private now(): number {
@@ -206,6 +206,10 @@ export class LoginLimiter {
     return this.options.maxFailures ?? 5;
   }
 
+  private maxKeys(): number {
+    return this.options.maxKeys ?? 1000;
+  }
+
   private recent(key: string): number[] {
     const cutoff = this.now() - this.windowMs();
     const list = (this.failures.get(key) ?? []).filter((at) => at > cutoff);
@@ -214,14 +218,27 @@ export class LoginLimiter {
     return list;
   }
 
-  isBlocked(key: string): boolean {
-    return this.recent(key).length >= this.maxFailures();
+  /** 清掉窗口内已无失败记录的 key；仍超过 maxKeys 时按插入顺序淘汰最旧的，防止内存无限增长。 */
+  private prune(): void {
+    const cutoff = this.now() - this.windowMs();
+    for (const [key, list] of this.failures) {
+      if (!list.some((at) => at > cutoff)) this.failures.delete(key);
+    }
+    for (const key of this.failures.keys()) {
+      if (this.failures.size <= this.maxKeys()) break;
+      this.failures.delete(key);
+    }
+  }
+
+  isBlocked(key: string, maxFailures: number = this.maxFailures()): boolean {
+    return this.recent(key).length >= maxFailures;
   }
 
   recordFailure(key: string): void {
     const list = this.recent(key);
     list.push(this.now());
     this.failures.set(key, list);
+    if (this.failures.size > this.maxKeys()) this.prune();
   }
 
   reset(key: string): void {

@@ -195,8 +195,8 @@
         showAuthGate('password');
         return;
       }
-      hideAuthGate();
-      await boot();
+      // 整页重载：清掉可能残留的上一个用户的界面状态（结果图、上传、已选衣服等）。
+      window.location.reload();
     } catch (error) {
       setFormError('login-error', error instanceof Error ? error.message : String(error));
     } finally {
@@ -229,8 +229,8 @@
       $('password-current').value = '';
       $('password-new').value = '';
       if (state.me) state.me.mustChangePassword = false;
-      hideAuthGate();
-      await boot();
+      // 改密后旧会话已注销、响应里换发了新 Cookie；整页重载拿干净的界面状态。
+      window.location.reload();
     } catch (error) {
       setFormError('password-change-error', error instanceof Error ? error.message : String(error));
     } finally {

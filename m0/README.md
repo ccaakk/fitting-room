@@ -114,11 +114,12 @@ npm run preview                      # 启动后打开 http://127.0.0.1:5173
 
    默认从 `m0/` 顶层的 `models/`、`wardrobe/`、`runs/` 导入；`--legacy-dir <dir>` 可换来源。导入的模特、衣柜和账本记录归该用户名下，保留原 ID，已存在的跳过。
 
-3. **生产部署**：服务器上填好 `.env`（`RELAY_API_KEY` 等厂商变量、`DATA_DIR`、`APP_ORIGIN=https://你的域名`、`COOKIE_SECURE=1`），用 `deploy/fitting-room.service` 的 systemd 单元运行（只监听 `127.0.0.1:8787`），前面用 Caddy 反代 HTTPS（示例见 `deploy/Caddyfile`）。数据目录权限保持 0700，定期备份 `DATA_DIR/fr.sqlite` 和 `DATA_DIR/users/`；备份前先用 SQLite 的 `backup()` 或先停服务，不要直接拷贝正在写入的 WAL 文件。
+3. **生产部署**：服务器上填好 `.env`（`RELAY_API_KEY` 等厂商变量、`DATA_DIR`、`APP_ORIGIN=https://你的域名`、`COOKIE_SECURE=1`、`TRUST_PROXY=1`），用 `deploy/fitting-room.service` 的 systemd 单元运行（只监听 `127.0.0.1:8787`），前面用 Caddy 反代 HTTPS（示例见 `deploy/Caddyfile`）。数据目录权限保持 0700，定期备份 `DATA_DIR/fr.sqlite` 和 `DATA_DIR/users/`；备份前先用 SQLite 的 `backup()` 或先停服务，不要直接拷贝正在写入的 WAL 文件。
 
 4. **安全注意**：
    - 中转 Key 只在服务器环境文件里（建议权限 0600），不进数据库、不进日志、不进接口响应。开发机上曾经明文存过 Key 的 `.env` / `settings.local.json` 上线前请换新 Key，且不要复制进仓库或新的数据目录。
-   - 登录失败按“用户名 + 来源 IP”限速 5 次/15 分钟；Cookie `fr_session` 为 `HttpOnly; SameSite=Lax`（生产加 `Secure`），30 天绝对过期；退出、禁用、改密、管理员重置都会让该用户会话失效。
+   - 登录失败按“用户名 + 来源 IP”限速 5 次/15 分钟，同一来源 IP 跨用户名的失败合计 20 次/15 分钟也会被拦；放在 Caddy/nginx 后面时必须设 `TRUST_PROXY=1`（按 `X-Forwarded-For` 最右一项计来源 IP），否则所有访客都被当成回环地址，一个人输错就能把别人也锁住。Cookie `fr_session` 为 `HttpOnly; SameSite=Lax`（生产加 `Secure`），30 天绝对过期；退出、禁用、改密、管理员重置都会让该用户会话失效。
+   - 所有响应带 `X-Content-Type-Options: nosniff` 和 `Content-Security-Policy: frame-ancestors 'none'`；用户照片、结果图和静态页均为 `Cache-Control: private, no-store`，不留在共享缓存里。
    - 所有非 GET 请求要求 `X-FR-Client: web` 头，配置了 `APP_ORIGIN` 时还要求 `Origin` 一致。
    - 托管入口不读取 `settings.local.json`；即便文件存在也不会生效。
 

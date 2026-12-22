@@ -389,6 +389,21 @@ export interface HostedConfig {
   limiter: LoginLimiter;
   /** 站点源，例如 https://fit.example.com；设置后非 GET 请求的 Origin 必须与它一致。 */
   appOrigin?: string;
+  /** 显式信任反向代理（TRUST_PROXY=1）时，登录限速按 X-Forwarded-For 最右一项识别来源 IP。 */
+  trustProxy?: boolean;
+}
+
+/** 登录限速用的来源 IP：只有显式信任反代时才读 X-Forwarded-For 的最右一项。 */
+function clientIp(req: IncomingMessage, trustProxy: boolean): string {
+  const remote = req.socket.remoteAddress ?? 'unknown';
+  if (!trustProxy) return remote;
+  const header = req.headers['x-forwarded-for'];
+  const raw = Array.isArray(header) ? header.join(',') : (header ?? '');
+  const parts = raw
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1]! : remote;
 }
 
 interface ServerDeps {
@@ -517,17 +532,26 @@ function wardrobePayload(item: WardrobeItem): Record<string, unknown> {
   };
 }
 
+/** 所有响应都带的防嗅探 / 禁止被嵌入 iframe 的头。 */
+function securityHeaders(): Record<string, string> {
+  return {
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "frame-ancestors 'none'",
+  };
+}
+
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...securityHeaders(),
   });
   res.end(payload);
 }
 
 function sendText(res: ServerResponse, status: number, text: string, type = 'text/plain; charset=utf-8'): void {
-  res.writeHead(status, { 'Content-Type': type });
+  res.writeHead(status, { 'Content-Type': type, ...securityHeaders() });
   res.end(text);
 }
 
@@ -560,11 +584,12 @@ function sendFile(
   const headers: Record<string, string | number> = {
     'Content-Type': mediaTypeFor(filePath),
     'Content-Length': statSync(filePath).size,
+    ...securityHeaders(),
   };
-  if (options.noStore) headers['Cache-Control'] = 'no-store';
+  // 用户照片和试衣结果不进共享缓存；静态页也统一 no-store，方便本地改动立即生效。
+  if (options.noStore) headers['Cache-Control'] = 'private, no-store';
   if (options.downloadFilename) {
     headers['Content-Disposition'] = `attachment; filename="${options.downloadFilename}"`;
-    headers['X-Content-Type-Options'] = 'nosniff';
   }
   res.writeHead(200, headers);
   res.end(readFileSync(filePath));
@@ -679,7 +704,7 @@ function serveFixture(res: ServerResponse, assetId: string, assets: AssetMap): v
     sendText(res, 404, '资源未配置');
     return;
   }
-  sendFile(res, resolve(ROOT, definition.file));
+  sendFile(res, resolve(ROOT, definition.file), { noStore: true });
 }
 
 function serveRunResult(res: ServerResponse, runId: string, deps: ServerDeps, download = false): void {
@@ -694,7 +719,10 @@ function serveRunResult(res: ServerResponse, runId: string, deps: ServerDeps, do
     sendText(res, 404, '结果图不存在');
     return;
   }
-  sendFile(res, filePath, download ? { downloadFilename: resultDownloadFilename(record) } : {});
+  sendFile(res, filePath, {
+    noStore: true,
+    ...(download ? { downloadFilename: resultDownloadFilename(record) } : {}),
+  });
 }
 
 /** 处理衣柜图片：只认记录里登记过的槽位，路径必须落在衣柜目录内。 */
@@ -709,7 +737,7 @@ function serveWardrobeImage(res: ServerResponse, id: string, slot: string, deps:
     sendText(res, 404, '图片不存在');
     return;
   }
-  sendFile(res, filePath);
+  sendFile(res, filePath, { noStore: true });
 }
 
 function wardrobeFields(root: Record<string, unknown>): Record<string, unknown> {
@@ -867,7 +895,7 @@ function serveModelImage(res: ServerResponse, modelId: string, poseId: string, d
     sendText(res, 404, '图片不存在');
     return;
   }
-  sendFile(res, filePath);
+  sendFile(res, filePath, { noStore: true });
 }
 
 async function handleModelImport(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
@@ -1069,6 +1097,34 @@ function adminUserPayload(hosted: HostedConfig, user: UserRecord): Record<string
   };
 }
 
+interface UserStores {
+  models: ModelStore;
+  wardrobe: WardrobeStore;
+}
+
+/**
+ * 每个进程、每个用户复用同一份 Store 实例：Store 的保存是"整表替换"，
+ * 若每个请求各建一份快照，两个并发请求（比如生成姿势时的等待 + 另一个导入）后保存的会覆盖先保存的。
+ */
+const userStoreCache = new WeakMap<ServerDeps, Map<number, UserStores>>();
+
+function userStoresFor(deps: ServerDeps, hosted: HostedConfig, userId: number): UserStores {
+  let byUser = userStoreCache.get(deps);
+  if (!byUser) {
+    byUser = new Map();
+    userStoreCache.set(deps, byUser);
+  }
+  let stores = byUser.get(userId);
+  if (!stores) {
+    stores = {
+      models: createUserModelStore(hosted.db, hosted.dataDir, userId, deps.assets),
+      wardrobe: createUserWardrobeStore(hosted.db, hosted.dataDir, userId),
+    };
+    byUser.set(userId, stores);
+  }
+  return stores;
+}
+
 /**
  * 托管模式：把基础 deps 变成"当前用户"的作用域。
  * 模特/衣柜/运行目录全部换成该用户的，记账器绑定该用户的月度额度，本机 relay 设置不再生效。
@@ -1076,8 +1132,7 @@ function adminUserPayload(hosted: HostedConfig, user: UserRecord): Record<string
 function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
   const hosted = deps.hosted!;
   const paths = userPaths(hosted.dataDir, user.id);
-  const models = createUserModelStore(hosted.db, hosted.dataDir, user.id, deps.assets);
-  const wardrobe = createUserWardrobeStore(hosted.db, hosted.dataDir, user.id);
+  const { models, wardrobe } = userStoresFor(deps, hosted, user.id);
   const recorder = dbRunRecorder(hosted.db, user.id, user.monthlyCapCny);
   const allowedRoots = [paths.root];
   const scoped: ServerDeps = {
@@ -1118,20 +1173,27 @@ function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
   return scoped;
 }
 
+/** 同一来源 IP 跨用户名失败的总上限；防止拿字典刷不同用户名绕过单账号限速。 */
+const IP_LIMITER_MAX_FAILURES = 20;
+
 async function handleHostedLogin(req: IncomingMessage, res: ServerResponse, hosted: HostedConfig): Promise<void> {
   const body = asObject(await readBody(req));
   const username = typeof body.username === 'string' ? body.username.trim() : '';
   const password = typeof body.password === 'string' ? body.password : '';
   if (!username || !password) throw new WebError('请输入用户名和密码');
-  const ip = req.socket.remoteAddress ?? 'unknown';
-  const key = `${ip}|${username.toLowerCase()}`;
-  if (hosted.limiter.isBlocked(key)) throw new WebError('登录失败次数过多，请稍后再试', 429);
+  const ip = clientIp(req, hosted.trustProxy === true);
+  const userKey = `${ip}|${username.toLowerCase()}`;
+  const ipKey = `${ip}|*`;
+  if (hosted.limiter.isBlocked(userKey) || hosted.limiter.isBlocked(ipKey, IP_LIMITER_MAX_FAILURES)) {
+    throw new WebError('登录失败次数过多，请稍后再试', 429);
+  }
   const user = await authenticate(hosted.db, username, password);
   if (!user) {
-    hosted.limiter.recordFailure(key);
+    hosted.limiter.recordFailure(userKey);
+    hosted.limiter.recordFailure(ipKey);
     throw new WebError('用户名或密码错误', 401);
   }
-  hosted.limiter.reset(key);
+  hosted.limiter.reset(userKey);
   cleanupExpiredSessions(hosted.db);
   const { token } = createSession(hosted.db, user.id);
   res.setHeader('Set-Cookie', sessionCookie(token, { secure: hosted.cookieSecure }));

@@ -15,9 +15,18 @@ export interface HostedEnv {
   port: number;
   appOrigin?: string;
   cookieSecure: boolean;
+  trustProxy: boolean;
 }
 
-/** 读取托管模式环境变量：DATA_DIR、PORT、APP_ORIGIN、COOKIE_SECURE。 */
+function readBoolean(raw: string | undefined, fallback: boolean, name: string): boolean {
+  const value = (raw ?? (fallback ? '1' : '0')).trim().toLowerCase();
+  if (!['0', '1', 'true', 'false'].includes(value)) {
+    throw new Error(`${name} 只接受 1/0/true/false`);
+  }
+  return value === '1' || value === 'true';
+}
+
+/** 读取托管模式环境变量：DATA_DIR、PORT、APP_ORIGIN、COOKIE_SECURE、TRUST_PROXY。 */
 export function readHostedEnv(env: NodeJS.ProcessEnv = process.env): HostedEnv {
   const dataDir = resolve(env.DATA_DIR?.trim() || join(ROOT, 'data'));
   const portRaw = (env.PORT?.trim() || String(HOSTED_PORT));
@@ -42,13 +51,11 @@ export function readHostedEnv(env: NodeJS.ProcessEnv = process.env): HostedEnv {
   }
 
   // 默认 Secure（生产 HTTPS）；只有显式写 0/false 才关闭，供本机 http 调试。
-  const secureRaw = (env.COOKIE_SECURE ?? '1').trim().toLowerCase();
-  if (!['0', '1', 'true', 'false'].includes(secureRaw)) {
-    throw new Error('COOKIE_SECURE 只接受 1/0/true/false');
-  }
-  const cookieSecure = secureRaw === '1' || secureRaw === 'true';
+  const cookieSecure = readBoolean(env.COOKIE_SECURE, true, 'COOKIE_SECURE');
+  // 默认不信任 X-Forwarded-For；放在 Caddy/nginx 后面时设 TRUST_PROXY=1，登录限速才按真实客户端 IP 计。
+  const trustProxy = readBoolean(env.TRUST_PROXY, false, 'TRUST_PROXY');
 
-  return { dataDir, port, appOrigin, cookieSecure };
+  return { dataDir, port, appOrigin, cookieSecure, trustProxy };
 }
 
 async function main(): Promise<void> {
@@ -65,6 +72,7 @@ async function main(): Promise<void> {
       dataDir: hostedEnv.dataDir,
       cookieSecure: hostedEnv.cookieSecure,
       appOrigin: hostedEnv.appOrigin,
+      trustProxy: hostedEnv.trustProxy,
       limiter: new LoginLimiter(),
     },
   });
@@ -83,6 +91,8 @@ async function main(): Promise<void> {
     console.log(`中转 Key：${config.relay.apiKey ? '已配置' : '未配置（试衣会被拒绝）'}`);
     if (interrupted > 0) console.log(`启动时把 ${interrupted} 条中断的预留标记为 interrupted。`);
     if (!hostedEnv.cookieSecure) console.log('警告：COOKIE_SECURE 已关闭，仅限本机 http 调试，不要用于线上。');
+    if (!hostedEnv.appOrigin) console.log('提示：未设置 APP_ORIGIN，非 GET 请求只校验 X-FR-Client 头；反代上线时请设置站点地址。');
+    if (hostedEnv.trustProxy) console.log('登录限速按 X-Forwarded-For 最右一项识别来源 IP（TRUST_PROXY=1）。');
     console.log('只监听 127.0.0.1；生产环境请用 Caddy/nginx 反代 HTTPS。按 Ctrl+C 停止。');
   });
 }

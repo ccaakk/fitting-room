@@ -7,6 +7,7 @@
 #        RELAY_API_KEY=...  （以及需要的 RELAY_* 等厂商变量）
 #        APP_ORIGIN=https://fit.example.com
 #        COOKIE_SECURE=1
+#        TRUST_PROXY=1   （前面有 Caddy/nginx 反代时设 1，登录限速才按真实客户端 IP 计）
 #   4. mkdir -p /var/lib/fitting-room/data && chown -R fitting: /var/lib/fitting-room
 #   5. systemctl daemon-reload && systemctl enable --now fitting-room
 [Unit]

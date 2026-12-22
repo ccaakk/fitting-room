@@ -156,6 +156,25 @@ test('login limiter blocks after repeated failures and recovers after the window
   assert.equal(limiter.isBlocked('ip|alice'), false);
 });
 
+test('login limiter accepts a per-key limit and bounds the number of tracked keys', () => {
+  const now = 1_000_000;
+  const limiter = new LoginLimiter({ maxFailures: 5, windowMs: 1000, now: () => now, maxKeys: 3 });
+  limiter.recordFailure('ip|*');
+  limiter.recordFailure('ip|*');
+  // 默认阈值 5 次不拦；按 IP 的较低阈值（2 次）拦住。
+  assert.equal(limiter.isBlocked('ip|*'), false);
+  assert.equal(limiter.isBlocked('ip|*', 2), true);
+
+  const bounded = new LoginLimiter({ maxFailures: 1, windowMs: 1000, now: () => now, maxKeys: 3 });
+  bounded.recordFailure('a');
+  bounded.recordFailure('b');
+  bounded.recordFailure('c');
+  bounded.recordFailure('d');
+  // 超过 maxKeys 时淘汰最旧的 key，map 不会无限增长。
+  assert.equal(bounded.isBlocked('a'), false);
+  assert.equal(bounded.isBlocked('d'), true);
+});
+
 test('mutation guards require the client header and a matching origin', () => {
   assert.equal(checkMutationGuards({ 'x-fr-client': 'web' }, undefined), true);
   assert.equal(checkMutationGuards({}, undefined), false);
