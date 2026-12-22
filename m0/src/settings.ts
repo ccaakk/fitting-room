@@ -1,12 +1,34 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { ROOT, resolveRelayVersion, type AppConfig, type RelayConfig, type RelayVersion } from './config.ts';
+import {
+  isBananaModel,
+  ROOT,
+  resolveRelayVersion,
+  type AppConfig,
+  type RelayConfig,
+  type RelayModelOption,
+  type RelayProtocol,
+  type RelayVersion,
+} from './config.ts';
+import { transaction, type Db } from './db.ts';
 
 /** 本机覆盖配置：优先级高于 .env，不进仓库。 */
 export const SETTINGS_FILE = join(ROOT, 'settings.local.json');
 
 export const RELAY_MODEL_MAX_LENGTH = 100;
 const API_KEY_MAX_LENGTH = 512;
+
+/** 模型设置下拉里默认的可选 AI 模型列表（未自定义时使用），每条带自己的接口协议。 */
+export const DEFAULT_RELAY_MODELS: readonly RelayModelOption[] = [
+  { model: 'tt-image-2.5', protocol: 'media' },
+  { model: 'tt-image-3', protocol: 'media' },
+  { model: 'banana-3', protocol: 'gemini' },
+];
+/** 自定义可选模型列表最多条数（去重后）。 */
+export const RELAY_MODELS_MAX_COUNT = 20;
+
+/** 保存模型列表时每项可为模型名（旧格式，按名称推断协议）或 { model, protocol? }。 */
+export type RelayModelOptionInput = string | { model: string; protocol?: string };
 
 export class RelaySettingsError extends Error {
   readonly status = 400;
@@ -25,6 +47,10 @@ export interface RelaySettings {
   model?: string;
   /** 未设置时按模型名自动推断。 */
   version?: RelayVersion;
+  /** 接口协议：media（/v1/media/generate 异步任务）或 gemini（generateContent 同步）；未设置时跟随 .env，默认 media。 */
+  protocol?: RelayProtocol;
+  /** 自定义的可选 AI 模型列表（每条带接口协议）；未设置时用 DEFAULT_RELAY_MODELS。 */
+  models?: RelayModelOption[];
 }
 
 /** 网页保存时的增量修改：undefined 表示保持不变。 */
@@ -37,6 +63,10 @@ export interface RelaySettingsPatch {
   model?: string;
   /** undefined = 保持；'' = 移除覆盖（按模型名自动推断）；其他 = 显式设置。 */
   version?: RelayVersion | '';
+  /** undefined = 保持；'' = 移除覆盖（回退 .env，默认 media）；其他 = 显式设置。 */
+  protocol?: RelayProtocol | '';
+  /** undefined = 保持；[] = 移除覆盖（回退默认列表）；非空 = 规范化后设置。 */
+  models?: RelayModelOptionInput[];
 }
 
 /** 中转根地址：只接受 http(s)，去掉尾部斜杠以及误粘的 /v1 及之后任何接口路径。 */
@@ -56,8 +86,8 @@ export function normalizeRelayBaseUrl(raw: string): string {
     throw new RelaySettingsError('中转地址不要带查询参数或 #');
   }
   let pathname = url.pathname.replace(/\/+$/, '');
-  // /v1 及其后面都是具体接口路径（/v1/media/generate、/v1/images/generations 等），只保留前面的根路径。
-  pathname = pathname.replace(/\/v1(?:\/.*)?$/, '');
+  // /v1、/v1beta 及其后面都是具体接口路径（/v1/media/generate、/v1/images/generations、/v1beta/models/...:generateContent），只保留前面的根路径。
+  pathname = pathname.replace(/\/v1(?:beta)?(?:\/.*)?$/i, '');
   pathname = pathname.replace(/\/+$/, '');
   return `${url.origin}${pathname}`;
 }
@@ -72,6 +102,65 @@ export function normalizeRelayModel(raw: string): string {
   return model;
 }
 
+/**
+ * 规范化可选 AI 模型列表：接受旧格式字符串（按模型名推断协议）或 { model, protocol? } 对象；
+ * 每项按模型名校验、保序去重（保留先出现项）、限制条数；空数组合法。
+ */
+export function normalizeRelayModelOptions(raw: unknown): RelayModelOption[] {
+  if (!Array.isArray(raw)) throw new RelaySettingsError('可选模型列表必须是数组');
+  const result: RelayModelOption[] = [];
+  raw.forEach((item, index) => {
+    const position = `可选模型列表第 ${index + 1} 项`;
+    let rawModel: string;
+    let rawProtocol: unknown;
+    if (typeof item === 'string') {
+      rawModel = item;
+    } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const entry = item as Record<string, unknown>;
+      if (typeof entry.model !== 'string') throw new RelaySettingsError(`${position}：model 必须是文本`);
+      rawModel = entry.model;
+      rawProtocol = entry.protocol;
+    } else {
+      throw new RelaySettingsError(`${position}必须是模型名或 { model, protocol } 对象`);
+    }
+    let model: string;
+    try {
+      model = normalizeRelayModel(rawModel);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new RelaySettingsError(`${position}：${reason}`);
+    }
+    let protocol: RelayProtocol;
+    if (rawProtocol === undefined) {
+      protocol = isBananaModel(model) ? 'gemini' : 'media';
+    } else if (rawProtocol === 'media' || rawProtocol === 'gemini') {
+      protocol = rawProtocol;
+    } else {
+      throw new RelaySettingsError(`${position}：protocol 只允许 media 或 gemini`);
+    }
+    if (!result.some((entry) => entry.model === model)) result.push({ model, protocol });
+  });
+  if (result.length > RELAY_MODELS_MAX_COUNT) {
+    throw new RelaySettingsError(`可选模型列表最多 ${RELAY_MODELS_MAX_COUNT} 个模型`);
+  }
+  return result;
+}
+
+/** 下拉里展示的可选模型条目：自定义列表或默认列表，当前模型不在列表里时按当前协议补到最前。 */
+export function resolveRelayModelChoices(
+  currentModel: string,
+  currentProtocol: RelayProtocol,
+  override: RelaySettings,
+): RelayModelOption[] {
+  const choices = override.models && override.models.length > 0
+    ? override.models.map((item) => ({ model: item.model, protocol: item.protocol }))
+    : DEFAULT_RELAY_MODELS.map((item) => ({ model: item.model, protocol: item.protocol }));
+  if (currentModel && !choices.some((item) => item.model === currentModel)) {
+    choices.unshift({ model: currentModel, protocol: currentProtocol });
+  }
+  return choices;
+}
+
 function normalizeApiKey(raw: string): string {
   const key = raw.trim();
   if (key.length > API_KEY_MAX_LENGTH) {
@@ -84,9 +173,10 @@ function normalizeApiKey(raw: string): string {
 export function resolveRelayConfig(defaults: RelayConfig, override: RelaySettings): RelayConfig {
   const model = override.model ?? defaults.model;
   const version = resolveRelayVersion(override.version, model);
+  const protocol = override.protocol ?? defaults.protocol;
   const baseUrl = override.baseUrl ?? defaults.baseUrl;
   const apiKey = override.apiKey === '' ? undefined : (override.apiKey ?? defaults.apiKey);
-  return { ...defaults, apiKey, baseUrl, model, version };
+  return { ...defaults, apiKey, baseUrl, model, version, protocol };
 }
 
 function describeFile(file: string): string {
@@ -100,8 +190,18 @@ function writeJsonAtomic(path: string, value: unknown): void {
   renameSync(temp, path);
 }
 
-function parseOverride(file: string, parsed: unknown): RelaySettings {
-  const name = describeFile(file);
+/** 中转设置的读写接口：本机写文件，托管模式写数据库里所有账号共享的全局设置。 */
+export interface RelaySettingsStoreLike {
+  load(): RelaySettings;
+  /** 是否存在任一中转覆盖字段。 */
+  hasOverride(): boolean;
+  effective(): RelayConfig;
+  update(patch: RelaySettingsPatch): RelayConfig;
+  clear(): RelayConfig;
+}
+
+function parseOverride(label: string, parsed: unknown): RelaySettings {
+  const name = label;
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new RelaySettingsError(`${name} 必须是对象`);
   }
@@ -129,6 +229,21 @@ function parseOverride(file: string, parsed: unknown): RelaySettings {
       throw new RelaySettingsError(`${name} 里的 relay.version 只允许 flare 或 sunburst`);
     }
     override.version = raw.version;
+  }
+  if (raw.protocol !== undefined) {
+    if (raw.protocol !== 'media' && raw.protocol !== 'gemini') {
+      throw new RelaySettingsError(`${name} 里的 relay.protocol 只允许 media 或 gemini`);
+    }
+    override.protocol = raw.protocol;
+  }
+  if (raw.models !== undefined) {
+    // 读取时宽松：手改文件/库里坏掉的列表直接忽略（回退默认列表），不让 bootstrap 因脏数据整体失败。
+    try {
+      const models = normalizeRelayModelOptions(raw.models);
+      if (models.length > 0) override.models = models;
+    } catch {
+      // Ignore malformed stored model list.
+    }
   }
   return override;
 }
@@ -160,6 +275,17 @@ export function mergeRelaySettings(current: RelaySettings, patch: RelaySettingsP
     else next.version = patch.version;
   }
 
+  if (patch.protocol !== undefined) {
+    if (patch.protocol === '') delete next.protocol;
+    else next.protocol = patch.protocol;
+  }
+
+  if (patch.models !== undefined) {
+    const models = normalizeRelayModelOptions(patch.models);
+    if (models.length > 0) next.models = models;
+    else delete next.models;
+  }
+
   return next;
 }
 
@@ -168,7 +294,7 @@ function hasFields(value: RelaySettings): boolean {
 }
 
 /** 本机中转设置的读写；defaults 是纯 .env 解析出的中转配置。 */
-export class RelaySettingsStore {
+export class RelaySettingsStore implements RelaySettingsStoreLike {
   constructor(
     private readonly file: string = SETTINGS_FILE,
     private readonly defaults: RelayConfig,
@@ -182,7 +308,7 @@ export class RelaySettingsStore {
     } catch {
       throw new RelaySettingsError(`${describeFile(this.file)} 不是合法 JSON`);
     }
-    return parseOverride(this.file, parsed);
+    return parseOverride(describeFile(this.file), parsed);
   }
 
   /** 覆盖文件里是否存在任一中转字段。 */
@@ -215,7 +341,61 @@ export class RelaySettingsStore {
   }
 }
 
+/** 托管模式：存在 SQLite app_settings 里的共享中转设置，defaults 是纯 .env 解析出的中转配置。 */
+export const RELAY_SETTINGS_KEY = 'relay';
+
+export class DbRelaySettingsStore implements RelaySettingsStoreLike {
+  constructor(
+    private readonly db: Db,
+    private readonly defaults: RelayConfig,
+  ) {}
+
+  load(): RelaySettings {
+    const row = this.db.prepare('SELECT value FROM app_settings WHERE key = ?').get(RELAY_SETTINGS_KEY) as
+      | { value: string }
+      | undefined;
+    if (!row) return {};
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(row.value);
+    } catch {
+      throw new RelaySettingsError('数据库里的中转设置不是合法 JSON');
+    }
+    return parseOverride('数据库里的中转设置', parsed);
+  }
+
+  hasOverride(): boolean {
+    return hasFields(this.load());
+  }
+
+  effective(): RelayConfig {
+    return resolveRelayConfig(this.defaults, this.load());
+  }
+
+  update(patch: RelaySettingsPatch): RelayConfig {
+    return transaction(this.db, () => {
+      const next = mergeRelaySettings(this.load(), patch);
+      if (hasFields(next)) {
+        this.db
+          .prepare(
+            `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+          )
+          .run(RELAY_SETTINGS_KEY, JSON.stringify({ relay: next }), new Date().toISOString());
+      } else {
+        this.db.prepare('DELETE FROM app_settings WHERE key = ?').run(RELAY_SETTINGS_KEY);
+      }
+      return resolveRelayConfig(this.defaults, next);
+    });
+  }
+
+  clear(): RelayConfig {
+    this.db.prepare('DELETE FROM app_settings WHERE key = ?').run(RELAY_SETTINGS_KEY);
+    return resolveRelayConfig(this.defaults, {});
+  }
+}
+
 /** 原地更新 config.relay，让运行中的服务下一次请求立即使用新配置。 */
-export function applyRelaySettings(config: AppConfig, store: RelaySettingsStore): void {
+export function applyRelaySettings(config: AppConfig, store: RelaySettingsStoreLike): void {
   Object.assign(config.relay, store.effective());
 }

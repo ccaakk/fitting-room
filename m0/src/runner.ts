@@ -118,6 +118,14 @@ function chooseImageExtension(contentType: string | null, url: string): string {
   if (type.includes('png')) return '.png';
   if (type.includes('webp')) return '.webp';
   if (type.includes('jpeg') || type.includes('jpg')) return '.jpg';
+  if (url.startsWith('data:')) {
+    // Gemini 协议会把生成图片作为 data URL 返回；避免对整个多 MB 字符串做 URL 解析。
+    const head = url.slice(5, url.indexOf(',') >= 0 ? url.indexOf(',') : 64).toLowerCase();
+    if (head.includes('png')) return '.png';
+    if (head.includes('webp')) return '.webp';
+    if (head.includes('jpeg') || head.includes('jpg')) return '.jpg';
+    return '.png';
+  }
   const pathname = new URL(url).pathname.toLowerCase();
   const ext = extname(pathname);
   return ['.png', '.jpg', '.jpeg', '.webp'].includes(ext) ? ext : '.png';

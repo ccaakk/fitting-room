@@ -12,7 +12,7 @@
 src/cli.ts                       命令行入口
 src/web.ts                       本机预览服务（只监听 127.0.0.1）
 src/run-service.ts               试衣前的凭证检查与执行，CLI 和预览页共用
-src/settings.ts                  本机中转设置覆盖（settings.local.json，优先级高于 .env）
+src/settings.ts                  中转设置覆盖（本地模式写 settings.local.json；托管模式写数据库全局设置）
 src/models.ts                    模特库：内置模特、自定义模特、姿势存储和图片路径校验
 src/model-presets.ts             可生成的姿势预设和英文提示词
 src/pose-gen.ts                  姿势生成：请求体、提交轮询、费用记录和运行目录
@@ -64,7 +64,7 @@ runs/uploads/                    预览页临时上传的衣服图（只在本�
    - `SAMPLE_UNIT_COST_CNY`：按你的中转账单填写每张图的人民币单价；不填会拒绝真实调用。支持 `${VAR}` 引用，例如 `${BAILIAN_UNIT_COST_CNY}` 会让生图单价跟随该配置。
    - 所选模型必须支持 `size: 1024x1024` 和 `size: 1024x1536`，返回 `data[0].b64_json` 或 `data[0].url` 均可。
 3. **试衣与图片交付**：
-   - 中转（默认，推荐）：直接复用 `SAMPLE_API_KEY`；也可单独填 `RELAY_API_KEY`。模型默认 `tt-image-2.5`，可用 `RELAY_TRYON_MODEL` 或 `RELAY_VERSION`（`flare` / `sunburst`）调整。`RELAY_UNIT_COST_CNY` 只用于保守估算，默认 ¥0.05/次。中转的 Key、地址、模型和版本也可以在预览页右上角“模型设置”里改，保存到本机 `settings.local.json`，覆盖 `.env` 的 `RELAY_*` 字段，不用重启。
+   - 中转（默认，推荐）：直接复用 `SAMPLE_API_KEY`；也可单独填 `RELAY_API_KEY`。模型默认 `tt-image-2.5`，可用 `RELAY_TRYON_MODEL` 或 `RELAY_VERSION`（`flare` / `sunburst`）调整；接口协议默认 `media`（`/v1/media/generate` 异步任务），可用 `RELAY_PROTOCOL=gemini` 切到 Gemini 兼容的 `/v1beta/models/{model}:generateContent`（`x-goog-api-key`，同步返回图片，banana 系列模型如 `banana-3` 用这个接口）。`RELAY_UNIT_COST_CNY` 只用于保守估算，默认 ¥0.05/次。中转的 Key、地址、模型（下拉选择）、接口协议和版本也可以在预览页右上角“模型设置”里改，保存到本机 `settings.local.json`，覆盖 `.env` 的 `RELAY_*` 字段，不用重启。
    - 百炼（可选）：北京地域 API Key，填 `DASHSCOPE_API_KEY`。本地样图自动走百炼临时存储，无需配置 OSS。
    - OSS（可选）：只有运行 Aidge 本地样图用例时才需要。华北 2（北京）Bucket，填 `OSS_BUCKET`、`OSS_ACCESS_KEY_ID`、`OSS_ACCESS_KEY_SECRET`；不跑 Aidge 可全部留空。
    - Aidge（可选）：已开通并拿到 API Key 时填 `AIDGE_API_KEY`；未开通就跳过 `aidge-*` 用例。若没有 OSS，也可把对应样图改成公网 HTTPS URL。
@@ -78,7 +78,7 @@ npm run preview                      # 启动后打开 http://127.0.0.1:5173
 
 - 只监听 `127.0.0.1`，不需要登录，也不对公网开放；按 `Ctrl+C` 停止。端口被占用时用 `M0_WEB_PORT=5174 npm run preview` 换端口。
 - 打开即可看到 `runs/` 里已有的试衣结果，不产生费用。
-- **模型设置**：顶栏右上角“模型设置”可填写中转 API Key、中转地址、模型名和版本（`自动` / `flare` / `sunburst`），保存在本机 `settings.local.json`（已 gitignore），优先级高于 `.env` 的 `RELAY_*` 配置，保存后下一次试衣或生成姿势立即生效，命令行同样读取这份覆盖。Key 输入框留空表示保持已保存的 Key，输入框旁的“显示 / 隐藏”按钮可切换正在输入的 Key 明文 / 掩码（默认掩码，每次打开弹窗都恢复掩码）；保存后只显示是否已配置和尾号，不回显已保存的明文；“清除 Key”会连 `.env` 里的 Key 一起停用（试衣会被拒绝，直到重新填写）；“恢复 .env 配置”删除本机覆盖文件。
+- **模型设置**：顶栏右上角“模型设置”可填写中转 API Key、中转地址，从下拉选择模型和“接口协议”（`中转媒体接口`：`/v1/media/generate` 异步任务；`Gemini generateContent 接口`：`/v1beta/models/{model}:generateContent`，用 `x-goog-api-key` 鉴权、同步返回图片，banana 系列如 `banana-3` 选这个），并选择版本（`自动` / `flare` / `sunburst`，只有 tt-image 系列 + 中转媒体接口使用；模型名含 banana 而协议仍选中转媒体接口时弹窗会提醒）。设置保存在本机 `settings.local.json`（已 gitignore），优先级高于 `.env` 的 `RELAY_*` 配置，保存后下一次试衣或生成姿势立即生效，命令行同样读取这份覆盖。模型下拉的选项来自“AI 模型列表（全站可选）”：默认是 `tt-image-2.5`（媒体）、`tt-image-3`（媒体）、`banana-3`（Gemini），每个条目带自己的接口协议，可在弹窗里用输入框和协议下拉添加（最多 20 个、不能有空白字符、同名会去重，旧版字符串列表会自动按名称推断协议），点条目上的协议标签（`媒体` / `Gemini`）可切换该模型协议，点 × 移除，点“保存”后生效；当前模型不在列表里时会按当前协议自动补到下拉最前面；自定义后可用“恢复默认列表”清掉列表覆盖（当前模型与其他中转设置保持不变）。切换模型或协议时弹窗会把“接口协议”下拉与所选条目的协议同步。Key 输入框留空表示保持已保存的 Key，输入框旁的“显示 / 隐藏”按钮可切换正在输入的 Key 明文 / 掩码（默认掩码，每次打开弹窗都恢复掩码）；保存后只显示是否已配置和尾号，不回显已保存的明文；“清除 Key”会连 `.env` 里的 Key 一起停用（试衣会被拒绝，直到重新填写）；“恢复 .env 配置”删除本机覆盖文件。
 - **模特与姿势**：内置男女模特和自己导入的模特都按“模特 → 姿势”选择，试衣用选中的姿势图。点“导入模特”填名字并上传一张全身照（单人、头脚完整、正面、光线均匀，JPEG/PNG/WebP ≤10MB）。
   - **不勾选“生成棚拍套图”**（默认）：保存后原图立刻能当“原图”姿势试衣，不自动生成、不产生费用。
   - **勾选“生成棚拍套图”**：保存后自动依次生成 6 张白底姿势（白底标准正面、正面自然站姿、侧身 45°、自然行走、单手叉腰、重心偏一侧），服装统一换成纯白圆领 T 恤、深色直筒长裤和白鞋，背景换成纯白棚拍；上传原图只作为生成参考，不显示在姿势里。费用为 6 × `RELAY_UNIT_COST_CNY`（当前 ¥0.30），逐张记账，失败的那张可以单独重试。还没有生成出第一张时，卡片显示“等待生成”，不能用来试衣。
@@ -95,7 +95,7 @@ npm run preview                      # 启动后打开 http://127.0.0.1:5173
 
 ### 托管网页端（多用户）
 
-`npm run preview` 是不用登录的本机工具；`npm run serve` 是给几个熟人一起用的托管入口：独立账号 + 登录，每人各自的模特、衣柜、历史放在 `DATA_DIR` 下的 SQLite 和按用户分的图片目录里。中转 Key 只来自服务端环境变量，页面上不显示“模型设置”。不做公开注册、SSO、找回密码。
+`npm run preview` 是不用登录的本机工具；`npm run serve` 是给几个熟人一起用的托管入口：独立账号 + 登录，每人各自的模特、衣柜、历史放在 `DATA_DIR` 下的 SQLite 和按用户分的图片目录里。中转 Key / 中转地址 / 模型默认取自服务端环境变量；管理员登录后可在右上角“模型设置”修改：模型从下拉选择，接口协议可选“中转媒体接口”（`/v1/media/generate`）或“Gemini generateContent 接口”（`/v1beta/models/{model}:generateContent`，banana 系列如 `banana-3` 用后者），管理员可维护“AI 模型列表”（每条带自己的协议，默认 `tt-image-2.5`（媒体）、`tt-image-3`（媒体）、`banana-3`（Gemini），可增删和切换协议，最多 20 个），保存到 `DATA_DIR/fr.sqlite` 的 `app_settings` 表，立即对所有账号共享生效。管理员自己始终使用“模型设置”里的全局默认模型与协议；普通用户看不到“模型设置”，但页面顶部会出现“AI 模型”下拉框，可从管理员配置的列表里选择自己后续试衣/姿势使用的模型（选择哪个模型就用该条目自带的协议），选择按账号保存在 SQLite 的 `users.preferred_model`（启动时自动迁移），换浏览器/设备仍记得，未选择或所选模型被管理员移除时回退管理员当前全局默认；下拉里也有“跟随管理员默认”选项可清除自己的偏好。普通用户只拿到可选模型名与自己的选择，拿不到接口协议、Key/地址或完整列表配置。不做公开注册、SSO、找回密码。
 
 1. **本机试跑**（http 调试必须关闭 Secure Cookie）：
 
@@ -105,6 +105,7 @@ npm run preview                      # 启动后打开 http://127.0.0.1:5173
    ```
 
    首次登录会强制修改密码；管理员在页面右上角“用户管理”里建号（生成一次性临时密码）、重置密码、禁用/启用、设每人月度花费上限（留空为不限）。每次试衣/生成姿势前会先检查该用户当月预估花费，超限直接拒绝，不会调用厂商；失败调用也保守计入。
+   管理员右上角“生图记录”可查看全部用户的试衣/姿势生成记录（`runs` 表）：支持按用户名、任务 ID、模型、错误信息、摘要关键词搜索，按类型（试衣/姿势）和状态（成功/失败/进行中）筛选，分页加载，并可预览/下载任意用户的结果图（`GET /api/admin/runs`、`GET /api/admin/runs/:runId/result`，仅管理员可访问）。
 
 2. **旧本机数据归到管理员名下**（可选，可重复执行，旧目录不动）：
 
@@ -117,11 +118,12 @@ npm run preview                      # 启动后打开 http://127.0.0.1:5173
 3. **生产部署（Docker，推荐）**：按 `deploy/DEPLOY.md` 一步步做——`docker compose up -d` 起 `app`（Node 服务，只 `expose 8787`，不映射公网）和 `caddy`（80/443 自动 HTTPS），配置放 `deploy/fitting.env`（`APP_ORIGIN`、`RELAY_API_KEY` 等），数据在命名卷里，用 `deploy/backup.sh` 备份。裸机部署仍可用 `deploy/fitting-room.service` + `deploy/Caddyfile`：服务器上填好 `.env`（`RELAY_API_KEY` 等厂商变量、`DATA_DIR`、`APP_ORIGIN=https://你的域名`、`COOKIE_SECURE=1`、`TRUST_PROXY=1`），服务默认只监听 `127.0.0.1:8787`（可用 `HOST` 覆盖），前面用 Caddy 反代 HTTPS。数据目录权限保持 0700，定期备份 `DATA_DIR/fr.sqlite` 和 `DATA_DIR/users/`；备份前先用 SQLite 的 `backup()` / `VACUUM INTO` 或先停服务，不要直接拷贝正在写入的 WAL 文件。
 
 4. **安全注意**：
-   - 中转 Key 只在服务器环境文件里（建议权限 0600），不进数据库、不进日志、不进接口响应。开发机上曾经明文存过 Key 的 `.env` / `settings.local.json` 上线前请换新 Key，且不要复制进仓库或新的数据目录。
+   - 中转 Key 来自服务器环境文件（建议权限 0600），或管理员在网页“模型设置”里保存的共享设置（明文存在 `DATA_DIR/fr.sqlite` 的 `app_settings` 表里，权限与备份文件按同等敏感级别保管，备份脚本要限制访问权限）；不进日志、不进接口响应（接口只返回是否已配置与尾号）。开发机上曾经明文存过 Key 的 `.env` / `settings.local.json` 上线前请换新 Key，且不要复制进仓库或新的数据目录。
    - 登录失败按“用户名 + 来源 IP”限速 5 次/15 分钟，同一来源 IP 跨用户名的失败合计 20 次/15 分钟也会被拦；放在 Caddy/nginx 后面时必须设 `TRUST_PROXY=1`（按 `X-Forwarded-For` 最右一项计来源 IP），否则所有访客都被当成回环地址，一个人输错就能把别人也锁住。Cookie `fr_session` 为 `HttpOnly; SameSite=Lax`（生产加 `Secure`），30 天绝对过期；退出、禁用、改密、管理员重置都会让该用户会话失效。
    - 所有响应带 `X-Content-Type-Options: nosniff` 和 `Content-Security-Policy: frame-ancestors 'none'`；用户照片、结果图和静态页均为 `Cache-Control: private, no-store`，不留在共享缓存里。
    - 所有非 GET 请求要求 `X-FR-Client: web` 头，配置了 `APP_ORIGIN` 时还要求 `Origin` 一致。
-   - 托管入口不读取 `settings.local.json`；即便文件存在也不会生效。
+   - 托管入口不读取 `settings.local.json`；即便文件存在也不会生效。托管模式的中转设置存在数据库，本地预览 / 命令行仍只读 `settings.local.json`、不读数据库。管理员保存的共享设置通过进程内配置立即生效，服务请保持单进程运行（不要对同一 `DATA_DIR` 同时起多个 app 进程）。
+   - 管理员可把中转地址改成任意 http(s) 地址，服务随后会向该地址发起请求；管理员还能看到所有用户的生图记录和结果图——只把管理员权限授予可信的人，生产上建议配合出站网络白名单。
 
 ### 命令行流程
 

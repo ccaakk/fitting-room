@@ -15,7 +15,7 @@ import {
   SESSION_COOKIE,
   type SessionUser,
 } from './auth.ts';
-import { loadConfig, ROOT, type AppConfig } from './config.ts';
+import { loadConfig, ROOT, resolveRelayVersion, type AppConfig, type RelayConfig, type RelayModelOption } from './config.ts';
 import type { Db } from './db.ts';
 import { normalizeUploadImage, UPLOAD_MAX_BYTES } from './image-prep.ts';
 import { findPosePreset, POSE_PRESETS, type PosePreset } from './model-presets.ts';
@@ -34,16 +34,22 @@ import { loadRunRecords, writeReport } from './report.ts';
 import { AssetUrlResolver, executeCase } from './runner.ts';
 import {
   dbRunRecorder,
+  listAdminRuns,
   listRuns as listRunsFromDb,
   monthlySpendCny,
   QuotaExceededError,
+  type AdminRunFilter,
 } from './run-store.ts';
 import {
   applyRelaySettings,
+  DbRelaySettingsStore,
   RelaySettingsError,
   RelaySettingsStore,
+  resolveRelayModelChoices,
   SETTINGS_FILE,
+  type RelaySettings,
   type RelaySettingsPatch,
+  type RelaySettingsStoreLike,
 } from './settings.ts';
 import { RUNS_DIR } from './ledger.ts';
 import {
@@ -60,6 +66,7 @@ import {
   resetUserPassword,
   setUserDisabled,
   setUserMonthlyCap,
+  setUserPreferredModel,
   UserError,
   type UserRecord,
 } from './users.ts';
@@ -377,6 +384,8 @@ export type PoseGenerateFn = (input: {
   source: Buffer;
   style: ModelStyle;
   preservePrompt: string;
+  /** 当前请求的生效配置（托管普通用户会带上其选择的模型与协议）。 */
+  config: AppConfig;
 }) => Promise<{ record: PoseRunRecord; image?: Buffer }>;
 
 /** 托管模式配置：设置后启用登录、按用户隔离数据、关闭本机 relay 设置。 */
@@ -387,7 +396,7 @@ export interface HostedConfig {
   /** 生产必须 true（HTTPS）；本地 http 调试用 false。 */
   cookieSecure: boolean;
   limiter: LoginLimiter;
-  /** 站点源，例如 https://fit.example.com；设置后非 GET 请求的 Origin 必须与它一致。 */
+  /** 站点源，例如 https://fitexample.top；设置后非 GET 请求的 Origin 必须与它一致。 */
   appOrigin?: string;
   /** 显式信任反向代理（TRUST_PROXY=1）时，登录限速按 X-Forwarded-For 最右一项识别来源 IP。 */
   trustProxy?: boolean;
@@ -413,8 +422,8 @@ interface ServerDeps {
   models?: ModelStore;
   /** 衣柜存储；测试时可指向临时目录。 */
   wardrobe?: WardrobeStore;
-  /** 本机中转设置覆盖（settings.local.json）；未注入时相关接口返回 500。 */
-  settings?: RelaySettingsStore;
+  /** 中转设置覆盖：本地模式是 settings.local.json，托管模式是数据库里的共享设置；未注入时相关接口返回 500。 */
+  settings?: RelaySettingsStoreLike;
   listRuns?: () => StoredRunRecord[];
   /** 测试时注入假执行函数，默认走真实中转调用。 */
   execute?: (plan: CasePlan, config: AppConfig, assets: AssetMap) => Promise<RunRecord>;
@@ -433,6 +442,44 @@ interface ServerDeps {
   budget?: () => { reservedCny: number };
   /** 当前用户的 /api/bootstrap 身份信息。 */
   me?: () => Record<string, unknown>;
+  /** 托管普通用户的可选模型视图：bootstrap 只暴露模型名，不含协议/Key/地址。 */
+  relayUserView?: {
+    defaultModel: string;
+    preferredModel: string | null;
+    models: string[];
+  };
+}
+
+/** 当前全局模型目录：管理员自定义列表（含每条协议）或默认列表，当前模型不在列表里时补到最前。 */
+function relayCatalog(relay: RelayConfig, override: RelaySettings): RelayModelOption[] {
+  return resolveRelayModelChoices(relay.model, relay.protocol, override);
+}
+
+/** 按模型列表条目生成生效中转配置：模型与协议取自条目，版本按覆盖或条目模型名推断。 */
+function relayConfigForChoice(relay: RelayConfig, override: RelaySettings, entry: RelayModelOption): RelayConfig {
+  return {
+    ...relay,
+    model: entry.model,
+    protocol: entry.protocol,
+    version: resolveRelayVersion(override.version, entry.model),
+  };
+}
+
+/** 普通用户公开的中转信息：只有名称和结果，不含协议、Key、地址、覆盖状态。 */
+function publicRelayPayload(
+  relay: RelayConfig,
+  models: readonly string[],
+  defaultModel: string,
+  preferredModel: string | null,
+): Record<string, unknown> {
+  return {
+    model: relay.model,
+    version: relay.version,
+    unitCostCny: relay.unitCostCny,
+    models: [...models],
+    defaultModel,
+    preferredModel,
+  };
 }
 
 function budgetOf(deps: ServerDeps): { reservedCny: number } {
@@ -449,14 +496,14 @@ function requireModels(deps: ServerDeps): ModelStore {
   return deps.models;
 }
 
-function requireSettings(deps: ServerDeps): RelaySettingsStore {
-  if (!deps.settings) throw new WebError('本机设置未初始化', 500);
+function requireSettings(deps: ServerDeps): RelaySettingsStoreLike {
+  if (!deps.settings) throw new WebError('中转设置未初始化', 500);
   return deps.settings;
 }
 
 /**
  * 中转配置的网页展示对象。Key 只给"是否已配置 + 尾号"，绝不返回明文。
- * overrideActive 表示 settings.local.json 里有覆盖 .env 的字段。
+ * overrideActive 表示设置有覆盖 .env 默认值的字段（本地是 settings.local.json，托管是数据库共享设置）。
  */
 function relayPayload(deps: ServerDeps): Record<string, unknown> {
   const relay = deps.config.relay;
@@ -465,23 +512,28 @@ function relayPayload(deps: ServerDeps): Record<string, unknown> {
   return {
     model: relay.model,
     version: relay.version,
+    protocol: relay.protocol,
     baseUrl: relay.baseUrl,
     keyConfigured: Boolean(relay.apiKey),
     keyHint: key.length > 8 ? `尾号 ${key.slice(-4)}` : undefined,
     unitCostCny: relay.unitCostCny,
+    models: relayCatalog(relay, override),
+    modelsOverride: Boolean(override.models),
     overrideActive: Object.keys(override).length > 0,
     versionOverride: Boolean(override.version),
   };
 }
 
-/** 托管模式给用户的安全模型信息：只有模型名、版本、单价，不含 Key/baseUrl/keyHint。 */
+/** 托管模式给普通用户的安全模型信息：模型名/版本/单价、可选模型名与自己的选择；不含协议、Key、地址。 */
 function relayPublicPayload(deps: ServerDeps): Record<string, unknown> {
   const relay = deps.config.relay;
-  return {
-    model: relay.model,
-    version: relay.version,
-    unitCostCny: relay.unitCostCny,
-  };
+  const view = deps.relayUserView;
+  if (view) {
+    return publicRelayPayload(relay, view.models, view.defaultModel, view.preferredModel);
+  }
+  const override = deps.settings?.load() ?? {};
+  const models = relayCatalog(relay, override).map((item) => item.model);
+  return publicRelayPayload(relay, models, relay.model, null);
 }
 
 function posePayload(modelId: string, pose: ModelPose): Record<string, unknown> {
@@ -620,11 +672,12 @@ function safeRunFile(filePath: string, runsRoot: string = RUNS_DIR): string | un
 }
 
 /** 下载原图时的文件名：tryon-<runId>.<ext>；扩展名只认图片格式，runId 清洗为安全字符。 */
-export function resultDownloadFilename(record: Pick<RunRecord, 'runId' | 'resultFile'>): string {
+export function resultDownloadFilename(record: Pick<RunRecord, 'runId' | 'resultFile'> & { kind?: string }): string {
   const ext = extname(record.resultFile ?? '').toLowerCase();
   const safeExt = ['.png', '.jpg', '.jpeg', '.webp'].includes(ext) ? ext : '.jpg';
   const safeRunId = record.runId.replace(/[^A-Za-z0-9._-]/g, '_');
-  return `tryon-${safeRunId}${safeExt}`;
+  const prefix = record.kind === 'pose' ? 'pose' : 'tryon';
+  return `${prefix}-${safeRunId}${safeExt}`;
 }
 
 function historyItem(record: StoredRunRecord): Record<string, unknown> {
@@ -675,7 +728,7 @@ function bootstrap(deps: ServerDeps): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     catalog: catalogPayload(deps.assets, deps.models),
     wardrobe: (deps.wardrobe?.list() ?? []).map(wardrobePayload),
-    relay: deps.currentUser ? relayPublicPayload(deps) : relayPayload(deps),
+    relay: deps.currentUser && !deps.currentUser.isAdmin ? relayPublicPayload(deps) : relayPayload(deps),
     budget: budgetOf(deps),
     history: records.map(historyItem),
   };
@@ -955,7 +1008,7 @@ async function handlePoseGenerate(
     source: { bytes: input.source, mime: 'image/jpeg' },
     style: input.style,
     preservePrompt: input.preservePrompt,
-    config: deps.config,
+    config: input.config,
   }));
   const outcome = await generate({
     modelId,
@@ -963,6 +1016,7 @@ async function handlePoseGenerate(
     source,
     style: model.style,
     preservePrompt: model.preservePrompt,
+    config: deps.config,
   });
   if (outcome.record.status !== 'succeeded' || !outcome.image) {
     throw new WebError(`生成失败：${outcome.record.error ?? '没有返回图片'}`, 502);
@@ -1022,6 +1076,15 @@ function parseVersionPatch(raw: unknown): RelaySettingsPatch['version'] {
   throw new WebError('version 只允许 flare、sunburst 或 auto');
 }
 
+function parseProtocolPatch(raw: unknown): RelaySettingsPatch['protocol'] {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') throw new WebError('protocol 必须是 media、gemini 或 auto');
+  const value = raw.trim();
+  if (value === '' || value === 'auto') return '';
+  if (value === 'media' || value === 'gemini') return value;
+  throw new WebError('protocol 只允许 media、gemini 或 auto');
+}
+
 /** 保存本机中转设置：留空的 Key 保持原值，空串的地址/模型回退 .env。 */
 async function handleRelaySettingsSave(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
   const store = requireSettings(deps);
@@ -1047,18 +1110,71 @@ async function handleRelaySettingsSave(req: IncomingMessage, res: ServerResponse
   }
   const version = parseVersionPatch(root.version);
   if (version !== undefined) patch.version = version;
+  const protocol = parseProtocolPatch(root.protocol);
+  if (protocol !== undefined) patch.protocol = protocol;
+  if (root.models !== undefined) {
+    if (!Array.isArray(root.models)) throw new WebError('models 必须是数组');
+    for (const item of root.models) {
+      if (typeof item === 'string') continue;
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new WebError('models 每项必须是模型名或 { model, protocol } 对象');
+      }
+      const entry = item as Record<string, unknown>;
+      if (typeof entry.model !== 'string') throw new WebError('models 每项的 model 必须是文本');
+      if (entry.protocol !== undefined && typeof entry.protocol !== 'string') {
+        throw new WebError('models 每项的 protocol 必须是 media 或 gemini');
+      }
+    }
+    // 规范化（空项、空白、超长、超条数、协议值）在 store.update 里统一做，失败抛 RelaySettingsError。
+    patch.models = root.models as NonNullable<RelaySettingsPatch['models']>;
+  }
 
   // 校验失败抛 RelaySettingsError，不会落盘。
   const next = store.update(patch);
   Object.assign(deps.config.relay, next);
-  sendJson(res, 200, { relay: relayPayload(deps), budget: budgetSnapshot() });
+  const body: Record<string, unknown> = { relay: relayPayload(deps) };
+  // 托管模式下花费是按用户记的，这里不返回全局账本；本地模式保持原样。
+  if (!deps.hosted) body.budget = budgetSnapshot();
+  sendJson(res, 200, body);
 }
 
-/** 删除本机覆盖，恢复 .env 里的中转配置。 */
+/** 普通用户选择自己的 AI 模型：按账号存 users.preferred_model；空串清除偏好、回退管理员全局默认。 */
+async function handleMyModelSave(
+  req: IncomingMessage,
+  res: ServerResponse,
+  user: SessionUser,
+  deps: ServerDeps,
+): Promise<void> {
+  if (user.isAdmin) throw new WebError('管理员请在“模型设置”里修改全局模型', 403);
+  const body = asObject(await readBody(req));
+  if (typeof body.model !== 'string') throw new WebError('model 必须是文本');
+  const requested = body.model.trim();
+  const override = deps.settings?.load() ?? {};
+  const catalog = relayCatalog(deps.config.relay, override);
+  let entry: RelayModelOption | undefined;
+  if (requested) {
+    entry = catalog.find((item) => item.model === requested);
+    if (!entry) throw new WebError('请选择管理员配置的模型', 400);
+  }
+  setUserPreferredModel(deps.hosted!.db, user.id, entry ? entry.model : null);
+  const relay = entry ? relayConfigForChoice(deps.config.relay, override, entry) : deps.config.relay;
+  sendJson(res, 200, {
+    relay: publicRelayPayload(
+      relay,
+      catalog.map((item) => item.model),
+      deps.config.relay.model,
+      entry ? entry.model : null,
+    ),
+  });
+}
+
+/** 删除中转设置覆盖，恢复 .env 里的中转配置。 */
 function handleRelaySettingsReset(res: ServerResponse, deps: ServerDeps): void {
   const store = requireSettings(deps);
   Object.assign(deps.config.relay, store.clear());
-  sendJson(res, 200, { relay: relayPayload(deps), budget: budgetSnapshot() });
+  const body: Record<string, unknown> = { relay: relayPayload(deps) };
+  if (!deps.hosted) body.budget = budgetSnapshot();
+  sendJson(res, 200, body);
 }
 
 function round4(value: number): number {
@@ -1127,7 +1243,9 @@ function userStoresFor(deps: ServerDeps, hosted: HostedConfig, userId: number): 
 
 /**
  * 托管模式：把基础 deps 变成"当前用户"的作用域。
- * 模特/衣柜/运行目录全部换成该用户的，记账器绑定该用户的月度额度，本机 relay 设置不再生效。
+ * 模特/衣柜/运行目录全部换成该用户的，记账器绑定该用户的月度额度；
+ * 中转设置保留共享 store，供管理员 bootstrap 展示覆盖状态（普通用户只拿到可选模型名与自己的选择）。
+ * 普通用户若在管理员模型列表里选过模型，则本次请求的生效配置换成该条目自带的模型与协议；管理员始终用全局默认。
  */
 function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
   const hosted = deps.hosted!;
@@ -1135,12 +1253,23 @@ function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
   const { models, wardrobe } = userStoresFor(deps, hosted, user.id);
   const recorder = dbRunRecorder(hosted.db, user.id, user.monthlyCapCny);
   const allowedRoots = [paths.root];
+  const override = deps.settings?.load() ?? {};
+  const catalog = relayCatalog(deps.config.relay, override);
+  let scopedConfig = deps.config;
+  let activePreferredModel: string | null = null;
+  if (!user.isAdmin && user.preferredModel) {
+    const entry = catalog.find((item) => item.model === user.preferredModel);
+    if (entry) {
+      scopedConfig = { ...deps.config, relay: relayConfigForChoice(deps.config.relay, override, entry) };
+      activePreferredModel = entry.model;
+    }
+  }
   const scoped: ServerDeps = {
     ...deps,
+    config: scopedConfig,
     hosted: undefined,
     models,
     wardrobe,
-    settings: undefined,
     uploadsDir: paths.uploadsDir,
     runsDir: paths.runsDir,
     allowedRoots,
@@ -1149,6 +1278,13 @@ function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
     me: () => userPayload(hosted, user),
     listRuns: () => listRunsFromDb(hosted.db, user.id, { kind: 'tryon' }),
     refreshReport: () => undefined,
+    relayUserView: user.isAdmin
+      ? undefined
+      : {
+          defaultModel: deps.config.relay.model,
+          preferredModel: activePreferredModel,
+          models: catalog.map((item) => item.model),
+        },
   };
   if (!deps.execute) {
     scoped.execute = (plan, config, assets) =>
@@ -1165,7 +1301,7 @@ function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
         source: { bytes: input.source, mime: 'image/jpeg' },
         style: input.style,
         preservePrompt: input.preservePrompt,
-        config: deps.config,
+        config: input.config,
         runsDir: paths.runsDir,
         recorder,
       });
@@ -1295,7 +1431,100 @@ async function handleAdmin(
     sendJson(res, 200, { month, users });
     return;
   }
+  if (method === 'GET' && path === '/api/admin/runs') {
+    sendJson(res, 200, adminRunsPayload(hosted, url));
+    return;
+  }
+  const runResultMatch = /^\/api\/admin\/runs\/([^/]+)\/result$/.exec(path);
+  if (method === 'GET' && runResultMatch) {
+    let runId: string;
+    try {
+      runId = decodeURIComponent(runResultMatch[1]!);
+    } catch {
+      sendText(res, 404, '结果图不存在');
+      return;
+    }
+    serveAdminRunResult(res, runId, hosted, url.searchParams.get('download') === '1');
+    return;
+  }
   sendText(res, 404, '没有这个接口');
+}
+
+const ADMIN_RUNS_MAX_LIMIT = 200;
+const ADMIN_RUNS_QUERY_MAX_LENGTH = 100;
+
+/** 解析管理员生图记录的查询参数；非法值抛 WebError(400)。 */
+function parseAdminRunsFilter(url: URL): AdminRunFilter {
+  const params = url.searchParams;
+  const q = (params.get('q') ?? '').trim();
+  if (q.length > ADMIN_RUNS_QUERY_MAX_LENGTH) {
+    throw new WebError(`搜索关键词不能超过 ${ADMIN_RUNS_QUERY_MAX_LENGTH} 个字符`);
+  }
+  const kindRaw = (params.get('kind') ?? '').trim();
+  if (kindRaw && kindRaw !== 'tryon' && kindRaw !== 'pose') {
+    throw new WebError('kind 只允许 tryon 或 pose');
+  }
+  const statusRaw = (params.get('status') ?? '').trim();
+  if (statusRaw && statusRaw !== 'succeeded' && statusRaw !== 'failed' && statusRaw !== 'reserved') {
+    throw new WebError('status 只允许 succeeded、failed 或 reserved');
+  }
+  let limit = 100;
+  const limitRaw = (params.get('limit') ?? '').trim();
+  if (limitRaw) {
+    if (!/^\d+$/.test(limitRaw)) throw new WebError(`limit 必须是 1-${ADMIN_RUNS_MAX_LIMIT} 的整数`);
+    limit = Number(limitRaw);
+    if (limit < 1 || limit > ADMIN_RUNS_MAX_LIMIT) {
+      throw new WebError(`limit 必须是 1-${ADMIN_RUNS_MAX_LIMIT} 的整数`);
+    }
+  }
+  const beforeStartedAt = (params.get('beforeStartedAt') ?? '').trim();
+  const beforeRunId = (params.get('beforeRunId') ?? '').trim();
+  if (Boolean(beforeStartedAt) !== Boolean(beforeRunId)) {
+    throw new WebError('beforeStartedAt 和 beforeRunId 必须同时提供');
+  }
+  const filter: AdminRunFilter = { q, limit };
+  if (kindRaw === 'tryon' || kindRaw === 'pose') filter.kind = kindRaw;
+  if (statusRaw === 'succeeded' || statusRaw === 'failed' || statusRaw === 'reserved') filter.status = statusRaw;
+  if (beforeStartedAt && beforeRunId) filter.before = { startedAt: beforeStartedAt, runId: beforeRunId };
+  return filter;
+}
+
+function adminRunsPayload(hosted: HostedConfig, url: URL): Record<string, unknown> {
+  const page = listAdminRuns(hosted.db, parseAdminRunsFilter(url));
+  return {
+    runs: page.rows.map((row) => {
+      const resultUrl = row.hasResult ? `/api/admin/runs/${encodeURIComponent(row.runId)}/result` : undefined;
+      return {
+        ...row,
+        resultUrl,
+        downloadUrl: resultUrl ? `${resultUrl}?download=1` : undefined,
+      };
+    }),
+    matched: page.matched,
+    spendCny: round4(page.spendCny),
+  };
+}
+
+/** 管理员查看任意用户的生图结果：只允许读取该条记录所属用户 runs 目录内的文件。 */
+function serveAdminRunResult(res: ServerResponse, runId: string, hosted: HostedConfig, download: boolean): void {
+  const row = hosted.db.prepare('SELECT user_id, kind, result_file FROM runs WHERE run_id = ?').get(runId) as
+    | { user_id: number; kind: string; result_file: string | null }
+    | undefined;
+  if (!row?.result_file) {
+    sendText(res, 404, '结果图不存在');
+    return;
+  }
+  const filePath = safeRunFile(resolve(ROOT, row.result_file), userPaths(hosted.dataDir, row.user_id).runsDir);
+  if (!filePath) {
+    sendText(res, 404, '结果图不存在');
+    return;
+  }
+  sendFile(res, filePath, {
+    noStore: true,
+    ...(download
+      ? { downloadFilename: resultDownloadFilename({ runId, resultFile: row.result_file, kind: row.kind }) }
+      : {}),
+  });
 }
 
 /** 本地模式与托管模式共用的路由表；deps 在托管模式下已经是当前用户的作用域。 */
@@ -1483,8 +1712,28 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, deps: Se
     sendJson(res, 403, { error: '首次登录请先修改密码', code: 'password_change_required' });
     return;
   }
+  if (path === '/api/me/model') {
+    if (method === 'PUT') {
+      await handleMyModelSave(req, res, user, deps);
+      return;
+    }
+    sendJson(res, 405, { error: '不支持的请求方法' });
+    return;
+  }
   if (path === '/api/settings/relay') {
-    sendJson(res, 403, { error: '托管模式不支持修改模型设置' });
+    if (!user.isAdmin) {
+      sendJson(res, 403, { error: '需要管理员权限' });
+      return;
+    }
+    if (method === 'PUT') {
+      await handleRelaySettingsSave(req, res, deps);
+      return;
+    }
+    if (method === 'DELETE') {
+      handleRelaySettingsReset(res, deps);
+      return;
+    }
+    sendJson(res, 405, { error: '不支持的请求方法' });
     return;
   }
 
@@ -1510,7 +1759,14 @@ function sendError(res: ServerResponse, error: unknown): void {
   sendJson(res, status, { error: message });
 }
 
-export function createPreviewServer(deps: ServerDeps): Server {
+export function createPreviewServer(provided: ServerDeps): Server {
+  // 托管模式未显式注入时，用数据库里的全局设置覆盖 .env 默认值（caller 也可提前注入）。
+  let deps = provided;
+  if (deps.hosted && !deps.settings) {
+    const settings = new DbRelaySettingsStore(deps.hosted.db, { ...deps.config.relay });
+    applyRelaySettings(deps.config, settings);
+    deps = { ...deps, settings };
+  }
   return createServer((req, res) => {
     void handleRequest(req, res, deps).catch((error: unknown) => sendError(res, error));
   });
@@ -1547,7 +1803,7 @@ async function main(): Promise<void> {
   server.listen(port, WEB_HOST, () => {
     const budget = budgetSnapshot();
     console.log(`M0 本地预览已启动：http://${WEB_HOST}:${port}`);
-    console.log(`试衣模型：${config.relay.model} · ${config.relay.version} · 每次预估 ¥${config.relay.unitCostCny.toFixed(2)}`);
+    console.log(`试衣模型：${config.relay.model} · ${config.relay.protocol} · ${config.relay.version} · 每次预估 ¥${config.relay.unitCostCny.toFixed(2)}`);
     console.log(`中转 Key：${config.relay.apiKey ? '已配置' : '未配置（试衣会被拒绝）'}`);
     console.log(`账本累计预估花费：¥${budget.reservedCny.toFixed(2)}（只记录，不设上限）`);
     console.log('只监听本机 127.0.0.1；按 Ctrl+C 停止。');

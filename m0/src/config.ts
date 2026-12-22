@@ -21,11 +21,21 @@ export interface OssConfig {
 
 export type RelayVersion = 'flare' | 'sunburst';
 
+/** 中转通道的接口协议：media 走 /v1/media/generate 异步任务，gemini 走 Gemini 兼容的 generateContent。 */
+export type RelayProtocol = 'media' | 'gemini';
+
+/** 管理员配置的可选 AI 模型条目：每个模型自带接口协议。 */
+export interface RelayModelOption {
+  model: string;
+  protocol: RelayProtocol;
+}
+
 export interface RelayConfig {
   apiKey?: string;
   baseUrl: string;
   model: string;
   version: RelayVersion;
+  protocol: RelayProtocol;
   unitCostCny: number;
 }
 
@@ -79,7 +89,9 @@ function numberEnv(name: string, fallback: number, options?: { positive?: boolea
 
 /** Relay root URL: explicit value, else the origin of SAMPLE_API_BASE_URL, else lk888. */
 export function resolveRelayBaseUrl(explicit: string | undefined, sampleApiBaseUrl: string | undefined): string {
-  if (explicit) return explicit.replace(/\/+$/, '');
+  if (explicit) {
+    return stripRelayApiSuffix(explicit);
+  }
   if (sampleApiBaseUrl) {
     try {
       return new URL(sampleApiBaseUrl).origin;
@@ -90,16 +102,33 @@ export function resolveRelayBaseUrl(explicit: string | undefined, sampleApiBaseU
   return 'https://api.lk888.ai';
 }
 
+/** 去掉误粘进根地址的 /v1、/v1beta 及其后的接口路径（如 /v1/media/generate、/v1beta/models/...）。 */
+export function stripRelayApiSuffix(raw: string): string {
+  let value = raw.trim().replace(/\/+$/, '');
+  value = value.replace(/\/v1(?:beta)?(?:\/.*)?$/i, '');
+  return value.replace(/\/+$/, '');
+}
+
+export function resolveRelayProtocol(raw: string | undefined): RelayProtocol {
+  if (!raw) return 'media';
+  if (raw === 'media' || raw === 'gemini') return raw;
+  throw new Error('RELAY_PROTOCOL 只允许 media 或 gemini');
+}
+
+export function isBananaModel(model: string): boolean {
+  return /banana/i.test(model);
+}
+
 /** Enhanced/standard variant names differ between relay model families. */
 export function resolveRelayVersion(raw: string | undefined, model: string): RelayVersion {
   if (raw === 'flare' || raw === 'sunburst') return raw;
   if (raw) throw new Error('RELAY_VERSION 只允许 flare 或 sunburst');
-  return /banana/i.test(model) ? 'sunburst' : 'flare';
+  return isBananaModel(model) ? 'sunburst' : 'flare';
 }
 
 /** Only the tt-image family exposes a flare/sunburst `version` parameter. */
 export function relayVersionParam(model: string, version: RelayVersion): RelayVersion | undefined {
-  return /banana/i.test(model) ? undefined : version;
+  return isBananaModel(model) ? undefined : version;
 }
 
 export function loadConfig(): AppConfig {
@@ -133,6 +162,7 @@ export function loadConfig(): AppConfig {
   const relayBaseUrl = resolveRelayBaseUrl(optionalEnv('RELAY_BASE_URL'), sampleApiBaseUrl);
   const relayModel = optionalEnv('RELAY_TRYON_MODEL') ?? 'tt-image-2.5';
   const relayVersion = resolveRelayVersion(optionalEnv('RELAY_VERSION'), relayModel);
+  const relayProtocol = resolveRelayProtocol(optionalEnv('RELAY_PROTOCOL'));
   const relayUnitCostRaw = optionalEnv('RELAY_UNIT_COST_CNY');
   let relayUnitCostCny = 0.05;
   if (relayUnitCostRaw !== undefined) {
@@ -152,6 +182,7 @@ export function loadConfig(): AppConfig {
       baseUrl: relayBaseUrl,
       model: relayModel,
       version: relayVersion,
+      protocol: relayProtocol,
       unitCostCny: relayUnitCostCny,
     },
     dashscopeApiKey: optionalEnv('DASHSCOPE_API_KEY'),
@@ -179,7 +210,7 @@ export function credentialPresence(config: AppConfig): Record<string, boolean | 
     SAMPLE_UNIT_COST_CNY:
       config.sampleUnitCostCny === undefined ? false : `¥${config.sampleUnitCostCny.toFixed(2)}/张`,
     RELAY_API_KEY: Boolean(config.relay.apiKey),
-    RELAY_TRYON_MODEL: `${config.relay.model} · ${config.relay.version} · ¥${config.relay.unitCostCny.toFixed(2)}/次`,
+    RELAY_TRYON_MODEL: `${config.relay.model} · ${config.relay.protocol} · ${config.relay.version} · ¥${config.relay.unitCostCny.toFixed(2)}/次`,
     DASHSCOPE_API_KEY: Boolean(config.dashscopeApiKey),
     AIDGE_API_KEY: Boolean(config.aidgeApiKey),
     OSS: config.oss ? `${config.oss.region}/${config.oss.bucket}` : false,

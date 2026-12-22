@@ -5,6 +5,7 @@ import { LoginLimiter } from './auth.ts';
 import { loadConfig, ROOT } from './config.ts';
 import { openDb } from './db.ts';
 import { markInterruptedRuns } from './run-store.ts';
+import { applyRelaySettings, DbRelaySettingsStore } from './settings.ts';
 import { createPreviewServer, WEB_HOST } from './web.ts';
 
 /** 托管网页端默认端口；由环境变量 PORT 覆盖。 */
@@ -48,7 +49,7 @@ export function readHostedEnv(env: NodeJS.ProcessEnv = process.env): HostedEnv {
     try {
       parsed = new URL(originRaw);
     } catch {
-      throw new Error('APP_ORIGIN 不是合法 URL，例如 https://fit.example.com');
+      throw new Error('APP_ORIGIN 不是合法 URL，例如 https://fitexample.top');
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       throw new Error('APP_ORIGIN 只支持 http:// 或 https://');
@@ -70,9 +71,13 @@ async function main(): Promise<void> {
   const assets = loadAssets();
   const db = openDb(join(hostedEnv.dataDir, 'fr.sqlite'));
   const interrupted = markInterruptedRuns(db);
+  // .env 解析结果作为默认值；管理员在网页“模型设置”保存的共享设置存数据库，覆盖默认值并立即生效。
+  const settings = new DbRelaySettingsStore(db, { ...config.relay });
+  applyRelaySettings(config, settings);
   const server = createPreviewServer({
     config,
     assets,
+    settings,
     hosted: {
       db,
       dataDir: hostedEnv.dataDir,
@@ -93,7 +98,7 @@ async function main(): Promise<void> {
   server.listen(hostedEnv.port, hostedEnv.host, () => {
     console.log(`试衣间网页端已启动：http://${hostedEnv.host}:${hostedEnv.port}`);
     console.log(`数据目录：${hostedEnv.dataDir}`);
-    console.log(`试衣模型：${config.relay.model} · ${config.relay.version} · 每次预估 ¥${config.relay.unitCostCny.toFixed(2)}`);
+    console.log(`试衣模型：${config.relay.model} · ${config.relay.protocol} · ${config.relay.version} · 每次预估 ¥${config.relay.unitCostCny.toFixed(2)}`);
     console.log(`中转 Key：${config.relay.apiKey ? '已配置' : '未配置（试衣会被拒绝）'}`);
     if (interrupted > 0) console.log(`启动时把 ${interrupted} 条中断的预留标记为 interrupted。`);
     if (!hostedEnv.cookieSecure) console.log('警告：COOKIE_SECURE 已关闭，仅限本机 http 调试，不要用于线上。');

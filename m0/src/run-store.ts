@@ -212,3 +212,146 @@ export function dbRunRecorder(db: Db, userId: number, monthlyCapCny: number | nu
     },
   };
 }
+
+/** 管理员查看全部用户生图记录的筛选与分页条件。 */
+export interface AdminRunFilter {
+  /** 关键词：用户名、run_id、模型、渠道、错误信息或 summary_json 里的字段。 */
+  q?: string;
+  kind?: 'tryon' | 'pose';
+  status?: StoredRunStatus;
+  limit?: number;
+  /** keyset 分页：上一页最后一行的 (started_at, run_id)。 */
+  before?: { startedAt: string; runId: string };
+}
+
+/** 管理员列表里的一条生图记录；不返回结果文件路径与完整 summary_json。 */
+export interface AdminRunRow {
+  runId: string;
+  userId: number;
+  username: string;
+  kind: 'tryon' | 'pose';
+  provider: string;
+  model?: string;
+  version?: string;
+  status: StoredRunStatus;
+  estimatedCostCny: number;
+  startedAt: string;
+  finishedAt?: string;
+  durationMs?: number;
+  error?: string;
+  summary: string;
+  caseId?: string;
+  hasResult: boolean;
+}
+
+export interface AdminRunPage {
+  rows: AdminRunRow[];
+  /** 当前筛选条件下匹配的总条数（不受 limit/before 影响）。 */
+  matched: number;
+  spendCny: number;
+}
+
+interface AdminRunDbRow extends RunRow {
+  user_id: number;
+  username: string | null;
+}
+
+/** LIKE 通配符转义：先转义反斜杠，配合 ESCAPE '\' 使用。 */
+function escapeLikePattern(raw: string): string {
+  return raw.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_');
+}
+
+/** 管理员视角：跨用户按开始时间倒序查询生图记录，带搜索、类型/状态筛选与 keyset 分页。 */
+export function listAdminRuns(db: Db, filter: AdminRunFilter = {}): AdminRunPage {
+  const where: string[] = [];
+  const params: Array<string | number> = [];
+
+  const q = (filter.q ?? '').trim();
+  if (q) {
+    const pattern = `%${escapeLikePattern(q)}%`;
+    where.push(
+      `(u.username LIKE ? ESCAPE '\\' OR r.run_id LIKE ? ESCAPE '\\' OR r.model LIKE ? ESCAPE '\\'
+        OR r.provider LIKE ? ESCAPE '\\' OR r.error LIKE ? ESCAPE '\\'
+        OR (r.summary_json IS NOT NULL AND json_valid(r.summary_json) AND (
+          CAST(json_extract(r.summary_json, '$.estimatedSummary') AS TEXT) LIKE ? ESCAPE '\\'
+          OR CAST(json_extract(r.summary_json, '$.caseId') AS TEXT) LIKE ? ESCAPE '\\'
+          OR CAST(json_extract(r.summary_json, '$.modelId') AS TEXT) LIKE ? ESCAPE '\\'
+          OR CAST(json_extract(r.summary_json, '$.presetId') AS TEXT) LIKE ? ESCAPE '\\'
+          OR CAST(json_extract(r.summary_json, '$.notes') AS TEXT) LIKE ? ESCAPE '\\'
+        )))`,
+    );
+    params.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern);
+  }
+  if (filter.kind) {
+    where.push('r.kind = ?');
+    params.push(filter.kind);
+  }
+  if (filter.status === 'failed') {
+    // 与 rowStatus 的映射一致：除 succeeded/reserved 之外都视为失败（含 interrupted）。
+    where.push("r.status NOT IN ('succeeded', 'reserved')");
+  } else if (filter.status) {
+    where.push('r.status = ?');
+    params.push(filter.status);
+  }
+
+  const baseWhere = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const aggregate = db
+    .prepare(
+      `SELECT COUNT(*) AS matched, COALESCE(SUM(r.estimated_cost_cny), 0) AS spendCny
+       FROM runs r LEFT JOIN users u ON u.id = r.user_id ${baseWhere}`,
+    )
+    .get(...params) as { matched: number; spendCny: number };
+
+  const pageWhere = [...where];
+  const pageParams = [...params];
+  if (filter.before) {
+    pageWhere.push('(r.started_at < ? OR (r.started_at = ? AND r.run_id < ?))');
+    pageParams.push(filter.before.startedAt, filter.before.startedAt, filter.before.runId);
+  }
+  const pageWhereSql = pageWhere.length > 0 ? `WHERE ${pageWhere.join(' AND ')}` : '';
+  const limit = filter.limit ?? 100;
+  const rows = db
+    .prepare(
+      `SELECT r.run_id, r.user_id, r.kind, r.provider, r.model, r.version, r.status,
+         r.estimated_cost_cny, r.started_at, r.finished_at, r.duration_ms, r.result_file, r.error,
+         r.summary_json, u.username
+       FROM runs r LEFT JOIN users u ON u.id = r.user_id
+       ${pageWhereSql}
+       ORDER BY r.started_at DESC, r.run_id DESC LIMIT ?`,
+    )
+    .all(...pageParams, limit) as unknown as AdminRunDbRow[];
+
+  const mapped: AdminRunRow[] = rows.map((row) => {
+    let summary = '';
+    let caseId: string | undefined;
+    if (row.summary_json) {
+      try {
+        const record = JSON.parse(row.summary_json) as { estimatedSummary?: unknown; caseId?: unknown };
+        if (typeof record.estimatedSummary === 'string') summary = record.estimatedSummary;
+        if (typeof record.caseId === 'string' && record.caseId) caseId = record.caseId;
+      } catch {
+        // 坏掉的 summary_json 只展示列字段，不影响整页。
+      }
+    }
+    return {
+      runId: row.run_id,
+      userId: row.user_id,
+      username: row.username ?? `用户#${row.user_id}`,
+      kind: row.kind === 'pose' ? 'pose' : 'tryon',
+      provider: row.provider ?? 'relay',
+      model: row.model ?? undefined,
+      version: row.version ?? undefined,
+      status: rowStatus(row.status),
+      estimatedCostCny: row.estimated_cost_cny,
+      startedAt: row.started_at,
+      finishedAt: row.finished_at ?? undefined,
+      durationMs: row.duration_ms ?? undefined,
+      error: row.error ?? undefined,
+      summary,
+      caseId,
+      hasResult: Boolean(row.result_file),
+    };
+  });
+
+  return { rows: mapped, matched: Number(aggregate.matched) || 0, spendCny: aggregate.spendCny ?? 0 };
+}

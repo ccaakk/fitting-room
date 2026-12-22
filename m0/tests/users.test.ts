@@ -16,6 +16,7 @@ import {
   resetUserPassword,
   setUserDisabled,
   setUserMonthlyCap,
+  setUserPreferredModel,
   UserError,
 } from '../src/users.ts';
 
@@ -135,6 +136,32 @@ test('monthly cap accepts null or non-negative numbers only', async () => {
     assert.throws(() => setUserMonthlyCap(db, user.id, Number.NaN), UserError);
     setUserMonthlyCap(db, user.id, null);
     assert.equal(getUserById(db, user.id)?.monthlyCapCny, null);
+  });
+});
+
+test('preferred model is stored per user, visible in session and can be cleared', async () => {
+  await withDb(async (db) => {
+    const alice = await createUserWithPassword(db, { username: 'alice', password: 'secret-password' });
+    const bob = await createUserWithPassword(db, { username: 'bob', password: 'secret-password' });
+    const aliceSession = createSession(db, alice.id);
+    const bobSession = createSession(db, bob.id);
+
+    assert.equal(getUserById(db, alice.id)?.preferredModel, null);
+    assert.equal(getSessionUser(db, aliceSession.token)?.preferredModel, null);
+
+    setUserPreferredModel(db, alice.id, 'banana-3');
+    assert.equal(getUserById(db, alice.id)?.preferredModel, 'banana-3');
+    assert.equal(getSessionUser(db, aliceSession.token)?.preferredModel, 'banana-3');
+    assert.equal(getUserById(db, bob.id)?.preferredModel, null);
+    assert.equal(getSessionUser(db, bobSession.token)?.preferredModel, null);
+    assert.equal(listUsers(db).find((user) => user.id === alice.id)?.preferredModel, 'banana-3');
+
+    setUserPreferredModel(db, alice.id, null);
+    assert.equal(getUserById(db, alice.id)?.preferredModel, null);
+    assert.equal(getSessionUser(db, aliceSession.token)?.preferredModel, null);
+
+    assert.throws(() => setUserPreferredModel(db, 9999, 'banana-3'), (error: unknown) =>
+      error instanceof UserError && error.status === 404);
   });
 });
 

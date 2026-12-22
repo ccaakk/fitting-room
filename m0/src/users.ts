@@ -24,6 +24,8 @@ export interface UserRecord {
   mustChangePassword: boolean;
   disabledAt: string | null;
   monthlyCapCny: number | null;
+  /** 普通用户选择的 AI 模型名；null 表示跟随管理员全局默认。 */
+  preferredModel: string | null;
   createdAt: string;
 }
 
@@ -34,6 +36,7 @@ interface UserRow {
   must_change_password: number;
   disabled_at: string | null;
   monthly_cap_cny: number | null;
+  preferred_model: string | null;
   created_at: string;
 }
 
@@ -45,6 +48,7 @@ function toRecord(row: UserRow): UserRecord {
     mustChangePassword: Boolean(row.must_change_password),
     disabledAt: row.disabled_at,
     monthlyCapCny: row.monthly_cap_cny,
+    preferredModel: row.preferred_model ?? null,
     createdAt: row.created_at,
   };
 }
@@ -80,7 +84,7 @@ function requirePassword(password: unknown): string {
 function selectUser(db: Db, where: string, value: string | number): UserRecord | undefined {
   const row = db
     .prepare(
-      `SELECT id, username, is_admin, must_change_password, disabled_at, monthly_cap_cny, created_at
+      `SELECT id, username, is_admin, must_change_password, disabled_at, monthly_cap_cny, preferred_model, created_at
        FROM users WHERE ${where} = ?`,
     )
     .get(value) as UserRow | undefined;
@@ -98,7 +102,7 @@ export function getUserByUsername(db: Db, username: string): UserRecord | undefi
 export function listUsers(db: Db): UserRecord[] {
   const rows = db
     .prepare(
-      `SELECT id, username, is_admin, must_change_password, disabled_at, monthly_cap_cny, created_at
+      `SELECT id, username, is_admin, must_change_password, disabled_at, monthly_cap_cny, preferred_model, created_at
        FROM users ORDER BY id`,
     )
     .all() as unknown as UserRow[];
@@ -205,4 +209,10 @@ export function setUserMonthlyCap(db: Db, userId: number, cap: number | null): v
     }
   }
   db.prepare('UPDATE users SET monthly_cap_cny = ? WHERE id = ?').run(cap, userId);
+}
+
+/** 普通用户选择的 AI 模型名；null 表示清除偏好、跟随管理员全局默认。调用方负责校验模型是否在管理员目录里。 */
+export function setUserPreferredModel(db: Db, userId: number, model: string | null): void {
+  if (!getUserById(db, userId)) throw new UserError('用户不存在', 404);
+  db.prepare('UPDATE users SET preferred_model = ? WHERE id = ?').run(model, userId);
 }

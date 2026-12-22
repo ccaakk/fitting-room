@@ -42,6 +42,7 @@ function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
       baseUrl: 'https://relay.invalid',
       model: 'tt-image-2.5',
       version: 'flare',
+      protocol: 'media',
       unitCostCny: 0.05,
     },
     dashscopeBaseUrl: 'https://dashscope.aliyuncs.com/api/v1',
@@ -1027,6 +1028,13 @@ test('preview server persists relay settings and applies them to later tryons wi
     assert.equal(initial.json.relay.baseUrl, 'https://relay.invalid');
     assert.equal(initial.json.relay.overrideActive, false);
     assert.equal(initial.json.relay.versionOverride, false);
+    assert.equal(initial.json.relay.protocol, 'media');
+    assert.deepEqual(initial.json.relay.models, [
+      { model: 'tt-image-2.5', protocol: 'media' },
+      { model: 'tt-image-3', protocol: 'media' },
+      { model: 'banana-3', protocol: 'gemini' },
+    ]);
+    assert.equal(initial.json.relay.modelsOverride, false);
     assert.equal(JSON.stringify(initial.json).includes('fake-key'), false);
 
     const saved = await jsonRequest(port, 'PUT', '/api/settings/relay', {
@@ -1061,26 +1069,91 @@ test('preview server persists relay settings and applies them to later tryons wi
     assert.equal(seen[0]!.model, 'nano-banana-pro');
     assert.equal(seen[0]!.version, 'sunburst');
 
-    // 留空 Key 保持原值；显式版本写入覆盖。
+    // 留空 Key 保持原值；显式版本与接口协议写入覆盖；AI 模型列表支持字符串/对象并去重、trim。
     const second = await jsonRequest(port, 'PUT', '/api/settings/relay', {
       apiKey: '',
       model: 'tt-image-3',
       version: 'flare',
+      protocol: 'gemini',
+      models: ['tt-image-3', { model: ' custom-model ', protocol: 'gemini' }, 'banana-3', 'tt-image-3'],
     });
-    assert.equal(second.status, 200);
+    assert.equal(second.status, 200, JSON.stringify(second.json));
     assert.equal(second.json.relay.version, 'flare');
     assert.equal(second.json.relay.versionOverride, true);
+    assert.equal(second.json.relay.protocol, 'gemini');
     assert.equal(second.json.relay.keyConfigured, true);
+    assert.deepEqual(second.json.relay.models, [
+      { model: 'tt-image-3', protocol: 'media' },
+      { model: 'custom-model', protocol: 'gemini' },
+      { model: 'banana-3', protocol: 'gemini' },
+    ]);
+    assert.equal(second.json.relay.modelsOverride, true);
     assert.equal(JSON.parse(readFileSync(file, 'utf8')).relay.apiKey, 'key-from-settings-abcdef');
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).relay.models, [
+      { model: 'tt-image-3', protocol: 'media' },
+      { model: 'custom-model', protocol: 'gemini' },
+      { model: 'banana-3', protocol: 'gemini' },
+    ]);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).relay.protocol, 'gemini');
+    assert.equal(config.relay.protocol, 'gemini');
+
+    // 旧格式字符串数组仍可提交，协议按模型名推断。
+    const legacyModels = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      models: ['tt-image-3', 'nano-banana-pro'],
+    });
+    assert.equal(legacyModels.status, 200, JSON.stringify(legacyModels.json));
+    assert.deepEqual(legacyModels.json.relay.models, [
+      { model: 'tt-image-3', protocol: 'media' },
+      { model: 'nano-banana-pro', protocol: 'gemini' },
+    ]);
 
     // 非法输入返回 400 且不落盘。
     const beforeInvalid = readFileSync(file, 'utf8');
-    for (const body of [{ baseUrl: 'ftp://relay.example' }, { baseUrl: 'https://relay.example/?x=1' }, { model: 'tt image' }, { version: 'turbo' }, { model: 42 }]) {
+    for (const body of [
+      { baseUrl: 'ftp://relay.example' },
+      { baseUrl: 'https://relay.example/?x=1' },
+      { model: 'tt image' },
+      { version: 'turbo' },
+      { protocol: 'turbo' },
+      { protocol: 42 },
+      { model: 42 },
+      { models: 'tt-image-3' },
+      { models: [42] },
+      { models: [null] },
+      { models: [{ model: 42 }] },
+      { models: [{ model: 'tt-image-3', protocol: 'turbo' }] },
+      { models: [{ model: 'tt-image-3', protocol: 42 }] },
+      { models: ['bad model'] },
+      { models: [''] },
+      { models: Array.from({ length: 21 }, (_, index) => `model-${index + 1}`) },
+    ]) {
       const bad = await jsonRequest(port, 'PUT', '/api/settings/relay', body);
       assert.equal(bad.status, 400, JSON.stringify(body));
     }
     assert.equal(readFileSync(file, 'utf8'), beforeInvalid);
     assert.equal(config.relay.model, 'tt-image-3');
+    assert.equal(config.relay.protocol, 'gemini');
+
+    // 空数组只移除模型列表覆盖，回退默认列表，其他字段保留。
+    const clearedModels = await jsonRequest(port, 'PUT', '/api/settings/relay', { models: [] });
+    assert.equal(clearedModels.status, 200);
+    assert.deepEqual(clearedModels.json.relay.models, [
+      { model: 'tt-image-2.5', protocol: 'media' },
+      { model: 'tt-image-3', protocol: 'media' },
+      { model: 'banana-3', protocol: 'gemini' },
+    ]);
+    assert.equal(clearedModels.json.relay.modelsOverride, false);
+    assert.equal(clearedModels.json.relay.model, 'tt-image-3');
+    assert.equal(clearedModels.json.relay.overrideActive, true);
+    assert.equal('models' in JSON.parse(readFileSync(file, 'utf8')).relay, false);
+
+    // 空字符串只移除协议覆盖，回退 .env 默认 media，其他字段保留。
+    const clearedProtocol = await jsonRequest(port, 'PUT', '/api/settings/relay', { protocol: '' });
+    assert.equal(clearedProtocol.status, 200);
+    assert.equal(clearedProtocol.json.relay.protocol, 'media');
+    assert.equal(config.relay.protocol, 'media');
+    assert.equal('protocol' in JSON.parse(readFileSync(file, 'utf8')).relay, false);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).relay.model, 'tt-image-3');
 
     // 清空 Key 后不回退 .env，试衣被拒绝。
     const clearedKey = await jsonRequest(port, 'PUT', '/api/settings/relay', { clearApiKey: true });
@@ -1098,8 +1171,15 @@ test('preview server persists relay settings and applies them to later tryons wi
     assert.equal(reset.json.relay.model, 'tt-image-2.5');
     assert.equal(reset.json.relay.baseUrl, 'https://relay.invalid');
     assert.equal(reset.json.relay.version, 'flare');
+    assert.equal(reset.json.relay.protocol, 'media');
     assert.equal(reset.json.relay.keyConfigured, true);
     assert.equal(reset.json.relay.overrideActive, false);
+    assert.deepEqual(reset.json.relay.models, [
+      { model: 'tt-image-2.5', protocol: 'media' },
+      { model: 'tt-image-3', protocol: 'media' },
+      { model: 'banana-3', protocol: 'gemini' },
+    ]);
+    assert.equal(reset.json.relay.modelsOverride, false);
     assert.equal(existsSync(file), false);
 
     const afterReset = await jsonRequest(port, 'POST', '/api/tryon', { personId: 'modelFemale', garmentIds: ['dress'] });

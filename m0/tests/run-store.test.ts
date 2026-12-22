@@ -10,6 +10,7 @@ import { runPoseGeneration } from '../src/pose-gen.ts';
 import { executeCase, AssetUrlResolver } from '../src/runner.ts';
 import {
   dbRunRecorder,
+  listAdminRuns,
   listRuns,
   markInterruptedRuns,
   monthlySpendCny,
@@ -29,6 +30,7 @@ function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
       baseUrl: 'https://relay.invalid',
       model: 'tt-image-2.5',
       version: 'flare',
+      protocol: 'media',
       unitCostCny: 0.05,
     },
     dashscopeBaseUrl: 'https://dashscope.aliyuncs.com/api/v1',
@@ -348,6 +350,166 @@ test('listRuns reconstructs records from summary_json including pose records', a
     assert.equal(all.length, 1);
     assert.equal(all[0]!.kind, 'pose');
     assert.equal(listRuns(ctx.db, ctx.alice, { kind: 'tryon' }).length, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('listAdminRuns lists all users, searches and filters across users', async () => {
+  const ctx = await setup();
+  try {
+    const underscoreUser = (await createUserWithPassword(ctx.db, { username: 'a_b', password: 'secret-password' })).id;
+    const axbUser = (await createUserWithPassword(ctx.db, { username: 'axb', password: 'secret-password' })).id;
+
+    const reserve = (runId: string, userId: number, startedAt: string, kind: 'tryon' | 'pose', model: string | null) => {
+      reserveRun(ctx.db, {
+        runId,
+        userId,
+        kind,
+        provider: 'relay',
+        model: model ?? undefined,
+        unitCostCny: 0.05,
+        estimatedCostCny: 0.05,
+        startedAt,
+        monthlyCapCny: null,
+      });
+    };
+    const finish = (startedAt: string, overrides: Partial<RunRecord> & { runId: string }) => {
+      settleRun(ctx.db, {
+        kind: 'tryon',
+        caseId: 'case-1',
+        provider: 'relay',
+        mode: 'single',
+        startedAt,
+        finishedAt: startedAt,
+        durationMs: 100,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        estimatedSummary: 'test summary',
+        ...overrides,
+      });
+    };
+
+    // 1) alice 试衣成功（带结果文件与 caseId）
+    const alphaAt = '2026-12-20T10:00:00.000Z';
+    reserve('run-alpha-1', ctx.alice, alphaAt, 'tryon', 'tt-image-2.5');
+    finish(alphaAt, {
+      runId: 'run-alpha-1',
+      caseId: 'case-alpha',
+      estimatedSummary: '白底棚拍试衣 第一条',
+      resultFile: 'runs/run-alpha-1/result.jpg',
+    });
+
+    // 2) bob 姿势生成失败（中文错误信息）
+    const betaAt = '2026-12-21T10:00:00.000Z';
+    reserve('run-beta-2', ctx.bob, betaAt, 'pose', 'nano-banana-pro');
+    settleRun(ctx.db, {
+      kind: 'pose',
+      runId: 'run-beta-2',
+      modelId: 'model-1',
+      presetId: 'hand-hip',
+      provider: 'relay',
+      startedAt: betaAt,
+      finishedAt: betaAt,
+      durationMs: 200,
+      status: 'failed',
+      estimatedCostCny: 0.05,
+      estimatedSummary: '姿势生成 侧面',
+      error: '中转 500 错误',
+    } satisfies PoseRunRecord);
+
+    // 3) alice 中断（归入 failed）
+    const gammaAt = '2026-12-22T10:00:00.000Z';
+    reserve('run-gamma-3', ctx.alice, gammaAt, 'tryon', 'tt-image-2.5');
+    ctx.db.prepare("UPDATE runs SET status = 'interrupted', error = ? WHERE run_id = ?").run('服务中断', 'run-gamma-3');
+
+    // 4) a_b 预留中（无 summary）
+    const deltaAt = '2026-12-22T12:00:00.000Z';
+    reserve('run-delta-4', underscoreUser, deltaAt, 'tryon', 'tt-image-3');
+
+    // 5) axb 成功（用于通配符转义验证）
+    const epsAt = '2026-12-19T10:00:00.000Z';
+    reserve('run-eps-5', axbUser, epsAt, 'tryon', 'tt-image-2');
+    finish(epsAt, { runId: 'run-eps-5', caseId: 'case-eps', estimatedSummary: '占位摘要' });
+
+    const all = listAdminRuns(ctx.db);
+    assert.deepEqual(
+      all.rows.map((row) => row.runId),
+      ['run-delta-4', 'run-gamma-3', 'run-beta-2', 'run-alpha-1', 'run-eps-5'],
+    );
+    assert.equal(all.matched, 5);
+    assert.equal(Math.round(all.spendCny * 100) / 100, 0.25);
+    const byId = new Map(all.rows.map((row) => [row.runId, row]));
+    assert.equal(byId.get('run-alpha-1')!.username, 'alice');
+    assert.equal(byId.get('run-alpha-1')!.caseId, 'case-alpha');
+    assert.equal(byId.get('run-alpha-1')!.summary, '白底棚拍试衣 第一条');
+    assert.equal(byId.get('run-alpha-1')!.hasResult, true);
+    assert.equal(Object.hasOwn(byId.get('run-alpha-1')!, 'resultFile'), false);
+    assert.equal(byId.get('run-beta-2')!.username, 'bob');
+    assert.equal(byId.get('run-beta-2')!.kind, 'pose');
+    assert.equal(byId.get('run-beta-2')!.status, 'failed');
+    assert.equal(byId.get('run-beta-2')!.error, '中转 500 错误');
+    assert.equal(byId.get('run-gamma-3')!.status, 'failed');
+    assert.equal(byId.get('run-delta-4')!.status, 'reserved');
+    assert.equal(byId.get('run-delta-4')!.summary, '');
+    assert.equal(byId.get('run-delta-4')!.hasResult, false);
+
+    // 关键词：用户名 / run_id / 模型（ASCII 不区分大小写）/ 错误信息 / summary_json 里的 caseId 与中文摘要
+    assert.deepEqual(listAdminRuns(ctx.db, { q: 'alice' }).rows.map((row) => row.runId), ['run-gamma-3', 'run-alpha-1']);
+    assert.deepEqual(listAdminRuns(ctx.db, { q: 'run-beta' }).rows.map((row) => row.runId), ['run-beta-2']);
+    assert.deepEqual(listAdminRuns(ctx.db, { q: 'NANO' }).rows.map((row) => row.runId), ['run-beta-2']);
+    assert.deepEqual(listAdminRuns(ctx.db, { q: '中转 500' }).rows.map((row) => row.runId), ['run-beta-2']);
+    assert.deepEqual(listAdminRuns(ctx.db, { q: 'case-alpha' }).rows.map((row) => row.runId), ['run-alpha-1']);
+    assert.deepEqual(listAdminRuns(ctx.db, { q: '白底棚拍' }).rows.map((row) => row.runId), ['run-alpha-1']);
+
+    // LIKE 通配符转义：a_b 不应匹配 axb；% 不作通配符。
+    assert.deepEqual(listAdminRuns(ctx.db, { q: 'a_b' }).rows.map((row) => row.runId), ['run-delta-4']);
+    assert.deepEqual(listAdminRuns(ctx.db, { q: 'axb' }).rows.map((row) => row.runId), ['run-eps-5']);
+    assert.equal(listAdminRuns(ctx.db, { q: '%' }).matched, 0);
+
+    // 类型 / 状态 / 组合筛选
+    assert.deepEqual(listAdminRuns(ctx.db, { kind: 'pose' }).rows.map((row) => row.runId), ['run-beta-2']);
+    assert.deepEqual(
+      listAdminRuns(ctx.db, { status: 'failed' }).rows.map((row) => row.runId),
+      ['run-gamma-3', 'run-beta-2'],
+    );
+    assert.deepEqual(
+      listAdminRuns(ctx.db, { status: 'succeeded' }).rows.map((row) => row.runId),
+      ['run-alpha-1', 'run-eps-5'],
+    );
+    assert.deepEqual(listAdminRuns(ctx.db, { status: 'reserved' }).rows.map((row) => row.runId), ['run-delta-4']);
+    assert.deepEqual(
+      listAdminRuns(ctx.db, { kind: 'tryon', status: 'failed' }).rows.map((row) => row.runId),
+      ['run-gamma-3'],
+    );
+    assert.equal(listAdminRuns(ctx.db, { q: '没有这个词' }).matched, 0);
+    assert.equal(listAdminRuns(ctx.db, { q: '没有这个词' }).rows.length, 0);
+
+    // 分页：matched / spendCny 不受 limit 影响；keyset 翻页不重不漏。
+    const page1 = listAdminRuns(ctx.db, { limit: 2 });
+    assert.equal(page1.rows.length, 2);
+    assert.equal(page1.matched, 5);
+    assert.equal(Math.round(page1.spendCny * 100) / 100, 0.25);
+    const last1 = page1.rows[page1.rows.length - 1]!;
+    const page2 = listAdminRuns(ctx.db, {
+      limit: 2,
+      before: { startedAt: last1.startedAt, runId: last1.runId },
+    });
+    assert.deepEqual(page2.rows.map((row) => row.runId), ['run-beta-2', 'run-alpha-1']);
+    const last2 = page2.rows[page2.rows.length - 1]!;
+    const page3 = listAdminRuns(ctx.db, {
+      limit: 2,
+      before: { startedAt: last2.startedAt, runId: last2.runId },
+    });
+    assert.deepEqual(page3.rows.map((row) => row.runId), ['run-eps-5']);
+    const collected = [...page1.rows, ...page2.rows, ...page3.rows].map((row) => row.runId);
+    assert.equal(new Set(collected).size, 5);
+
+    // 坏掉的 summary_json 不影响整页。
+    ctx.db.prepare("UPDATE runs SET summary_json = '{bad json' WHERE run_id = 'run-eps-5'").run();
+    const broken = listAdminRuns(ctx.db, { q: 'run-eps-5' });
+    assert.equal(broken.rows.length, 1);
+    assert.equal(broken.rows[0]!.summary, '');
   } finally {
     ctx.cleanup();
   }

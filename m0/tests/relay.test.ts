@@ -1,23 +1,32 @@
 import assert from 'node:assert/strict';
+import { createServer, type IncomingHttpHeaders } from 'node:http';
 import test from 'node:test';
 import { relayVersionParam, resolveRelayBaseUrl, resolveRelayVersion } from '../src/config.ts';
 import {
+  buildGeminiImageBody,
+  buildGeminiUrl,
   buildRelayPrompt,
   buildRelayRequest,
+  describeGeminiFailure,
+  extractGeminiImage,
   extractRelayTaskId,
   parseRelayStatus,
   planRelay,
+  runRelayRequest,
+  sanitizeGeminiResponse,
   sanitizeRelayRequest,
+  sniffImageMime,
   toDataUrl,
 } from '../src/providers/relay-media.ts';
 import type { TestCase } from '../src/types.ts';
-import type { RelayConfig } from '../src/config.ts';
+import type { AppConfig, RelayConfig } from '../src/config.ts';
 
 const RELAY: RelayConfig = {
   apiKey: 'fake-key',
   baseUrl: 'https://api.lk888.ai',
   model: 'tt-image-2.5',
   version: 'flare',
+  protocol: 'media',
   unitCostCny: 0.05,
 };
 
@@ -217,4 +226,179 @@ test('relay base URL and version defaults resolve sensibly', () => {
   assert.equal(resolveRelayVersion(undefined, 'banana-2'), 'sunburst');
   assert.equal(resolveRelayVersion('sunburst', 'tt-image-2.5'), 'sunburst');
   assert.throws(() => resolveRelayVersion('fast', 'tt-image-2.5'), /RELAY_VERSION/);
+});
+
+function makeAppConfig(relay: Partial<RelayConfig> = {}): AppConfig {
+  return {
+    sampleModel: 'gpt-image-1',
+    relay: { ...RELAY, ...relay },
+    dashscopeBaseUrl: 'https://dashscope.aliyuncs.com/api/v1',
+    bailianModel: 'aitryon-plus',
+    aidgeEndpoint: 'https://aidge.invalid/',
+    signedUrlTtlSeconds: 3600,
+    pollIntervalMs: 5000,
+    pollTimeoutMs: 300_000,
+    costs: { bailianUnitCny: 0.5, aidge1kUnitCny: 0.4, aidge2kUnitCny: 0.5 },
+  };
+}
+
+test('gemini protocol builds generateContent body with inline images and text', () => {
+  const body = buildRelayRequest(
+    makeCase(),
+    { ...RELAY, model: 'banana-3', protocol: 'gemini' },
+    IMAGES,
+  ) as any;
+  assert.equal(Array.isArray(body.contents), true);
+  const parts = body.contents[0].parts as any[];
+  assert.equal(parts.length, 3);
+  assert.equal(parts[0].inlineData.mimeType, 'image/jpeg');
+  assert.equal(Buffer.from(parts[0].inlineData.data, 'base64').toString(), 'person-bytes');
+  assert.equal(Buffer.from(parts[1].inlineData.data, 'base64').toString(), 'top-bytes');
+  assert.match(parts[2].text, /Image 1 is the person/);
+  assert.deepEqual(body.generationConfig, {
+    responseModalities: ['TEXT', 'IMAGE'],
+    imageConfig: { aspectRatio: '2:3', imageSize: '1K' },
+  });
+  assert.equal('model' in body, false);
+  assert.equal('prompt' in body, false);
+  assert.equal('params' in body, false);
+
+  const snapshot = sanitizeRelayRequest(body) as any;
+  assert.equal(snapshot.contents[0].parts[0].inlineData.data, '<12 bytes>');
+  assert.equal(snapshot.contents[0].parts[1].inlineData.data, '<9 bytes>');
+  assert.equal(snapshot.contents[0].parts[0].inlineData.mimeType, 'image/jpeg');
+  assert.match(snapshot.contents[0].parts[2].text, /Image 1 is the person/);
+  assert.equal(JSON.stringify(snapshot).includes('cGVyc29u'), false);
+});
+
+test('gemini url targets v1beta generateContent and strips models/ prefix', () => {
+  assert.equal(buildGeminiUrl('https://api.lk888.ai', 'banana-3'), 'https://api.lk888.ai/v1beta/models/banana-3:generateContent');
+  assert.equal(buildGeminiUrl('https://relay.example/root', 'models/banana-3'), 'https://relay.example/root/v1beta/models/banana-3:generateContent');
+});
+
+test('extractGeminiImage reads camelCase, snake_case, wrapped and fileUri responses', () => {
+  const bytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
+  const base64 = bytes.toString('base64');
+  const camel = extractGeminiImage({
+    candidates: [{ content: { role: 'model', parts: [{ inlineData: { mimeType: 'image/jpeg', data: base64 } }] }, finishReason: 'STOP' }],
+    responseId: 'resp-1',
+    usageMetadata: { totalTokenCount: 12 },
+  });
+  assert.equal(camel?.resultUrl, `data:image/jpeg;base64,${base64}`);
+  assert.equal(camel?.responseId, 'resp-1');
+  assert.deepEqual(camel?.usage, { totalTokenCount: 12 });
+
+  const snake = extractGeminiImage({
+    candidates: [{ content: { parts: [{ inline_data: { mime_type: 'image/png', data: `data:image/png;base64,${base64}` } }] } }],
+  });
+  assert.equal(snake?.resultUrl, `data:image/png;base64,${base64}`);
+
+  const wrapped = extractGeminiImage({
+    code: 200,
+    data: { candidates: [{ content: { parts: [{ inlineData: { data: base64 } }] } }] },
+  });
+  assert.equal(wrapped?.resultUrl, `data:image/jpeg;base64,${base64}`);
+
+  const file = extractGeminiImage({
+    candidates: [{ content: { parts: [{ fileData: { fileUri: 'https://cdn.example/out.png' } }] } }],
+  });
+  assert.equal(file?.resultUrl, 'https://cdn.example/out.png');
+
+  assert.equal(extractGeminiImage({ candidates: [{ content: { parts: [{ text: 'no image' }] } }] }), undefined);
+  assert.equal(extractGeminiImage('not json'), undefined);
+});
+
+test('describeGeminiFailure explains blocks, finish reasons and errors', () => {
+  assert.match(
+    describeGeminiFailure({ promptFeedback: { blockReason: 'SAFETY' } }),
+    /blockReason=SAFETY/,
+  );
+  assert.match(
+    describeGeminiFailure({ candidates: [{ finishReason: 'IMAGE_SAFETY', content: { parts: [{ text: 'sorry' }] } }] }),
+    /finishReason=IMAGE_SAFETY.*sorry/,
+  );
+  assert.match(describeGeminiFailure({ error: { code: 400, message: 'bad request' } }), /bad request/);
+  assert.match(describeGeminiFailure({ candidates: [] }), /Gemini 未返回图片/);
+});
+
+test('sanitizeGeminiResponse replaces inline image base64 with byte summaries', () => {
+  const bytes = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]);
+  const safe = sanitizeGeminiResponse({
+    candidates: [{ content: { parts: [{ inlineData: { mimeType: 'image/jpeg', data: bytes.toString('base64') } }] } }],
+  }) as any;
+  assert.equal(safe.candidates[0].content.parts[0].inlineData.data, '<8 bytes>');
+  assert.equal(safe.candidates[0].content.parts[0].inlineData.mimeType, 'image/jpeg');
+  assert.equal(JSON.stringify(safe).includes(bytes.toString('base64')), false);
+  assert.equal(sniffImageMime(Buffer.from([1, 2, 3, 4])), undefined);
+  assert.equal(sniffImageMime(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), 'image/jpeg');
+  assert.equal(sniffImageMime(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), 'image/png');
+});
+
+test('runRelayRequest dispatches gemini protocol to v1beta generateContent with x-goog-api-key', async () => {
+  const requests: Array<{ url?: string; method?: string; headers: IncomingHttpHeaders; body: any }> = [];
+  const imageBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 9, 8, 7, 6]);
+  const server = createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += chunk;
+    });
+    req.on('end', () => {
+      requests.push({ url: req.url, method: req.method, headers: req.headers, body: JSON.parse(raw) });
+      if (req.url === '/v1beta/models/banana-3:generateContent' && req.headers['x-goog-api-key'] === 'fake-key') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          candidates: [{
+            content: { role: 'model', parts: [{ inlineData: { mimeType: 'image/jpeg', data: imageBytes.toString('base64') } }] },
+            finishReason: 'STOP',
+          }],
+          responseId: 'resp-1',
+          usageMetadata: { totalTokenCount: 10 },
+        }));
+      } else if (req.url === '/v1beta/models/no-image:generateContent') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ candidates: [{ finishReason: 'IMAGE_SAFETY', content: { parts: [{ text: 'blocked' }] } }] }));
+      } else {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 400, message: 'bad request' } }));
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const config = makeAppConfig({ baseUrl, model: 'banana-3', protocol: 'gemini' });
+    const body = buildGeminiImageBody('hello', IMAGES, { aspectRatio: '2:3', imageSize: '1K' });
+    const result = await runRelayRequest(config, body, 'banana-3');
+    assert.equal(result.status, 'succeeded');
+    assert.match(result.resultUrl ?? '', /^data:image\/jpeg;base64,/);
+    assert.equal(Buffer.from((result.resultUrl ?? '').split(',')[1]!, 'base64').equals(imageBytes), true);
+    assert.equal(result.providerTaskId, 'resp-1');
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]!.method, 'POST');
+    assert.equal(requests[0]!.url, '/v1beta/models/banana-3:generateContent');
+    assert.equal(requests[0]!.headers['x-goog-api-key'], 'fake-key');
+    assert.equal(requests[0]!.headers.authorization, undefined);
+    assert.deepEqual(requests[0]!.body.contents[0].parts[2], { text: 'hello' });
+    assert.equal(JSON.stringify(result.rawSubmit).includes(imageBytes.toString('base64')), false);
+    assert.match(JSON.stringify(result.rawFinal), /<8 bytes>/);
+
+    // data URL 可以被 fetch 下载并识别 content-type（runner / pose-gen 依赖这点落盘）。
+    const fetched = await fetch(result.resultUrl!);
+    assert.equal(fetched.headers.get('content-type'), 'image/jpeg');
+    assert.equal(Buffer.from(await fetched.arrayBuffer()).equals(imageBytes), true);
+
+    const noImage = await runRelayRequest(config, body, 'no-image');
+    assert.equal(noImage.status, 'failed');
+    assert.match(noImage.error ?? '', /finishReason=IMAGE_SAFETY/);
+    assert.match(noImage.error ?? '', /blocked/);
+
+    const bad = await runRelayRequest(config, body, 'missing-model');
+    assert.equal(bad.status, 'failed');
+    assert.match(bad.error ?? '', /Gemini 请求失败 HTTP 400/);
+    assert.match(bad.error ?? '', /bad request/);
+    assert.equal(JSON.stringify(bad.rawSubmit).includes('fake-key'), false);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
 import { LoginLimiter } from '../src/auth.ts';
@@ -11,7 +11,7 @@ import { ROOT, type AppConfig } from '../src/config.ts';
 import { openDb } from '../src/db.ts';
 import { reserveRun, settleRun } from '../src/run-store.ts';
 import { readHostedEnv } from '../src/server.ts';
-import type { AssetMap, RunRecord } from '../src/types.ts';
+import type { AssetMap, PoseRunRecord, RunRecord } from '../src/types.ts';
 import { createUserWithPassword, getUserByUsername } from '../src/users.ts';
 import { createPreviewServer, WEB_HOST, type HostedConfig } from '../src/web.ts';
 
@@ -32,6 +32,7 @@ function makeConfig(): AppConfig {
       baseUrl: 'https://relay.invalid',
       model: 'tt-image-2.5',
       version: 'flare',
+      protocol: 'media',
       unitCostCny: 0.05,
     },
     dashscopeBaseUrl: 'https://dashscope.aliyuncs.com/api/v1',
@@ -226,7 +227,7 @@ test('mutations without the X-FR-Client header are rejected', async () => {
   }
 });
 
-test('hosted bootstrap hides key details and relay settings are unavailable', async () => {
+test('hosted bootstrap hides key details from regular users and relay settings are admin-only', async () => {
   const ctx = await startHosted();
   try {
     const cookie = await login(ctx.port, 'alice', 'alice-password-1');
@@ -240,12 +241,614 @@ test('hosted bootstrap hides key details and relay settings are unavailable', as
     assert.equal('keyHint' in boot.json.relay, false);
     assert.equal('baseUrl' in boot.json.relay, false);
     assert.equal('keyConfigured' in boot.json.relay, false);
+    assert.deepEqual(boot.json.relay.models, ['tt-image-2.5', 'tt-image-3', 'banana-3']);
+    assert.equal(boot.json.relay.defaultModel, 'tt-image-2.5');
+    assert.equal(boot.json.relay.preferredModel, null);
+    assert.equal('modelsOverride' in boot.json.relay, false);
     assert.equal(JSON.stringify(boot.json).includes('fake-key'), false);
 
     const put = await call(ctx.port, 'PUT', '/api/settings/relay', { cookie, body: { model: 'x' } });
     assert.equal(put.status, 403);
+    const del = await call(ctx.port, 'DELETE', '/api/settings/relay', { cookie });
+    assert.equal(del.status, 403);
   } finally {
     await ctx.close();
+  }
+});
+
+test('admin relay settings are shared with all users, persisted across restarts and reset to .env', async () => {
+  const ctx = await startHosted();
+  let restarted: HostedCtx | undefined;
+  let stopped = false;
+  try {
+    const adminCookie = await login(ctx.port, 'admin', 'admin-password-1');
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+
+    // 管理员 bootstrap 拿到完整展示对象（含地址/是否已配置），但不含明文 Key。
+    const adminBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: adminCookie });
+    assert.equal(adminBoot.status, 200);
+    assert.equal(adminBoot.json.relay.baseUrl, 'https://relay.invalid');
+    assert.equal(adminBoot.json.relay.keyConfigured, true);
+    assert.equal(adminBoot.json.relay.overrideActive, false);
+    assert.equal(adminBoot.json.relay.versionOverride, false);
+    assert.equal(adminBoot.json.relay.protocol, 'media');
+    assert.deepEqual(adminBoot.json.relay.models, [
+      { model: 'tt-image-2.5', protocol: 'media' },
+      { model: 'tt-image-3', protocol: 'media' },
+      { model: 'banana-3', protocol: 'gemini' },
+    ]);
+    assert.equal(adminBoot.json.relay.modelsOverride, false);
+    assert.equal(JSON.stringify(adminBoot.json).includes('fake-key'), false);
+
+    const sharedKey = 'shared-secret-key-987654';
+    const put = await call(ctx.port, 'PUT', '/api/settings/relay', {
+      cookie: adminCookie,
+      body: { apiKey: sharedKey, baseUrl: 'https://shared.example/v1/', model: 'tt-image-3' },
+    });
+    assert.equal(put.status, 200, JSON.stringify(put.json));
+    assert.equal(put.json.relay.model, 'tt-image-3');
+    assert.equal(put.json.relay.baseUrl, 'https://shared.example');
+    assert.equal(put.json.relay.keyConfigured, true);
+    assert.equal(put.json.relay.keyHint, '尾号 7654');
+    assert.equal(put.json.relay.overrideActive, true);
+    // 没传 models 时列表保持默认、不写入覆盖。
+    assert.deepEqual(put.json.relay.models, [
+      { model: 'tt-image-2.5', protocol: 'media' },
+      { model: 'tt-image-3', protocol: 'media' },
+      { model: 'banana-3', protocol: 'gemini' },
+    ]);
+    assert.equal(put.json.relay.modelsOverride, false);
+    assert.equal('budget' in put.json, false);
+    assert.equal(JSON.stringify(put.json).includes(sharedKey), false);
+    assert.equal(JSON.stringify(put.json).includes('fake-key'), false);
+
+    // 普通用户立刻看到新模型与可选模型名列表，但拿不到地址/Key/协议/协议列表。
+    const aliceBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
+    assert.equal(aliceBoot.json.relay.model, 'tt-image-3');
+    assert.equal('baseUrl' in aliceBoot.json.relay, false);
+    assert.equal('keyConfigured' in aliceBoot.json.relay, false);
+    assert.deepEqual(aliceBoot.json.relay.models, ['tt-image-2.5', 'tt-image-3', 'banana-3']);
+    assert.equal(aliceBoot.json.relay.defaultModel, 'tt-image-3');
+    assert.equal(aliceBoot.json.relay.preferredModel, null);
+    assert.equal('modelsOverride' in aliceBoot.json.relay, false);
+    assert.equal('protocol' in aliceBoot.json.relay, false);
+    assert.equal(JSON.stringify(aliceBoot.json).includes(sharedKey), false);
+
+    // 管理员维护 AI 模型列表（每模型带协议，兼容字符串条目）并切换模型。
+    const customList = await call(ctx.port, 'PUT', '/api/settings/relay', {
+      cookie: adminCookie,
+      body: {
+        models: [
+          { model: 'tt-image-3', protocol: 'media' },
+          { model: ' gpt-image-1 ', protocol: 'gemini' },
+          'banana-3',
+          { model: 'tt-image-3', protocol: 'gemini' },
+        ],
+      },
+    });
+    assert.equal(customList.status, 200, JSON.stringify(customList.json));
+    assert.deepEqual(customList.json.relay.models, [
+      { model: 'tt-image-3', protocol: 'media' },
+      { model: 'gpt-image-1', protocol: 'gemini' },
+      { model: 'banana-3', protocol: 'gemini' },
+    ]);
+    assert.equal(customList.json.relay.modelsOverride, true);
+    assert.equal(customList.json.relay.model, 'tt-image-3');
+    assert.equal(customList.json.relay.keyHint, '尾号 7654');
+
+    const switched = await call(ctx.port, 'PUT', '/api/settings/relay', {
+      cookie: adminCookie,
+      body: { model: 'gpt-image-1' },
+    });
+    assert.equal(switched.status, 200, JSON.stringify(switched.json));
+    assert.equal(switched.json.relay.model, 'gpt-image-1');
+    assert.deepEqual(switched.json.relay.models, [
+      { model: 'tt-image-3', protocol: 'media' },
+      { model: 'gpt-image-1', protocol: 'gemini' },
+      { model: 'banana-3', protocol: 'gemini' },
+    ]);
+    assert.equal(switched.json.relay.modelsOverride, true);
+    const aliceSwitched = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
+    assert.equal(aliceSwitched.json.relay.model, 'gpt-image-1');
+    assert.deepEqual(aliceSwitched.json.relay.models, ['tt-image-3', 'gpt-image-1', 'banana-3']);
+    assert.equal('protocol' in aliceSwitched.json.relay, false);
+
+    // 管理员切换接口协议，普通用户只看到模型信息、看不到协议。
+    const protocolSwitched = await call(ctx.port, 'PUT', '/api/settings/relay', {
+      cookie: adminCookie,
+      body: { protocol: 'gemini' },
+    });
+    assert.equal(protocolSwitched.status, 200, JSON.stringify(protocolSwitched.json));
+    assert.equal(protocolSwitched.json.relay.protocol, 'gemini');
+    assert.equal(protocolSwitched.json.relay.model, 'gpt-image-1');
+    assert.equal(protocolSwitched.json.relay.keyHint, '尾号 7654');
+    const aliceProtocol = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
+    assert.equal(aliceProtocol.json.relay.model, 'gpt-image-1');
+    assert.equal('protocol' in aliceProtocol.json.relay, false);
+
+    // 非法模型列表/协议返回 400，且不改变已有设置。
+    const beforeInvalid = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: adminCookie });
+    const tooMany = Array.from({ length: 21 }, (_, index) => `model-${index + 1}`);
+    for (const body of [
+      { models: 'tt-image-3' },
+      { models: [42] },
+      { models: [null] },
+      { models: [{ model: 42 }] },
+      { models: [{ model: 'tt-image-3', protocol: 'turbo' }] },
+      { models: [{ model: 'tt-image-3', protocol: 42 }] },
+      { models: ['tt image'] },
+      { models: [''] },
+      { models: tooMany },
+      { protocol: 'turbo' },
+      { protocol: 42 },
+    ]) {
+      const bad = await call(ctx.port, 'PUT', '/api/settings/relay', { cookie: adminCookie, body });
+      assert.equal(bad.status, 400, JSON.stringify(body));
+    }
+    const afterInvalid = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: adminCookie });
+    assert.deepEqual(afterInvalid.json.relay.models, beforeInvalid.json.relay.models);
+    assert.equal(afterInvalid.json.relay.model, 'gpt-image-1');
+    assert.equal(afterInvalid.json.relay.protocol, 'gemini');
+
+    // 重启后设置与自定义模型列表仍在（持久化在 SQLite）。
+    await ctx.stop();
+    stopped = true;
+    restarted = await startHosted({ dir: ctx.dir, seed: false });
+    const adminCookie2 = await login(restarted.port, 'admin', 'admin-password-1');
+    const aliceCookie2 = await login(restarted.port, 'alice', 'alice-password-1');
+    const adminBoot2 = await call(restarted.port, 'GET', '/api/bootstrap', { cookie: adminCookie2 });
+    assert.equal(adminBoot2.json.relay.model, 'gpt-image-1');
+    assert.equal(adminBoot2.json.relay.baseUrl, 'https://shared.example');
+    assert.equal(adminBoot2.json.relay.keyHint, '尾号 7654');
+    assert.equal(adminBoot2.json.relay.overrideActive, true);
+    assert.equal(adminBoot2.json.relay.protocol, 'gemini');
+    assert.deepEqual(adminBoot2.json.relay.models, [
+      { model: 'tt-image-3', protocol: 'media' },
+      { model: 'gpt-image-1', protocol: 'gemini' },
+      { model: 'banana-3', protocol: 'gemini' },
+    ]);
+    assert.equal(adminBoot2.json.relay.modelsOverride, true);
+    const aliceBoot2 = await call(restarted.port, 'GET', '/api/bootstrap', { cookie: aliceCookie2 });
+    assert.equal(aliceBoot2.json.relay.model, 'gpt-image-1');
+    assert.deepEqual(aliceBoot2.json.relay.models, ['tt-image-3', 'gpt-image-1', 'banana-3']);
+
+    // 只清空 AI 模型列表覆盖：回退默认列表（当前模型按当前协议自动补到最前），其他设置保持不变。
+    const clearedList = await call(restarted.port, 'PUT', '/api/settings/relay', {
+      cookie: adminCookie2,
+      body: { models: [] },
+    });
+    assert.equal(clearedList.status, 200, JSON.stringify(clearedList.json));
+    assert.deepEqual(clearedList.json.relay.models, [
+      { model: 'gpt-image-1', protocol: 'gemini' },
+      { model: 'tt-image-2.5', protocol: 'media' },
+      { model: 'tt-image-3', protocol: 'media' },
+      { model: 'banana-3', protocol: 'gemini' },
+    ]);
+    assert.equal(clearedList.json.relay.modelsOverride, false);
+    assert.equal(clearedList.json.relay.model, 'gpt-image-1');
+    assert.equal(clearedList.json.relay.protocol, 'gemini');
+    assert.equal(clearedList.json.relay.baseUrl, 'https://shared.example');
+    assert.equal(clearedList.json.relay.keyHint, '尾号 7654');
+    assert.equal(clearedList.json.relay.overrideActive, true);
+    const aliceBoot3 = await call(restarted.port, 'GET', '/api/bootstrap', { cookie: aliceCookie2 });
+    assert.equal(aliceBoot3.json.relay.model, 'gpt-image-1');
+    assert.deepEqual(aliceBoot3.json.relay.models, ['gpt-image-1', 'tt-image-2.5', 'tt-image-3', 'banana-3']);
+
+    // 恢复 .env 默认值。
+    const reset = await call(restarted.port, 'DELETE', '/api/settings/relay', { cookie: adminCookie2 });
+    assert.equal(reset.status, 200, JSON.stringify(reset.json));
+    assert.equal(reset.json.relay.model, 'tt-image-2.5');
+    assert.equal(reset.json.relay.baseUrl, 'https://relay.invalid');
+    assert.equal(reset.json.relay.keyConfigured, true);
+    assert.equal(reset.json.relay.overrideActive, false);
+    assert.equal(reset.json.relay.protocol, 'media');
+    assert.deepEqual(reset.json.relay.models, [
+      { model: 'tt-image-2.5', protocol: 'media' },
+      { model: 'tt-image-3', protocol: 'media' },
+      { model: 'banana-3', protocol: 'gemini' },
+    ]);
+    assert.equal(reset.json.relay.modelsOverride, false);
+    const aliceBoot4 = await call(restarted.port, 'GET', '/api/bootstrap', { cookie: aliceCookie2 });
+    assert.equal(aliceBoot4.json.relay.model, 'tt-image-2.5');
+  } finally {
+    if (restarted) await restarted.close();
+    else if (!stopped) await ctx.close();
+    else rmSync(ctx.dir, { recursive: true, force: true });
+  }
+});
+
+test('a temp-password admin cannot change shared relay settings before changing password', async () => {
+  const ctx = await startHosted();
+  try {
+    const adminCookie = await login(ctx.port, 'admin', 'admin-password-1');
+    const created = await call(ctx.port, 'POST', '/api/admin/users', {
+      cookie: adminCookie,
+      body: { username: 'eve', isAdmin: true },
+    });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    const cookie = await login(ctx.port, 'eve', created.json.tempPassword as string);
+    const res = await call(ctx.port, 'PUT', '/api/settings/relay', { cookie, body: { model: 'x' } });
+    assert.equal(res.status, 403);
+    assert.equal(res.json.code, 'password_change_required');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('try-on uses the shared relay settings saved by the admin', async () => {
+  const seen: Array<{ apiKey?: string; baseUrl: string; model: string; version: string }> = [];
+  const ctx = await startHosted({
+    extraDeps: {
+      execute: async (_plan: unknown, liveConfig: AppConfig): Promise<RunRecord> => {
+        seen.push({ ...liveConfig.relay });
+        return {
+          kind: 'tryon',
+          runId: 'shared-settings-run',
+          caseId: 'shared-settings-case',
+          provider: 'relay',
+          mode: 'single',
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          durationMs: 10,
+          status: 'succeeded',
+          estimatedCostCny: 0.05,
+          estimatedSummary: '中转 single · 共享设置测试',
+        };
+      },
+    },
+  });
+  try {
+    const adminCookie = await login(ctx.port, 'admin', 'admin-password-1');
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const saved = await call(ctx.port, 'PUT', '/api/settings/relay', {
+      cookie: adminCookie,
+      body: { apiKey: 'shared-tryon-key-555555', baseUrl: 'https://shared.example', model: 'tt-image-3' },
+    });
+    assert.equal(saved.status, 200, JSON.stringify(saved.json));
+
+    const tryon = await call(ctx.port, 'POST', '/api/tryon', {
+      cookie: aliceCookie,
+      body: { personId: 'modelFemale', garmentIds: ['topTee'] },
+    });
+    assert.equal(tryon.status, 200, JSON.stringify(tryon.json));
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]!.apiKey, 'shared-tryon-key-555555');
+    assert.equal(seen[0]!.baseUrl, 'https://shared.example');
+    assert.equal(seen[0]!.model, 'tt-image-3');
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('regular users pick their own catalog model and protocol; isolation and admin default hold', async () => {
+  const seenTryon: Array<{ model: string; protocol: string; version: string }> = [];
+  const seenPose: Array<{ model: string; protocol: string; version: string }> = [];
+  const poseImage = await sharp({ create: { width: 8, height: 8, channels: 3, background: '#00ff00' } })
+    .jpeg()
+    .toBuffer();
+  let tryonSeq = 0;
+  let poseSeq = 0;
+  const extraDeps = {
+    execute: async (_plan: unknown, liveConfig: AppConfig): Promise<RunRecord> => {
+      const relay = liveConfig.relay;
+      seenTryon.push({ model: relay.model, protocol: relay.protocol, version: relay.version });
+      const now = new Date().toISOString();
+      tryonSeq += 1;
+      return {
+        kind: 'tryon',
+        runId: `pref-tryon-${tryonSeq}`,
+        caseId: `pref-case-${tryonSeq}`,
+        provider: 'relay',
+        mode: 'single',
+        startedAt: now,
+        finishedAt: now,
+        durationMs: 10,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        estimatedSummary: `${relay.model} · ${relay.protocol}`,
+      };
+    },
+    generatePose: async (input: {
+      modelId: string;
+      preset: { id: string };
+      config: AppConfig;
+    }): Promise<{ record: PoseRunRecord; image?: Buffer }> => {
+      const relay = input.config.relay;
+      seenPose.push({ model: relay.model, protocol: relay.protocol, version: relay.version });
+      const now = new Date().toISOString();
+      poseSeq += 1;
+      return {
+        record: {
+          kind: 'pose',
+          runId: `pref-pose-${poseSeq}`,
+          modelId: input.modelId,
+          presetId: input.preset.id,
+          provider: 'relay',
+          startedAt: now,
+          finishedAt: now,
+          durationMs: 1,
+          status: 'succeeded',
+          estimatedCostCny: 0.05,
+          estimatedSummary: `${relay.model} · ${relay.protocol}`,
+        },
+        image: poseImage,
+      };
+    },
+  };
+  const ctx = await startHosted({ extraDeps });
+  try {
+    const adminCookie = await login(ctx.port, 'admin', 'admin-password-1');
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
+
+    const saved = await call(ctx.port, 'PUT', '/api/settings/relay', {
+      cookie: adminCookie,
+      body: {
+        model: 'tt-image-3',
+        protocol: 'media',
+        models: [
+          { model: 'tt-image-3', protocol: 'media' },
+          { model: 'banana-3', protocol: 'gemini' },
+        ],
+      },
+    });
+    assert.equal(saved.status, 200, JSON.stringify(saved.json));
+    assert.equal(saved.json.relay.model, 'tt-image-3');
+    assert.equal(saved.json.relay.protocol, 'media');
+
+    // 未选择时普通用户跟随管理员默认，能看到可选模型名与默认模型，但看不到协议/Key/地址。
+    const aliceBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
+    assert.equal(aliceBoot.json.relay.model, 'tt-image-3');
+    assert.equal(aliceBoot.json.relay.version, 'flare');
+    assert.equal(aliceBoot.json.relay.defaultModel, 'tt-image-3');
+    assert.equal(aliceBoot.json.relay.preferredModel, null);
+    assert.deepEqual(aliceBoot.json.relay.models, ['tt-image-3', 'banana-3']);
+    assert.equal('protocol' in aliceBoot.json.relay, false);
+    assert.equal('modelsOverride' in aliceBoot.json.relay, false);
+    assert.equal('keyHint' in aliceBoot.json.relay, false);
+    assert.equal('baseUrl' in aliceBoot.json.relay, false);
+
+    // 校验：未登录 401、管理员 403、方法不对 405、不在目录里的模型 400、非文本 400。
+    assert.equal((await call(ctx.port, 'PUT', '/api/me/model', { body: { model: 'banana-3' } })).status, 401);
+    const adminPick = await call(ctx.port, 'PUT', '/api/me/model', {
+      cookie: adminCookie,
+      body: { model: 'banana-3' },
+    });
+    assert.equal(adminPick.status, 403);
+    assert.match(adminPick.json.error, /管理员/);
+    assert.equal(
+      (await call(ctx.port, 'POST', '/api/me/model', { cookie: aliceCookie, body: { model: 'banana-3' } })).status,
+      405,
+    );
+    assert.equal(
+      (await call(ctx.port, 'PUT', '/api/me/model', { cookie: aliceCookie, body: { model: 'not-in-list' } })).status,
+      400,
+    );
+    assert.equal(
+      (await call(ctx.port, 'PUT', '/api/me/model', { cookie: aliceCookie, body: { model: 42 } })).status,
+      400,
+    );
+
+    // alice 选择 banana-3：使用该条目的协议 gemini（版本按模型名推断 sunburst）。
+    const picked = await call(ctx.port, 'PUT', '/api/me/model', {
+      cookie: aliceCookie,
+      body: { model: 'banana-3' },
+    });
+    assert.equal(picked.status, 200, JSON.stringify(picked.json));
+    assert.equal(picked.json.relay.model, 'banana-3');
+    assert.equal(picked.json.relay.version, 'sunburst');
+    assert.equal(picked.json.relay.defaultModel, 'tt-image-3');
+    assert.equal(picked.json.relay.preferredModel, 'banana-3');
+    assert.deepEqual(picked.json.relay.models, ['tt-image-3', 'banana-3']);
+    assert.equal(JSON.stringify(picked.json).includes('gemini'), false);
+    assert.equal(JSON.stringify(picked.json).includes('protocol'), false);
+
+    const aliceBoot2 = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
+    assert.equal(aliceBoot2.json.relay.model, 'banana-3');
+    assert.equal(aliceBoot2.json.relay.version, 'sunburst');
+    assert.equal(aliceBoot2.json.relay.preferredModel, 'banana-3');
+    assert.equal(aliceBoot2.json.relay.defaultModel, 'tt-image-3');
+    const bobBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: bobCookie });
+    assert.equal(bobBoot.json.relay.model, 'tt-image-3');
+    assert.equal(bobBoot.json.relay.preferredModel, null);
+
+    // alice 的试衣/姿势使用 banana-3 + gemini；bob 和管理员仍用全局默认 tt-image-3 + media。
+    const aliceTryon = await call(ctx.port, 'POST', '/api/tryon', {
+      cookie: aliceCookie,
+      body: { personId: 'modelFemale', garmentIds: ['topTee'] },
+    });
+    assert.equal(aliceTryon.status, 200, JSON.stringify(aliceTryon.json));
+    assert.deepEqual(seenTryon.at(-1), { model: 'banana-3', protocol: 'gemini', version: 'sunburst' });
+
+    const bobTryon = await call(ctx.port, 'POST', '/api/tryon', {
+      cookie: bobCookie,
+      body: { personId: 'modelFemale', garmentIds: ['topTee'] },
+    });
+    assert.equal(bobTryon.status, 200, JSON.stringify(bobTryon.json));
+    assert.deepEqual(seenTryon.at(-1), { model: 'tt-image-3', protocol: 'media', version: 'flare' });
+
+    const adminTryon = await call(ctx.port, 'POST', '/api/tryon', {
+      cookie: adminCookie,
+      body: { personId: 'modelFemale', garmentIds: ['topTee'] },
+    });
+    assert.equal(adminTryon.status, 200, JSON.stringify(adminTryon.json));
+    assert.deepEqual(seenTryon.at(-1), { model: 'tt-image-3', protocol: 'media', version: 'flare' });
+
+    const aliceModel = await call(ctx.port, 'POST', '/api/models', {
+      cookie: aliceCookie,
+      body: { name: 'AliceModel', dataUrl: await jpegDataUrl() },
+    });
+    assert.equal(aliceModel.status, 200, JSON.stringify(aliceModel.json));
+    const alicePose = await call(ctx.port, 'POST', `/api/models/${aliceModel.json.model.id}/poses`, {
+      cookie: aliceCookie,
+      body: { presetId: 'hand-hip' },
+    });
+    assert.equal(alicePose.status, 200, JSON.stringify(alicePose.json));
+    assert.deepEqual(seenPose.at(-1), { model: 'banana-3', protocol: 'gemini', version: 'sunburst' });
+
+    const bobModel = await call(ctx.port, 'POST', '/api/models', {
+      cookie: bobCookie,
+      body: { name: 'BobModel', dataUrl: await jpegDataUrl() },
+    });
+    assert.equal(bobModel.status, 200, JSON.stringify(bobModel.json));
+    const bobPose = await call(ctx.port, 'POST', `/api/models/${bobModel.json.model.id}/poses`, {
+      cookie: bobCookie,
+      body: { presetId: 'hand-hip' },
+    });
+    assert.equal(bobPose.status, 200, JSON.stringify(bobPose.json));
+    assert.deepEqual(seenPose.at(-1), { model: 'tt-image-3', protocol: 'media', version: 'flare' });
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('preferred model persists per account, falls back when removed, resurrects and clears to default', async () => {
+  const seen: Array<{ model: string; protocol: string; version: string }> = [];
+  let seq = 0;
+  const extraDeps = {
+    execute: async (_plan: unknown, liveConfig: AppConfig): Promise<RunRecord> => {
+      const relay = liveConfig.relay;
+      seen.push({ model: relay.model, protocol: relay.protocol, version: relay.version });
+      const now = new Date().toISOString();
+      seq += 1;
+      return {
+        kind: 'tryon',
+        runId: `pref-persist-${seq}`,
+        caseId: `pref-persist-case-${seq}`,
+        provider: 'relay',
+        mode: 'single',
+        startedAt: now,
+        finishedAt: now,
+        durationMs: 10,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        estimatedSummary: `${relay.model} · ${relay.protocol}`,
+      };
+    },
+  };
+  const ctx = await startHosted({ extraDeps });
+  let restarted: HostedCtx | undefined;
+  let stopped = false;
+  try {
+    const adminCookie = await login(ctx.port, 'admin', 'admin-password-1');
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const saved = await call(ctx.port, 'PUT', '/api/settings/relay', {
+      cookie: adminCookie,
+      body: {
+        model: 'tt-image-3',
+        protocol: 'media',
+        models: [
+          { model: 'tt-image-3', protocol: 'media' },
+          { model: 'banana-3', protocol: 'gemini' },
+        ],
+      },
+    });
+    assert.equal(saved.status, 200, JSON.stringify(saved.json));
+    const picked = await call(ctx.port, 'PUT', '/api/me/model', {
+      cookie: aliceCookie,
+      body: { model: 'banana-3' },
+    });
+    assert.equal(picked.status, 200, JSON.stringify(picked.json));
+    const tryon1 = await call(ctx.port, 'POST', '/api/tryon', {
+      cookie: aliceCookie,
+      body: { personId: 'modelFemale', garmentIds: ['topTee'] },
+    });
+    assert.equal(tryon1.status, 200, JSON.stringify(tryon1.json));
+    assert.deepEqual(seen.at(-1), { model: 'banana-3', protocol: 'gemini', version: 'sunburst' });
+
+    // 重启后偏好仍在并继续生效。
+    await ctx.stop();
+    stopped = true;
+    restarted = await startHosted({ dir: ctx.dir, seed: false, extraDeps });
+    const adminCookie2 = await login(restarted.port, 'admin', 'admin-password-1');
+    const aliceCookie2 = await login(restarted.port, 'alice', 'alice-password-1');
+    const aliceBoot2 = await call(restarted.port, 'GET', '/api/bootstrap', { cookie: aliceCookie2 });
+    assert.equal(aliceBoot2.json.relay.model, 'banana-3');
+    assert.equal(aliceBoot2.json.relay.preferredModel, 'banana-3');
+    assert.equal(aliceBoot2.json.relay.defaultModel, 'tt-image-3');
+    const tryon2 = await call(restarted.port, 'POST', '/api/tryon', {
+      cookie: aliceCookie2,
+      body: { personId: 'modelFemale', garmentIds: ['topTee'] },
+    });
+    assert.equal(tryon2.status, 200, JSON.stringify(tryon2.json));
+    assert.deepEqual(seen.at(-1), { model: 'banana-3', protocol: 'gemini', version: 'sunburst' });
+
+    // 管理员移除 banana-3：alice 回退全局默认，但数据库仍记住她的偏好（重新加回后恢复）。
+    const removed = await call(restarted.port, 'PUT', '/api/settings/relay', {
+      cookie: adminCookie2,
+      body: { models: [{ model: 'tt-image-3', protocol: 'media' }] },
+    });
+    assert.equal(removed.status, 200, JSON.stringify(removed.json));
+    const stored = restarted.db.prepare('SELECT preferred_model FROM users WHERE username = ?').get('alice') as {
+      preferred_model: string | null;
+    };
+    assert.equal(stored.preferred_model, 'banana-3');
+    const aliceBoot3 = await call(restarted.port, 'GET', '/api/bootstrap', { cookie: aliceCookie2 });
+    assert.equal(aliceBoot3.json.relay.model, 'tt-image-3');
+    assert.equal(aliceBoot3.json.relay.preferredModel, null);
+    assert.equal(aliceBoot3.json.relay.defaultModel, 'tt-image-3');
+    assert.deepEqual(aliceBoot3.json.relay.models, ['tt-image-3']);
+    const tryon3 = await call(restarted.port, 'POST', '/api/tryon', {
+      cookie: aliceCookie2,
+      body: { personId: 'modelFemale', garmentIds: ['topTee'] },
+    });
+    assert.equal(tryon3.status, 200, JSON.stringify(tryon3.json));
+    assert.deepEqual(seen.at(-1), { model: 'tt-image-3', protocol: 'media', version: 'flare' });
+
+    // 重新加回 banana-3：历史偏好恢复生效。
+    const readded = await call(restarted.port, 'PUT', '/api/settings/relay', {
+      cookie: adminCookie2,
+      body: {
+        models: [
+          { model: 'tt-image-3', protocol: 'media' },
+          { model: 'banana-3', protocol: 'gemini' },
+        ],
+      },
+    });
+    assert.equal(readded.status, 200, JSON.stringify(readded.json));
+    const aliceBoot4 = await call(restarted.port, 'GET', '/api/bootstrap', { cookie: aliceCookie2 });
+    assert.equal(aliceBoot4.json.relay.model, 'banana-3');
+    assert.equal(aliceBoot4.json.relay.preferredModel, 'banana-3');
+    const tryon4 = await call(restarted.port, 'POST', '/api/tryon', {
+      cookie: aliceCookie2,
+      body: { personId: 'modelFemale', garmentIds: ['topTee'] },
+    });
+    assert.equal(tryon4.status, 200, JSON.stringify(tryon4.json));
+    assert.deepEqual(seen.at(-1), { model: 'banana-3', protocol: 'gemini', version: 'sunburst' });
+
+    // 空串清除偏好：立即回到管理员默认，后续管理员改默认时继续跟随。
+    const cleared = await call(restarted.port, 'PUT', '/api/me/model', {
+      cookie: aliceCookie2,
+      body: { model: '' },
+    });
+    assert.equal(cleared.status, 200, JSON.stringify(cleared.json));
+    assert.equal(cleared.json.relay.model, 'tt-image-3');
+    assert.equal(cleared.json.relay.version, 'flare');
+    assert.equal(cleared.json.relay.preferredModel, null);
+    assert.equal(cleared.json.relay.defaultModel, 'tt-image-3');
+    const aliceBoot5 = await call(restarted.port, 'GET', '/api/bootstrap', { cookie: aliceCookie2 });
+    assert.equal(aliceBoot5.json.relay.model, 'tt-image-3');
+    assert.equal(aliceBoot5.json.relay.preferredModel, null);
+
+    const changedDefault = await call(restarted.port, 'PUT', '/api/settings/relay', {
+      cookie: adminCookie2,
+      body: { model: 'banana-3', protocol: 'gemini' },
+    });
+    assert.equal(changedDefault.status, 200, JSON.stringify(changedDefault.json));
+    const aliceBoot6 = await call(restarted.port, 'GET', '/api/bootstrap', { cookie: aliceCookie2 });
+    assert.equal(aliceBoot6.json.relay.model, 'banana-3');
+    assert.equal(aliceBoot6.json.relay.preferredModel, null);
+    assert.equal(aliceBoot6.json.relay.defaultModel, 'banana-3');
+    const tryon5 = await call(restarted.port, 'POST', '/api/tryon', {
+      cookie: aliceCookie2,
+      body: { personId: 'modelFemale', garmentIds: ['topTee'] },
+    });
+    assert.equal(tryon5.status, 200, JSON.stringify(tryon5.json));
+    assert.deepEqual(seen.at(-1), { model: 'banana-3', protocol: 'gemini', version: 'sunburst' });
+  } finally {
+    if (restarted) await restarted.close();
+    else if (!stopped) await ctx.close();
+    else rmSync(ctx.dir, { recursive: true, force: true });
   }
 });
 
@@ -368,6 +971,219 @@ test('admin manages users; non-admins are denied; first login forces a password 
       body: { disabled: true },
     });
     assert.equal(selfDisable.status, 400);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('admin lists and searches all users generation runs with result preview', async () => {
+  const ctx = await startHosted();
+  try {
+    const adminCookie = await login(ctx.port, 'admin', 'admin-password-1');
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+
+    const aliceRunId = 'run-admin-alice-1';
+    const aliceDir = join(ctx.dir, 'users', String(ctx.aliceId), 'runs', aliceRunId);
+    mkdirSync(aliceDir, { recursive: true });
+    const aliceFile = join(aliceDir, 'result.jpg');
+    writeFileSync(
+      aliceFile,
+      await sharp({ create: { width: 8, height: 8, channels: 3, background: '#00ff00' } }).jpeg().toBuffer(),
+    );
+    const aliceAt = '2026-12-20T08:00:00.000Z';
+    reserveRun(ctx.db, {
+      runId: aliceRunId,
+      userId: ctx.aliceId,
+      kind: 'tryon',
+      provider: 'relay',
+      model: 'tt-image-2.5',
+      unitCostCny: 0.05,
+      estimatedCostCny: 0.05,
+      startedAt: aliceAt,
+      monthlyCapCny: null,
+    });
+    settleRun(ctx.db, {
+      kind: 'tryon',
+      runId: aliceRunId,
+      caseId: 'case-alice-green',
+      provider: 'relay',
+      mode: 'single',
+      startedAt: aliceAt,
+      finishedAt: aliceAt,
+      durationMs: 1200,
+      status: 'succeeded',
+      estimatedCostCny: 0.05,
+      estimatedSummary: '绿色背景棚拍试衣',
+      // 线上 tryon 结果文件以相对 ROOT 的路径入库。
+      resultFile: relative(ROOT, aliceFile).replaceAll('\\', '/'),
+    });
+
+    const bobRunId = 'run-admin-bob-2';
+    const bobDir = join(ctx.dir, 'users', String(ctx.bobId), 'runs', bobRunId);
+    mkdirSync(bobDir, { recursive: true });
+    const bobFile = join(bobDir, 'result.jpg');
+    writeFileSync(
+      bobFile,
+      await sharp({ create: { width: 8, height: 8, channels: 3, background: '#0000ff' } }).jpeg().toBuffer(),
+    );
+    const bobAt = '2026-12-21T08:00:00.000Z';
+    reserveRun(ctx.db, {
+      runId: bobRunId,
+      userId: ctx.bobId,
+      kind: 'pose',
+      provider: 'relay',
+      model: 'nano-banana-pro',
+      unitCostCny: 0.05,
+      estimatedCostCny: 0.05,
+      startedAt: bobAt,
+      monthlyCapCny: null,
+    });
+    settleRun(ctx.db, {
+      kind: 'pose',
+      runId: bobRunId,
+      modelId: 'md-1',
+      presetId: 'hand-hip',
+      provider: 'relay',
+      startedAt: bobAt,
+      finishedAt: bobAt,
+      durationMs: 500,
+      status: 'failed',
+      estimatedCostCny: 0.05,
+      estimatedSummary: '姿势生成 侧面',
+      error: '上游超时',
+      // pose 结果文件以绝对路径入库。
+      resultFile: bobFile,
+    } satisfies PoseRunRecord);
+
+    // bob 的行指向 alice 的结果文件：管理员预览也必须 404。
+    const stealId = 'run-admin-steal-3';
+    const stealAt = '2026-12-22T08:00:00.000Z';
+    reserveRun(ctx.db, {
+      runId: stealId,
+      userId: ctx.bobId,
+      kind: 'tryon',
+      provider: 'relay',
+      model: 'tt-image-2.5',
+      unitCostCny: 0.05,
+      estimatedCostCny: 0.05,
+      startedAt: stealAt,
+      monthlyCapCny: null,
+    });
+    settleRun(ctx.db, {
+      kind: 'tryon',
+      runId: stealId,
+      caseId: 'case-steal',
+      provider: 'relay',
+      mode: 'single',
+      startedAt: stealAt,
+      finishedAt: stealAt,
+      durationMs: 10,
+      status: 'succeeded',
+      estimatedCostCny: 0.05,
+      estimatedSummary: '偷图占位',
+      resultFile: aliceFile,
+    });
+
+    // 权限：未登录 401，普通用户 403。
+    assert.equal((await call(ctx.port, 'GET', '/api/admin/runs')).status, 401);
+    assert.equal((await call(ctx.port, 'GET', '/api/admin/runs', { cookie: aliceCookie })).status, 403);
+    assert.equal((await call(ctx.port, 'GET', `/api/admin/runs/${aliceRunId}/result`, { cookie: aliceCookie })).status, 403);
+
+    // 参数校验：非法值 400。
+    for (const bad of [
+      'kind=vendor',
+      'status=ok',
+      'limit=0',
+      'limit=201',
+      'limit=abc',
+      'beforeStartedAt=2026-12-20T08:00:00.000Z',
+      'beforeRunId=run-admin-alice-1',
+      `q=${'x'.repeat(101)}`,
+    ]) {
+      const res = await call(ctx.port, 'GET', `/api/admin/runs?${bad}`, { cookie: adminCookie });
+      assert.equal(res.status, 400, `${bad} → ${JSON.stringify(res.json)}`);
+    }
+
+    // 管理员看到所有用户的记录，按时间倒序，带用户名；不泄露结果路径与完整 summary_json。
+    const listed = await call(ctx.port, 'GET', '/api/admin/runs', { cookie: adminCookie });
+    assert.equal(listed.status, 200, JSON.stringify(listed.json));
+    assert.equal(listed.json.matched, 3);
+    assert.equal(listed.json.spendCny, 0.15);
+    assert.deepEqual(listed.json.runs.map((run: any) => run.runId), [stealId, bobRunId, aliceRunId]);
+    const aliceRow = listed.json.runs.find((run: any) => run.runId === aliceRunId);
+    assert.equal(aliceRow.username, 'alice');
+    assert.equal(aliceRow.kind, 'tryon');
+    assert.equal(aliceRow.model, 'tt-image-2.5');
+    assert.equal(aliceRow.status, 'succeeded');
+    assert.equal(aliceRow.summary, '绿色背景棚拍试衣');
+    assert.equal(aliceRow.caseId, 'case-alice-green');
+    assert.equal(aliceRow.resultUrl, `/api/admin/runs/${aliceRunId}/result`);
+    assert.equal(aliceRow.downloadUrl, `/api/admin/runs/${aliceRunId}/result?download=1`);
+    assert.equal('resultFile' in aliceRow, false);
+    assert.equal('summary_json' in aliceRow, false);
+    const bobRow = listed.json.runs.find((run: any) => run.runId === bobRunId);
+    assert.equal(bobRow.username, 'bob');
+    assert.equal(bobRow.kind, 'pose');
+    assert.equal(bobRow.status, 'failed');
+    assert.equal(bobRow.error, '上游超时');
+
+    // 搜索与筛选。
+    const byUser = await call(ctx.port, 'GET', '/api/admin/runs?q=alice', { cookie: adminCookie });
+    assert.deepEqual(byUser.json.runs.map((run: any) => run.runId), [aliceRunId]);
+    const byChinese = await call(ctx.port, 'GET', `/api/admin/runs?q=${encodeURIComponent('绿色背景')}`, { cookie: adminCookie });
+    assert.deepEqual(byChinese.json.runs.map((run: any) => run.runId), [aliceRunId]);
+    const byError = await call(ctx.port, 'GET', `/api/admin/runs?q=${encodeURIComponent('上游超时')}`, { cookie: adminCookie });
+    assert.deepEqual(byError.json.runs.map((run: any) => run.runId), [bobRunId]);
+    const byRunId = await call(ctx.port, 'GET', '/api/admin/runs?q=run-admin-bob', { cookie: adminCookie });
+    assert.deepEqual(byRunId.json.runs.map((run: any) => run.runId), [bobRunId]);
+    const byKind = await call(ctx.port, 'GET', '/api/admin/runs?kind=pose', { cookie: adminCookie });
+    assert.deepEqual(byKind.json.runs.map((run: any) => run.runId), [bobRunId]);
+    const byStatus = await call(ctx.port, 'GET', '/api/admin/runs?status=failed', { cookie: adminCookie });
+    assert.deepEqual(byStatus.json.runs.map((run: any) => run.runId), [bobRunId]);
+    const combined = await call(ctx.port, 'GET', '/api/admin/runs?kind=tryon&status=succeeded', { cookie: adminCookie });
+    assert.deepEqual(combined.json.runs.map((run: any) => run.runId), [stealId, aliceRunId]);
+    const empty = await call(ctx.port, 'GET', `/api/admin/runs?q=${encodeURIComponent('查无此项')}`, { cookie: adminCookie });
+    assert.equal(empty.status, 200);
+    assert.equal(empty.json.runs.length, 0);
+    assert.equal(empty.json.matched, 0);
+
+    // keyset 分页：limit=1 连续翻页不重不漏。
+    const page1 = await call(ctx.port, 'GET', '/api/admin/runs?limit=1', { cookie: adminCookie });
+    assert.equal(page1.json.matched, 3);
+    assert.deepEqual(page1.json.runs.map((run: any) => run.runId), [stealId]);
+    const cursor1 = page1.json.runs[0];
+    const page2 = await call(
+      ctx.port,
+      'GET',
+      `/api/admin/runs?limit=1&beforeStartedAt=${encodeURIComponent(cursor1.startedAt)}&beforeRunId=${encodeURIComponent(cursor1.runId)}`,
+      { cookie: adminCookie },
+    );
+    assert.deepEqual(page2.json.runs.map((run: any) => run.runId), [bobRunId]);
+    const cursor2 = page2.json.runs[0];
+    const page3 = await call(
+      ctx.port,
+      'GET',
+      `/api/admin/runs?limit=1&beforeStartedAt=${encodeURIComponent(cursor2.startedAt)}&beforeRunId=${encodeURIComponent(cursor2.runId)}`,
+      { cookie: adminCookie },
+    );
+    assert.deepEqual(page3.json.runs.map((run: any) => run.runId), [aliceRunId]);
+
+    // 管理员预览 / 下载任意用户结果图。
+    const view = await call(ctx.port, 'GET', `/api/admin/runs/${aliceRunId}/result`, { cookie: adminCookie });
+    assert.equal(view.status, 200);
+    assert.equal(view.headers['content-type'], 'image/jpeg');
+    assert.equal(view.headers['content-disposition'], undefined);
+    const download = await call(ctx.port, 'GET', `/api/admin/runs/${aliceRunId}/result?download=1`, { cookie: adminCookie });
+    assert.equal(download.status, 200);
+    assert.match(String(download.headers['content-disposition']), /attachment; filename="tryon-run-admin-alice-1\.jpg"/);
+    const poseDownload = await call(ctx.port, 'GET', `/api/admin/runs/${bobRunId}/result?download=1`, { cookie: adminCookie });
+    assert.equal(poseDownload.status, 200);
+    assert.match(String(poseDownload.headers['content-disposition']), /attachment; filename="pose-run-admin-bob-2\.jpg"/);
+
+    // 指向其他用户目录的行与不存在的记录 → 404；非法编码 → 404（不能 500）。
+    assert.equal((await call(ctx.port, 'GET', `/api/admin/runs/${stealId}/result`, { cookie: adminCookie })).status, 404);
+    assert.equal((await call(ctx.port, 'GET', '/api/admin/runs/no-such-run/result', { cookie: adminCookie })).status, 404);
+    assert.equal((await call(ctx.port, 'GET', '/api/admin/runs/%E0%A4%A/result', { cookie: adminCookie })).status, 404);
   } finally {
     await ctx.close();
   }
@@ -514,6 +1330,7 @@ test('a user who must change their password can only reach me, password and logo
       ['POST', '/api/wardrobe', { subcategory: 'tshirt', images: { front: image } }],
       ['POST', '/api/wardrobe/batch-delete', { ids: ['nope'] }],
       ['GET', '/api/bootstrap', undefined],
+      ['PUT', '/api/me/model', { model: 'banana-3' }],
       ['PUT', '/api/settings/relay', { model: 'x' }],
       ['DELETE', '/api/wardrobe/nope', undefined],
     ];
@@ -771,14 +1588,14 @@ test('readHostedEnv parses and validates hosted environment', () => {
     DATA_DIR: './data-x',
     PORT: '9000',
     HOST: '0.0.0.0',
-    APP_ORIGIN: 'https://fit.example.com/some/path',
+    APP_ORIGIN: 'https://fitexample.top/some/path',
     COOKIE_SECURE: '0',
     TRUST_PROXY: '1',
   });
   assert.equal(env.dataDir, resolve('./data-x'));
   assert.equal(env.port, 9000);
   assert.equal(env.host, '0.0.0.0');
-  assert.equal(env.appOrigin, 'https://fit.example.com');
+  assert.equal(env.appOrigin, 'https://fitexample.top');
   assert.equal(env.cookieSecure, false);
   assert.equal(env.trustProxy, true);
 

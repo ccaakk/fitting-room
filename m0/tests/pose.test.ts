@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,6 +24,7 @@ function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
       baseUrl: 'https://relay.invalid',
       model: 'tt-image-2.5',
       version: 'flare',
+      protocol: 'media',
       unitCostCny: 0.05,
     },
     dashscopeBaseUrl: 'https://dashscope.aliyuncs.com/api/v1',
@@ -244,6 +246,96 @@ test('failed pose generation still records the attempt and charges no image', as
     const runDir = join(dir, outcome.record.runId);
     assert.deepEqual(readdirSync(runDir).sort(), ['request.json', 'response.json', 'summary.json']);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('gemini protocol builds a pose request with one inline source image', async () => {
+  const preset = findPosePreset('walking')!;
+  const source = { bytes: await tinyJpeg(), mime: 'image/jpeg' };
+  const body = buildPoseRequest(
+    preset,
+    source,
+    { ...makeConfig().relay, model: 'banana-3', protocol: 'gemini' },
+  ) as any;
+  assert.equal(Array.isArray(body.contents), true);
+  const parts = body.contents[0].parts as any[];
+  assert.equal(parts.length, 2);
+  assert.equal(parts[0].inlineData.mimeType, 'image/jpeg');
+  assert.equal(Buffer.from(parts[0].inlineData.data, 'base64').equals(source.bytes), true);
+  assert.match(parts[1].text, /natural step forward/i);
+  assert.deepEqual(body.generationConfig, {
+    responseModalities: ['TEXT', 'IMAGE'],
+    imageConfig: { aspectRatio: '2:3', imageSize: '1K' },
+  });
+  assert.equal('model' in body, false);
+  assert.equal('params' in body, false);
+});
+
+test('pose generation uses the gemini generateContent endpoint end to end', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-pose-gemini-'));
+  const resultBytes = await tinyJpeg();
+  let seenUrl = '';
+  let seenKey = '';
+  let seenAuthorization: string | undefined;
+  const server = createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += chunk;
+    });
+    req.on('end', () => {
+      seenUrl = req.url ?? '';
+      seenKey = String(req.headers['x-goog-api-key'] ?? '');
+      seenAuthorization = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        candidates: [{
+          content: { role: 'model', parts: [{ inlineData: { mimeType: 'image/jpeg', data: resultBytes.toString('base64') } }] },
+          finishReason: 'STOP',
+        }],
+      }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const ledger: PoseRunRecord[] = [];
+    const sourceBytes = await tinyJpeg();
+    const config = makeConfig({
+      relay: {
+        ...makeConfig().relay,
+        baseUrl: `http://127.0.0.1:${port}`,
+        model: 'banana-3',
+        protocol: 'gemini',
+      },
+    });
+    const outcome = await runPoseGeneration({
+      modelId: 'md-gemini',
+      preset: findPosePreset('side-45')!,
+      source: { bytes: sourceBytes, mime: 'image/jpeg' },
+      config,
+      runsDir: dir,
+      recordLedger: (record) => ledger.push(record),
+    });
+
+    assert.equal(outcome.record.status, 'succeeded');
+    assert.ok(outcome.image && outcome.image.length > 0);
+    assert.equal(ledger.length, 1);
+    assert.equal(seenUrl, '/v1beta/models/banana-3:generateContent');
+    assert.equal(seenKey, 'fake-key');
+    assert.equal(seenAuthorization, undefined);
+
+    const runDir = join(dir, outcome.record.runId);
+    assert.ok(existsSync(join(runDir, 'result.jpg')));
+    const request = readFileSync(join(runDir, 'request.json'), 'utf8');
+    const response = readFileSync(join(runDir, 'response.json'), 'utf8');
+    assert.equal(request.includes(sourceBytes.toString('base64')), false);
+    assert.match(request, /inlineData/);
+    assert.match(request, /<.* bytes>/);
+    assert.equal(response.includes(resultBytes.toString('base64')), false);
+    assert.match(response, /<.* bytes>/);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -102,6 +102,44 @@ export function buildRelayPrompt(testCase: TestCase): string {
   ].join('\n');
 }
 
+export interface GeminiImageBodyOptions {
+  aspectRatio: string;
+  imageSize: string;
+}
+
+/** Gemini 兼容接口的图片编辑请求体：参考图按顺序内联为 inlineData，提示词放在最后。 */
+export function buildGeminiImageBody(
+  prompt: string,
+  images: RelayImage[],
+  options: GeminiImageBodyOptions,
+): Record<string, unknown> {
+  const parts: Record<string, unknown>[] = [];
+  let totalBase64 = 0;
+  for (const image of images) {
+    if (image.bytes.length === 0) fail(`图片 ${image.label} 为空`);
+    if (image.bytes.length > RELAY_MAX_IMAGE_BYTES) {
+      fail(`图片 ${image.label} 超过单张 10MB 限制`);
+    }
+    const data = image.bytes.toString('base64');
+    totalBase64 += data.length;
+    parts.push({ inlineData: { mimeType: image.mime, data } });
+  }
+  if (totalBase64 > RELAY_MAX_TOTAL_BASE64_BYTES) fail('所有内联图片合计超过 30MB 限制');
+  parts.push({ text: prompt });
+
+  const body = {
+    contents: [{ role: 'user', parts }],
+    generationConfig: {
+      responseModalities: ['TEXT', 'IMAGE'],
+      imageConfig: { aspectRatio: options.aspectRatio, imageSize: options.imageSize },
+    },
+  };
+
+  const bodyBytes = Buffer.byteLength(JSON.stringify(body), 'utf8');
+  if (bodyBytes > RELAY_MAX_BODY_BYTES) fail('请求体超过 50MB 限制');
+  return body;
+}
+
 export function buildRelayRequest(
   testCase: TestCase,
   config: RelayConfig,
@@ -110,6 +148,14 @@ export function buildRelayRequest(
   const plan = planRelay(testCase);
   if (images.length !== plan.imageCount) {
     fail(`期望 ${plan.imageCount} 张图，实际 ${images.length} 张`);
+  }
+
+  // Gemini 协议：同步 generateContent，参考图直接内联为 inlineData。
+  if (config.protocol === 'gemini') {
+    return buildGeminiImageBody(buildRelayPrompt(testCase), images, {
+      aspectRatio: plan.aspectRatio,
+      imageSize: plan.resolution,
+    });
   }
 
   const dataUrls = images.map((image) => {
@@ -147,6 +193,12 @@ export function buildRelayRequest(
   return body;
 }
 
+function summarizeBase64Bytes(value: string): string {
+  const comma = value.startsWith('data:') ? value.indexOf(',') : -1;
+  const payload = comma >= 0 ? value.slice(comma + 1) : value;
+  return `<${Buffer.from(payload, 'base64').length} bytes>`;
+}
+
 /** Replace inline Base64 with size summaries so request snapshots never contain image bytes. */
 export function sanitizeRelayRequest(body: Record<string, unknown>): Record<string, unknown> {
   const clone = structuredClone(body) as Record<string, unknown>;
@@ -163,7 +215,180 @@ export function sanitizeRelayRequest(body: Record<string, unknown>): Record<stri
     });
     clone.params = params;
   }
+  if (Array.isArray(clone.contents)) {
+    for (const content of clone.contents) {
+      const record = asRecord(content);
+      const parts = record?.parts;
+      if (!Array.isArray(parts)) continue;
+      for (const part of parts) {
+        const partRecord = asRecord(part);
+        if (!partRecord) continue;
+        for (const key of ['inlineData', 'inline_data']) {
+          const inline = asRecord(partRecord[key]);
+          if (inline && typeof inline.data === 'string') {
+            inline.data = summarizeBase64Bytes(inline.data);
+          }
+        }
+      }
+    }
+  }
   return clone;
+}
+
+export interface GeminiImageResult {
+  resultUrl: string;
+  responseId?: string;
+  usage?: unknown;
+}
+
+export function sniffImageMime(bytes: Buffer): string | undefined {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+  if (bytes.length >= 12 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  if (bytes.length >= 6 && bytes.toString('ascii', 0, 4) === 'GIF8') return 'image/gif';
+  return undefined;
+}
+
+function decodeBase64Payload(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('data:')) {
+    const comma = trimmed.indexOf(',');
+    if (comma >= 0) return trimmed.slice(comma + 1);
+  }
+  return trimmed;
+}
+
+function unwrapGeminiRoot(json: unknown): Record<string, unknown> | undefined {
+  const root = asRecord(json);
+  if (!root) return undefined;
+  if (!Array.isArray(root.candidates) && asRecord(root.data)) return asRecord(root.data);
+  return root;
+}
+
+function readGeminiResponseId(root: Record<string, unknown>): string | undefined {
+  const value = root.responseId ?? root.response_id;
+  return typeof value === 'string' && value ? value : undefined;
+}
+
+/** 从 Gemini generateContent 响应中取出第一张图片：支持 inlineData/inline_data 与 fileData URL。 */
+export function extractGeminiImage(json: unknown): GeminiImageResult | undefined {
+  const root = unwrapGeminiRoot(json);
+  if (!root) return undefined;
+  const responseId = readGeminiResponseId(root);
+  const usage = root.usageMetadata ?? root.usage_metadata;
+  const candidates = Array.isArray(root.candidates) ? root.candidates : [];
+  for (const candidate of candidates) {
+    const content = asRecord(asRecord(candidate)?.content);
+    const parts = Array.isArray(content?.parts) ? content!.parts : [];
+    for (const part of parts) {
+      const record = asRecord(part);
+      if (!record) continue;
+      const inline = asRecord(record.inlineData) ?? asRecord(record.inline_data);
+      if (inline && typeof inline.data === 'string') {
+        const payload = decodeBase64Payload(inline.data).replace(/\s+/g, '');
+        if (!payload) continue;
+        const bytes = Buffer.from(payload, 'base64');
+        if (bytes.length === 0 || bytes.length > RELAY_MAX_IMAGE_BYTES) continue;
+        const declared =
+          typeof inline.mimeType === 'string'
+            ? inline.mimeType
+            : typeof inline.mime_type === 'string'
+              ? inline.mime_type
+              : '';
+        const mime = /^image\/[a-z0-9.+-]+$/i.test(declared)
+          ? declared.toLowerCase()
+          : (sniffImageMime(bytes) ?? 'image/png');
+        return { resultUrl: `data:${mime};base64,${bytes.toString('base64')}`, responseId, usage };
+      }
+      const fileData = asRecord(record.fileData) ?? asRecord(record.file_data);
+      const fileUri = fileData && (fileData.fileUri ?? fileData.file_uri);
+      if (typeof fileUri === 'string' && /^https?:\/\//i.test(fileUri)) {
+        return { resultUrl: fileUri, responseId, usage };
+      }
+    }
+  }
+  return undefined;
+}
+
+/** 脱敏 Gemini 响应：inlineData/inline_data 里的 base64 图片替换为字节数摘要。 */
+export function sanitizeGeminiResponse(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => sanitizeGeminiResponse(item));
+  const record = asRecord(value);
+  if (!record) return value;
+  const clone: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(record)) {
+    if (key === 'inlineData' || key === 'inline_data') {
+      const inline = asRecord(item);
+      if (inline) {
+        const nextInline: Record<string, unknown> = { ...inline };
+        if (typeof nextInline.data === 'string') nextInline.data = summarizeBase64Bytes(nextInline.data);
+        clone[key] = nextInline;
+        continue;
+      }
+    }
+    clone[key] = sanitizeGeminiResponse(item);
+  }
+  return clone;
+}
+
+function safeJsonSnippet(value: unknown): string {
+  try {
+    return JSON.stringify(value).slice(0, 300);
+  } catch {
+    return '';
+  }
+}
+
+/** 说明 Gemini 响应为何没有可用图片（拦截、finishReason、错误信息或响应片段）。 */
+export function describeGeminiFailure(json: unknown): string {
+  const root = unwrapGeminiRoot(json);
+  if (!root) {
+    const raw = typeof json === 'string' ? json.trim() : '';
+    return raw ? `Gemini 响应不是有效对象：${raw.slice(0, 300)}` : 'Gemini 响应不是有效对象';
+  }
+  const reasons: string[] = [];
+  const error = root.error;
+  if (typeof error === 'string' && error) {
+    reasons.push(error);
+  } else {
+    const errorRecord = asRecord(error);
+    if (errorRecord) {
+      const message = errorRecord.message;
+      const status = errorRecord.status ?? errorRecord.code;
+      if (typeof message === 'string' && message) {
+        reasons.push(typeof status !== 'undefined' ? `${String(status)}: ${message}` : message);
+      }
+    }
+  }
+  const feedback = asRecord(root.promptFeedback) ?? asRecord(root.prompt_feedback);
+  const blockReason = feedback?.blockReason ?? feedback?.block_reason;
+  if (typeof blockReason === 'string' && blockReason) {
+    reasons.push(`提示词被拦截 blockReason=${blockReason}`);
+  }
+  const candidates = Array.isArray(root.candidates) ? root.candidates : [];
+  const texts: string[] = [];
+  for (const candidate of candidates) {
+    const record = asRecord(candidate);
+    if (!record) continue;
+    const finishReason = record.finishReason ?? record.finish_reason;
+    if (typeof finishReason === 'string' && finishReason && finishReason !== 'STOP') {
+      reasons.push(`finishReason=${finishReason}`);
+    }
+    const parts = asRecord(record.content)?.parts;
+    if (Array.isArray(parts)) {
+      for (const part of parts) {
+        const text = asRecord(part)?.text;
+        if (typeof text === 'string' && text.trim()) texts.push(text.trim());
+      }
+    }
+  }
+  if (typeof root.code !== 'undefined' && Number(root.code) !== 200 && Number(root.code) !== 0 && reasons.length === 0) {
+    reasons.push(`code=${String(root.code)}`);
+  }
+  if (texts.length > 0) reasons.push(texts.join(' ').slice(0, 300));
+  if (reasons.length > 0) return `Gemini 未返回图片：${reasons.join('；')}`;
+  const snippet = safeJsonSnippet(sanitizeGeminiResponse(root));
+  return `Gemini 未返回图片${snippet ? `：${snippet}` : ''}`;
 }
 
 export function extractRelayTaskId(json: unknown): string {
@@ -218,6 +443,95 @@ export async function runRelay(
   images: RelayImage[],
 ): Promise<ProviderRunResult> {
   const body = buildRelayRequest(testCase, config.relay, images);
+  const model = testCase.options?.relayModel ?? config.relay.model;
+  return runRelayRequest(config, body, model);
+}
+
+export function buildGeminiUrl(baseUrl: string, model: string): string {
+  const clean = model.trim().replace(/^models\//, '');
+  return `${baseUrl}/v1beta/models/${encodeURIComponent(clean)}:generateContent`;
+}
+
+/** Gemini 兼容接口：同步 generateContent，用 x-goog-api-key 鉴权，图片以 data URL 形式返回。 */
+export async function runGeminiGenerate(
+  config: AppConfig,
+  body: Record<string, unknown>,
+  model: string,
+): Promise<ProviderRunResult> {
+  if (!config.relay.apiKey) throw new Error('缺少 RELAY_API_KEY（未设置时会回退到 SAMPLE_API_KEY）');
+
+  const startedAt = Date.now();
+  const headers = {
+    'x-goog-api-key': config.relay.apiKey,
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  };
+
+  let response: Awaited<ReturnType<typeof requestJson>>;
+  const submitStartedAt = Date.now();
+  try {
+    response = await requestJson(
+      buildGeminiUrl(config.relay.baseUrl, model),
+      { method: 'POST', headers, body: JSON.stringify(body) },
+      Math.max(60_000, config.pollTimeoutMs),
+    );
+  } catch (error) {
+    return {
+      status: 'failed',
+      totalLatencyMs: Date.now() - startedAt,
+      error: describeError(error),
+    };
+  }
+  const submitLatencyMs = Date.now() - submitStartedAt;
+  const safe = sanitizeGeminiResponse(response.json ?? response.text);
+
+  if (!response.ok) {
+    return {
+      status: 'failed',
+      submitLatencyMs,
+      totalLatencyMs: Date.now() - startedAt,
+      rawSubmit: safe,
+      rawFinal: safe,
+      error: `Gemini 请求失败 HTTP ${response.status}: ${errorSnippet({
+        status: response.status,
+        ok: response.ok,
+        json: asRecord(safe) ? safe : null,
+        text: typeof safe === 'string' ? safe.slice(0, 300) : '',
+      })}`,
+    };
+  }
+
+  const extracted = extractGeminiImage(response.json);
+  if (!extracted) {
+    return {
+      status: 'failed',
+      submitLatencyMs,
+      totalLatencyMs: Date.now() - startedAt,
+      rawSubmit: safe,
+      rawFinal: safe,
+      error: describeGeminiFailure(response.json),
+    };
+  }
+
+  return {
+    status: 'succeeded',
+    providerTaskId: extracted.responseId,
+    resultUrl: extracted.resultUrl,
+    submitLatencyMs,
+    totalLatencyMs: Date.now() - startedAt,
+    rawSubmit: safe,
+    rawFinal: safe,
+    usage: extracted.usage,
+  };
+}
+
+/** 按当前中转协议分发：gemini 走同步 generateContent，media 走原 /v1/media/generate 任务轮询。 */
+export async function runRelayRequest(
+  config: AppConfig,
+  body: Record<string, unknown>,
+  model: string = config.relay.model,
+): Promise<ProviderRunResult> {
+  if (config.relay.protocol === 'gemini') return runGeminiGenerate(config, body, model);
   return runRelayMedia(config, body);
 }
 

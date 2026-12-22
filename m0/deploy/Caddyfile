@@ -1,7 +1,17 @@
-# 试衣间网页端 Caddy 反代示例：把 fit.example.com 换成你的域名。
+# 试衣间网页端 Caddy 反代示例：把 fitexample.top 换成你的域名。
 # Caddy 会自动申请并续期 HTTPS 证书，转发到只监听 127.0.0.1:8787 的 Node 进程。
-# 对应的环境变量：APP_ORIGIN=https://fit.example.com、COOKIE_SECURE=1。
-fit.example.com {
+# 对应的环境变量：APP_ORIGIN=https://fitexample.top、COOKIE_SECURE=1。
+#
+# 默认关闭 HTTP/3：如果防火墙/安全组没有放行 UDP 443，iPhone Safari 会先试 QUIC 再报
+# 「已丢失网络连接」。确实放行 UDP 443 后，可去掉下面 protocols 限制来启用 HTTP/3。
+{
+	servers {
+		protocols h1 h2
+	}
+}
+
+fitexample.top {
+	log
 	encode zstd gzip
 	reverse_proxy 127.0.0.1:8787
 }

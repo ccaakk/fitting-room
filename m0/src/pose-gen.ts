@@ -7,7 +7,8 @@ import { appendLedger, ensureRunsDir, RUNS_DIR } from './ledger.ts';
 import type { ModelStyle } from './models.ts';
 import type { PosePreset } from './model-presets.ts';
 import {
-  runRelayMedia,
+  buildGeminiImageBody,
+  runRelayRequest,
   sanitizeRelayRequest,
   toDataUrl,
 } from './providers/relay-media.ts';
@@ -88,6 +89,15 @@ export function buildPoseRequest(
   if (source.bytes.length > RESULT_MAX_BYTES) fail('原图超过 10MB 限制');
 
   const model = config.model;
+  const prompt = buildPosePrompt(preset, style, preservePrompt);
+  if (config.protocol === 'gemini') {
+    return buildGeminiImageBody(
+      prompt,
+      [{ label: 'source', mime: source.mime, bytes: source.bytes }],
+      { aspectRatio: POSE_ASPECT_RATIO, imageSize: POSE_RESOLUTION },
+    );
+  }
+
   const isBanana = /banana/i.test(model);
   const params: Record<string, unknown> = {
     images: [toDataUrl(source.bytes, source.mime)],
@@ -98,7 +108,7 @@ export function buildPoseRequest(
   const version = relayVersionParam(model, config.version);
   if (version) params.version = version;
 
-  return { model, prompt: buildPosePrompt(preset, style, preservePrompt), params };
+  return { model, prompt, params };
 }
 
 /** 调用前检查凭证；缺 Key 时抛 RunBlockedError（400）。 */
@@ -193,7 +203,7 @@ export async function runPoseGeneration(input: PoseGenerationInput): Promise<Pos
     const body = buildPoseRequest(preset, source, config.relay, style, input.preservePrompt ?? '');
     requestSnapshot = sanitizeRelayRequest(body);
     writeJson(join(runDir, 'request.json'), requestSnapshot);
-    const execute = input.execute ?? runRelayMedia;
+    const execute = input.execute ?? runRelayRequest;
     result = await execute(config, body);
   } catch (error) {
     result = {

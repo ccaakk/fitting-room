@@ -92,6 +92,8 @@ export interface SessionUser {
   isAdmin: boolean;
   mustChangePassword: boolean;
   monthlyCapCny: number | null;
+  /** 普通用户选择的 AI 模型名；null 表示跟随管理员全局默认。 */
+  preferredModel: string | null;
 }
 
 interface SessionRow {
@@ -101,6 +103,7 @@ interface SessionRow {
   must_change_password: number;
   disabled_at: string | null;
   monthly_cap_cny: number | null;
+  preferred_model: string | null;
   expires_at: string;
 }
 
@@ -120,7 +123,7 @@ export function getSessionUser(db: Db, token: string, now: Date = new Date()): S
   const tokenHash = hashSessionToken(token);
   const row = db
     .prepare(
-      `SELECT u.id, u.username, u.is_admin, u.must_change_password, u.disabled_at, u.monthly_cap_cny, s.expires_at
+      `SELECT u.id, u.username, u.is_admin, u.must_change_password, u.disabled_at, u.monthly_cap_cny, u.preferred_model, s.expires_at
        FROM sessions s JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = ?`,
     )
@@ -135,6 +138,7 @@ export function getSessionUser(db: Db, token: string, now: Date = new Date()): S
     isAdmin: Boolean(row.is_admin),
     mustChangePassword: Boolean(row.must_change_password),
     monthlyCapCny: row.monthly_cap_cny,
+    preferredModel: row.preferred_model ?? null,
   };
 }
 

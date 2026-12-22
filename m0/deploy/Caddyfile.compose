@@ -1,7 +1,19 @@
-# Docker Compose 用的 Caddyfile：把 fit.example.com 换成你的域名，
+# Docker Compose 用的 Caddyfile：把 fitexample.top 换成你的域名，
 # 并且要和 deploy/fitting.env 里的 APP_ORIGIN 是同一个域名（https）。
 # Caddy 会自动申请并续期 HTTPS 证书，反代到 compose 网络里的 app:8787。
-fit.example.com {
+#
+# compose 只发布了 TCP 80/443，没有发布 UDP 443（HTTP/3）。Caddy 默认启用 HTTP/3 并下发
+# Alt-Svc: h3，iPhone Safari 会优先走 QUIC，UDP 被丢弃时报「已丢失网络连接」。
+# 所以这里显式只用 HTTP/1.1 + HTTP/2；要用 HTTP/3 需在 docker-compose.yml 映射
+# 443:443/udp 并放行安全组 UDP 443，再去掉下面的 protocols 限制。
+{
+	servers {
+		protocols h1 h2
+	}
+}
+
+fitexample.top {
+	log
 	encode zstd gzip
 	reverse_proxy app:8787
 }

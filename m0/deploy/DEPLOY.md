@@ -42,7 +42,7 @@ chmod 600 deploy/fitting.env
 - `RELAY_API_KEY=新的中转 Key`（**换新 Key**，不要用开发机上曾经明文落盘的旧 Key）
 - 其余 `RELAY_*` 按需保留或修改
 
-再把 `deploy/Caddyfile.compose` 里的 `fit.example.com` 换成同一个域名：
+再把 `deploy/Caddyfile.compose` 里的 `fitexample.top` 换成同一个域名：
 
 ```bash
 nano deploy/Caddyfile.compose
@@ -110,7 +110,7 @@ curl -s -o /dev/null -w '%{http_code}\n' --max-time 3 http://服务器公网IP:8
 
 1. 用 `admin` + 一次性初始密码登录 → 被要求设置新密码 → 保存后进入主页面。
 2. 右上角「用户管理」建一个普通账号，记下生成的临时密码；换个浏览器（或无痕窗口）用它登录并改密。
-3. 普通账号看不到「模型设置」；导入一个模特 / 衣柜条目，选内置模特试衣，确认结果图正常显示。
+3. 用管理员账号点右上角「模型设置」，填写中转地址和 API Key，从下拉选择管理员全局默认模型并选择「接口协议」（tt-image 选「中转媒体接口」，`banana-3` 等 banana 系列选「Gemini generateContent 接口」；可在弹窗里维护“AI 模型列表（全站可选）”，每条模型带自己的协议，默认 `tt-image-2.5`（媒体）、`tt-image-3`（媒体）、`banana-3`（Gemini），可点协议标签切换、增删或恢复默认；不上网页改的话继续用 `deploy/fitting.env` 的 `RELAY_*` 作为默认），保存后所有账号共享生效；普通账号看不到「模型设置」，但页面顶部会出现「AI 模型」下拉框，可按账号选择自己使用的模型（换浏览器/重新登录仍记住，选「跟随管理员默认」可清除；管理员移除该模型后会自动回退全局默认）。分别用 admin 与普通账号导入一个模特 / 衣柜条目，选内置模特试衣，确认结果图正常显示；普通账号切换模型后刷新页面确认选择保留；管理员还可在「生图记录」里按用户名/任务 ID/模型/错误搜索所有用户的试衣与姿势记录，并预览、下载结果图。
 4. 浏览器开发者工具里看 `fr_session` Cookie 带 `Secure`、`HttpOnly`。
 
 ## 6. 备份与恢复
@@ -161,7 +161,7 @@ docker compose up -d
 ## 8. 安全清单
 
 - `deploy/fitting.env` 权限 600，且没被提交到仓库（`.gitignore` 已忽略）。
-- 上线前已换新 `RELAY_API_KEY`；服务器上没有从开发机拷来的 `.env` / `settings.local.json` 旧 Key。
+- 上线前已换新 `RELAY_API_KEY`；服务器上没有从开发机拷来的 `.env` / `settings.local.json` 旧 Key。若管理员在网页保存过中转 Key，它会明文存在于 `DATA_DIR/fr.sqlite`（`app_settings` 表）及其备份里，按与环境文件同等的敏感级别保管。
 - `docker-compose.yml` 里 `app` 只有 `expose: 8787`，没有 `ports`；8787 只有容器网络内的 caddy 能访问。
 - `APP_ORIGIN` 与 `deploy/Caddyfile.compose` 的域名一致；`TRUST_PROXY=1`、`COOKIE_SECURE=1` 保持开启。
 - 定时备份已配置，并且实际恢复演练过一次。
@@ -173,9 +173,10 @@ docker compose up -d
 |---|---|
 | `docker compose up -d` 报 80/443 端口占用 | `sudo ss -ltnp \| grep -E ':80\|:443'` 找到占用者（常见是宿主机已有 nginx/caddy），停掉它或改用那个反代转发到本 compose |
 | 浏览器证书错误 / 502 | `docker compose logs caddy`：多半是 DNS 未生效、80/443 被防火墙挡、或 `Caddyfile.compose` 域名写错。证书申请需要域名先解析到本机且 80 可达 |
+| iPhone 打不开，提示「已丢失网络连接」 | iOS 上所有浏览器共用 WebKit，先看 `docker compose logs -f caddy`（Caddyfile 已开 `log`）：完全没有新请求 → 流量没到 Caddy，查 `dig +short AAAA 域名` 是否是无效的 IPv6 记录（`curl -6 -sI https://域名` 验证），以及服务器在国内云时域名是否已备案（未备案会被网络层重置）；有 200 请求但 iPhone 仍报错 → 多半是 HTTP/3：`curl -sI https://域名 \| grep -i alt-svc` 不应出现 `h3`，两个 Caddyfile 已用 `protocols h1 h2` 关闭；若确实要开 HTTP/3，`docker-compose.yml` 的 caddy `ports` 加 `"443:443/udp"` 并放行安全组 UDP 443，否则保持关闭 |
 | `app` 一直不 healthy | `docker compose logs app`：环境变量校验报错（`PORT` / `HOST` 无效、`APP_ORIGIN` 非法、`COOKIE_SECURE`/`TRUST_PROXY` 不是 1/0/true/false）；或者容器起不来（端口冲突） |
 | 登录后所有操作 403「请求来源校验失败」 | `APP_ORIGIN` 和浏览器地址不一致（比如少了 `www.`、用了 http、或带端口）——改成一致后 `docker compose up -d` 重启 app |
 | `create-admin` 报数据库/权限错误 | 确认用的是 `docker compose run --rm app …`，不是 `docker run`；`docker compose exec app ls -la /data` 看 /data 属于 node 用户 |
-| 试衣提示「中转 Key 未配置」 | `deploy/fitting.env` 里 `RELAY_API_KEY` 为空或没保存；改完 `docker compose up -d` 让 app 重建生效，再看 `docker compose logs app` |
+| 试衣提示「中转 Key 未配置」 | 管理员登录后在右上角「模型设置」查看并填写 Key（共享设置里明确清空 Key 会屏蔽 `deploy/fitting.env` 的 `RELAY_API_KEY`，可点「恢复 .env 默认」）；或检查 `deploy/fitting.env` 里 `RELAY_API_KEY` 是否为空，改完 `docker compose up -d` 让 app 重建生效，再看 `docker compose logs app` |
 | 明明有 `m0/.env` 却配置不生效 | 删掉服务器上的 `m0/.env`：它会被 `src/config.ts` 自动加载，也会被 `docker compose` 当作变量插值文件读取，容易和 `deploy/fitting.env` 冲突 |
 | 登录被限速 429 | 同一用户名 5 次/15 分钟、或同一 IP 20 次/15 分钟失败后会短暂锁定；确认 `TRUST_PROXY=1`（否则所有人被当成同一个 IP），等 15 分钟或 `docker compose restart app` 清空内存计数 |

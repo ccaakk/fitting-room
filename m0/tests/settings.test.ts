@@ -4,14 +4,21 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { AppConfig, RelayConfig } from '../src/config.ts';
+import { openDb } from '../src/db.ts';
 import {
   applyRelaySettings,
+  DEFAULT_RELAY_MODELS,
+  DbRelaySettingsStore,
   mergeRelaySettings,
   normalizeRelayBaseUrl,
   normalizeRelayModel,
+  normalizeRelayModelOptions,
+  RELAY_MODELS_MAX_COUNT,
   RelaySettingsError,
   RelaySettingsStore,
   resolveRelayConfig,
+  resolveRelayModelChoices,
+  type RelaySettings,
 } from '../src/settings.ts';
 
 const DEFAULTS: RelayConfig = {
@@ -19,6 +26,7 @@ const DEFAULTS: RelayConfig = {
   baseUrl: 'https://api.lk888.ai',
   model: 'tt-image-2.5',
   version: 'flare',
+  protocol: 'media',
   unitCostCny: 0.05,
 };
 
@@ -34,6 +42,11 @@ test('normalizeRelayBaseUrl accepts roots and strips endpoint suffixes', () => {
   assert.equal(normalizeRelayBaseUrl('https://api.lk888.ai/v1/'), 'https://api.lk888.ai');
   assert.equal(normalizeRelayBaseUrl('https://api.lk888.ai/v1/media/generate'), 'https://api.lk888.ai');
   assert.equal(normalizeRelayBaseUrl('https://api.lk888.ai/v1/images/generations'), 'https://api.lk888.ai');
+  assert.equal(normalizeRelayBaseUrl('https://api.lk888.ai/v1beta'), 'https://api.lk888.ai');
+  assert.equal(
+    normalizeRelayBaseUrl('https://api.lk888.ai/v1beta/models/banana-3:generateContent'),
+    'https://api.lk888.ai',
+  );
   assert.equal(normalizeRelayBaseUrl('https://proxy.example.com/fitting/v1'), 'https://proxy.example.com/fitting');
   assert.equal(normalizeRelayBaseUrl('https://proxy.example.com/fitting/v1/images/generations'), 'https://proxy.example.com/fitting');
   assert.equal(normalizeRelayBaseUrl('http://127.0.0.1:8080'), 'http://127.0.0.1:8080');
@@ -54,6 +67,183 @@ test('normalizeRelayModel trims, rejects empty, whitespace and overlong names', 
   assert.throws(() => normalizeRelayModel('x'.repeat(101)), /100/);
 });
 
+test('normalizeRelayModelOptions accepts names/objects, infers protocols, dedupes, validates and caps', () => {
+  assert.deepEqual(
+    normalizeRelayModelOptions([' tt-image-3 ', 'tt-image-3', 'gpt-image-1', 'banana-3']),
+    [
+      { model: 'tt-image-3', protocol: 'media' },
+      { model: 'gpt-image-1', protocol: 'media' },
+      { model: 'banana-3', protocol: 'gemini' },
+    ],
+  );
+  assert.deepEqual(
+    normalizeRelayModelOptions([
+      { model: ' tt-image-3 ', protocol: 'gemini' },
+      { model: 'gpt-image-1' },
+      { model: 'banana-3', protocol: 'media' },
+      { model: 'tt-image-3', protocol: 'media' },
+    ]),
+    [
+      { model: 'tt-image-3', protocol: 'gemini' },
+      { model: 'gpt-image-1', protocol: 'media' },
+      { model: 'banana-3', protocol: 'media' },
+    ],
+  );
+  assert.deepEqual(normalizeRelayModelOptions([]), []);
+  assert.deepEqual(DEFAULT_RELAY_MODELS, [
+    { model: 'tt-image-2.5', protocol: 'media' },
+    { model: 'tt-image-3', protocol: 'media' },
+    { model: 'banana-3', protocol: 'gemini' },
+  ]);
+
+  assert.throws(() => normalizeRelayModelOptions('tt-image-3'), /数组/);
+  assert.throws(() => normalizeRelayModelOptions([42]), /第 1 项.*模型名或 \{ model, protocol \} 对象/);
+  assert.throws(() => normalizeRelayModelOptions([null]), /第 1 项.*模型名或 \{ model, protocol \} 对象/);
+  assert.throws(() => normalizeRelayModelOptions([{ model: 42 }]), /第 1 项.*model 必须是文本/);
+  assert.throws(
+    () => normalizeRelayModelOptions([{ model: 'tt-image-3', protocol: 'turbo' }]),
+    /第 1 项.*protocol 只允许 media 或 gemini/,
+  );
+  assert.throws(() => normalizeRelayModelOptions(['tt-image-3', '  ']), /第 2 项.*不能为空/);
+  assert.throws(() => normalizeRelayModelOptions(['tt image']), /第 1 项.*空白/);
+  assert.throws(() => normalizeRelayModelOptions(['x'.repeat(101)]), /第 1 项.*100/);
+
+  const max = Array.from({ length: RELAY_MODELS_MAX_COUNT }, (_, index) => `model-${index + 1}`);
+  assert.equal(normalizeRelayModelOptions(max).length, RELAY_MODELS_MAX_COUNT);
+  // 超条数但去重后未超限是合法的。
+  assert.equal(normalizeRelayModelOptions([...max, 'model-1']).length, RELAY_MODELS_MAX_COUNT);
+  assert.throws(() => normalizeRelayModelOptions([...max, 'model-extra']), /最多 20 个模型/);
+});
+
+test('mergeRelaySettings writes, replaces and clears the optional model list', () => {
+  const saved = mergeRelaySettings({}, { models: [' tt-image-3 ', 'gpt-image-1', 'tt-image-3', 'banana-3'] });
+  assert.deepEqual(saved, {
+    models: [
+      { model: 'tt-image-3', protocol: 'media' },
+      { model: 'gpt-image-1', protocol: 'media' },
+      { model: 'banana-3', protocol: 'gemini' },
+    ],
+  });
+
+  const replaced = mergeRelaySettings(saved, { models: [{ model: 'nano-banana-pro', protocol: 'gemini' }] });
+  assert.deepEqual(replaced, { models: [{ model: 'nano-banana-pro', protocol: 'gemini' }] });
+
+  const cleared = mergeRelaySettings(replaced, { models: [] });
+  assert.deepEqual(cleared, {});
+  assert.equal('models' in cleared, false);
+
+  // 未传 models 时绝不写出 models 键。
+  const untouched = mergeRelaySettings({}, { model: 'tt-image-3' });
+  assert.equal('models' in untouched, false);
+  assert.throws(() => mergeRelaySettings({}, { models: [{ model: 'bad model' }] }), /第 1 项.*空白/);
+});
+
+test('resolveRelayModelChoices uses defaults or the custom list and prepends the current model with its protocol', () => {
+  assert.deepEqual(resolveRelayModelChoices('tt-image-2.5', 'media', {}), [...DEFAULT_RELAY_MODELS]);
+  assert.deepEqual(resolveRelayModelChoices('tt-image-3', 'media', {}), [...DEFAULT_RELAY_MODELS]);
+  assert.deepEqual(resolveRelayModelChoices('legacy-model', 'gemini', {}), [
+    { model: 'legacy-model', protocol: 'gemini' },
+    ...DEFAULT_RELAY_MODELS,
+  ]);
+
+  const custom: RelaySettings = {
+    models: [
+      { model: 'gpt-image-1', protocol: 'gemini' },
+      { model: 'tt-image-3', protocol: 'media' },
+    ],
+  };
+  assert.deepEqual(resolveRelayModelChoices('tt-image-3', 'media', custom), custom.models);
+  assert.deepEqual(resolveRelayModelChoices('nano-banana-pro', 'media', custom), [
+    { model: 'nano-banana-pro', protocol: 'media' },
+    ...custom.models!,
+  ]);
+
+  // 返回新对象/新数组，修改结果不影响覆盖值或默认列表。
+  const choices = resolveRelayModelChoices('tt-image-3', 'media', custom);
+  choices[0]!.protocol = 'media';
+  choices.push({ model: 'mutated', protocol: 'media' });
+  assert.deepEqual(custom.models, [
+    { model: 'gpt-image-1', protocol: 'gemini' },
+    { model: 'tt-image-3', protocol: 'media' },
+  ]);
+  const defaults = resolveRelayModelChoices('tt-image-2.5', 'gemini', {});
+  defaults.push({ model: 'mutated', protocol: 'media' });
+  defaults[1]!.protocol = 'gemini';
+  assert.deepEqual(DEFAULT_RELAY_MODELS, [
+    { model: 'tt-image-2.5', protocol: 'media' },
+    { model: 'tt-image-3', protocol: 'media' },
+    { model: 'banana-3', protocol: 'gemini' },
+  ]);
+});
+
+test('stored model lists round-trip through both stores and malformed lists are ignored leniently', () => {
+  const { dir, file } = tempFile();
+  const db = openDb(':memory:');
+  try {
+    const fileStore = new RelaySettingsStore(file, DEFAULTS);
+    const dbStore = new DbRelaySettingsStore(db, DEFAULTS);
+    for (const store of [fileStore, dbStore]) {
+      // 旧格式字符串输入仍可写入（按名称推断协议）。
+      store.update({ model: 'tt-image-3', models: ['tt-image-3', ' gpt-image-1 ', 'tt-image-3', 'banana-3'] });
+      assert.deepEqual(store.load().models, [
+        { model: 'tt-image-3', protocol: 'media' },
+        { model: 'gpt-image-1', protocol: 'media' },
+        { model: 'banana-3', protocol: 'gemini' },
+      ]);
+      assert.equal(store.hasOverride(), true);
+
+      // 对象条目按各自协议落盘/读回。
+      store.update({ models: [{ model: 'tt-image-3', protocol: 'gemini' }] });
+      assert.deepEqual(store.load().models, [{ model: 'tt-image-3', protocol: 'gemini' }]);
+
+      // 空数组只移除列表覆盖，模型覆盖保留。
+      store.update({ models: [] });
+      assert.equal('models' in store.load(), false);
+      assert.equal(store.load().model, 'tt-image-3');
+    }
+    assert.equal('models' in JSON.parse(readFileSync(file, 'utf8')).relay, false);
+
+    // 旧版本保存的字符串数组仍能读取并推断协议。
+    writeFileSync(file, JSON.stringify({ relay: { model: 'tt-image-3', models: ['tt-image-3', 'banana-3'] } }), 'utf8');
+    assert.deepEqual(fileStore.load(), {
+      model: 'tt-image-3',
+      models: [
+        { model: 'tt-image-3', protocol: 'media' },
+        { model: 'banana-3', protocol: 'gemini' },
+      ],
+    });
+
+    // 手改文件/库里坏掉的列表被忽略（不抛错、回退默认列表），其他字段照常读取。
+    writeFileSync(file, JSON.stringify({ relay: { model: 'tt-image-3', models: 'bad' } }), 'utf8');
+    assert.deepEqual(fileStore.load(), { model: 'tt-image-3' });
+    writeFileSync(file, JSON.stringify({ relay: { models: ['ok-model', 'bad model'] } }), 'utf8');
+    assert.deepEqual(fileStore.load(), {});
+    assert.deepEqual(resolveRelayModelChoices('tt-image-3', 'media', fileStore.load()), [...DEFAULT_RELAY_MODELS]);
+    writeFileSync(file, JSON.stringify({ relay: { models: [{ model: 'ok-model', protocol: 'turbo' }] } }), 'utf8');
+    assert.deepEqual(fileStore.load(), {});
+
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES ('relay', ?, '2026-01-01T00:00:00.000Z')
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run(JSON.stringify({ relay: { model: 'nano-banana-pro', models: ['gpt-image-1', 'banana-3'] } }));
+    assert.deepEqual(dbStore.load(), {
+      model: 'nano-banana-pro',
+      models: [
+        { model: 'gpt-image-1', protocol: 'media' },
+        { model: 'banana-3', protocol: 'gemini' },
+      ],
+    });
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES ('relay', ?, '2026-01-01T00:00:00.000Z')
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run(JSON.stringify({ relay: { model: 'nano-banana-pro', models: [42] } }));
+    assert.deepEqual(dbStore.load(), { model: 'nano-banana-pro' });
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('resolveRelayConfig falls back to .env values and re-derives version from model', () => {
   assert.deepEqual(resolveRelayConfig(DEFAULTS, {}), DEFAULTS);
 
@@ -72,6 +262,46 @@ test('resolveRelayConfig falls back to .env values and re-derives version from m
   assert.equal(onlyUrl.baseUrl, 'https://other.example');
   assert.equal(onlyUrl.apiKey, DEFAULTS.apiKey);
   assert.equal(onlyUrl.model, DEFAULTS.model);
+});
+
+test('relay protocol override resolves, validates and round-trips through both stores', () => {
+  assert.equal(resolveRelayConfig(DEFAULTS, {}).protocol, 'media');
+  assert.equal(resolveRelayConfig(DEFAULTS, { protocol: 'gemini' }).protocol, 'gemini');
+  const geminiDefaults = { ...DEFAULTS, protocol: 'gemini' as const };
+  assert.equal(resolveRelayConfig(geminiDefaults, {}).protocol, 'gemini');
+  assert.equal(resolveRelayConfig(geminiDefaults, { protocol: 'media' }).protocol, 'media');
+
+  const saved = mergeRelaySettings({}, { protocol: 'gemini', model: 'banana-3' });
+  assert.deepEqual(saved, { protocol: 'gemini', model: 'banana-3' });
+  const cleared = mergeRelaySettings(saved, { protocol: '' });
+  assert.deepEqual(cleared, { model: 'banana-3' });
+  assert.equal('protocol' in cleared, false);
+
+  const { dir, file } = tempFile();
+  const db = openDb(':memory:');
+  try {
+    const fileStore = new RelaySettingsStore(file, DEFAULTS);
+    const dbStore = new DbRelaySettingsStore(db, DEFAULTS);
+    for (const store of [fileStore, dbStore]) {
+      const next = store.update({ protocol: 'gemini', model: 'banana-3' });
+      assert.equal(next.protocol, 'gemini');
+      assert.equal(store.load().protocol, 'gemini');
+      const back = store.update({ protocol: '' });
+      assert.equal(back.protocol, 'media');
+      assert.equal('protocol' in store.load(), false);
+    }
+
+    writeFileSync(file, JSON.stringify({ relay: { protocol: 'turbo' } }), 'utf8');
+    assert.throws(() => fileStore.load(), /relay\.protocol 只允许 media 或 gemini/);
+    db.prepare(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES ('relay', ?, '2026-01-01T00:00:00.000Z')
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    ).run(JSON.stringify({ relay: { protocol: 42 } }));
+    assert.throws(() => dbStore.load(), /relay\.protocol 只允许 media 或 gemini/);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('resolveRelayConfig treats empty apiKey as an explicit clear', () => {
@@ -185,5 +415,88 @@ test('applyRelaySettings mutates config.relay in place so live consumers see the
     assert.equal(relayRef.version, 'flare');
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('DbRelaySettingsStore persists shared overrides and clears back to defaults', () => {
+  const db = openDb(':memory:');
+  try {
+    const store = new DbRelaySettingsStore(db, DEFAULTS);
+    assert.deepEqual(store.load(), {});
+    assert.equal(store.hasOverride(), false);
+    assert.deepEqual(store.effective(), DEFAULTS);
+
+    const next = store.update({
+      apiKey: 'shared-key-987654',
+      baseUrl: 'https://relay.example/v1/',
+      model: 'tt-image-2',
+      version: 'sunburst',
+    });
+    assert.equal(next.apiKey, 'shared-key-987654');
+    assert.equal(next.baseUrl, 'https://relay.example');
+    assert.equal(next.model, 'tt-image-2');
+    assert.equal(next.version, 'sunburst');
+    assert.equal(store.hasOverride(), true);
+
+    // 重新构造 store，验证从数据库读回。
+    const reloaded = new DbRelaySettingsStore(db, DEFAULTS).effective();
+    assert.equal(reloaded.apiKey, 'shared-key-987654');
+    assert.equal(reloaded.baseUrl, 'https://relay.example');
+    assert.equal(reloaded.model, 'tt-image-2');
+    assert.equal(reloaded.version, 'sunburst');
+
+    // 空串移除覆盖，回退默认值，其他字段保留。
+    const back = store.update({ model: '' });
+    assert.equal(back.model, DEFAULTS.model);
+    assert.equal(back.apiKey, 'shared-key-987654');
+
+    // 空串 apiKey 是明确清空，屏蔽默认 Key。
+    const clearedKey = store.update({ apiKey: '' });
+    assert.equal(clearedKey.apiKey, undefined);
+    assert.equal(store.load().apiKey, '');
+
+    assert.deepEqual(store.clear(), DEFAULTS);
+    const row = db.prepare('SELECT COUNT(*) AS count FROM app_settings').get() as { count: number };
+    assert.equal(row.count, 0);
+  } finally {
+    db.close();
+  }
+});
+
+test('DbRelaySettingsStore removes the row when no override field remains', () => {
+  const db = openDb(':memory:');
+  try {
+    const store = new DbRelaySettingsStore(db, DEFAULTS);
+    store.update({ model: 'tt-image-3' });
+    let row = db.prepare('SELECT COUNT(*) AS count FROM app_settings').get() as { count: number };
+    assert.equal(row.count, 1);
+    const back = store.update({ model: '' });
+    assert.equal(back.model, DEFAULTS.model);
+    assert.equal(store.hasOverride(), false);
+    row = db.prepare('SELECT COUNT(*) AS count FROM app_settings').get() as { count: number };
+    assert.equal(row.count, 0);
+  } finally {
+    db.close();
+  }
+});
+
+test('DbRelaySettingsStore rejects malformed stored JSON with a Chinese message', () => {
+  const db = openDb(':memory:');
+  try {
+    const broken = new DbRelaySettingsStore(db, DEFAULTS);
+    const write = (value: string): void => {
+      db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at) VALUES ('relay', ?, '2026-01-01T00:00:00.000Z')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      ).run(value);
+    };
+    write('{ not json');
+    assert.throws(() => broken.load(), /数据库里的中转设置不是合法 JSON/);
+    write(JSON.stringify({ relay: { version: 'turbo' } }));
+    assert.throws(() => broken.load(), /flare 或 sunburst/);
+    write(JSON.stringify({ relay: { apiKey: 42 } }));
+    assert.throws(() => broken.load(), /apiKey 必须是文本/);
+  } finally {
+    db.close();
   }
 });
