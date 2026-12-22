@@ -19,7 +19,8 @@ export interface OssConfig {
   prefix: string;
 }
 
-export type RelayVersion = 'flare' | 'sunburst';
+import { relayVersionParam, resolveRelayVersion, type RelayVersion } from './core/relay.ts';
+export { relayVersionParam, resolveRelayVersion, type RelayVersion };
 
 export interface RelayConfig {
   apiKey?: string;
@@ -88,18 +89,6 @@ export function resolveRelayBaseUrl(explicit: string | undefined, sampleApiBaseU
     }
   }
   return 'https://api.lk888.ai';
-}
-
-/** Enhanced/standard variant names differ between relay model families. */
-export function resolveRelayVersion(raw: string | undefined, model: string): RelayVersion {
-  if (raw === 'flare' || raw === 'sunburst') return raw;
-  if (raw) throw new Error('RELAY_VERSION 只允许 flare 或 sunburst');
-  return /banana/i.test(model) ? 'sunburst' : 'flare';
-}
-
-/** Only the tt-image family exposes a flare/sunburst `version` parameter. */
-export function relayVersionParam(model: string, version: RelayVersion): RelayVersion | undefined {
-  return /banana/i.test(model) ? undefined : version;
 }
 
 export function loadConfig(): AppConfig {

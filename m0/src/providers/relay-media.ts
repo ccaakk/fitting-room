@@ -1,13 +1,31 @@
 import type { AppConfig } from '../config.ts';
-import { relayVersionParam, type RelayConfig } from '../config.ts';
+import type { RelayConfig } from '../config.ts';
 import { asRecord, describeError, errorSnippet, HttpError, requestJson, sleep } from '../http.ts';
 import type { ProviderRunResult, TestCase } from '../types.ts';
+import {
+  RELAY_MAX_BODY_BYTES,
+  RELAY_MAX_GARMENTS,
+  RELAY_MAX_IMAGE_BYTES,
+  RELAY_MAX_IMAGES,
+  RELAY_MAX_TOTAL_BASE64_BYTES,
+  buildRelayParamsSpec,
+  buildTryonPrompt,
+  extractRelayTaskId,
+  materializeRelayParams,
+  parseRelayStatus,
+  type RelayStatus,
+} from '../core/relay.ts';
 
-export const RELAY_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-export const RELAY_MAX_TOTAL_BASE64_BYTES = 30 * 1024 * 1024;
-export const RELAY_MAX_BODY_BYTES = 50 * 1024 * 1024;
-export const RELAY_MAX_IMAGES = 4;
-export const RELAY_MAX_GARMENTS = RELAY_MAX_IMAGES - 1;
+export {
+  RELAY_MAX_IMAGE_BYTES,
+  RELAY_MAX_TOTAL_BASE64_BYTES,
+  RELAY_MAX_BODY_BYTES,
+  RELAY_MAX_IMAGES,
+  RELAY_MAX_GARMENTS,
+  extractRelayTaskId,
+  parseRelayStatus,
+  type RelayStatus,
+} from '../core/relay.ts';
 
 export interface RelayImage {
   label: string;
@@ -19,19 +37,6 @@ export interface RelayPlan {
   imageCount: number;
   aspectRatio: string;
   resolution: string;
-}
-
-export interface RelayStatus {
-  state: 'pending' | 'running' | 'success' | 'failed' | 'unknown';
-  isFinal: boolean;
-  resultUrl?: string;
-  resultUrls: string[];
-  error?: string;
-  refunded?: boolean;
-  refundedAmount?: number;
-  cost?: number;
-  channelGroup?: string;
-  durationSeconds?: number;
 }
 
 function fail(message: string): never {
@@ -58,48 +63,8 @@ export function toDataUrl(bytes: Buffer, mime: string): string {
   return `data:${mime};base64,${bytes.toString('base64')}`;
 }
 
-function describeGarment(garment: TestCase['garmentImages'][number], index: number): string {
-  const imageNo = index + 2; // image 1 is the person
-  const categories = garment.categories;
-  const has = (category: string): boolean => categories.includes(category as never);
-  // detail 由衣柜细分和颜色生成，例如 "a navy dress"；直接替代泛称，避免提示词重复。
-  const detail = garment.detail?.trim();
-
-  if (has('dresses')) {
-    return `Image ${imageNo}: ${detail ?? 'a dress'}. Replace the person's entire outfit with this dress, keeping the person's legs and footwear visible and natural.`;
-  }
-  if (has('tops') && (has('bottoms') || has('shoes'))) {
-    const items = ['top', 'bottom', 'shoes'].filter((item) => (item === 'top' ? has('tops') : item === 'bottom' ? has('bottoms') : has('shoes')));
-    return `Image ${imageNo}: a set of items. Dress the person in every item shown in this image (${items.join(', ')}), matching each item's color, pattern, cut and details.`;
-  }
-  if (has('outwear')) {
-    return `Image ${imageNo}: ${detail ?? 'an outerwear piece'}. Put this jacket or coat over the person's existing top, keeping the top underneath visible.`;
-  }
-  if (has('tops')) {
-    return `Image ${imageNo}: ${detail ?? 'a top garment'}. Replace the person's top with this garment, matching its color, pattern, cut and details.`;
-  }
-  if (has('bottoms')) {
-    return `Image ${imageNo}: ${detail ?? 'a bottom garment'}. Replace the person's trousers or skirt with this garment, matching its color, pattern, cut and details.`;
-  }
-  if (has('shoes')) {
-    return `Image ${imageNo}: ${detail ?? 'shoes'}. Replace the person's footwear with these shoes, matching their color and details.`;
-  }
-  return `Image ${imageNo}: ${detail ?? 'an item to wear'}. Put this item on the person, matching its color, pattern and details. Keep the person's other clothing unchanged.`;
-}
-
 export function buildRelayPrompt(testCase: TestCase): string {
-  const garments = testCase.garmentImages.map((garment, index) =>
-    describeGarment(garment, index),
-  );
-
-  return [
-    'You are editing a fashion photo. Image 1 is the person.',
-    'Keep the same face, hairstyle, skin tone, body shape, pose, viewing angle, hands, feet and background as image 1. Do not change the person\'s identity or pose.',
-    'Replace only the clothing as described below:',
-    ...garments.map((line) => `- ${line}`),
-    'The final image must show exactly one person, full body, keeping the pose and viewing angle from image 1, with photorealistic lighting.',
-    'No text, no logo, no watermark, no extra people, no duplicated limbs or hands.',
-  ].join('\n');
+  return buildTryonPrompt(testCase.garmentImages);
 }
 
 export function buildRelayRequest(
@@ -124,22 +89,19 @@ export function buildRelayRequest(
   if (totalBase64 > RELAY_MAX_TOTAL_BASE64_BYTES) fail('所有内联图片合计超过 30MB 限制');
 
   const model = testCase.options?.relayModel ?? config.model;
-  const isBanana = /banana/i.test(model);
   const version = testCase.options?.relayVersion ?? config.version;
-
-  const params: Record<string, unknown> = {
-    images: dataUrls,
-    ...(isBanana
-      ? { aspectRatio: plan.aspectRatio, imageSize: plan.resolution }
-      : { aspect_ratio: plan.aspectRatio, resolution: plan.resolution, quality: 'auto' }),
-  };
-  const versionParam = relayVersionParam(model, version);
-  if (versionParam) params.version = versionParam;
-
-  const body = {
+  const spec = buildRelayParamsSpec({
     model,
     prompt: buildRelayPrompt(testCase),
-    params,
+    version,
+    aspectRatio: plan.aspectRatio,
+    resolution: plan.resolution,
+  });
+  if (!spec.versionParam && !spec.banana) fail('缺少中转版本参数');
+  const body = {
+    model,
+    prompt: spec.prompt,
+    params: materializeRelayParams(spec, dataUrls),
   };
 
   const bodyBytes = Buffer.byteLength(JSON.stringify(body), 'utf8');
@@ -164,52 +126,6 @@ export function sanitizeRelayRequest(body: Record<string, unknown>): Record<stri
     clone.params = params;
   }
   return clone;
-}
-
-export function extractRelayTaskId(json: unknown): string {
-  const root = asRecord(json);
-  if (!root) fail('中转响应不是对象');
-  if (root.code !== undefined && Number(root.code) !== 200) {
-    fail(`中转创建任务失败 code=${String(root.code)}：${errorSnippet({ status: 200, ok: false, json, text: '' })}`);
-  }
-  const data = asRecord(root.data);
-  const taskId =
-    (typeof data?.task_id === 'string' && data.task_id) ||
-    (typeof data?.task_id === 'number' && String(data.task_id)) ||
-    (typeof root.task_id === 'string' && root.task_id) ||
-    (typeof root.task_id === 'number' && String(root.task_id));
-  if (!taskId) fail(`中转响应中没有 task_id：${errorSnippet({ status: 200, ok: false, json, text: '' })}`);
-  return taskId;
-}
-
-function readNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
-}
-
-export function parseRelayStatus(json: unknown): RelayStatus {
-  const root = asRecord(json) ?? {};
-  const data = asRecord(root.data) ?? root;
-  const stateRaw = typeof data.state === 'string' ? data.state.toLowerCase() : 'unknown';
-  const state = (['pending', 'running', 'success', 'failed'].includes(stateRaw) ? stateRaw : 'unknown') as RelayStatus['state'];
-
-  const resultUrls = Array.isArray(data.result_urls)
-    ? data.result_urls.filter((value): value is string => typeof value === 'string' && value.length > 0)
-    : [];
-  const resultUrl =
-    (typeof data.result_url === 'string' && data.result_url) || resultUrls[0] || undefined;
-
-  return {
-    state,
-    isFinal: data.is_final === true,
-    resultUrl,
-    resultUrls,
-    error: typeof data.error === 'string' && data.error ? data.error : undefined,
-    refunded: typeof data.refunded === 'boolean' ? data.refunded : undefined,
-    refundedAmount: readNumber(data.refunded_amount),
-    cost: readNumber(data.cost),
-    channelGroup: typeof data.channel_group === 'string' ? data.channel_group : undefined,
-    durationSeconds: readNumber(data.duration_seconds),
-  };
 }
 
 export async function runRelay(

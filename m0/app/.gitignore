@@ -1,0 +1,14 @@
+node_modules/
+dist/
+android/.gradle/
+android/local.properties
+android/app/build/
+android/build/
+android/.idea/
+android/captures/
+android/app/src/main/assets/public/
+android/app/src/main/res/xml/config.xml
+*.keystore
+*.jks
+keystore.properties
+tests/.smoke-mobile.png

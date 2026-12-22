@@ -1,12 +1,22 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { ROOT, resolveRelayVersion, type AppConfig, type RelayConfig, type RelayVersion } from './config.ts';
+import {
+  RELAY_MODEL_MAX_LENGTH,
+  normalizeRelayBaseUrl as normalizeBaseUrl,
+  normalizeRelayModel as normalizeModel,
+  validateRelayApiKey,
+} from './core/relay-config.ts';
+
+export { RELAY_MODEL_MAX_LENGTH };
+
+function relayError(error: unknown): RelaySettingsError {
+  return new RelaySettingsError(error instanceof Error ? error.message : String(error));
+}
 
 /** 本机覆盖配置：优先级高于 .env，不进仓库。 */
 export const SETTINGS_FILE = join(ROOT, 'settings.local.json');
 
-export const RELAY_MODEL_MAX_LENGTH = 100;
-const API_KEY_MAX_LENGTH = 512;
 
 export class RelaySettingsError extends Error {
   readonly status = 400;
@@ -41,43 +51,27 @@ export interface RelaySettingsPatch {
 
 /** 中转根地址：只接受 http(s)，去掉尾部斜杠以及误粘的 /v1 及之后任何接口路径。 */
 export function normalizeRelayBaseUrl(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) throw new RelaySettingsError('中转地址不能为空');
-  let url: URL;
   try {
-    url = new URL(trimmed);
-  } catch {
-    throw new RelaySettingsError('中转地址不是合法 URL，例如 https://api.lk888.ai');
+    return normalizeBaseUrl(raw);
+  } catch (error) {
+    throw relayError(error);
   }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw new RelaySettingsError('中转地址只支持 http:// 或 https://');
-  }
-  if (url.search || url.hash) {
-    throw new RelaySettingsError('中转地址不要带查询参数或 #');
-  }
-  let pathname = url.pathname.replace(/\/+$/, '');
-  // /v1 及其后面都是具体接口路径（/v1/media/generate、/v1/images/generations 等），只保留前面的根路径。
-  pathname = pathname.replace(/\/v1(?:\/.*)?$/, '');
-  pathname = pathname.replace(/\/+$/, '');
-  return `${url.origin}${pathname}`;
 }
 
 export function normalizeRelayModel(raw: string): string {
-  const model = raw.trim();
-  if (!model) throw new RelaySettingsError('模型名不能为空');
-  if (model.length > RELAY_MODEL_MAX_LENGTH) {
-    throw new RelaySettingsError(`模型名不能超过 ${RELAY_MODEL_MAX_LENGTH} 个字符`);
+  try {
+    return normalizeModel(raw);
+  } catch (error) {
+    throw relayError(error);
   }
-  if (/\s/.test(model)) throw new RelaySettingsError('模型名不能包含空白字符');
-  return model;
 }
 
 function normalizeApiKey(raw: string): string {
-  const key = raw.trim();
-  if (key.length > API_KEY_MAX_LENGTH) {
-    throw new RelaySettingsError(`API Key 不能超过 ${API_KEY_MAX_LENGTH} 个字符`);
+  try {
+    return validateRelayApiKey(raw);
+  } catch (error) {
+    throw relayError(error);
   }
-  return key;
 }
 
 /** 把覆盖叠加到 .env 解析出的中转配置上，返回生效配置。 */

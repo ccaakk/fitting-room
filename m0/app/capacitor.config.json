@@ -1,0 +1,8 @@
+{
+  "appId": "com.fittingroom.app",
+  "appName": "试衣间",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": false
+  }
+}

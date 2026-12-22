@@ -1,0 +1,16 @@
+{
+  "modelFemale": [
+    { "presetId": "relaxed-front", "file": "fixtures/models/female-relaxed-front.jpg" },
+    { "presetId": "side-45", "file": "fixtures/models/female-side-45.jpg" },
+    { "presetId": "walking", "file": "fixtures/models/female-walking.jpg" },
+    { "presetId": "hand-hip", "file": "fixtures/models/female-hand-hip.jpg" },
+    { "presetId": "weight-shift", "file": "fixtures/models/female-weight-shift.jpg" }
+  ],
+  "modelMale": [
+    { "presetId": "relaxed-front", "file": "fixtures/models/male-relaxed-front.jpg" },
+    { "presetId": "side-45", "file": "fixtures/models/male-side-45.jpg" },
+    { "presetId": "walking", "file": "fixtures/models/male-walking.jpg" },
+    { "presetId": "hand-hip", "file": "fixtures/models/male-hand-hip.jpg" },
+    { "presetId": "weight-shift", "file": "fixtures/models/male-weight-shift.jpg" }
+  ]
+}
