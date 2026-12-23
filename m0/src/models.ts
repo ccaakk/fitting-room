@@ -3,7 +3,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { loadAssets } from './assets.ts';
 import { ROOT } from './config.ts';
 import { normalizeUploadImage } from './image-prep.ts';
-import { findPosePreset } from './model-presets.ts';
+import { findPosePreset, type PosePreset } from './model-presets.ts';
 import type { AssetMap } from './types.ts';
 
 export const MODELS_DIR = join(ROOT, 'models');
@@ -19,7 +19,7 @@ export const BUILTIN_MODEL_DEFS = [
 
 export interface ModelPose {
   id: string;
-  /** 生成时使用的姿势预设；内置正面图和导入原图是 `front` / `source`。 */
+  /** 生成时使用的姿势预设；内置正面图和导入原图是 `front` / `source`，自定义动作为 `custom`。 */
   presetId: string;
   label: string;
   /** 相对 m0 的路径；测试临时目录可能落在 m0 外，所以用绝对路径。 */
@@ -29,6 +29,8 @@ export interface ModelPose {
   source: boolean;
   /** 由姿势生成流程产出（区别于随项目提供的内置图）。 */
   generated: boolean;
+  /** 自定义动作的完整文字描述；仅 presetId === 'custom' 时存在。 */
+  customPrompt?: string;
 }
 
 /** original：保留原照片背景和服装；studio：白底棚拍、统一基础装，只展示生成图。 */
@@ -359,6 +361,22 @@ export class ModelStore {
     if (model.poses.some((pose) => pose.presetId === presetId)) {
       throw new ModelError('这个姿势已经生成过了，删掉旧图后可以重新生成', 409);
     }
+    return this.addPose(model, preset, bytes);
+  }
+
+  /**
+   * 保存一张自定义动作生成的图。与内置预设不同：
+   * 不做预设校验、不做 studioOnly 限制、不去重（同一描述可多次生成以便挑效果）。
+   */
+  addCustomPose(modelId: string, preset: PosePreset, bytes: Buffer, customPrompt: string): ModelPose {
+    const model = this.get(modelId);
+    if (!model) throw new ModelError('找不到这个模特', 404);
+    if (model.builtin) throw new ModelError('内置模特不能在本机修改，请用命令行生成候选后登记', 409);
+    return this.addPose(model, preset, bytes, customPrompt);
+  }
+
+  /** addGeneratedPose / addCustomPose 共用：写文件、登记姿势、维护默认姿势。 */
+  private addPose(model: ModelProfile, preset: PosePreset, bytes: Buffer, customPrompt?: string): ModelPose {
     if (!bytes || bytes.length === 0) throw new ModelError('生成的图片为空', 502);
 
     const poseId = `pose-${Math.random().toString(36).slice(2, 10)}`;
@@ -369,12 +387,13 @@ export class ModelStore {
 
     const pose: ModelPose = {
       id: poseId,
-      presetId,
+      presetId: preset.id,
       label: preset.name,
       file: toRootRelative(absolute),
       createdAt: new Date().toISOString(),
       source: false,
       generated: true,
+      ...(customPrompt ? { customPrompt } : {}),
     };
     model.poses.push(pose);
     if (model.style === 'studio' && (preset.id === 'studio-front' || !model.sourcePoseId)) {

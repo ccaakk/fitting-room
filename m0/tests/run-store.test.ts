@@ -10,6 +10,7 @@ import { runPoseGeneration } from '../src/pose-gen.ts';
 import { executeCase, AssetUrlResolver } from '../src/runner.ts';
 import {
   dbRunRecorder,
+  getRunById,
   listAdminRuns,
   listRuns,
   markInterruptedRuns,
@@ -119,6 +120,66 @@ test('reserveRun inserts a reserved row and settleRun completes it', async () =>
     // 别的用户看不到。
     assert.equal(listRuns(ctx.db, ctx.bob).length, 0);
     assert.equal(monthlySpendCny(ctx.db, ctx.bob), 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('settled actual cost is stored and monthly spend prefers it over the estimate', async () => {
+  const ctx = await setup();
+  try {
+    const reserve = (runId: string, startedAt: string) =>
+      reserveRun(ctx.db, {
+        runId,
+        userId: ctx.alice,
+        kind: 'tryon',
+        provider: 'relay',
+        unitCostCny: 0.05,
+        estimatedCostCny: 0.05,
+        startedAt,
+        monthlyCapCny: null,
+      });
+
+    reserve('run-actual', '2026-12-21T10:00:00.000Z');
+    settleRun(ctx.db, tryonRecord('run-actual', {
+      startedAt: '2026-12-21T10:00:00.000Z',
+      finishedAt: '2026-12-21T10:00:01.000Z',
+      actualCostCny: 0.0228,
+    }));
+    reserve('run-estimate', '2026-12-21T11:00:00.000Z');
+    settleRun(ctx.db, tryonRecord('run-estimate', {
+      startedAt: '2026-12-21T11:00:00.000Z',
+      finishedAt: '2026-12-21T11:00:01.000Z',
+    }));
+
+    const rows = listRuns(ctx.db, ctx.alice);
+    assert.equal(rows.find((row) => row.runId === 'run-actual')!.actualCostCny, 0.0228);
+    assert.equal(rows.find((row) => row.runId === 'run-estimate')!.actualCostCny, undefined);
+    // 0.0228（实际）+ 0.05（无实际值回退预估）。
+    assert.equal(monthlySpendCny(ctx.db, ctx.alice, new Date('2026-12-22T00:00:00.000Z')), 0.0728);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('listAdminRuns exposes actual cost and sums it in preference to the estimate', async () => {
+  const ctx = await setup();
+  try {
+    reserveRun(ctx.db, {
+      runId: 'run-admin-actual',
+      userId: ctx.alice,
+      kind: 'tryon',
+      provider: 'relay',
+      unitCostCny: 0.05,
+      estimatedCostCny: 0.05,
+      startedAt: new Date().toISOString(),
+      monthlyCapCny: null,
+    });
+    settleRun(ctx.db, tryonRecord('run-admin-actual', { actualCostCny: 0.0228 }));
+
+    const page = listAdminRuns(ctx.db);
+    assert.equal(page.rows[0]!.actualCostCny, 0.0228);
+    assert.equal(page.spendCny, 0.0228);
   } finally {
     ctx.cleanup();
   }
@@ -350,6 +411,54 @@ test('listRuns reconstructs records from summary_json including pose records', a
     assert.equal(all.length, 1);
     assert.equal(all[0]!.kind, 'pose');
     assert.equal(listRuns(ctx.db, ctx.alice, { kind: 'tryon' }).length, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('listRuns keyset paginates without gaps or duplicates and getRunById is user-scoped', async () => {
+  const ctx = await setup();
+  try {
+    const reserve = (runId: string, userId: number, startedAt: string) => {
+      reserveRun(ctx.db, {
+        runId,
+        userId,
+        kind: 'tryon',
+        provider: 'relay',
+        unitCostCny: 0.05,
+        estimatedCostCny: 0.05,
+        startedAt,
+        monthlyCapCny: null,
+      });
+    };
+    // 5 条记录，前两条 started_at 相同，验证 (started_at, run_id) 游标稳定。
+    reserve('run-a', ctx.alice, '2026-01-01T00:00:00.000Z');
+    reserve('run-b', ctx.alice, '2026-01-01T00:00:00.000Z');
+    reserve('run-c', ctx.alice, '2026-01-02T00:00:00.000Z');
+    reserve('run-d', ctx.alice, '2026-01-03T00:00:00.000Z');
+    reserve('run-e', ctx.alice, '2026-01-04T00:00:00.000Z');
+
+    const page1 = listRuns(ctx.db, ctx.alice, { limit: 2 });
+    assert.deepEqual(page1.map((row) => row.runId), ['run-e', 'run-d']);
+    const last1 = page1[page1.length - 1]!;
+    const page2 = listRuns(ctx.db, ctx.alice, {
+      limit: 2,
+      before: { startedAt: last1.startedAt, runId: last1.runId },
+    });
+    assert.deepEqual(page2.map((row) => row.runId), ['run-c', 'run-b']);
+    const last2 = page2[page2.length - 1]!;
+    const page3 = listRuns(ctx.db, ctx.alice, {
+      limit: 2,
+      before: { startedAt: last2.startedAt, runId: last2.runId },
+    });
+    assert.deepEqual(page3.map((row) => row.runId), ['run-a']);
+    const collected = [...page1, ...page2, ...page3].map((row) => row.runId);
+    assert.equal(new Set(collected).size, 5);
+
+    // getRunById 命中本人记录；他用户和不存在都返回 undefined。
+    assert.equal(getRunById(ctx.db, ctx.alice, 'run-c')?.runId, 'run-c');
+    assert.equal(getRunById(ctx.db, ctx.bob, 'run-c'), undefined);
+    assert.equal(getRunById(ctx.db, ctx.alice, 'run-missing'), undefined);
   } finally {
     ctx.cleanup();
   }

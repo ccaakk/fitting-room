@@ -2,7 +2,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadAssets } from './assets.ts';
 import { LoginLimiter } from './auth.ts';
-import { loadConfig, ROOT } from './config.ts';
+import { loadConfig, relayEstimateCostCny, ROOT } from './config.ts';
 import { openDb } from './db.ts';
 import { markInterruptedRuns } from './run-store.ts';
 import { applyRelaySettings, DbRelaySettingsStore } from './settings.ts';
@@ -98,7 +98,7 @@ async function main(): Promise<void> {
   server.listen(hostedEnv.port, hostedEnv.host, () => {
     console.log(`试衣间网页端已启动：http://${hostedEnv.host}:${hostedEnv.port}`);
     console.log(`数据目录：${hostedEnv.dataDir}`);
-    console.log(`试衣模型：${config.relay.model} · ${config.relay.protocol} · ${config.relay.version} · 每次预估 ¥${config.relay.unitCostCny.toFixed(2)}`);
+    console.log(`试衣模型：${config.relay.model} · ${config.relay.protocol} · ${config.relay.version} · 每次预估 ¥${relayEstimateCostCny(config.relay).toFixed(2)}`);
     console.log(`中转 Key：${config.relay.apiKey ? '已配置' : '未配置（试衣会被拒绝）'}`);
     if (interrupted > 0) console.log(`启动时把 ${interrupted} 条中断的预留标记为 interrupted。`);
     if (!hostedEnv.cookieSecure) console.log('警告：COOKIE_SECURE 已关闭，仅限本机 http 调试，不要用于线上。');

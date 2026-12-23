@@ -1,5 +1,5 @@
 import type { AppConfig } from '../config.ts';
-import { relayVersionParam, type RelayConfig } from '../config.ts';
+import { relayEstimateCostCny, relayVersionParam, type RelayConfig } from '../config.ts';
 import { asRecord, describeError, errorSnippet, HttpError, requestJson, sleep } from '../http.ts';
 import type { ProviderRunResult, TestCase } from '../types.ts';
 
@@ -51,7 +51,7 @@ export function planRelay(testCase: TestCase): RelayPlan {
 }
 
 export function estimateRelayCost(config: AppConfig): number {
-  return config.relay.unitCostCny;
+  return relayEstimateCostCny(config.relay);
 }
 
 export function toDataUrl(bytes: Buffer, mime: string): string {
@@ -435,6 +435,22 @@ export function parseRelayStatus(json: unknown): RelayStatus {
     channelGroup: typeof data.channel_group === 'string' ? data.channel_group : undefined,
     durationSeconds: readNumber(data.duration_seconds),
   };
+}
+
+/**
+ * 从结果 usage 里取实际扣费（元）：media 协议终态带 cost / refunded / refundedAmount，
+ * 退款按金额扣减（整单退款为 0）。Gemini 协议只有 token 用量等拿不到钱数的 usage，
+ * 或没有 usage 时返回 undefined，调用方回退到预估。
+ */
+export function actualRelayCost(usage: unknown): number | undefined {
+  const record = asRecord(usage);
+  if (!record) return undefined;
+  const cost = readNumber(record.cost);
+  const refundedAmount = readNumber(record.refundedAmount);
+  const refunded = record.refunded === true;
+  if (cost === undefined) return refunded ? 0 : undefined;
+  const refund = refunded ? (refundedAmount ?? cost) : 0;
+  return Math.round(Math.max(0, cost - refund) * 10000) / 10000;
 }
 
 export async function runRelay(

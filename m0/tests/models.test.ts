@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
 import { ModelStore, ModelError, normalizeModelName } from '../src/models.ts';
+import { makeCustomPosePreset } from '../src/model-presets.ts';
 import type { AssetMap } from '../src/types.ts';
 
 const ASSETS: AssetMap = {
@@ -105,6 +106,36 @@ test('generated poses persist, reject duplicates, and can be deleted while sourc
     assert.equal(store.remove(model.id), true);
     assert.equal(store.get(model.id), undefined);
     assert.equal(store.remove(model.id), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('custom poses persist with full prompt and allow repeating the same description', async () => {
+  const { dir, store } = tempStore();
+  try {
+    const model = await store.add({ name: '自定义模特' }, await tinyJpeg());
+    const preset = makeCustomPosePreset('坐在高脚凳上翘二郎腿');
+    const first = store.addCustomPose(model.id, preset, await tinyJpeg(), preset.prompt);
+    assert.equal(first.presetId, 'custom');
+    assert.equal(first.customPrompt, '坐在高脚凳上翘二郎腿');
+    assert.ok(first.label.startsWith('自定义：'));
+    assert.ok(store.resolveImage(model.id, first.id));
+
+    // 同一描述允许再次生成（不去重），与内置预设不同。
+    const second = store.addCustomPose(model.id, preset, await tinyJpeg(), preset.prompt);
+    assert.notEqual(second.id, first.id);
+
+    const reloaded = new ModelStore(dir, ASSETS, null);
+    const poses = reloaded.get(model.id)?.poses ?? [];
+    assert.equal(poses.filter((pose) => pose.presetId === 'custom').length, 2);
+    assert.equal(poses.find((pose) => pose.id === first.id)?.customPrompt, '坐在高脚凳上翘二郎腿');
+
+    // 内置模特仍然禁止本机修改。
+    assert.throws(
+      () => store.addCustomPose('modelFemale', preset, Buffer.from([1]), preset.prompt),
+      (error: unknown) => error instanceof ModelError && error.status === 409,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

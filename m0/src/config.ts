@@ -19,7 +19,12 @@ export interface OssConfig {
   prefix: string;
 }
 
-export type RelayVersion = 'flare' | 'sunburst';
+export type RelayVersion = 'flare' | 'sunburst' | 'standard' | 'highspeed';
+
+/** banana 系列走 gemini 协议，中转不返回实际扣费，估算固定按 ¥0.20/张。 */
+export const BANANA_ESTIMATE_CNY = 0.2;
+
+const ALL_RELAY_VERSIONS: readonly RelayVersion[] = ['flare', 'sunburst', 'standard', 'highspeed'];
 
 /** 中转通道的接口协议：media 走 /v1/media/generate 异步任务，gemini 走 Gemini 兼容的 generateContent。 */
 export type RelayProtocol = 'media' | 'gemini';
@@ -119,16 +124,47 @@ export function isBananaModel(model: string): boolean {
   return /banana/i.test(model);
 }
 
-/** Enhanced/standard variant names differ between relay model families. */
+function isMinimaxModel(model: string): boolean {
+  return /minimax/i.test(model);
+}
+
+function isTtImageModel(model: string): boolean {
+  return /tt-image/i.test(model);
+}
+
+/** 单次预估费用：banana 固定 ¥0.20，其余用配置的 RELAY_UNIT_COST_CNY。 */
+export function relayEstimateCostCny(relay: Pick<RelayConfig, 'model' | 'unitCostCny'>): number {
+  return isBananaModel(relay.model) ? BANANA_ESTIMATE_CNY : relay.unitCostCny;
+}
+
+/**
+ * 按模型家族解析 version：
+ * - minimax 系列只接受 standard / highspeed，默认 standard（配置里残留 flare/sunburst 时也回落到 standard）；
+ * - banana 与 tt-image 保持原有语义（banana 默认 sunburst，tt-image 默认 flare）。
+ */
 export function resolveRelayVersion(raw: string | undefined, model: string): RelayVersion {
+  if (raw && !(ALL_RELAY_VERSIONS as readonly string[]).includes(raw)) {
+    throw new Error('RELAY_VERSION 只允许 flare、sunburst、standard 或 highspeed');
+  }
+  if (isMinimaxModel(model)) {
+    return raw === 'highspeed' ? 'highspeed' : 'standard';
+  }
   if (raw === 'flare' || raw === 'sunburst') return raw;
-  if (raw) throw new Error('RELAY_VERSION 只允许 flare 或 sunburst');
   return isBananaModel(model) ? 'sunburst' : 'flare';
 }
 
-/** Only the tt-image family exposes a flare/sunburst `version` parameter. */
-export function relayVersionParam(model: string, version: RelayVersion): RelayVersion | undefined {
-  return isBananaModel(model) ? undefined : version;
+/**
+ * 各模型家族支持的 version 参数：
+ * - banana（gemini 协议）不传；
+ * - minimax 系列只传 standard / highspeed；
+ * - tt-image 系列只传 flare / sunburst；
+ * - 未知模型不传，避免把某个家族的值发给不认识它的中转。
+ */
+export function relayVersionParam(model: string, version: RelayVersion): string | undefined {
+  if (isBananaModel(model)) return undefined;
+  if (isMinimaxModel(model)) return version === 'highspeed' ? 'highspeed' : 'standard';
+  if (isTtImageModel(model)) return version === 'sunburst' ? 'sunburst' : 'flare';
+  return undefined;
 }
 
 export function loadConfig(): AppConfig {
@@ -210,7 +246,7 @@ export function credentialPresence(config: AppConfig): Record<string, boolean | 
     SAMPLE_UNIT_COST_CNY:
       config.sampleUnitCostCny === undefined ? false : `¥${config.sampleUnitCostCny.toFixed(2)}/张`,
     RELAY_API_KEY: Boolean(config.relay.apiKey),
-    RELAY_TRYON_MODEL: `${config.relay.model} · ${config.relay.protocol} · ${config.relay.version} · ¥${config.relay.unitCostCny.toFixed(2)}/次`,
+    RELAY_TRYON_MODEL: `${config.relay.model} · ${config.relay.protocol} · ${config.relay.version} · ¥${relayEstimateCostCny(config.relay).toFixed(2)}/次`,
     DASHSCOPE_API_KEY: Boolean(config.dashscopeApiKey),
     AIDGE_API_KEY: Boolean(config.aidgeApiKey),
     OSS: config.oss ? `${config.oss.region}/${config.oss.bucket}` : false,

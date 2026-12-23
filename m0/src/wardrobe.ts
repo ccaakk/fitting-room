@@ -106,6 +106,82 @@ export function wardrobeDisplayName(item: Pick<WardrobeItem, 'brand' | 'model' |
   return findSubcategory(item.subcategory)?.name ?? '未命名衣服';
 }
 
+/** 单条衣柜条目是否命中关键词；字段与前端旧 wardrobeMatches 保持一致。 */
+function wardrobeMatchesQuery(item: WardrobeItem, query: string): boolean {
+  if (!query) return true;
+  const haystack = [
+    item.brand,
+    item.model,
+    item.color,
+    item.notes,
+    findSubcategory(item.subcategory)?.name,
+    wardrobeDisplayName(item),
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  return haystack.includes(query);
+}
+
+/** 衣柜分页查询条件。 */
+export interface WardrobeQuery {
+  /** 关键词：品牌、型号、颜色、备注、细分名或展示名。 */
+  q?: string;
+  /** 大类 id（如 tops），缺省或 'all' 表示全部。 */
+  category?: string;
+  limit?: number;
+  /** keyset 分页：上一页最后一行的 (created_at, id)。 */
+  before?: { createdAt: string; id: string };
+}
+
+export interface WardrobePage {
+  items: WardrobeItem[];
+  /** 关键词 + 大类命中的总条数（不受 limit/before 影响）。 */
+  matched: number;
+  /** 全部衣柜条数（不受筛选影响），供「我的衣柜 (N)」计数。 */
+  total: number;
+  hasMore: boolean;
+  /** 全部衣柜去重后的非空颜色，供导入表单的颜色候选。 */
+  colors: string[];
+}
+
+/**
+ * 在内存里对衣柜做筛选、倒序排序与 keyset 分页。存储层本就全量加载，这里是纯函数、零 I/O。
+ * 排序键 (createdAt desc, id desc) 与游标一致；新条目排在最前，和「新增置顶」统一。
+ */
+export function queryWardrobe(items: WardrobeItem[], query: WardrobeQuery = {}): WardrobePage {
+  const q = (query.q ?? '').trim().toLowerCase();
+  const category = query.category && query.category !== 'all' ? query.category : undefined;
+
+  const matched = items.filter(
+    (item) => (!category || item.category === category) && wardrobeMatchesQuery(item, q),
+  );
+  const sorted = [...matched].sort(
+    (a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id),
+  );
+  const after = query.before
+    ? sorted.filter(
+        (item) =>
+          item.createdAt < query.before!.createdAt ||
+          (item.createdAt === query.before!.createdAt && item.id < query.before!.id),
+      )
+    : sorted;
+
+  const limit = query.limit ?? 24;
+  const page = after.slice(0, limit);
+
+  const colors: string[] = [];
+  const seenColors = new Set<string>();
+  for (const item of items) {
+    const color = item.color?.trim();
+    if (!color || seenColors.has(color)) continue;
+    seenColors.add(color);
+    colors.push(color);
+  }
+
+  return { items: page, matched: matched.length, total: items.length, hasMore: after.length > limit, colors };
+}
+
 export interface WardrobeItem {
   id: string;
   /** 试衣大类。 */

@@ -225,8 +225,8 @@ function parseOverride(label: string, parsed: unknown): RelaySettings {
     if (raw.model.trim()) override.model = normalizeRelayModel(raw.model);
   }
   if (raw.version !== undefined) {
-    if (raw.version !== 'flare' && raw.version !== 'sunburst') {
-      throw new RelaySettingsError(`${name} 里的 relay.version 只允许 flare 或 sunburst`);
+    if (raw.version !== 'flare' && raw.version !== 'sunburst' && raw.version !== 'standard' && raw.version !== 'highspeed') {
+      throw new RelaySettingsError(`${name} 里的 relay.version 只允许 flare、sunburst、standard 或 highspeed`);
     }
     override.version = raw.version;
   }

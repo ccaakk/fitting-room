@@ -1,14 +1,15 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { ROOT, relayVersionParam, type AppConfig, type RelayConfig } from './config.ts';
+import { ROOT, relayEstimateCostCny, relayVersionParam, type AppConfig, type RelayConfig } from './config.ts';
 import { describeError, redactUrlsDeep, redactUrlsInText } from './http.ts';
-import { normalizeUploadImage } from './image-prep.ts';
+import { normalizeResultImage } from './image-prep.ts';
 import { appendLedger, ensureRunsDir, RUNS_DIR } from './ledger.ts';
 import type { ModelStyle } from './models.ts';
 import type { PosePreset } from './model-presets.ts';
 import {
   buildGeminiImageBody,
   runRelayRequest,
+  actualRelayCost,
   sanitizeRelayRequest,
   toDataUrl,
 } from './providers/relay-media.ts';
@@ -17,7 +18,7 @@ import type { RunRecorder } from './run-store.ts';
 import type { PoseRunRecord, ProviderRunResult } from './types.ts';
 
 export const POSE_ASPECT_RATIO = '2:3';
-export const POSE_RESOLUTION = '1K';
+export const POSE_RESOLUTION = '2K';
 const RESULT_MAX_BYTES = 10 * 1024 * 1024;
 
 export interface PoseSource {
@@ -32,9 +33,22 @@ function fail(message: string): never {
 }
 
 /**
+ * 两种姿势风格共用的锁脸约束：身份保真放第一位，五官逐项列出，禁止美颜/平均化成通用脸。
+ * 2K 分辨率下脸部像素更多，配合这些约束减少生成姿势的脸部漂移。
+ */
+const IDENTITY_LOCK_LINES = [
+  'Identity preservation is the top priority: this is an edit of the source photo, not generating a new person.',
+  'Keep exactly the same person as in Image 1: same face shape, cheekbones, jawline and chin, eye shape, eye color and eye spacing, eyebrows, nose shape and width, lip shape, ears, hairline, hairstyle, skin tone, skin texture, and any moles or marks.',
+  'Keep the exact same real body shape, height, shoulder width, waist, hips, leg length and body proportions. Do not slim the body, lengthen the legs, or make the figure more idealized.',
+  'Do not beautify or retouch the person: do not slim the face, enlarge the eyes, smooth or lighten the skin, change age, or replace, blend or average the face into a generic or idealized face.',
+  'Do not change the facial proportions or expression, and keep the head and face at the same scale relative to the body and the frame as in Image 1.',
+];
+
+/**
  * original：身份、服装、背景都不变，只改姿势；
  * studio：保留身份，整体换成白底棚拍和统一基础装，再摆姿势。
  * preservePrompt 是导入模特时填写的保真补充关键词，附加在提示词末尾。
+ * 自定义动作（preset.custom）的描述可能是中文，额外补一句提示让模型按语义执行。
  */
 export function buildPosePrompt(
   preset: PosePreset,
@@ -48,16 +62,19 @@ export function buildPosePrompt(
     }
     return lines.join('\n');
   };
+  // 自定义动作的文字可能是中文，追加一句解释性提示，避免被忽略。
+  const customLine = preset.custom
+    ? 'The pose instruction above is a user description that may be written in Chinese; interpret it faithfully and apply it as the body pose while keeping every constraint above unchanged.'
+    : null;
 
   if (style === 'studio') {
     return withPreserve([
       'You are editing a full-body source photo of one person to create a clean studio catalog photo.',
-      'Keep exactly the same person: same face and facial structure, eyes, nose, mouth, jawline, eyebrows, hairstyle, hairline, skin tone, skin texture and age.',
-      'Keep the exact same real body shape, height, shoulder width, waist, hips, leg length and body proportions. Do not slim the body, lengthen the legs, or make the figure more idealized.',
-      'Do not beautify or retouch the person: do not slim the face, enlarge the eyes, smooth or lighten the skin, change age, or make the person look like a different or idealized person.',
+      ...IDENTITY_LOCK_LINES,
       'Replace the entire outfit with a plain white crew-neck T-shirt, plain dark straight-leg trousers and plain white low-top sneakers. Remove the original clothing, hats, bags, jewelry and other accessories.',
       'Place the person in front of a seamless plain bright white studio backdrop with soft, even studio lighting and a subtle natural floor shadow. Remove the original background completely.',
       `Use this pose: ${preset.prompt}`,
+      ...(customLine ? [customLine] : []),
       'Show the whole body from the top of the head to the feet, centered, with a little space above the head and below the feet. Do not crop the body.',
       'The result must contain exactly one person, photorealistic and unretouched like a real fashion catalog photograph, with natural skin texture, realistic body proportions, natural hands, fingers, legs and feet.',
       'No text, no logo, no watermark, no props, no extra people, no duplicated limbs, no extra fingers.',
@@ -66,12 +83,11 @@ export function buildPosePrompt(
 
   return withPreserve([
     'You are editing a full-body fashion photo. Image 1 is the source photo of one person.',
-    'Keep exactly the same person: same face and facial structure, eyes, nose, mouth, jawline, eyebrows, hairstyle, hairline, skin tone, skin texture and age.',
-    'Keep the exact same real body shape, height, shoulder width, waist, hips, leg length and body proportions. Do not slim the body, lengthen the legs, or make the figure more idealized.',
-    'Do not beautify or retouch the person: do not slim the face, enlarge the eyes, smooth or lighten the skin, change age, or make the person look like a different or idealized person.',
+    ...IDENTITY_LOCK_LINES,
     'Keep the same outfit, shoes and accessories, with their exact colors, patterns, fit and details. Do not change the clothing.',
     'Keep the same background, lighting and photographic style.',
     `Change only the pose: ${preset.prompt}`,
+    ...(customLine ? [customLine] : []),
     'Show the whole body from the top of the head to the feet, with a little space above the head and below the feet. Do not crop the body.',
     'The result must contain exactly one person, photorealistic and unretouched like a real photograph, with natural skin texture, realistic body proportions, natural hands, fingers, legs and feet.',
     'No text, no logo, no watermark, no extra people, no duplicated limbs, no extra fingers.',
@@ -176,7 +192,7 @@ export async function runPoseGeneration(input: PoseGenerationInput): Promise<Pos
   const runId = makePoseRunId(modelId);
   const startedAtMs = Date.now();
   const startedAt = new Date(startedAtMs).toISOString();
-  const estimatedCostCny = config.relay.unitCostCny;
+  const estimatedCostCny = relayEstimateCostCny(config.relay);
 
   // 付费前预留额度：超限时在这里抛出，厂商调用不会发生，也不建运行目录。
   input.recorder?.reserve({
@@ -217,7 +233,7 @@ export async function runPoseGeneration(input: PoseGenerationInput): Promise<Pos
   if (result.status === 'succeeded' && result.resultUrl) {
     try {
       const downloaded = await downloadGenerated(result.resultUrl);
-      image = await normalizeUploadImage(downloaded);
+      image = await normalizeResultImage(downloaded);
       const absolute = join(runDir, 'result.jpg');
       writeFileSync(absolute, image);
       resultFile = input.runsDir ? absolute : relative(ROOT, absolute).replaceAll('\\', '/');
@@ -253,6 +269,7 @@ export async function runPoseGeneration(input: PoseGenerationInput): Promise<Pos
     durationMs: Date.now() - startedAtMs,
     status: result.status,
     estimatedCostCny,
+    actualCostCny: actualRelayCost(result.usage),
     providerTaskId: result.providerTaskId,
     resultFile,
     error,

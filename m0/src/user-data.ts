@@ -56,6 +56,7 @@ interface PoseRow {
   source: number;
   generated: number;
   created_at: string | null;
+  custom_prompt: string | null;
 }
 
 /** 自定义模特元数据 → SQLite（按 user_id 隔离）。整表替换，个位数用户的量级足够。 */
@@ -70,7 +71,7 @@ export function dbModelPersistence(db: Db, userId: number): ModelPersistence {
         .all(userId) as unknown as ModelRow[];
       const poseRows = db
         .prepare(
-          `SELECT model_id, id, preset_id, label, file, source, generated, created_at
+          `SELECT model_id, id, preset_id, label, file, source, generated, created_at, custom_prompt
            FROM model_poses WHERE user_id = ? ORDER BY model_id, position`,
         )
         .all(userId) as unknown as PoseRow[];
@@ -84,6 +85,7 @@ export function dbModelPersistence(db: Db, userId: number): ModelPersistence {
           createdAt: row.created_at ?? undefined,
           source: Boolean(row.source),
           generated: Boolean(row.generated),
+          ...(row.custom_prompt ? { customPrompt: row.custom_prompt } : {}),
         };
         const list = posesByModel.get(row.model_id) ?? [];
         list.push(pose);
@@ -111,8 +113,8 @@ export function dbModelPersistence(db: Db, userId: number): ModelPersistence {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         const insertPose = db.prepare(
-          `INSERT INTO model_poses (model_id, id, user_id, preset_id, label, file, source, generated, created_at, position)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO model_poses (model_id, id, user_id, preset_id, label, file, source, generated, created_at, custom_prompt, position)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         for (const model of models) {
           insertModel.run(
@@ -136,6 +138,7 @@ export function dbModelPersistence(db: Db, userId: number): ModelPersistence {
               pose.source ? 1 : 0,
               pose.generated ? 1 : 0,
               pose.createdAt ?? null,
+              pose.customPrompt ?? '',
               index,
             );
           });

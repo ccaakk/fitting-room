@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
 import { ROOT, type AppConfig } from '../src/config.ts';
-import { normalizeUploadImage } from '../src/image-prep.ts';
+import { normalizeResultImage, normalizeUploadImage } from '../src/image-prep.ts';
 import { RUNS_DIR } from '../src/ledger.ts';
 import { POSE_PRESETS } from '../src/model-presets.ts';
 import { ModelStore } from '../src/models.ts';
@@ -180,6 +180,30 @@ test('uploaded images are normalized to JPEG', async () => {
   await assert.rejects(normalizeUploadImage(Buffer.from('not an image')), /不是可识别的图片/);
 });
 
+test('generated result images keep up to 4096 edge instead of being shrunk to 2048', async () => {
+  const tall = await sharp({ create: { width: 1200, height: 3000, channels: 3, background: '#445566' } })
+    .jpeg()
+    .toBuffer();
+  const kept = await normalizeResultImage(tall);
+  const keptMeta = await sharp(kept).metadata();
+  assert.equal(keptMeta.format, 'jpeg');
+  assert.equal(keptMeta.width, 1200);
+  assert.equal(keptMeta.height, 3000);
+
+  const upload = await normalizeUploadImage(tall);
+  const uploadMeta = await sharp(upload).metadata();
+  assert.equal(uploadMeta.width, 819);
+  assert.equal(uploadMeta.height, 2048);
+
+  const huge = await sharp({ create: { width: 3000, height: 6000, channels: 4, background: '#00ff00' } })
+    .png()
+    .toBuffer();
+  const clampedMeta = await sharp(await normalizeResultImage(huge)).metadata();
+  assert.equal(clampedMeta.format, 'jpeg');
+  assert.equal(clampedMeta.width, 2048);
+  assert.equal(clampedMeta.height, 4096);
+});
+
 test('tryon case is built as a relay case with the right categories', async () => {
   let uploadFile: string | undefined;
   try {
@@ -193,6 +217,8 @@ test('tryon case is built as a relay case with the right categories', async () =
     assert.equal(built.testCase.provider, 'relay');
     assert.equal(built.testCase.mode, 'outfit');
     assert.equal(built.testCase.person, 'modelFemale');
+    assert.equal(built.testCase.options?.relayAspectRatio, '2:3');
+    assert.equal(built.testCase.options?.relayResolution, '2K');
     assert.deepEqual(built.testCase.garmentImages.map((garment) => garment.categories), [['tops'], ['bottoms']]);
     assert.ok(built.uploadFile);
     assert.match(built.assets[built.testCase.garmentImages[1]!.asset as string]?.file ?? '', /^runs\/uploads\/.+\.jpg$/);
@@ -469,6 +495,9 @@ test('preview server imports, lists and deletes wardrobe items', async () => {
     const list = await jsonRequest(port, 'GET', '/api/wardrobe');
     assert.equal(list.status, 200);
     assert.equal(list.json.items.length, 1);
+    assert.equal(list.json.matched, 1);
+    assert.equal(list.json.hasMore, false);
+    assert.deepEqual(list.json.colors, ['black']);
 
     const image = await jsonRequest(port, 'GET', created.json.item.images.front);
     assert.equal(image.status, 200);
@@ -492,6 +521,59 @@ test('preview server imports, lists and deletes wardrobe items', async () => {
     assert.equal(removed.status, 200);
     assert.equal((await jsonRequest(port, 'GET', '/api/wardrobe')).json.items.length, 0);
     assert.equal((await jsonRequest(port, 'GET', created.json.item.images.front)).status, 404);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('preview server filters and paginates wardrobe on the server', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-wardrobe-page-'));
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    wardrobe: new WardrobeStore(dir),
+    listRuns: () => [],
+    refreshReport: () => undefined,
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const front = await jpegDataUrl();
+    const add = (subcategory: string, brand: string, color: string) =>
+      jsonRequest(port, 'POST', '/api/wardrobe', { subcategory, brand, color, images: { front } });
+    assert.equal((await add('tshirt', 'UNIQLO', '黑色')).status, 200);
+    assert.equal((await add('jeans', 'Levi', '蓝色')).status, 200);
+    assert.equal((await add('tshirt', 'Nike', '白色')).status, 200);
+
+    const all = await jsonRequest(port, 'GET', '/api/wardrobe?limit=2');
+    assert.equal(all.json.items.length, 2);
+    assert.equal(all.json.matched, 3);
+    assert.equal(all.json.hasMore, true);
+
+    const bottoms = await jsonRequest(port, 'GET', '/api/wardrobe?category=bottoms');
+    assert.equal(bottoms.json.items.length, 1);
+    assert.equal(bottoms.json.items[0].brand, 'Levi');
+    assert.equal(bottoms.json.matched, 1);
+
+    const nike = await jsonRequest(port, 'GET', '/api/wardrobe?q=nike');
+    assert.equal(nike.json.items.length, 1);
+    assert.equal(nike.json.items[0].brand, 'Nike');
+
+    const last = all.json.items[all.json.items.length - 1];
+    const page2 = await jsonRequest(
+      port,
+      'GET',
+      `/api/wardrobe?limit=2&beforeCreatedAt=${encodeURIComponent(last.createdAt)}&beforeId=${encodeURIComponent(last.id)}`,
+    );
+    assert.equal(page2.json.items.length, 1);
+    assert.equal(page2.json.hasMore, false);
+    assert.equal(new Set([...all.json.items, ...page2.json.items].map((item: { id: string }) => item.id)).size, 3);
+
+    for (const query of ['limit=0', 'limit=101', 'limit=abc', 'category=nope', 'beforeCreatedAt=x']) {
+      const bad = await jsonRequest(port, 'GET', `/api/wardrobe?${query}`);
+      assert.equal(bad.status, 400, query);
+    }
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
@@ -556,6 +638,73 @@ test('preview server serves bootstrap, media whitelist and tryon', async () => {
     assert.equal(ok.json.record.provider, 'relay');
     assert.equal(ok.json.resultUrl, '/media/run/web-test-run/result');
     assert.equal(ok.json.downloadUrl, '/media/run/web-test-run/result?download=1');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('preview server paginates history with keyset cursor and validates params', async () => {
+  const record = (runId: string, startedAt: string): RunRecord => ({
+    kind: 'tryon',
+    runId,
+    caseId: 'web-test',
+    provider: 'relay',
+    mode: 'single',
+    startedAt,
+    finishedAt: startedAt,
+    durationMs: 30_000,
+    status: 'succeeded',
+    estimatedCostCny: 0.05,
+    resultFile: `runs/${runId}/result.png`,
+    estimatedSummary: '中转 single · 测试用例',
+  });
+  const records = [
+    record('hist-a', '2026-12-21T00:00:00.000Z'),
+    record('hist-b', '2026-12-22T00:00:00.000Z'),
+    record('hist-c', '2026-12-23T00:00:00.000Z'),
+  ];
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    listRuns: (query) => {
+      // 模拟列表查询：按 startedAt desc 排序并应用 limit/before，验证页函数与查询器配合。
+      let rows = [...records].sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+      if (query?.before) {
+        rows = rows.filter(
+          (item) =>
+            item.startedAt < query.before!.startedAt ||
+            (item.startedAt === query.before!.startedAt && item.runId < query.before!.runId),
+        );
+      }
+      return query?.limit ? rows.slice(0, query.limit) : rows;
+    },
+    refreshReport: () => undefined,
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const page1 = await jsonRequest(port, 'GET', '/api/history?limit=2');
+    assert.equal(page1.status, 200);
+    assert.deepEqual(page1.json.items.map((item: { runId: string }) => item.runId), ['hist-c', 'hist-b']);
+    assert.equal(page1.json.hasMore, true);
+
+    const last = page1.json.items[1];
+    const page2 = await jsonRequest(
+      port,
+      'GET',
+      `/api/history?limit=2&beforeStartedAt=${encodeURIComponent(last.startedAt)}&beforeRunId=${encodeURIComponent(last.runId)}`,
+    );
+    assert.deepEqual(page2.json.items.map((item: { runId: string }) => item.runId), ['hist-a']);
+    assert.equal(page2.json.hasMore, false);
+
+    for (const query of ['limit=0', 'limit=101', 'limit=abc', 'beforeStartedAt=x', 'beforeRunId=y']) {
+      const bad = await jsonRequest(port, 'GET', `/api/history?${query}`);
+      assert.equal(bad.status, 400, query);
+    }
+
+    const bootstrap = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.equal(bootstrap.json.history.length, 3);
+    assert.equal(bootstrap.json.historyHasMore, false);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
@@ -749,6 +898,28 @@ test('preview server imports models, generates poses and uses the selected pose 
     const duplicate = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { presetId: 'side-45' });
     assert.equal(duplicate.status, 409);
     assert.equal(generateCalls.length, 1);
+
+    // 自定义动作：成功、presetId=custom、回显完整描述、可重复生成。
+    const custom = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { customPrompt: '坐在高脚凳上翘二郎腿' });
+    assert.equal(custom.status, 200);
+    assert.equal(custom.json.pose.presetId, 'custom');
+    assert.equal(custom.json.pose.customPrompt, '坐在高脚凳上翘二郎腿');
+    assert.ok(String(custom.json.pose.label).startsWith('自定义：'));
+    assert.equal((await jsonRequest(port, 'GET', custom.json.pose.mediaUrl)).status, 200);
+    const customAgain = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { customPrompt: '坐在高脚凳上翘二郎腿' });
+    assert.equal(customAgain.status, 200);
+    assert.notEqual(customAgain.json.pose.id, custom.json.pose.id);
+
+    // 校验：空描述、超长、预设与自定义同时给都报 400。
+    const emptyCustom = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { customPrompt: '   ' });
+    assert.equal(emptyCustom.status, 400);
+    const tooLong = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { customPrompt: '姿'.repeat(201) });
+    assert.equal(tooLong.status, 400);
+    const both = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { presetId: 'walking', customPrompt: '随便站' });
+    assert.equal(both.status, 400);
+    // 内置模特仍然禁止生成自定义动作。
+    const builtinCustom = await jsonRequest(port, 'POST', '/api/models/modelFemale/poses', { customPrompt: '任意姿势' });
+    assert.equal(builtinCustom.status, 409);
 
     const poseTryon = await jsonRequest(port, 'POST', '/api/tryon', {
       personId: model.id,
@@ -1186,6 +1357,41 @@ test('preview server persists relay settings and applies them to later tryons wi
     assert.equal(afterReset.status, 200);
     assert.equal(seen[1]!.apiKey, 'fake-key');
     assert.equal(seen[1]!.baseUrl, 'https://relay.invalid');
+
+    // minimax 系列：自动版本落到 standard，显式 highspeed 生效并传给试衣。
+    const minimaxAuto = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      model: 'minimax-h3-image',
+      version: 'auto',
+    });
+    assert.equal(minimaxAuto.status, 200, JSON.stringify(minimaxAuto.json));
+    assert.equal(minimaxAuto.json.relay.version, 'standard');
+    assert.equal(minimaxAuto.json.relay.versionOverride, false);
+    const minimaxFast = await jsonRequest(port, 'PUT', '/api/settings/relay', { version: 'highspeed' });
+    assert.equal(minimaxFast.status, 200, JSON.stringify(minimaxFast.json));
+    assert.equal(minimaxFast.json.relay.version, 'highspeed');
+    const minimaxTryon = await jsonRequest(port, 'POST', '/api/tryon', {
+      personId: 'modelFemale',
+      garmentIds: ['dress'],
+    });
+    assert.equal(minimaxTryon.status, 200, JSON.stringify(minimaxTryon.json));
+    assert.equal(seen.at(-1)!.model, 'minimax-h3-image');
+    assert.equal(seen.at(-1)!.version, 'highspeed');
+
+    // banana 系列预估固定 0.20，切回 tt-image 后恢复配置单价。
+    const banana = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      model: 'banana-3',
+      protocol: 'gemini',
+      version: 'auto',
+    });
+    assert.equal(banana.status, 200, JSON.stringify(banana.json));
+    assert.equal(banana.json.relay.version, 'sunburst');
+    assert.equal(banana.json.relay.unitCostCny, 0.2);
+    const backToTt = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      model: 'tt-image-3',
+      protocol: 'media',
+    });
+    assert.equal(backToTt.status, 200, JSON.stringify(backToTt.json));
+    assert.equal(backToTt.json.relay.unitCostCny, 0.05);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });

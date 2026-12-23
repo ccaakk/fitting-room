@@ -9,6 +9,8 @@ export interface PosePreset {
   prompt: string;
   /** 只给勾选“生成棚拍套图”的模特使用；普通模特保留原背景，不提供这个预设。 */
   studioOnly?: boolean;
+  /** 用户在网页上自定义的动作描述（不是内置预设）。 */
+  custom?: boolean;
 }
 
 export const POSE_PRESETS: PosePreset[] = [
@@ -53,4 +55,30 @@ export const POSE_PRESETS: PosePreset[] = [
 
 export function findPosePreset(id: string): PosePreset | undefined {
   return POSE_PRESETS.find((preset) => preset.id === id);
+}
+
+/** 自定义动作描述的最大长度（字符）。 */
+export const MAX_CUSTOM_POSE_PROMPT_LENGTH = 200;
+
+/** 自定义动作在存储里的统一 presetId。 */
+export const CUSTOM_POSE_PRESET_ID = 'custom';
+
+/**
+ * 把用户在网页上输入的动作描述包成一个伪预设，交给和内置预设相同的生成流程。
+ * 空描述或超长抛中文错误，由调用方转成 4xx。
+ */
+export function makeCustomPosePreset(raw: string): PosePreset {
+  const text = String(raw ?? '').trim().replace(/\s+/g, ' ');
+  if (!text) throw new Error('请填写自定义动作描述');
+  if (text.length > MAX_CUSTOM_POSE_PROMPT_LENGTH) {
+    throw new Error(`自定义动作描述不能超过 ${MAX_CUSTOM_POSE_PROMPT_LENGTH} 个字符`);
+  }
+  const label = text.length > 12 ? `${text.slice(0, 12)}…` : text;
+  return {
+    id: CUSTOM_POSE_PRESET_ID,
+    name: `自定义：${label}`,
+    note: text,
+    prompt: text,
+    custom: true,
+  };
 }

@@ -41,7 +41,14 @@ export function readLedger(): LedgerRecord[] {
     .map((line) => JSON.parse(line) as LedgerRecord);
 }
 
-/** Sum of estimates for every attempted run. Failed calls are included conservatively. */
+/** 有实际扣费就用实际值，没有（失败无响应、gemini 协议、旧记录）回退预估。 */
+function ledgerCost(record: LedgerRecord): number {
+  const actual = 'actualCostCny' in record ? record.actualCostCny : undefined;
+  if (typeof actual === 'number' && Number.isFinite(actual)) return actual;
+  return Number.isFinite(record.estimatedCostCny) ? record.estimatedCostCny : 0;
+}
+
+/** Sum of cost for every attempted run: actual when known, otherwise the estimate (failed calls included conservatively). */
 export function reservedSpendCny(): number {
-  return readLedger().reduce((sum, record) => sum + (Number.isFinite(record.estimatedCostCny) ? record.estimatedCostCny : 0), 0);
+  return readLedger().reduce((sum, record) => sum + ledgerCost(record), 0);
 }

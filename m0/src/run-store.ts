@@ -46,12 +46,15 @@ export function monthRangeIso(now: Date): { start: string; end: string } {
   };
 }
 
-/** 某用户某月的预估花费合计（含失败、预留、中断的尝试，保守记账）。 */
+/**
+ * 某用户某月的花费合计：有实际费用的记录用 actual_cost_cny，没有的（失败无响应、gemini 协议、历史记录）
+ * 回退 estimated_cost_cny。含失败、预留、中断的尝试，保守记账。
+ */
 export function monthlySpendCny(db: Db, userId: number, now: Date = new Date()): number {
   const { start, end } = monthRangeIso(now);
   const row = db
     .prepare(
-      `SELECT COALESCE(SUM(estimated_cost_cny), 0) AS total FROM runs
+      `SELECT COALESCE(SUM(COALESCE(actual_cost_cny, estimated_cost_cny)), 0) AS total FROM runs
        WHERE user_id = ? AND started_at >= ? AND started_at < ?`,
     )
     .get(userId, start, end) as { total: number };
@@ -94,7 +97,7 @@ export function reserveRun(db: Db, input: ReserveRunInput): void {
 export function settleRun(db: Db, record: RunRecord | PoseRunRecord): void {
   db.prepare(
     `UPDATE runs SET status = ?, finished_at = ?, duration_ms = ?, result_file = ?, error = ?,
-       estimated_cost_cny = ?, summary_json = ?
+       estimated_cost_cny = ?, actual_cost_cny = ?, summary_json = ?
      WHERE run_id = ?`,
   ).run(
     record.status,
@@ -103,6 +106,7 @@ export function settleRun(db: Db, record: RunRecord | PoseRunRecord): void {
     record.resultFile ?? null,
     record.error ?? null,
     record.estimatedCostCny,
+    record.actualCostCny ?? null,
     JSON.stringify(record),
     record.runId,
   );
@@ -136,6 +140,7 @@ interface RunRow {
   version: string | null;
   status: string;
   estimated_cost_cny: number;
+  actual_cost_cny: number | null;
   started_at: string;
   finished_at: string | null;
   duration_ms: number | null;
@@ -150,29 +155,16 @@ function rowStatus(status: string): StoredRunStatus {
   return 'failed';
 }
 
-/** 某用户的运行记录，按开始时间倒序；可选按 kind 过滤。 */
-export function listRuns(
-  db: Db,
-  userId: number,
-  options: { kind?: 'tryon' | 'pose'; limit?: number } = {},
-): StoredRunRecord[] {
-  const where = ['user_id = ?'];
-  const params: Array<string | number> = [userId];
-  if (options.kind) {
-    where.push('kind = ?');
-    params.push(options.kind);
-  }
-  const limit = options.limit ?? 60;
-  const rows = db
-    .prepare(
-      `SELECT run_id, kind, provider, model, version, status, estimated_cost_cny, started_at, finished_at,
-         duration_ms, result_file, error, summary_json
-       FROM runs WHERE ${where.join(' AND ')} ORDER BY started_at DESC, run_id DESC LIMIT ?`,
-    )
-    .all(...params, limit) as unknown as RunRow[];
+/** keyset 分页游标：上一页最后一行的 (started_at, run_id)。 */
+export interface KeysetCursor {
+  startedAt: string;
+  runId: string;
+}
 
-  return rows.map((row) => {
-    if (row.summary_json) {
+/** runs 表一行 → 展示记录；summary_json 损坏或缺失时回退到列字段。 */
+function mapRunRow(row: RunRow): StoredRunRecord {
+  if (row.summary_json) {
+    try {
       const record = JSON.parse(row.summary_json) as StoredRunRecord;
       return {
         ...record,
@@ -182,23 +174,64 @@ export function listRuns(
         finishedAt: row.finished_at ?? record.finishedAt,
         durationMs: row.duration_ms ?? record.durationMs,
         estimatedCostCny: row.estimated_cost_cny,
+        actualCostCny: row.actual_cost_cny ?? record.actualCostCny ?? undefined,
       };
+    } catch {
+      // summary_json 损坏时回退到列字段，避免整页查询失败。
     }
-    return {
-      kind: row.kind === 'pose' ? ('pose' as const) : ('tryon' as const),
-      runId: row.run_id,
-      caseId: '',
-      provider: (row.provider ?? 'relay') as RunRecord['provider'],
-      mode: 'single',
-      startedAt: row.started_at,
-      finishedAt: row.finished_at ?? row.started_at,
-      durationMs: row.duration_ms ?? 0,
-      status: rowStatus(row.status),
-      estimatedCostCny: row.estimated_cost_cny,
-      estimatedSummary: '',
-      error: row.error ?? undefined,
-    };
-  });
+  }
+  return {
+    kind: row.kind === 'pose' ? ('pose' as const) : ('tryon' as const),
+    runId: row.run_id,
+    caseId: '',
+    provider: (row.provider ?? 'relay') as RunRecord['provider'],
+    mode: 'single',
+    startedAt: row.started_at,
+    finishedAt: row.finished_at ?? row.started_at,
+    durationMs: row.duration_ms ?? 0,
+    status: rowStatus(row.status),
+    estimatedCostCny: row.estimated_cost_cny,
+    actualCostCny: row.actual_cost_cny ?? undefined,
+    estimatedSummary: '',
+    error: row.error ?? undefined,
+  };
+}
+
+const RUN_COLUMNS = `run_id, kind, provider, model, version, status, estimated_cost_cny, actual_cost_cny,
+  started_at, finished_at, duration_ms, result_file, error, summary_json`;
+
+/** 某用户的运行记录，按开始时间倒序；可选按 kind 过滤与 keyset 游标分页。 */
+export function listRuns(
+  db: Db,
+  userId: number,
+  options: { kind?: 'tryon' | 'pose'; limit?: number; before?: KeysetCursor } = {},
+): StoredRunRecord[] {
+  const where = ['user_id = ?'];
+  const params: Array<string | number> = [userId];
+  if (options.kind) {
+    where.push('kind = ?');
+    params.push(options.kind);
+  }
+  if (options.before) {
+    where.push('(started_at < ? OR (started_at = ? AND run_id < ?))');
+    params.push(options.before.startedAt, options.before.startedAt, options.before.runId);
+  }
+  const limit = options.limit ?? 60;
+  const rows = db
+    .prepare(
+      `SELECT ${RUN_COLUMNS} FROM runs WHERE ${where.join(' AND ')} ORDER BY started_at DESC, run_id DESC LIMIT ?`,
+    )
+    .all(...params, limit) as unknown as RunRow[];
+
+  return rows.map(mapRunRow);
+}
+
+/** 按 runId 直查某用户的一条记录；用于取结果图，避免受列表分页限制。 */
+export function getRunById(db: Db, userId: number, runId: string): StoredRunRecord | undefined {
+  const row = db
+    .prepare(`SELECT ${RUN_COLUMNS} FROM runs WHERE run_id = ? AND user_id = ?`)
+    .get(runId, userId) as unknown as RunRow | undefined;
+  return row ? mapRunRow(row) : undefined;
 }
 
 /** 绑定到某个用户的记账器：写入 runs 表并在预留时检查月度额度。 */
@@ -235,6 +268,7 @@ export interface AdminRunRow {
   version?: string;
   status: StoredRunStatus;
   estimatedCostCny: number;
+  actualCostCny?: number;
   startedAt: string;
   finishedAt?: string;
   durationMs?: number;
@@ -297,7 +331,7 @@ export function listAdminRuns(db: Db, filter: AdminRunFilter = {}): AdminRunPage
   const baseWhere = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
   const aggregate = db
     .prepare(
-      `SELECT COUNT(*) AS matched, COALESCE(SUM(r.estimated_cost_cny), 0) AS spendCny
+      `SELECT COUNT(*) AS matched, COALESCE(SUM(COALESCE(r.actual_cost_cny, r.estimated_cost_cny)), 0) AS spendCny
        FROM runs r LEFT JOIN users u ON u.id = r.user_id ${baseWhere}`,
     )
     .get(...params) as { matched: number; spendCny: number };
@@ -313,7 +347,7 @@ export function listAdminRuns(db: Db, filter: AdminRunFilter = {}): AdminRunPage
   const rows = db
     .prepare(
       `SELECT r.run_id, r.user_id, r.kind, r.provider, r.model, r.version, r.status,
-         r.estimated_cost_cny, r.started_at, r.finished_at, r.duration_ms, r.result_file, r.error,
+         r.estimated_cost_cny, r.actual_cost_cny, r.started_at, r.finished_at, r.duration_ms, r.result_file, r.error,
          r.summary_json, u.username
        FROM runs r LEFT JOIN users u ON u.id = r.user_id
        ${pageWhereSql}
@@ -343,6 +377,7 @@ export function listAdminRuns(db: Db, filter: AdminRunFilter = {}): AdminRunPage
       version: row.version ?? undefined,
       status: rowStatus(row.status),
       estimatedCostCny: row.estimated_cost_cny,
+      actualCostCny: row.actual_cost_cny ?? undefined,
       startedAt: row.started_at,
       finishedAt: row.finished_at ?? undefined,
       durationMs: row.duration_ms ?? undefined,

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
 import type { AppConfig } from '../src/config.ts';
-import { findPosePreset } from '../src/model-presets.ts';
+import { findPosePreset, makeCustomPosePreset } from '../src/model-presets.ts';
 import {
   assertPoseReady,
   buildPosePrompt,
@@ -79,6 +79,20 @@ test('studio pose prompt keeps identity but replaces outfit and background', () 
   assert.doesNotMatch(originalPrompt, /studio backdrop/i);
 });
 
+test('pose prompts make identity preservation the top priority with concrete facial features', () => {
+  for (const mode of ['original', 'studio'] as const) {
+    const prompt = buildPosePrompt(findPosePreset('walking')!, mode);
+    assert.match(prompt, /top priority/i);
+    assert.match(prompt, /not generating a new person/i);
+    assert.match(prompt, /face shape/i);
+    assert.match(prompt, /eye shape/i);
+    assert.match(prompt, /nose shape/i);
+    assert.match(prompt, /lip shape/i);
+    assert.match(prompt, /generic or idealized face/i);
+    assert.match(prompt, /facial proportions/i);
+  }
+});
+
 test('pose request carries one source image and tt-image parameters', async () => {
   const preset = findPosePreset('walking')!;
   const source = { bytes: await tinyJpeg(), mime: 'image/jpeg' };
@@ -87,20 +101,29 @@ test('pose request carries one source image and tt-image parameters', async () =
   assert.equal(body.params.images.length, 1);
   assert.match(body.params.images[0], /^data:image\/jpeg;base64,/);
   assert.equal(body.params.aspect_ratio, '2:3');
-  assert.equal(body.params.resolution, '1K');
+  assert.equal(body.params.resolution, '2K');
   assert.equal(body.params.version, 'flare');
   assert.match(body.prompt, /natural step forward/i);
 
   const banana = buildPoseRequest(preset, source, { ...makeConfig().relay, model: 'nano-banana-pro' }) as any;
   assert.equal(banana.params.aspectRatio, '2:3');
-  assert.equal(banana.params.imageSize, '1K');
+  assert.equal(banana.params.imageSize, '2K');
   assert.equal(banana.params.version, undefined);
 
   const studio = buildPoseRequest(findPosePreset('studio-front')!, source, makeConfig().relay, 'studio') as any;
   assert.match(studio.prompt, /bright white studio backdrop/i);
   assert.equal(studio.params.images.length, 1);
   assert.equal(studio.params.aspect_ratio, '2:3');
-  assert.equal(studio.params.resolution, '1K');
+  assert.equal(studio.params.resolution, '2K');
+
+  const minimax = buildPoseRequest(preset, source, { ...makeConfig().relay, model: 'minimax-h3-image' }) as any;
+  assert.equal(minimax.params.version, 'standard');
+  const minimaxFast = buildPoseRequest(
+    preset,
+    source,
+    { ...makeConfig().relay, model: 'minimax-h3-image', version: 'highspeed' },
+  ) as any;
+  assert.equal(minimaxFast.params.version, 'highspeed');
 
   const studioWithPreserve = buildPoseRequest(
     findPosePreset('studio-front')!,
@@ -134,6 +157,32 @@ test('pose readiness check only requires a relay key', () => {
     () => assertPoseReady(makeConfig({ relay: { ...makeConfig().relay, apiKey: undefined } })),
     (error: unknown) => error instanceof RunBlockedError && error.status === 400 && /RELAY_API_KEY/.test(error.message),
   );
+});
+
+test('makeCustomPosePreset normalizes text, truncates the label and rejects empty/overlong', () => {
+  const preset = makeCustomPosePreset('  坐在高脚凳上   翘二郎腿，回头看镜头  ');
+  assert.equal(preset.id, 'custom');
+  assert.equal(preset.custom, true);
+  assert.equal(preset.prompt, '坐在高脚凳上 翘二郎腿，回头看镜头');
+  assert.ok(preset.name.startsWith('自定义：'));
+  assert.ok(preset.name.length <= '自定义：'.length + 13);
+  assert.throws(() => makeCustomPosePreset('   '), /请填写/);
+  assert.throws(() => makeCustomPosePreset('姿'.repeat(201)), /200/);
+});
+
+test('custom pose prompt keeps identity lock and adds a Chinese-instruction hint in both modes', () => {
+  const preset = makeCustomPosePreset('侧身倚靠，一手撩头发');
+  for (const mode of ['original', 'studio'] as const) {
+    const prompt = buildPosePrompt(preset, mode);
+    assert.ok(prompt.includes('侧身倚靠，一手撩头发'));
+    assert.match(prompt, /top priority/i);
+    assert.match(prompt, /same face/i);
+    assert.match(prompt, /whole body from the top of the head to the feet/i);
+    assert.match(prompt, /may be written in Chinese/i);
+  }
+  // 内置预设不应带自定义提示行。
+  const builtin = buildPosePrompt(findPosePreset('walking')!, 'original');
+  assert.doesNotMatch(builtin, /may be written in Chinese/i);
 });
 
 test('pose generation writes sanitized artifacts, returns JPEG, and records ledger on success', async () => {
@@ -173,6 +222,92 @@ test('pose generation writes sanitized artifacts, returns JPEG, and records ledg
     const request = readFileSync(join(runDir, 'request.json'), 'utf8');
     assert.doesNotMatch(request, /base64,[A-Za-z0-9+/]{40}/);
     assert.match(request, /<.* bytes>/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pose generation keeps a 2K result image instead of resizing it to 2048', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-pose-2k-'));
+  try {
+    const generated = await sharp({ create: { width: 1600, height: 2400, channels: 3, background: '#8899aa' } })
+      .jpeg()
+      .toBuffer();
+    const outcome = await runPoseGeneration({
+      modelId: 'md-2k',
+      preset: findPosePreset('side-45')!,
+      source: { bytes: await tinyJpeg(), mime: 'image/jpeg' },
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (): Promise<ProviderRunResult> => ({
+        status: 'succeeded',
+        providerTaskId: 'task-2k',
+        resultUrl: `data:image/jpeg;base64,${generated.toString('base64')}`,
+        totalLatencyMs: 10,
+      }),
+    });
+    assert.equal(outcome.record.status, 'succeeded');
+    assert.ok(outcome.image);
+    const meta = await sharp(outcome.image).metadata();
+    assert.equal(meta.width, 1600);
+    assert.equal(meta.height, 2400);
+    const saved = await sharp(readFileSync(join(dir, outcome.record.runId, 'result.jpg'))).metadata();
+    assert.equal(saved.width, 1600);
+    assert.equal(saved.height, 2400);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pose generation records the relay usage cost when the relay returns one', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-pose-cost-'));
+  try {
+    const outcome = await runPoseGeneration({
+      modelId: 'md-cost',
+      preset: findPosePreset('side-45')!,
+      source: { bytes: await tinyJpeg(), mime: 'image/jpeg' },
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (): Promise<ProviderRunResult> => ({
+        status: 'succeeded',
+        providerTaskId: 'task-cost',
+        resultUrl: `data:image/jpeg;base64,${(await tinyJpeg()).toString('base64')}`,
+        totalLatencyMs: 10,
+        usage: { cost: 0.0228, refunded: false },
+      }),
+    });
+    assert.equal(outcome.record.actualCostCny, 0.0228);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('banana pose generation estimates 0.2 CNY when no actual cost is returned', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-pose-banana-'));
+  try {
+    const base = makeConfig();
+    const outcome = await runPoseGeneration({
+      modelId: 'md-banana',
+      preset: findPosePreset('side-45')!,
+      source: { bytes: await tinyJpeg(), mime: 'image/jpeg' },
+      config: {
+        ...base,
+        relay: { ...base.relay, model: 'banana-3', protocol: 'gemini', version: 'sunburst' },
+      },
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (): Promise<ProviderRunResult> => ({
+        status: 'succeeded',
+        providerTaskId: 'task-banana',
+        resultUrl: `data:image/jpeg;base64,${(await tinyJpeg()).toString('base64')}`,
+        totalLatencyMs: 10,
+        usage: { promptTokenCount: 120, candidatesTokenCount: 30 },
+      }),
+    });
+    assert.equal(outcome.record.estimatedCostCny, 0.2);
+    assert.equal(outcome.record.actualCostCny, undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -266,7 +401,7 @@ test('gemini protocol builds a pose request with one inline source image', async
   assert.match(parts[1].text, /natural step forward/i);
   assert.deepEqual(body.generationConfig, {
     responseModalities: ['TEXT', 'IMAGE'],
-    imageConfig: { aspectRatio: '2:3', imageSize: '1K' },
+    imageConfig: { aspectRatio: '2:3', imageSize: '2K' },
   });
   assert.equal('model' in body, false);
   assert.equal('params' in body, false);

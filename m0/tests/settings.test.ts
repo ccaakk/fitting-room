@@ -258,6 +258,13 @@ test('resolveRelayConfig falls back to .env values and re-derives version from m
   const explicitVersionKept = resolveRelayConfig(DEFAULTS, { model: 'tt-image-3', version: 'sunburst' });
   assert.equal(explicitVersionKept.version, 'sunburst');
 
+  const minimaxAuto = resolveRelayConfig(DEFAULTS, { model: 'minimax-h3-image' });
+  assert.equal(minimaxAuto.version, 'standard');
+  const minimaxFast = resolveRelayConfig(DEFAULTS, { model: 'minimax-h3-image', version: 'highspeed' });
+  assert.equal(minimaxFast.version, 'highspeed');
+  const minimaxFromFlare = resolveRelayConfig(DEFAULTS, { model: 'minimax-h3-image', version: 'flare' });
+  assert.equal(minimaxFromFlare.version, 'standard');
+
   const onlyUrl = resolveRelayConfig(DEFAULTS, { baseUrl: 'https://other.example' });
   assert.equal(onlyUrl.baseUrl, 'https://other.example');
   assert.equal(onlyUrl.apiKey, DEFAULTS.apiKey);
@@ -386,7 +393,7 @@ test('RelaySettingsStore rejects malformed files with a Chinese message', () => 
     assert.throws(() => broken.load(), /不是合法 JSON/);
 
     writeFileSync(file, JSON.stringify({ relay: { version: 'turbo' } }), 'utf8');
-    assert.throws(() => broken.load(), /flare 或 sunburst/);
+    assert.throws(() => broken.load(), /只允许 flare、sunburst、standard 或 highspeed/);
 
     writeFileSync(file, JSON.stringify({ relay: { apiKey: 42 } }), 'utf8');
     assert.throws(() => broken.load(), /apiKey 必须是文本/);
@@ -493,7 +500,7 @@ test('DbRelaySettingsStore rejects malformed stored JSON with a Chinese message'
     write('{ not json');
     assert.throws(() => broken.load(), /数据库里的中转设置不是合法 JSON/);
     write(JSON.stringify({ relay: { version: 'turbo' } }));
-    assert.throws(() => broken.load(), /flare 或 sunburst/);
+    assert.throws(() => broken.load(), /只允许 flare、sunburst、standard 或 highspeed/);
     write(JSON.stringify({ relay: { apiKey: 42 } }));
     assert.throws(() => broken.load(), /apiKey 必须是文本/);
   } finally {

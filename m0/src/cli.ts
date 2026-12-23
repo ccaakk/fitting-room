@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadCases, loadAssets, findCase, loadAssetBytes } from './assets.ts';
-import { credentialPresence, loadConfig, ROOT } from './config.ts';
+import { credentialPresence, loadConfig, relayEstimateCostCny, ROOT } from './config.ts';
 import { reservedSpendCny } from './ledger.ts';
 import { BUILTIN_MODEL_DEFS } from './models.ts';
 import { findPosePreset, POSE_PRESETS } from './model-presets.ts';
@@ -349,13 +349,14 @@ async function commandGenPoses(config: AppConfig, assets: AssetMap, args: string
     if (!preset) throw new Error(`没有这个姿势预设：${id}；可选：${POSE_PRESETS.map((item) => item.id).join(', ')}`);
     return preset;
   }) : POSE_PRESETS;
-  const totalCost = presets.length * config.relay.unitCostCny;
+  const unitCost = relayEstimateCostCny(config.relay);
+  const totalCost = presets.length * unitCost;
 
   console.log(`模特：${definition.name}（${modelId}），原图 ${sourceAsset.file}`);
   for (const preset of presets) {
     console.log(`  ${preset.id} | ${preset.name} | ${preset.note}`);
   }
-  console.log(`将生成 ${presets.length} 张；预计 ¥${totalCost.toFixed(2)}（每张 ¥${config.relay.unitCostCny.toFixed(2)}）`);
+  console.log(`将生成 ${presets.length} 张；预计 ¥${totalCost.toFixed(2)}（每张 ¥${unitCost.toFixed(2)}）`);
   const candidateRoot = join(ROOT, 'fixtures', '_generated', 'model-poses', modelId);
   console.log(`候选目录：${candidateRoot}`);
   if (!execute) {

@@ -15,10 +15,10 @@ import {
   SESSION_COOKIE,
   type SessionUser,
 } from './auth.ts';
-import { loadConfig, ROOT, resolveRelayVersion, type AppConfig, type RelayConfig, type RelayModelOption } from './config.ts';
+import { loadConfig, ROOT, relayEstimateCostCny, resolveRelayVersion, type AppConfig, type RelayConfig, type RelayModelOption } from './config.ts';
 import type { Db } from './db.ts';
 import { normalizeUploadImage, UPLOAD_MAX_BYTES } from './image-prep.ts';
-import { findPosePreset, POSE_PRESETS, type PosePreset } from './model-presets.ts';
+import { findPosePreset, makeCustomPosePreset, POSE_PRESETS, type PosePreset } from './model-presets.ts';
 import {
   ModelError,
   ModelStore,
@@ -30,15 +30,20 @@ import {
 import { assertPoseReady, runPoseGeneration } from './pose-gen.ts';
 import { budgetSnapshot, checkRunPrerequisites, RunBlockedError, runCaseChecked } from './run-service.ts';
 import { planCase, type CasePlan } from './plan.ts';
+import { ProductImportError } from './product-import/errors.ts';
+import { ProductImportService, type ProductImportServiceLike } from './product-import/service.ts';
+import { ProductImportStore } from './product-import/store.ts';
 import { loadRunRecords, writeReport } from './report.ts';
 import { AssetUrlResolver, executeCase } from './runner.ts';
 import {
   dbRunRecorder,
+  getRunById,
   listAdminRuns,
   listRuns as listRunsFromDb,
   monthlySpendCny,
   QuotaExceededError,
   type AdminRunFilter,
+  type KeysetCursor,
 } from './run-store.ts';
 import {
   applyRelaySettings,
@@ -76,11 +81,13 @@ import {
   findSubcategory,
   GARMENT_TAXONOMY,
   isWardrobeSlot,
+  queryWardrobe,
   WARDROBE_MAX_DETAILS,
   WardrobeStore,
   wardrobeDisplayName,
   type WardrobeImageChanges,
   type WardrobeItem,
+  type WardrobeQuery,
   type WardrobeSlot,
 } from './wardrobe.ts';
 import type {
@@ -100,6 +107,13 @@ export const UPLOADS_DIR = join(RUNS_DIR, 'uploads');
 const MAX_BODY_BYTES = 30 * 1024 * 1024;
 /** 内置衣服 + 衣柜 + 上传图合计最多 3 件（人物图之外）。 */
 const MAX_TRYON_GARMENTS = 3;
+/** 历史结果分页：默认每页条数与单页上限。 */
+const HISTORY_PAGE_SIZE = 30;
+const HISTORY_MAX_LIMIT = 100;
+/** 衣柜分页：默认每页条数、单页上限与关键词长度上限。 */
+const WARDROBE_PAGE_SIZE = 24;
+const WARDROBE_MAX_LIMIT = 100;
+const WARDROBE_QUERY_MAX_LENGTH = 100;
 
 /** 网页目录只暴露这几个固定模特和内置衣服，不做任意资源读取。 */
 export interface WebPerson {
@@ -130,7 +144,10 @@ export const WEB_GARMENTS: WebGarment[] = [
 ];
 
 export interface UploadPayload {
-  dataUrl: string;
+  /** 手动上传的图片 data URL；与 assetId 互斥。 */
+  dataUrl?: string;
+  /** 链接解析得到的临时资产 <importId>:<imageId>；与 dataUrl 互斥。 */
+  assetId?: string;
   filename?: string;
   /** 细分 id；服务端据此反推大类。 */
   subcategory: string;
@@ -210,14 +227,21 @@ export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, mod
   let upload: UploadPayload | undefined;
   if (root.upload !== undefined && root.upload !== null) {
     const raw = asObject(root.upload);
+    if (raw.dataUrl !== undefined && raw.assetId !== undefined) {
+      throw new WebError('上传图片只能提供 dataUrl 或 assetId 其中一种');
+    }
     const dataUrl = typeof raw.dataUrl === 'string' ? raw.dataUrl : '';
-    if (!dataUrl) throw new WebError('上传图片缺少 dataUrl');
+    const assetId = typeof raw.assetId === 'string' ? raw.assetId.trim() : '';
+    if (!dataUrl && !assetId) {
+      if (raw.assetId !== undefined) throw new WebError('上传图片缺少有效的 assetId');
+      throw new WebError('上传图片缺少 dataUrl');
+    }
     const subcategory = typeof raw.subcategory === 'string' ? raw.subcategory : '';
     if (!findSubcategory(subcategory)) {
       throw new WebError('上传图片需要选择有效的衣服品类');
     }
     upload = {
-      dataUrl,
+      ...(assetId ? { assetId } : { dataUrl }),
       filename: typeof raw.filename === 'string' ? raw.filename : undefined,
       subcategory,
     };
@@ -282,6 +306,8 @@ export async function buildTryonCase(
   wardrobe?: WardrobeStore,
   models?: ModelStore,
   uploadsDir: string = UPLOADS_DIR,
+  productImports?: Pick<ProductImportServiceLike, 'resolveForTryon'>,
+  productImportOwner = 'local',
 ): Promise<BuiltTryon> {
   const webId = makeWebId();
   const caseId = webId;
@@ -316,16 +342,31 @@ export async function buildTryonCase(
 
   let uploadFile: string | undefined;
   if (selection.upload) {
+    let raw: Buffer;
+    let filenameSource: string | undefined;
+    if (selection.upload.assetId) {
+      if (!productImports) {
+        throw new ProductImportError('IMPORT_EXPIRED', 410, '解析结果已失效，请重新解析或手动上传图片', {
+          fallback: 'manual',
+        });
+      }
+      raw = productImports.resolveForTryon(productImportOwner, selection.upload.assetId);
+      filenameSource = selection.upload.filename ?? 'link-import';
+    } else if (selection.upload.dataUrl) {
+      raw = decodeUploadDataUrl(selection.upload.dataUrl);
+      filenameSource = selection.upload.filename;
+    } else {
+      throw new WebError('上传图片缺少 dataUrl');
+    }
     // 上传图放在 uploadsDir（本地是 runs/uploads，托管是该用户的 runs/uploads）。
     mkdirSync(uploadsDir, { recursive: true });
-    const raw = decodeUploadDataUrl(selection.upload.dataUrl);
     let normalized: Buffer;
     try {
       normalized = await normalizeUploadImage(raw);
     } catch (error) {
       throw new WebError((error as Error).message);
     }
-    const filename = `${webId}-${safeFilename(selection.upload.filename).replace(/\.[^.]+$/, '')}.jpg`;
+    const filename = `${webId}-${safeFilename(filenameSource).replace(/\.[^.]+$/, '')}.jpg`;
     const absolute = join(uploadsDir, filename);
     writeFileSync(absolute, normalized);
     uploadFile = absolute;
@@ -364,7 +405,7 @@ export async function buildTryonCase(
     mode: garments.length === 1 ? 'single' : 'outfit',
     person: personRef,
     garmentImages: garments,
-    options: { relayAspectRatio: '2:3', relayResolution: '1K' },
+    options: { relayAspectRatio: '2:3', relayResolution: '2K' },
     notes: `网页预览：${personName}${poseLabel ? `（${poseLabel}）` : ''} + ${garments.map((garment) => garment.label).join(' + ')}`,
   };
   return { testCase, assets: assetCopy, uploadFile };
@@ -424,13 +465,17 @@ interface ServerDeps {
   wardrobe?: WardrobeStore;
   /** 中转设置覆盖：本地模式是 settings.local.json，托管模式是数据库里的共享设置；未注入时相关接口返回 500。 */
   settings?: RelaySettingsStoreLike;
-  listRuns?: () => StoredRunRecord[];
+  listRuns?: (query?: { limit?: number; before?: KeysetCursor }) => StoredRunRecord[];
+  /** 按 runId 直查一条记录（取结果图用，不受列表分页限制）；托管模式按用户隔离。 */
+  getRun?: (runId: string) => StoredRunRecord | undefined;
   /** 测试时注入假执行函数，默认走真实中转调用。 */
   execute?: (plan: CasePlan, config: AppConfig, assets: AssetMap) => Promise<RunRecord>;
   /** 测试时注入假姿势生成函数，默认走真实中转调用。 */
   generatePose?: PoseGenerateFn;
   /** 测试时注入空实现，避免改写真实 runs/report.md。 */
   refreshReport?: () => unknown;
+  /** 商品链接解析服务；false 表示显式关闭（仍可手动上传）。未注入时按开关创建默认实例。 */
+  productImports?: ProductImportServiceLike | false;
   /** 设置后进入托管（多用户）模式。 */
   hosted?: HostedConfig;
   // ---- 以下字段由托管模式按请求填充，本地模式不使用 ----
@@ -475,7 +520,7 @@ function publicRelayPayload(
   return {
     model: relay.model,
     version: relay.version,
-    unitCostCny: relay.unitCostCny,
+    unitCostCny: relayEstimateCostCny(relay),
     models: [...models],
     defaultModel,
     preferredModel,
@@ -516,7 +561,7 @@ function relayPayload(deps: ServerDeps): Record<string, unknown> {
     baseUrl: relay.baseUrl,
     keyConfigured: Boolean(relay.apiKey),
     keyHint: key.length > 8 ? `尾号 ${key.slice(-4)}` : undefined,
-    unitCostCny: relay.unitCostCny,
+    unitCostCny: relayEstimateCostCny(relay),
     models: relayCatalog(relay, override),
     modelsOverride: Boolean(override.models),
     overrideActive: Object.keys(override).length > 0,
@@ -544,6 +589,7 @@ function posePayload(modelId: string, pose: ModelPose): Record<string, unknown> 
     source: pose.source,
     generated: pose.generated,
     createdAt: pose.createdAt,
+    ...(pose.customPrompt ? { customPrompt: pose.customPrompt } : {}),
     mediaUrl: `/media/model/${encodeURIComponent(modelId)}/${encodeURIComponent(pose.id)}`,
   };
 }
@@ -584,6 +630,18 @@ function wardrobePayload(item: WardrobeItem): Record<string, unknown> {
   };
 }
 
+/** 衣柜分页响应：items + 命中总数 + 是否还有下一页 + 全量颜色候选。 */
+function wardrobePagePayload(items: WardrobeItem[], query: WardrobeQuery): Record<string, unknown> {
+  const page = queryWardrobe(items, query);
+  return {
+    items: page.items.map(wardrobePayload),
+    matched: page.matched,
+    total: page.total,
+    hasMore: page.hasMore,
+    colors: page.colors,
+  };
+}
+
 /** 所有响应都带的防嗅探 / 禁止被嵌入 iframe 的头。 */
 function securityHeaders(): Record<string, string> {
   return {
@@ -592,12 +650,18 @@ function securityHeaders(): Record<string, string> {
   };
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders: Record<string, string> = {},
+): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     ...securityHeaders(),
+    ...extraHeaders,
   });
   res.end(payload);
 }
@@ -653,7 +717,7 @@ async function readBody(req: IncomingMessage): Promise<unknown> {
   for await (const chunk of req) {
     const buffer = chunk as Buffer;
     total += buffer.length;
-    if (total > MAX_BODY_BYTES) throw new WebError('请求体超过 20MB 限制', 413);
+    if (total > MAX_BODY_BYTES) throw new WebError(`请求体超过 ${Math.floor(MAX_BODY_BYTES / 1024 / 1024)}MB 限制`, 413);
     chunks.push(buffer);
   }
   if (total === 0) throw new WebError('请求体为空');
@@ -689,6 +753,7 @@ function historyItem(record: StoredRunRecord): Record<string, unknown> {
     status: record.status,
     durationMs: record.durationMs,
     estimatedCostCny: record.estimatedCostCny,
+    actualCostCny: record.actualCostCny,
     startedAt: record.startedAt,
     resultUrl: record.resultFile ? `/media/run/${encodeURIComponent(record.runId)}/result` : undefined,
     downloadUrl: record.resultFile ? `/media/run/${encodeURIComponent(record.runId)}/result?download=1` : undefined,
@@ -719,18 +784,39 @@ function catalogPayload(assets: AssetMap, models?: ModelStore): Record<string, u
   };
 }
 
-function bootstrap(deps: ServerDeps): Record<string, unknown> {
-  const listRuns = deps.listRuns ?? loadRunRecords;
-  const records = listRuns()
+/** 按 startedAt desc, runId desc 排序，再应用 before 游标、截取一页，得到历史结果分页。 */
+function historyPage(
+  deps: ServerDeps,
+  query: { limit: number; before?: KeysetCursor },
+): { items: Record<string, unknown>[]; hasMore: boolean } {
+  const listRuns = deps.listRuns ?? (() => loadRunRecords());
+  const rows = listRuns({ limit: query.limit + 1, before: query.before });
+  const sorted = rows
     .filter((record) => record.kind === 'tryon')
-    .sort((a, b) => b.startedAt.localeCompare(a.startedAt))
-    .slice(0, 60);
+    .sort(
+      (a, b) =>
+        b.startedAt.localeCompare(a.startedAt) || b.runId.localeCompare(a.runId),
+    );
+  const after = query.before
+    ? sorted.filter(
+        (record) =>
+          record.startedAt < query.before!.startedAt ||
+          (record.startedAt === query.before!.startedAt && record.runId < query.before!.runId),
+      )
+    : sorted;
+  const page = after.slice(0, query.limit + 1);
+  return { items: page.slice(0, query.limit).map(historyItem), hasMore: page.length > query.limit };
+}
+
+function bootstrap(deps: ServerDeps): Record<string, unknown> {
+  const history = historyPage(deps, { limit: HISTORY_PAGE_SIZE });
   const payload: Record<string, unknown> = {
     catalog: catalogPayload(deps.assets, deps.models),
-    wardrobe: (deps.wardrobe?.list() ?? []).map(wardrobePayload),
+    wardrobe: wardrobePagePayload(deps.wardrobe?.list() ?? [], { limit: WARDROBE_PAGE_SIZE }),
     relay: deps.currentUser && !deps.currentUser.isAdmin ? relayPublicPayload(deps) : relayPayload(deps),
     budget: budgetOf(deps),
-    history: records.map(historyItem),
+    history: history.items,
+    historyHasMore: history.hasMore,
   };
   if (deps.me) payload.me = deps.me();
   return payload;
@@ -761,9 +847,11 @@ function serveFixture(res: ServerResponse, assetId: string, assets: AssetMap): v
 }
 
 function serveRunResult(res: ServerResponse, runId: string, deps: ServerDeps, download = false): void {
-  const listRuns = deps.listRuns ?? loadRunRecords;
-  const record = listRuns().find((item) => item.runId === runId && item.kind === 'tryon');
-  if (!record?.resultFile) {
+  // 优先按 runId 直查，避免受历史列表分页限制导致旧结果图取不到。
+  const record = deps.getRun
+    ? deps.getRun(runId)
+    : (deps.listRuns?.() ?? loadRunRecords()).find((item) => item.runId === runId);
+  if (!record || record.kind !== 'tryon' || !record.resultFile) {
     sendText(res, 404, '结果图不存在');
     return;
   }
@@ -985,14 +1073,32 @@ async function handlePoseGenerate(
   if (model.builtin) throw new WebError('内置模特的姿势由命令行生成候选后登记，不能在本机直接生成', 409);
 
   const root = asObject(await readBody(req));
-  const presetId = typeof root.presetId === 'string' ? root.presetId : '';
-  const preset = findPosePreset(presetId);
-  if (!preset) throw new WebError('请选择有效的姿势预设');
-  if (preset.studioOnly && model.style !== 'studio') {
-    throw new WebError('这个姿势只适用于勾选“生成棚拍套图”的模特');
+  const presetId = typeof root.presetId === 'string' ? root.presetId.trim() : '';
+  const customRaw = typeof root.customPrompt === 'string' ? root.customPrompt : '';
+  if (presetId && customRaw.trim()) {
+    throw new WebError('预设和自定义动作只能二选一');
   }
-  if (models.hasPreset(modelId, presetId)) {
-    throw new WebError('这个姿势已经生成过了，删掉旧图后可以重新生成', 409);
+
+  let preset: PosePreset;
+  if (presetId) {
+    const found = findPosePreset(presetId);
+    if (!found) throw new WebError('请选择有效的姿势预设');
+    if (found.studioOnly && model.style !== 'studio') {
+      throw new WebError('这个姿势只适用于勾选“生成棚拍套图”的模特');
+    }
+    if (models.hasPreset(modelId, presetId)) {
+      throw new WebError('这个姿势已经生成过了，删掉旧图后可以重新生成', 409);
+    }
+    preset = found;
+  } else if (customRaw.trim()) {
+    try {
+      preset = makeCustomPosePreset(customRaw);
+    } catch (error) {
+      throw new WebError(error instanceof Error ? error.message : '自定义动作描述无效');
+    }
+    // 自定义动作允许重复生成，不做去重。
+  } else {
+    throw new WebError('请选择姿势预设或填写自定义动作');
   }
 
   // 棚拍模特保存后还没有任何姿势，生成依据始终是私有原图，不是某个可见姿势。
@@ -1022,7 +1128,9 @@ async function handlePoseGenerate(
     throw new WebError(`生成失败：${outcome.record.error ?? '没有返回图片'}`, 502);
   }
 
-  const pose = models.addGeneratedPose(modelId, presetId, outcome.image);
+  const pose = preset.custom
+    ? models.addCustomPose(modelId, preset, outcome.image, preset.prompt)
+    : models.addGeneratedPose(modelId, presetId, outcome.image);
   const updated = models.get(modelId);
   sendJson(res, 200, {
     pose: posePayload(modelId, pose),
@@ -1038,6 +1146,45 @@ function handlePoseDelete(res: ServerResponse, modelId: string, poseId: string, 
   sendJson(res, 200, { ok: true, sourcePoseId: models.get(modelId)?.sourcePoseId ?? '' });
 }
 
+function productImportOwner(deps: ServerDeps): string {
+  return deps.currentUser ? `user:${deps.currentUser.id}` : 'local';
+}
+
+function requireProductImports(deps: ServerDeps): ProductImportServiceLike {
+  if (!deps.productImports) {
+    throw new ProductImportError('IMPORT_DISABLED', 503, '链接解析暂未开启，请手动上传图片。', {
+      fallback: 'manual',
+    });
+  }
+  return deps.productImports;
+}
+
+async function handleProductImport(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
+  const service = requireProductImports(deps);
+  const body = asObject(await readBody(req));
+  const text = typeof body.text === 'string' ? body.text : '';
+  const result = await service.importText(productImportOwner(deps), text);
+  sendJson(res, 200, result);
+}
+
+function handleProductImportImage(
+  res: ServerResponse,
+  importId: string,
+  imageId: string,
+  size: string | null,
+  deps: ServerDeps,
+): void {
+  const service = requireProductImports(deps);
+  const bytes = service.getImage(productImportOwner(deps), importId, imageId, size ?? undefined);
+  res.writeHead(200, {
+    'Content-Type': 'image/jpeg',
+    'Content-Length': String(bytes.length),
+    'Cache-Control': 'private, max-age=1800',
+    ...securityHeaders(),
+  });
+  res.end(bytes);
+}
+
 async function handleTryon(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
   const body = await readBody(req);
   const selection = parseTryonSelection(body, deps.wardrobe, deps.models);
@@ -1047,6 +1194,8 @@ async function handleTryon(req: IncomingMessage, res: ServerResponse, deps: Serv
     deps.wardrobe,
     deps.models,
     deps.uploadsDir ?? UPLOADS_DIR,
+    deps.productImports || undefined,
+    productImportOwner(deps),
   );
 
   const plan = planCase(built.testCase, built.assets, deps.config, { allowedRoots: deps.allowedRoots });
@@ -1069,11 +1218,11 @@ async function handleTryon(req: IncomingMessage, res: ServerResponse, deps: Serv
 
 function parseVersionPatch(raw: unknown): RelaySettingsPatch['version'] {
   if (raw === undefined) return undefined;
-  if (typeof raw !== 'string') throw new WebError('version 必须是 flare、sunburst 或 auto');
+  if (typeof raw !== 'string') throw new WebError('version 必须是 flare、sunburst、standard、highspeed 或 auto');
   const value = raw.trim();
   if (value === '' || value === 'auto') return '';
-  if (value === 'flare' || value === 'sunburst') return value;
-  throw new WebError('version 只允许 flare、sunburst 或 auto');
+  if (value === 'flare' || value === 'sunburst' || value === 'standard' || value === 'highspeed') return value;
+  throw new WebError('version 只允许 flare、sunburst、standard、highspeed 或 auto');
 }
 
 function parseProtocolPatch(raw: unknown): RelaySettingsPatch['protocol'] {
@@ -1183,7 +1332,7 @@ function round4(value: number): number {
 
 function totalSpendCny(db: Db, userId: number): number {
   const row = db
-    .prepare('SELECT COALESCE(SUM(estimated_cost_cny), 0) AS total FROM runs WHERE user_id = ?')
+    .prepare('SELECT COALESCE(SUM(COALESCE(actual_cost_cny, estimated_cost_cny)), 0) AS total FROM runs WHERE user_id = ?')
     .get(userId) as { total: number };
   return row.total;
 }
@@ -1276,7 +1425,9 @@ function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
     currentUser: user,
     budget: () => ({ reservedCny: round4(monthlySpendCny(hosted.db, user.id)) }),
     me: () => userPayload(hosted, user),
-    listRuns: () => listRunsFromDb(hosted.db, user.id, { kind: 'tryon' }),
+    listRuns: (query) =>
+      listRunsFromDb(hosted.db, user.id, { kind: 'tryon', limit: query?.limit, before: query?.before }),
+    getRun: (runId) => getRunById(hosted.db, user.id, runId),
     refreshReport: () => undefined,
     relayUserView: user.isAdmin
       ? undefined
@@ -1417,7 +1568,7 @@ async function handleAdmin(
     const end = new Date(Date.UTC(Number(match[1]), monthIndex + 1, 1)).toISOString();
     const rows = hosted.db
       .prepare(
-        `SELECT user_id, COUNT(*) AS runs, COALESCE(SUM(estimated_cost_cny), 0) AS spend FROM runs
+        `SELECT user_id, COUNT(*) AS runs, COALESCE(SUM(COALESCE(actual_cost_cny, estimated_cost_cny)), 0) AS spend FROM runs
          WHERE started_at >= ? AND started_at < ? GROUP BY user_id`,
       )
       .all(start, end) as unknown as Array<{ user_id: number; runs: number; spend: number }>;
@@ -1453,6 +1604,34 @@ async function handleAdmin(
 const ADMIN_RUNS_MAX_LIMIT = 200;
 const ADMIN_RUNS_QUERY_MAX_LENGTH = 100;
 
+/**
+ * 解析 keyset 分页参数：limit（1..maxLimit）与 beforeStartedAt/beforeRunId 游标。
+ * 非法值抛 WebError(400)；管理员生图记录与普通用户历史结果共用。
+ */
+function parseKeysetQuery(
+  url: URL,
+  options: { defaultLimit: number; maxLimit: number },
+): { limit: number; before?: KeysetCursor } {
+  const params = url.searchParams;
+  let limit = options.defaultLimit;
+  const limitRaw = (params.get('limit') ?? '').trim();
+  if (limitRaw) {
+    if (!/^\d+$/.test(limitRaw)) throw new WebError(`limit 必须是 1-${options.maxLimit} 的整数`);
+    limit = Number(limitRaw);
+    if (limit < 1 || limit > options.maxLimit) {
+      throw new WebError(`limit 必须是 1-${options.maxLimit} 的整数`);
+    }
+  }
+  const beforeStartedAt = (params.get('beforeStartedAt') ?? '').trim();
+  const beforeRunId = (params.get('beforeRunId') ?? '').trim();
+  if (Boolean(beforeStartedAt) !== Boolean(beforeRunId)) {
+    throw new WebError('beforeStartedAt 和 beforeRunId 必须同时提供');
+  }
+  const result: { limit: number; before?: KeysetCursor } = { limit };
+  if (beforeStartedAt && beforeRunId) result.before = { startedAt: beforeStartedAt, runId: beforeRunId };
+  return result;
+}
+
 /** 解析管理员生图记录的查询参数；非法值抛 WebError(400)。 */
 function parseAdminRunsFilter(url: URL): AdminRunFilter {
   const params = url.searchParams;
@@ -1468,25 +1647,52 @@ function parseAdminRunsFilter(url: URL): AdminRunFilter {
   if (statusRaw && statusRaw !== 'succeeded' && statusRaw !== 'failed' && statusRaw !== 'reserved') {
     throw new WebError('status 只允许 succeeded、failed 或 reserved');
   }
-  let limit = 100;
-  const limitRaw = (params.get('limit') ?? '').trim();
-  if (limitRaw) {
-    if (!/^\d+$/.test(limitRaw)) throw new WebError(`limit 必须是 1-${ADMIN_RUNS_MAX_LIMIT} 的整数`);
-    limit = Number(limitRaw);
-    if (limit < 1 || limit > ADMIN_RUNS_MAX_LIMIT) {
-      throw new WebError(`limit 必须是 1-${ADMIN_RUNS_MAX_LIMIT} 的整数`);
-    }
-  }
-  const beforeStartedAt = (params.get('beforeStartedAt') ?? '').trim();
-  const beforeRunId = (params.get('beforeRunId') ?? '').trim();
-  if (Boolean(beforeStartedAt) !== Boolean(beforeRunId)) {
-    throw new WebError('beforeStartedAt 和 beforeRunId 必须同时提供');
-  }
+  const { limit, before } = parseKeysetQuery(url, {
+    defaultLimit: 100,
+    maxLimit: ADMIN_RUNS_MAX_LIMIT,
+  });
   const filter: AdminRunFilter = { q, limit };
   if (kindRaw === 'tryon' || kindRaw === 'pose') filter.kind = kindRaw;
   if (statusRaw === 'succeeded' || statusRaw === 'failed' || statusRaw === 'reserved') filter.status = statusRaw;
-  if (beforeStartedAt && beforeRunId) filter.before = { startedAt: beforeStartedAt, runId: beforeRunId };
+  if (before) filter.before = before;
   return filter;
+}
+
+/** 解析普通用户历史结果的查询参数；非法值抛 WebError(400)。 */
+function parseHistoryQuery(url: URL): { limit: number; before?: KeysetCursor } {
+  return parseKeysetQuery(url, { defaultLimit: HISTORY_PAGE_SIZE, maxLimit: HISTORY_MAX_LIMIT });
+}
+
+/** 解析衣柜的筛选与分页参数；非法值抛 WebError(400)。 */
+function parseWardrobeQuery(url: URL): WardrobeQuery {
+  const params = url.searchParams;
+  const q = (params.get('q') ?? '').trim();
+  if (q.length > WARDROBE_QUERY_MAX_LENGTH) {
+    throw new WebError(`搜索关键词不能超过 ${WARDROBE_QUERY_MAX_LENGTH} 个字符`);
+  }
+  const categoryRaw = (params.get('category') ?? '').trim();
+  if (categoryRaw && categoryRaw !== 'all') {
+    const valid = GARMENT_TAXONOMY.some((group) => group.id === categoryRaw);
+    if (!valid) throw new WebError('category 只允许全部或大类 id');
+  }
+  let limit = WARDROBE_PAGE_SIZE;
+  const limitRaw = (params.get('limit') ?? '').trim();
+  if (limitRaw) {
+    if (!/^\d+$/.test(limitRaw)) throw new WebError(`limit 必须是 1-${WARDROBE_MAX_LIMIT} 的整数`);
+    limit = Number(limitRaw);
+    if (limit < 1 || limit > WARDROBE_MAX_LIMIT) {
+      throw new WebError(`limit 必须是 1-${WARDROBE_MAX_LIMIT} 的整数`);
+    }
+  }
+  const beforeCreatedAt = (params.get('beforeCreatedAt') ?? '').trim();
+  const beforeId = (params.get('beforeId') ?? '').trim();
+  if (Boolean(beforeCreatedAt) !== Boolean(beforeId)) {
+    throw new WebError('beforeCreatedAt 和 beforeId 必须同时提供');
+  }
+  const query: WardrobeQuery = { q, limit };
+  if (categoryRaw && categoryRaw !== 'all') query.category = categoryRaw;
+  if (beforeCreatedAt && beforeId) query.before = { createdAt: beforeCreatedAt, id: beforeId };
+  return query;
 }
 
 function adminRunsPayload(hosted: HostedConfig, url: URL): Record<string, unknown> {
@@ -1604,7 +1810,7 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
   }
   if (path === '/api/wardrobe') {
     if (req.method === 'GET') {
-      sendJson(res, 200, { items: requireWardrobe(deps).list().map(wardrobePayload) });
+      sendJson(res, 200, wardrobePagePayload(requireWardrobe(deps).list(), parseWardrobeQuery(url)));
       return;
     }
     if (req.method === 'POST') {
@@ -1636,9 +1842,33 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
       return;
     }
   }
+  if (req.method === 'GET' && path === '/api/history') {
+    const page = historyPage(deps, parseHistoryQuery(url));
+    sendJson(res, 200, { items: page.items, hasMore: page.hasMore });
+    return;
+  }
   if (req.method === 'GET' && path === '/api/bootstrap') {
     sendJson(res, 200, bootstrap(deps));
     return;
+  }
+  if (req.method === 'POST' && path === '/api/product-imports') {
+    await handleProductImport(req, res, deps);
+    return;
+  }
+  if (req.method === 'GET' && path.startsWith('/api/product-imports/')) {
+    const match = /^\/api\/product-imports\/([^/]+)\/images\/([^/]+)$/.exec(path);
+    if (match) {
+      let importId: string;
+      let imageId: string;
+      try {
+        importId = decodeURIComponent(match[1]!);
+        imageId = decodeURIComponent(match[2]!);
+      } catch {
+        throw new ProductImportError('IMPORT_NOT_FOUND', 404, '解析结果不存在，请重新解析商品链接');
+      }
+      handleProductImportImage(res, importId, imageId, url.searchParams.get('size'), deps);
+      return;
+    }
   }
   if (req.method === 'POST' && path === '/api/tryon') {
     await handleTryon(req, res, deps);
@@ -1747,6 +1977,16 @@ function sendError(res: ServerResponse, error: unknown): void {
     res.end();
     return;
   }
+  if (error instanceof ProductImportError) {
+    const headers: Record<string, string> = {};
+    if (error.retryAfter !== undefined) headers['Retry-After'] = String(error.retryAfter);
+    const payload: Record<string, unknown> = { code: error.code, error: error.message };
+    if (error.fallback) payload.fallback = error.fallback;
+    if (error.retryAfter !== undefined) payload.retryAfter = error.retryAfter;
+    if (error.status >= 500 && error.code !== 'IMPORT_DISABLED') console.error(`[product-import] ${error.code}`);
+    sendJson(res, error.status, payload, headers);
+    return;
+  }
   const status =
     error instanceof WebError ||
     error instanceof RunBlockedError ||
@@ -1761,6 +2001,24 @@ function sendError(res: ServerResponse, error: unknown): void {
   sendJson(res, status, { error: message });
 }
 
+function productImportEnabled(): boolean {
+  // 商品链接抓图（爬虫）功能已停用，代码保留便于恢复；恢复时删掉下面这行 return false，
+  // 由 PRODUCT_IMPORT_ENABLED 环境变量控制（默认开启）。
+  return false;
+  // const raw = process.env.PRODUCT_IMPORT_ENABLED?.trim().toLowerCase();
+  // return raw !== '0' && raw !== 'false' && raw !== 'off';
+}
+
+function createDefaultProductImports(deps: ServerDeps): ProductImportServiceLike | false {
+  if (!productImportEnabled()) return false;
+  const rootDir = deps.hosted
+    ? join(deps.hosted.dataDir, 'product-imports')
+    : join(RUNS_DIR, 'product-imports');
+  const service = new ProductImportService({ store: new ProductImportStore(rootDir) });
+  service.cleanup();
+  return service;
+}
+
 export function createPreviewServer(provided: ServerDeps): Server {
   // 托管模式未显式注入时，用数据库里的全局设置覆盖 .env 默认值（caller 也可提前注入）。
   let deps = provided;
@@ -1768,6 +2026,9 @@ export function createPreviewServer(provided: ServerDeps): Server {
     const settings = new DbRelaySettingsStore(deps.hosted.db, { ...deps.config.relay });
     applyRelaySettings(deps.config, settings);
     deps = { ...deps, settings };
+  }
+  if (deps.productImports === undefined) {
+    deps = { ...deps, productImports: createDefaultProductImports(deps) };
   }
   return createServer((req, res) => {
     void handleRequest(req, res, deps).catch((error: unknown) => sendError(res, error));
@@ -1805,7 +2066,7 @@ async function main(): Promise<void> {
   server.listen(port, WEB_HOST, () => {
     const budget = budgetSnapshot();
     console.log(`M0 本地预览已启动：http://${WEB_HOST}:${port}`);
-    console.log(`试衣模型：${config.relay.model} · ${config.relay.protocol} · ${config.relay.version} · 每次预估 ¥${config.relay.unitCostCny.toFixed(2)}`);
+    console.log(`试衣模型：${config.relay.model} · ${config.relay.protocol} · ${config.relay.version} · 每次预估 ¥${relayEstimateCostCny(config.relay).toFixed(2)}`);
     console.log(`中转 Key：${config.relay.apiKey ? '已配置' : '未配置（试衣会被拒绝）'}`);
     console.log(`账本累计预估花费：¥${budget.reservedCny.toFixed(2)}（只记录，不设上限）`);
     console.log('只监听本机 127.0.0.1；按 Ctrl+C 停止。');

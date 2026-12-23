@@ -4,12 +4,11 @@ import sharp from 'sharp';
 export const UPLOAD_MAX_BYTES = 10 * 1024 * 1024;
 /** 上传图长边上限，够试衣使用又不会让 Base64 请求体过大。 */
 export const UPLOAD_MAX_EDGE = 2048;
+/** 生成结果图（姿势等）的长边上限：保留 2K 细节，4K 也会被限制在这里。 */
+export const RESULT_MAX_EDGE = 4096;
 
-/**
- * 把用户上传的图片统一成 JPEG：自动纠正方向、限制长边、白底、质量 90。
- * 输入不是图片或超过 10MB 时抛出中文错误，由调用方转成 4xx。
- */
-export async function normalizeUploadImage(input: Buffer): Promise<Buffer> {
+/** 统一成 JPEG：自动纠正方向、限制长边、白底、质量 90。 */
+async function normalizeToJpeg(input: Buffer, maxEdge: number): Promise<Buffer> {
   if (input.length === 0) throw new Error('上传的图片为空');
   if (input.length > UPLOAD_MAX_BYTES) throw new Error('上传图片不能超过 10MB');
 
@@ -26,14 +25,27 @@ export async function normalizeUploadImage(input: Buffer): Promise<Buffer> {
   return sharp(input)
     .rotate()
     .resize({
-      width: UPLOAD_MAX_EDGE,
-      height: UPLOAD_MAX_EDGE,
+      width: maxEdge,
+      height: maxEdge,
       fit: 'inside',
       withoutEnlargement: true,
     })
     .flatten({ background: '#ffffff' })
     .jpeg({ quality: 90, mozjpeg: true })
     .toBuffer();
+}
+
+/**
+ * 把用户上传的图片统一成 JPEG：自动纠正方向、限制长边、白底、质量 90。
+ * 输入不是图片或超过 10MB 时抛出中文错误，由调用方转成 4xx。
+ */
+export async function normalizeUploadImage(input: Buffer): Promise<Buffer> {
+  return normalizeToJpeg(input, UPLOAD_MAX_EDGE);
+}
+
+/** 生成结果图规范化：与上传图相同流程，但长边上限放到 4096，避免把 2K 结果压回 2048。 */
+export async function normalizeResultImage(input: Buffer): Promise<Buffer> {
+  return normalizeToJpeg(input, RESULT_MAX_EDGE);
 }
 
 export async function normalizeSampleImage(

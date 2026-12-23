@@ -99,6 +99,8 @@ export interface RunRecord {
   durationMs: number;
   status: RunStatus;
   estimatedCostCny: number;
+  /** 中转返回的实际扣费（元）；没有时（gemini 协议等）由 estimatedCostCny 兜底。 */
+  actualCostCny?: number;
   providerTaskId?: string;
   resultFile?: string;
   error?: string;
@@ -120,6 +122,8 @@ export interface PoseRunRecord {
   durationMs: number;
   status: RunStatus;
   estimatedCostCny: number;
+  /** 中转返回的实际扣费（元）；没有时（gemini 协议等）由 estimatedCostCny 兜底。 */
+  actualCostCny?: number;
   providerTaskId?: string;
   resultFile?: string;
   error?: string;

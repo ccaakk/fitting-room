@@ -643,6 +643,7 @@ test('regular users pick their own catalog model and protocol; isolation and adm
     assert.equal(picked.json.relay.version, 'sunburst');
     assert.equal(picked.json.relay.defaultModel, 'tt-image-3');
     assert.equal(picked.json.relay.preferredModel, 'banana-3');
+    assert.equal(picked.json.relay.unitCostCny, 0.2);
     assert.deepEqual(picked.json.relay.models, ['tt-image-3', 'banana-3']);
     assert.equal(JSON.stringify(picked.json).includes('gemini'), false);
     assert.equal(JSON.stringify(picked.json).includes('protocol'), false);
@@ -652,9 +653,11 @@ test('regular users pick their own catalog model and protocol; isolation and adm
     assert.equal(aliceBoot2.json.relay.version, 'sunburst');
     assert.equal(aliceBoot2.json.relay.preferredModel, 'banana-3');
     assert.equal(aliceBoot2.json.relay.defaultModel, 'tt-image-3');
+    assert.equal(aliceBoot2.json.relay.unitCostCny, 0.2);
     const bobBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: bobCookie });
     assert.equal(bobBoot.json.relay.model, 'tt-image-3');
     assert.equal(bobBoot.json.relay.preferredModel, null);
+    assert.equal(bobBoot.json.relay.unitCostCny, 0.05);
 
     // alice 的试衣/姿势使用 banana-3 + gemini；bob 和管理员仍用全局默认 tt-image-3 + media。
     const aliceTryon = await call(ctx.port, 'POST', '/api/tryon', {
@@ -701,6 +704,32 @@ test('regular users pick their own catalog model and protocol; isolation and adm
     });
     assert.equal(bobPose.status, 200, JSON.stringify(bobPose.json));
     assert.deepEqual(seenPose.at(-1), { model: 'tt-image-3', protocol: 'media', version: 'flare' });
+
+    // minimax 系列：用户选用后版本自动落到 standard，不再把 flare 传给中转。
+    const withMinimax = await call(ctx.port, 'PUT', '/api/settings/relay', {
+      cookie: adminCookie,
+      body: {
+        models: [
+          { model: 'tt-image-3', protocol: 'media' },
+          { model: 'banana-3', protocol: 'gemini' },
+          { model: 'minimax-h3-image', protocol: 'media' },
+        ],
+      },
+    });
+    assert.equal(withMinimax.status, 200, JSON.stringify(withMinimax.json));
+    const bobPickMinimax = await call(ctx.port, 'PUT', '/api/me/model', {
+      cookie: bobCookie,
+      body: { model: 'minimax-h3-image' },
+    });
+    assert.equal(bobPickMinimax.status, 200, JSON.stringify(bobPickMinimax.json));
+    assert.equal(bobPickMinimax.json.relay.version, 'standard');
+    assert.equal(bobPickMinimax.json.relay.unitCostCny, 0.05);
+    const bobMinimaxTryon = await call(ctx.port, 'POST', '/api/tryon', {
+      cookie: bobCookie,
+      body: { personId: 'modelFemale', garmentIds: ['topTee'] },
+    });
+    assert.equal(bobMinimaxTryon.status, 200, JSON.stringify(bobMinimaxTryon.json));
+    assert.deepEqual(seenTryon.at(-1), { model: 'minimax-h3-image', protocol: 'media', version: 'standard' });
   } finally {
     await ctx.close();
   }
@@ -869,8 +898,16 @@ test('wardrobe and media are isolated between users', async () => {
     assert.equal(created.status, 200, JSON.stringify(created.json));
     const itemId = created.json.item.id as string;
 
-    assert.equal((await call(ctx.port, 'GET', '/api/wardrobe', { cookie: bobCookie })).json.items.length, 0);
-    assert.equal((await call(ctx.port, 'GET', '/api/wardrobe', { cookie: aliceCookie })).json.items.length, 1);
+    const bobList = await call(ctx.port, 'GET', '/api/wardrobe', { cookie: bobCookie });
+    assert.equal(bobList.json.items.length, 0);
+    assert.equal(bobList.json.matched, 0);
+    assert.deepEqual(bobList.json.colors, []);
+    const aliceList = await call(ctx.port, 'GET', '/api/wardrobe', { cookie: aliceCookie });
+    assert.equal(aliceList.json.items.length, 1);
+    assert.equal(aliceList.json.matched, 1);
+    assert.equal(aliceList.json.hasMore, false);
+    assert.equal((await call(ctx.port, 'GET', '/api/wardrobe?q=zzz', { cookie: aliceCookie })).json.matched, 0);
+    assert.equal((await call(ctx.port, 'GET', '/api/wardrobe?category=tops', { cookie: aliceCookie })).json.matched, 1);
 
     assert.equal((await call(ctx.port, 'GET', `/media/wardrobe/${itemId}/front`, { cookie: aliceCookie })).status, 200);
     assert.equal((await call(ctx.port, 'GET', `/media/wardrobe/${itemId}/front`, { cookie: bobCookie })).status, 404);
@@ -1218,6 +1255,7 @@ test('history comes from the runs table scoped to the logged-in user', async () 
       durationMs: 50,
       status: 'succeeded',
       estimatedCostCny: 0.05,
+      actualCostCny: 0.0228,
       estimatedSummary: 'history test',
     };
     reserveRun(ctx.db, {
@@ -1238,8 +1276,115 @@ test('history comes from the runs table scoped to the logged-in user', async () 
     const bobBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: bobCookie });
     assert.equal(aliceBoot.json.history.length, 1);
     assert.equal(aliceBoot.json.history[0].runId, 'run-history-1');
-    assert.equal(aliceBoot.json.me.monthlySpendCny, 0.05);
+    assert.equal(aliceBoot.json.history[0].actualCostCny, 0.0228);
+    assert.equal(aliceBoot.json.me.monthlySpendCny, 0.0228);
     assert.equal(bobBoot.json.history.length, 0);
+
+    const adminCookie = await login(ctx.port, 'admin', 'admin-password-1');
+    const month = record.startedAt.slice(0, 7);
+    const usage = await call(ctx.port, 'GET', `/api/admin/usage?month=${month}`, { cookie: adminCookie });
+    assert.equal(usage.status, 200);
+    assert.equal(usage.json.users.find((user: any) => user.username === 'alice').spendCny, 0.0228);
+    const listed = await call(ctx.port, 'GET', '/api/admin/runs', { cookie: adminCookie });
+    assert.equal(listed.json.spendCny, 0.0228);
+    assert.equal(listed.json.runs[0].actualCostCny, 0.0228);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('history paginates per user and old result images stay reachable past the first page', async () => {
+  const ctx = await startHosted();
+  try {
+    // 造 65 条 alice 的 tryon 记录；最旧的一条带结果文件，应能在超过首屏后仍被取到。
+    const oldestRunId = 'run-old-1';
+    const oldestAt = '2026-01-01T00:00:00.000Z';
+    const oldestDir = join(ctx.dir, 'users', String(ctx.aliceId), 'runs', oldestRunId);
+    mkdirSync(oldestDir, { recursive: true });
+    const oldestFile = join(oldestDir, 'result.jpg');
+    writeFileSync(
+      oldestFile,
+      await sharp({ create: { width: 8, height: 8, channels: 3, background: '#abcdef' } }).jpeg().toBuffer(),
+    );
+    const insert = (runId: string, userId: number, startedAt: string, resultFile?: string) => {
+      reserveRun(ctx.db, {
+        runId,
+        userId,
+        kind: 'tryon',
+        provider: 'relay',
+        unitCostCny: 0.05,
+        estimatedCostCny: 0.05,
+        startedAt,
+        monthlyCapCny: null,
+      });
+      settleRun(ctx.db, {
+        kind: 'tryon',
+        runId,
+        caseId: runId,
+        provider: 'relay',
+        mode: 'single',
+        startedAt,
+        finishedAt: startedAt,
+        durationMs: 10,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        estimatedSummary: runId,
+        ...(resultFile ? { resultFile } : {}),
+      });
+    };
+    insert(oldestRunId, ctx.aliceId, oldestAt, relative(ROOT, oldestFile).replaceAll('\\', '/'));
+    for (let i = 0; i < 64; i += 1) {
+      const at = new Date(Date.UTC(2026, 5, 1) + i * 60_000).toISOString();
+      insert(`run-page-${i}`, ctx.aliceId, at);
+    }
+    // bob 的记录不应出现在 alice 的历史里。
+    insert('run-bob-1', ctx.bobId, '2026-01-01T00:00:00.000Z');
+
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
+
+    // bootstrap 只返回首页 30 条 + historyHasMore。
+    const boot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
+    assert.equal(boot.json.history.length, 30);
+    assert.equal(boot.json.historyHasMore, true);
+    assert.equal(boot.json.history.some((item: any) => item.runId === 'run-bob-1'), false);
+
+    // 用末条游标翻到第 3 页，拼起来 65 条不重不漏。
+    const page1 = await call(ctx.port, 'GET', '/api/history?limit=30', { cookie: aliceCookie });
+    assert.equal(page1.json.items.length, 30);
+    assert.equal(page1.json.hasMore, true);
+    const last1 = page1.json.items[page1.json.items.length - 1];
+    const page2 = await call(
+      ctx.port,
+      'GET',
+      `/api/history?limit=30&beforeStartedAt=${encodeURIComponent(last1.startedAt)}&beforeRunId=${encodeURIComponent(last1.runId)}`,
+      { cookie: aliceCookie },
+    );
+    assert.equal(page2.json.items.length, 30);
+    assert.equal(page2.json.hasMore, true);
+    const last2 = page2.json.items[page2.json.items.length - 1];
+    const page3 = await call(
+      ctx.port,
+      'GET',
+      `/api/history?limit=30&beforeStartedAt=${encodeURIComponent(last2.startedAt)}&beforeRunId=${encodeURIComponent(last2.runId)}`,
+      { cookie: aliceCookie },
+    );
+    assert.equal(page3.json.items.length, 5);
+    assert.equal(page3.json.hasMore, false);
+    const ids = [...page1.json.items, ...page2.json.items, ...page3.json.items].map((item: any) => item.runId);
+    assert.equal(ids.includes(oldestRunId), true);
+    assert.equal(new Set(ids).size, 65);
+
+    // 非法分页参数 400。
+    for (const query of ['limit=0', 'limit=101', 'limit=abc', 'beforeStartedAt=x']) {
+      assert.equal((await call(ctx.port, 'GET', `/api/history?${query}`, { cookie: aliceCookie })).status, 400, query);
+    }
+
+    // 首页之外的最旧结果图仍能取到；他用户取不到。
+    const view = await call(ctx.port, 'GET', `/media/run/${oldestRunId}/result`, { cookie: aliceCookie });
+    assert.equal(view.status, 200);
+    assert.equal(view.headers['content-type'], 'image/jpeg');
+    assert.equal((await call(ctx.port, 'GET', `/media/run/${oldestRunId}/result`, { cookie: bobCookie })).status, 404);
   } finally {
     await ctx.close();
   }
@@ -1574,6 +1719,67 @@ test('sessions, spend and run history survive a restart', async () => {
     assert.equal(boot.json.me.monthlySpendCny, 0.05);
     assert.equal(boot.json.history.length, 1);
     assert.equal(boot.json.history[0].runId, runId);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('custom pose prompt persists across restart (hosted)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fr-hosted-custompose-'));
+  const poseImage = await sharp({ create: { width: 8, height: 8, channels: 3, background: '#00aa55' } })
+    .jpeg()
+    .toBuffer();
+  let seq = 0;
+  const extraDeps = {
+    generatePose: async (input: { modelId: string; preset: { id: string } }) => {
+      seq += 1;
+      const now = new Date().toISOString();
+      return {
+        record: {
+          kind: 'pose',
+          runId: `custom-pose-${seq}`,
+          modelId: input.modelId,
+          presetId: input.preset.id,
+          provider: 'relay',
+          startedAt: now,
+          finishedAt: now,
+          durationMs: 1,
+          status: 'succeeded',
+          estimatedCostCny: 0.05,
+          estimatedSummary: 'custom',
+        },
+        image: poseImage,
+      };
+    },
+  };
+  let ctx = await startHosted({ dir, extraDeps });
+  let cookie: string;
+  let modelId: string;
+  try {
+    cookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const created = await call(ctx.port, 'POST', '/api/models', {
+      cookie,
+      body: { name: '自定义', dataUrl: await jpegDataUrl() },
+    });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    modelId = created.json.model.id as string;
+
+    const res = await call(ctx.port, 'POST', `/api/models/${modelId}/poses`, {
+      cookie,
+      body: { customPrompt: '靠在墙边双手插兜' },
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.json));
+    assert.equal(res.json.pose.presetId, 'custom');
+    assert.equal(res.json.pose.customPrompt, '靠在墙边双手插兜');
+
+    await ctx.stop();
+    ctx = await startHosted({ dir, seed: false, extraDeps });
+    const after = await call(ctx.port, 'GET', '/api/bootstrap', { cookie });
+    const model = (after.json.catalog.models as Array<{ id: string; poses: Array<{ presetId: string; customPrompt?: string }> }>)
+      .find((item) => item.id === modelId);
+    const custom = model?.poses.find((pose) => pose.presetId === 'custom');
+    assert.ok(custom, 'custom pose should survive restart');
+    assert.equal(custom?.customPrompt, '靠在墙边双手插兜');
   } finally {
     await ctx.close();
   }

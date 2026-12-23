@@ -3,11 +3,13 @@ import { createServer, type IncomingHttpHeaders } from 'node:http';
 import test from 'node:test';
 import { relayVersionParam, resolveRelayBaseUrl, resolveRelayVersion } from '../src/config.ts';
 import {
+  actualRelayCost,
   buildGeminiImageBody,
   buildGeminiUrl,
   buildRelayPrompt,
   buildRelayRequest,
   describeGeminiFailure,
+  estimateRelayCost,
   extractGeminiImage,
   extractRelayTaskId,
   parseRelayStatus,
@@ -218,6 +220,18 @@ test('status parsing handles success, failure, refund and nesting', () => {
   assert.equal(odd.state, 'unknown');
 });
 
+test('actual relay cost comes from usage and refunds reduce it', async () => {
+  assert.equal(actualRelayCost({ cost: 0.0228 }), 0.0228);
+  assert.equal(actualRelayCost({ cost: 0.0228, refunded: false }), 0.0228);
+  assert.equal(actualRelayCost({ cost: 0.0228, refunded: true, refundedAmount: 0.0228 }), 0);
+  assert.equal(actualRelayCost({ cost: 0.0228, refunded: true, refundedAmount: 0.01 }), 0.0128);
+  assert.equal(actualRelayCost({ refunded: true, refundedAmount: 0.0228 }), 0);
+  assert.equal(actualRelayCost({ refunded: true }), 0);
+  // Gemini 同步响应只有 token 用量，没有钱数，回退 undefined（调用方用预估）。
+  assert.equal(actualRelayCost({ promptTokenCount: 120, candidatesTokenCount: 30 }), undefined);
+  assert.equal(actualRelayCost(undefined), undefined);
+});
+
 test('relay base URL and version defaults resolve sensibly', () => {
   assert.equal(resolveRelayBaseUrl(undefined, 'https://api.lk888.ai/v1/images/generations'), 'https://api.lk888.ai');
   assert.equal(resolveRelayBaseUrl('https://relay.example.com/', undefined), 'https://relay.example.com');
@@ -225,7 +239,41 @@ test('relay base URL and version defaults resolve sensibly', () => {
   assert.equal(resolveRelayVersion(undefined, 'tt-image-2.5'), 'flare');
   assert.equal(resolveRelayVersion(undefined, 'banana-2'), 'sunburst');
   assert.equal(resolveRelayVersion('sunburst', 'tt-image-2.5'), 'sunburst');
+  assert.equal(resolveRelayVersion(undefined, 'minimax-h3-image'), 'standard');
+  assert.equal(resolveRelayVersion('highspeed', 'minimax-h3-image'), 'highspeed');
+  assert.equal(resolveRelayVersion('flare', 'minimax-h3-image'), 'standard');
+  assert.equal(resolveRelayVersion('sunburst', 'minimax-h3-image'), 'standard');
   assert.throws(() => resolveRelayVersion('fast', 'tt-image-2.5'), /RELAY_VERSION/);
+});
+
+test('relay version parameter follows the model family', () => {
+  assert.equal(relayVersionParam('tt-image-2.5', 'flare'), 'flare');
+  assert.equal(relayVersionParam('tt-image-3', 'sunburst'), 'sunburst');
+  assert.equal(relayVersionParam('tt-image-3', 'standard'), 'flare');
+  assert.equal(relayVersionParam('minimax-h3-image', 'flare'), 'standard');
+  assert.equal(relayVersionParam('minimax-h3-image', 'sunburst'), 'standard');
+  assert.equal(relayVersionParam('minimax-h3-image', 'standard'), 'standard');
+  assert.equal(relayVersionParam('minimax-h3-image', 'highspeed'), 'highspeed');
+  assert.equal(relayVersionParam('banana-3', 'sunburst'), undefined);
+  assert.equal(relayVersionParam('custom-model', 'flare'), undefined);
+
+  const minimax = buildRelayRequest(makeCase(), { ...RELAY, model: 'minimax-h3-image' }, IMAGES) as any;
+  assert.equal(minimax.params.version, 'standard');
+  const fast = buildRelayRequest(
+    makeCase(),
+    { ...RELAY, model: 'minimax-h3-image', version: 'highspeed' },
+    IMAGES,
+  ) as any;
+  assert.equal(fast.params.version, 'highspeed');
+  const unknown = buildRelayRequest(makeCase(), { ...RELAY, model: 'custom-model' }, IMAGES) as any;
+  assert.equal('version' in unknown.params, false);
+});
+
+test('banana models are estimated at 0.2 CNY while other models use the configured unit cost', () => {
+  assert.equal(estimateRelayCost(makeAppConfig()), 0.05);
+  assert.equal(estimateRelayCost(makeAppConfig({ model: 'banana-3', protocol: 'gemini', unitCostCny: 0.05 })), 0.2);
+  assert.equal(estimateRelayCost(makeAppConfig({ model: 'nano-banana-pro', unitCostCny: 0.03 })), 0.2);
+  assert.equal(estimateRelayCost(makeAppConfig({ model: 'minimax-h3-image', unitCostCny: 0.08 })), 0.08);
 });
 
 function makeAppConfig(relay: Partial<RelayConfig> = {}): AppConfig {

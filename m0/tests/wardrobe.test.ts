@@ -12,10 +12,12 @@ import {
   GARMENT_TAXONOMY,
   isWardrobeSlot,
   normalizeWardrobeInput,
+  queryWardrobe,
   validateWardrobeImageChanges,
   validateWardrobeImages,
   WardrobeStore,
   wardrobeDisplayName,
+  type WardrobeItem,
 } from '../src/wardrobe.ts';
 
 async function jpeg(color = '#123456'): Promise<Buffer> {
@@ -294,4 +296,58 @@ test('wardrobe store persists, resolves and removes items', async () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('queryWardrobe filters, sorts newest-first, paginates and collects colors', () => {
+  const make = (
+    id: string,
+    overrides: Partial<WardrobeItem> = {},
+  ): WardrobeItem => ({
+    id,
+    category: 'tops',
+    subcategory: 'tshirt',
+    brand: 'UNIQLO',
+    model: '455359',
+    color: '黑色',
+    notes: '纯棉',
+    images: { front: `users/1/wardrobe/images/${id}/front.jpg` },
+    createdAt: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  });
+
+  const items: WardrobeItem[] = [
+    make('wd-a', { createdAt: '2026-01-01T00:00:00.000Z' }),
+    make('wd-b', { createdAt: '2026-01-02T00:00:00.000Z', color: '白色', subcategory: 'jeans', category: 'bottoms' }),
+    make('wd-c', { createdAt: '2026-01-02T00:00:00.000Z', brand: 'Nike', color: '黑色' }),
+    make('wd-d', { createdAt: '2026-01-03T00:00:00.000Z', subcategory: 'dress', category: 'dresses', color: '红色', brand: 'Zara', model: 'DRS-1' }),
+  ];
+
+  // 默认全部，最新在前（同 createdAt 按 id 倒序）。
+  const all = queryWardrobe(items);
+  assert.deepEqual(all.items.map((item) => item.id), ['wd-d', 'wd-c', 'wd-b', 'wd-a']);
+  assert.equal(all.matched, 4);
+  assert.equal(all.hasMore, false);
+  assert.deepEqual(all.colors.sort(), ['白色', '红色', '黑色'].sort());
+
+  // 大类过滤。
+  assert.deepEqual(queryWardrobe(items, { category: 'bottoms' }).items.map((item) => item.id), ['wd-b']);
+  assert.equal(queryWardrobe(items, { category: 'all' }).matched, 4);
+
+  // 关键词命中品牌、颜色、细分名、展示名。
+  assert.deepEqual(queryWardrobe(items, { q: 'nike' }).items.map((item) => item.id), ['wd-c']);
+  assert.deepEqual(queryWardrobe(items, { q: '黑色' }).items.map((item) => item.id), ['wd-c', 'wd-a']);
+  assert.deepEqual(queryWardrobe(items, { q: '连衣裙' }).items.map((item) => item.id), ['wd-d']);
+  assert.deepEqual(queryWardrobe(items, { q: 'uniqlo 455359' }).items.map((item) => item.id), ['wd-b', 'wd-a']);
+
+  // keyset 分页：limit 2 + before 游标不重不漏，matched 不受 limit 影响。
+  const page1 = queryWardrobe(items, { limit: 2 });
+  assert.deepEqual(page1.items.map((item) => item.id), ['wd-d', 'wd-c']);
+  assert.equal(page1.matched, 4);
+  assert.equal(page1.hasMore, true);
+  const last = page1.items[page1.items.length - 1]!;
+  const page2 = queryWardrobe(items, { limit: 2, before: { createdAt: last.createdAt, id: last.id } });
+  assert.deepEqual(page2.items.map((item) => item.id), ['wd-b', 'wd-a']);
+  assert.equal(page2.hasMore, false);
+  const collected = [...page1.items, ...page2.items].map((item) => item.id);
+  assert.equal(new Set(collected).size, 4);
 });

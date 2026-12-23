@@ -20,6 +20,7 @@ import {
   buildRelayRequest,
   estimateRelayCost,
   runRelay,
+  actualRelayCost,
   sanitizeRelayRequest,
   type RelayImage,
 } from './providers/relay-media.ts';
@@ -275,6 +276,7 @@ export async function executeCase(
     durationMs: Date.now() - startedAtMs,
     status: result.status,
     estimatedCostCny,
+    actualCostCny: actualRelayCost(result.usage),
     providerTaskId: result.providerTaskId,
     resultFile,
     error,
