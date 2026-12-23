@@ -42,27 +42,26 @@ chmod 600 deploy/fitting.env
 - `RELAY_API_KEY=新的中转 Key`（**换新 Key**，不要用开发机上曾经明文落盘的旧 Key）
 - 其余 `RELAY_*` 按需保留或修改
 
-`deploy/Caddyfile.compose` 的站点地址要和 `APP_ORIGIN` 一致：仓库里当前是未备案过渡用的 IP + HTTP 配置（见下）；用域名或 HTTPS 时把站点地址换成对应地址：
+`deploy/Caddyfile.compose` 的站点地址要和 `APP_ORIGIN` 一致：仓库里当前是未备案过渡用的 IP + HTTPS 配置（见下）；用域名时把站点地址、`default_sni` 换成你的域名并删掉 `tls` 块：
 
 ```bash
 nano deploy/Caddyfile.compose
 ```
 
-`DATA_DIR`、`PORT`、`HOST=0.0.0.0`、`TRUST_PROXY=1` 和 `COOKIE_SECURE` 已经写在 `docker-compose.yml` 里，不用在 `fitting.env` 重复。注意 `COOKIE_SECURE` 当前在 `docker-compose.yml` 里临时设为 `0`（配合未备案 HTTP 过渡，见下）；切回 HTTPS 时必须改回 `"1"`。
+`DATA_DIR`、`PORT`、`HOST=0.0.0.0`、`COOKIE_SECURE=1`、`TRUST_PROXY=1` 已经写在 `docker-compose.yml` 里，不用在 `fitting.env` 重复。
 
-### 未备案期间：临时改用 IP + HTTP
+### 未备案期间：临时改用 IP + HTTPS
 
-腾讯云对未备案域名按 Host / SNI 匹配阻断（80 跳阻断页、443 直接 RST），但裸 IP 流量不拦，所以备案下来之前可以先用服务器公网 IP 提供 HTTP。仓库里的 `deploy/Caddyfile.compose` 默认就是这套 IP 配置：站点地址显式写成 `http://111.229.212.231`，Caddy 只监听 80、不申请证书也不跳 HTTPS。切换时：
+腾讯云对未备案域名按 Host / SNI 匹配阻断（80 跳阻断页、443 直接 RST），但裸 IP 流量不拦，所以备案下来之前可以先用服务器公网 IP 提供 HTTPS。仓库里的 `deploy/Caddyfile.compose` 默认就是这套 IP 配置（站点地址 `111.229.212.231`、全局 `default_sni 111.229.212.231`、`tls` 里 `profile shortlived`）：
 
-- `deploy/fitting.env` 里 `APP_ORIGIN` 改成 `http://<服务器公网 IP>`（如 `http://111.229.212.231`）。
-- `docker-compose.yml` 的 `COOKIE_SECURE` 保持 `"0"`：HTTP 下浏览器会丢弃带 `Secure` 的会话 cookie，表现为「登录成功但一刷新又回登录页」；`app` 启动日志会打印「警告：COOKIE_SECURE 已关闭，仅限本机 http 调试，不要用于线上」（过渡期预期）。
+- 要求 Caddy **≥ 2.10**（`docker-compose.yml` 已钉 `caddy:2.10`，首次升级先 `docker compose pull caddy`）；Let's Encrypt 的 IP 证书只能走 HTTP-01，80 端口必须公网可达。
+- IP 证书免费、约 6 天有效，Caddy 在剩约 48 小时时自动续期，不需要手动操作，也不要手动删证书目录。
+- 不要改成只开 80 的纯 HTTP：浏览器（尤其手机）会把裸 IP 地址自动升级成 `https://`，443 没开就报「连接被拒绝」。
+- `deploy/fitting.env` 里 `APP_ORIGIN` 同步改成 `https://<服务器公网 IP>`，`COOKIE_SECURE=1` 不变。
 - 改完 `docker compose up -d --force-recreate caddy app`（Caddyfile 是 bind mount，`up -d` 不会重建 caddy）。
-- 服务器 IP 换了要同步改 `Caddyfile.compose` 的站点地址和 `APP_ORIGIN`。
-- **这是明文传输**：登录密码、会话 cookie、图片都明文过网，浏览器会标「不安全」，只适合过渡/自用，不要发给外部用户长期使用。
+- 服务器 IP 换了要同步改 `Caddyfile.compose` 的站点地址和 `default_sni`、以及 `APP_ORIGIN`。
 
-备案通过后切回域名 + HTTPS：`Caddyfile.compose` 站点地址改回 `fitexample.top`，`APP_ORIGIN` 改回 `https://fitexample.top`，`docker-compose.yml` 的 `COOKIE_SECURE` 改回 `"1"`，再 `docker compose up -d --force-recreate caddy app`。
-
-如果不想明文又等不及备案，可以改用 IP + HTTPS 的免费 IP 证书：站点地址写 `https://111.229.212.231`，全局加 `default_sni 111.229.212.231`，`tls` 里加 `issuer acme { profile shortlived; disable_tlsalpn_challenge }`（Let's Encrypt IP 证书约 6 天有效、Caddy ≥ 2.10 自动续期，80 端口须可达），`APP_ORIGIN` 改 `https://111.229.212.231`，`COOKIE_SECURE` 改回 `"1"`。
+ICP 备案通过后切回域名：`Caddyfile.compose` 站点地址和 `default_sni` 换回 `fitexample.top` 并删掉 `tls` 块，`APP_ORIGIN` 改回 `https://fitexample.top`，再 `docker compose up -d --force-recreate caddy app`。
 
 ## 2. 构建并启动
 
@@ -73,7 +72,7 @@ docker compose ps
 ```
 
 - `app` 状态应在约 30 秒内变成 `healthy`（镜像自带健康检查，打 `/healthz`）。
-- `caddy` 用当前 `deploy/Caddyfile.compose` 的配置启动：仓库默认是未备案 IP + HTTP（不申请证书）；用域名或 HTTPS 配置时会立即开始申请证书（见第 1 节）。
+- `caddy` 会立即开始申请 HTTPS 证书（仓库默认是未备案 IP 的 IP 证书；用域名配置时申请域名证书）。
 - 看日志确认启动信息（不打印 Key 明文）：
 
   ```bash
@@ -120,7 +119,7 @@ curl -s -o /dev/null -w '%{http_code}\n' --max-time 3 http://服务器公网IP:8
 # → 000（连接失败/超时）：8787 没有被映射到公网，这是预期结果
 ```
 
-浏览器打开 `https://你的域名`（未备案 IP + HTTP 过渡期换成 `http://<服务器公网 IP>`，且第 4 条 `fr_session` 不带 `Secure` 属预期）：
+浏览器打开 `https://你的域名`（未备案 IP + HTTPS 过渡期换成 `https://<服务器公网 IP>`）：
 
 1. 用 `admin` + 一次性初始密码登录 → 被要求设置新密码 → 保存后进入主页面。
 2. 右上角「用户管理」建一个普通账号，记下生成的临时密码；换个浏览器（或无痕窗口）用它登录并改密。
@@ -185,7 +184,7 @@ docker compose up -d --force-recreate caddy   # 或 docker compose restart caddy
 - `deploy/fitting.env` 权限 600，且没被提交到仓库（`.gitignore` 已忽略）。
 - 上线前已换新 `RELAY_API_KEY`；服务器上没有从开发机拷来的 `.env` / `settings.local.json` 旧 Key。若管理员在网页保存过中转 Key，它会明文存在于 `DATA_DIR/fr.sqlite`（`app_settings` 表）及其备份里，按与环境文件同等的敏感级别保管。
 - `docker-compose.yml` 里 `app` 只有 `expose: 8787`，没有 `ports`；8787 只有容器网络内的 caddy 能访问。
-- `APP_ORIGIN` 与 `deploy/Caddyfile.compose` 的域名一致；`TRUST_PROXY=1`、`COOKIE_SECURE=1` 保持开启（仅未备案 IP + HTTP 过渡期临时为 `"0"`，切回 HTTPS 必须恢复 `"1"`）。
+- `APP_ORIGIN` 与 `deploy/Caddyfile.compose` 的站点地址一致；`TRUST_PROXY=1`、`COOKIE_SECURE=1` 保持开启（未备案 IP + HTTPS 过渡期也是 1）。
 - 定时备份已配置，并且实际恢复演练过一次。
 - 镜像里不含 `.env`、`settings.local.json`、本机数据（`.dockerignore` 已排除）。
 
@@ -196,7 +195,7 @@ docker compose up -d --force-recreate caddy   # 或 docker compose restart caddy
 | `docker compose up -d` 报 80/443 端口占用 | `sudo ss -ltnp \| grep -E ':80\|:443'` 找到占用者（常见是宿主机已有 nginx/caddy），停掉它或改用那个反代转发到本 compose |
 | 浏览器证书错误 / 502 | `docker compose logs caddy`：多半是 DNS 未生效、80/443 被防火墙挡、或 `Caddyfile.compose` 域名写错。证书申请需要域名先解析到本机且 80 可达 |
 | 本机能打开、手机/外部设备打不开，Caddy 无日志 | 先在公网查 DNS：`nslookup 域名 223.5.5.5`，看 A 记录是否存在且指向服务器公网 IP。开发机 hosts 里写死过域名会掩盖「公网没有 A 记录」，此时只有本机能打开、其他设备解析不到自然没有请求到 Caddy；去域名 DNS 控制台补 `A @ → 服务器公网 IP`，生效后删掉 hosts 那条再验证。注意这里可能叠两层：DNS 补好后还要看下一条「未备案阻断」 |
-| 域名公网解析正常，但所有设备 HTTPS 都连不上（`curl -v https://域名` 显示连上 443 后被 `Connection was reset`），HTTP 80 还能到 Caddy | 多半是大陆云服务器上的域名未 ICP 备案被云厂商阻断：腾讯云对未备案域名的 HTTPS 在 TLS 握手阶段直接 RST、不跳提示页，80 返回阻断页或被阻断，换非标准端口同样阻断。实测阻断按请求里的 **Host / SNI 域名**匹配：`curl -H "Host: 域名" http://IP/` 得到阻断页，`http://IP/`（Host=IP）和 TLS 直连 IP 能到 Caddy（只是没 IP 证书握手失败）。去云厂商备案控制台查/提交备案（接入商是云厂商，不是域名注册商），审核通过前不可用；临时可走「IP + HTTP」（见第 1 节，明文，`COOKIE_SECURE` 要设 0）或「IP + HTTPS」（需 Caddy ≥ 2.10 + `default_sni` + `shortlived`），或迁香港/境外服务器（不需要备案，改 DNS 的 A 记录即可，同一套 compose 直接用）或换已备案域名（同时改 `APP_ORIGIN` 和 `Caddyfile.compose`）。非标端口要在安全组另开，且带域名 Host 仍会被拦 |
+| 域名公网解析正常，但所有设备 HTTPS 都连不上（`curl -v https://域名` 显示连上 443 后被 `Connection was reset`），HTTP 80 还能到 Caddy | 多半是大陆云服务器上的域名未 ICP 备案被云厂商阻断：腾讯云对未备案域名的 HTTPS 在 TLS 握手阶段直接 RST、不跳提示页，80 返回阻断页或被阻断，换非标准端口同样阻断。实测阻断按请求里的 **Host / SNI 域名**匹配：`curl -H "Host: 域名" http://IP/` 得到阻断页，`http://IP/`（Host=IP）和 TLS 直连 IP 能到 Caddy（只是没 IP 证书握手失败）。去云厂商备案控制台查/提交备案（接入商是云厂商，不是域名注册商），审核通过前不可用；临时可走「IP + HTTPS」（见第 1 节，免费 IP 证书，需 Caddy ≥ 2.10 + `default_sni` + `shortlived`），或迁香港/境外服务器（不需要备案，改 DNS 的 A 记录即可，同一套 compose 直接用）或换已备案域名（同时改 `APP_ORIGIN` 和 `Caddyfile.compose`）。非标端口要在安全组另开，且带域名 Host 仍会被拦 |
 | iPhone 打不开，提示「已丢失网络连接」 | iOS 上所有浏览器共用 WebKit，先看 `docker compose logs -f caddy`（Caddyfile 已开 `log`）：完全没有新请求 → 流量没到 Caddy，查 `dig +short AAAA 域名` 是否是无效的 IPv6 记录（`curl -6 -sI https://域名` 验证），以及服务器在国内云时域名是否已备案（未备案会被网络层重置）；有 200 请求但 iPhone 仍报错 → 多半是 HTTP/3：`curl -sI https://域名 \| grep -i alt-svc` 不应出现 `h3`，两个 Caddyfile 已用 `protocols h1 h2` 关闭；若确实要开 HTTP/3，`docker-compose.yml` 的 caddy `ports` 加 `"443:443/udp"` 并放行安全组 UDP 443，否则保持关闭 |
 | `app` 一直不 healthy | `docker compose logs app`：环境变量校验报错（`PORT` / `HOST` 无效、`APP_ORIGIN` 非法、`COOKIE_SECURE`/`TRUST_PROXY` 不是 1/0/true/false）；或者容器起不来（端口冲突） |
 | 登录后所有操作 403「请求来源校验失败」 | `APP_ORIGIN` 和浏览器地址不一致（比如少了 `www.`、用了 http、或带端口）——改成一致后 `docker compose up -d` 重启 app |
