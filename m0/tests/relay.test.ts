@@ -96,6 +96,16 @@ test('relay prompt includes the wardrobe detail and outwear branch', () => {
   assert.doesNotMatch(detailPrompt, /a bottom garment/);
 });
 
+test('relay prompt demands exact garment colors and removal of original clothing', () => {
+  const prompt = buildRelayPrompt(makeCase());
+  assert.match(prompt, /other images are garment reference photos/);
+  assert.match(prompt, /true colors as shown in the reference image/);
+  assert.match(prompt, /do not tint, lighten, darken or recolor/);
+  assert.match(prompt, /remove the original clothing completely/);
+  assert.match(prompt, /do not let the original color, pattern or logo show through/);
+  assert.match(prompt, /never copy or swap colors, patterns or logos between different garment images/);
+});
+
 test('relay prompt describes accessories and coexists with a dress', () => {
   const promptFor = (categories: TestCase['garmentImages'][number]['categories'], detail?: string) =>
     buildRelayPrompt(makeCase({

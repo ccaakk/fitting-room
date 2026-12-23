@@ -111,8 +111,11 @@ export function buildRelayPrompt(testCase: TestCase): string {
   );
 
   return [
-    'You are editing a fashion photo. Image 1 is the person.',
+    'You are editing a fashion photo. Image 1 is the person; the other images are garment reference photos.',
     'Keep the same face, hairstyle, skin tone, body shape, pose, viewing angle, hands, feet and background as image 1. Do not change the person\'s identity or pose.',
+    'Take every garment\'s color, pattern, print and texture only from that garment\'s own reference image. Keep its true colors as shown in the reference image; do not tint, lighten, darken or recolor the garment to match the original clothing or the background of image 1.',
+    'Where a garment replaces what the person is wearing in image 1, remove the original clothing completely, including collar, sleeves, cuffs and hem; do not let the original color, pattern or logo show through or blend into the new garment.',
+    'Apply each garment image independently; never copy or swap colors, patterns or logos between different garment images.',
     'Apply only the changes described below; keep the person\'s other clothing and accessories unchanged:',
     ...garments.map((line) => `- ${line}`),
     'The final image must show exactly one person, full body, keeping the pose and viewing angle from image 1, with photorealistic lighting.',
