@@ -147,6 +147,8 @@ crontab -e
 
 （`/var/log/fitting-backup.log` 需要当前用户可写，或用 `sudo crontab -e`。）
 
+生成记录保留期：app 进程每天 03:30（容器内是 UTC）自动清理 3 个月前的试衣/姿势记录——删 `runs` 表里的行、对应用户 `runs/<runId>/` 目录（结果图、请求/响应等）和 `runs/uploads/` 里过期的临时上传图；启动后也会先清一次。模特、衣柜和姿势库不受影响。每次清理在 `docker compose logs app` 里留一行 `[retention] …` 汇总；页面「历史结果」区有对应提示。备份体积会随之受控，不需要额外配置。
+
 恢复：
 
 ```bash

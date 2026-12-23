@@ -53,14 +53,17 @@
     historyFilter: 'all',
     historyHasMore: false,
     busy: false,
+    /** 试衣后台任务（来自 bootstrap / 轮询）：每个用户最新一个。 */
+    tryonJobs: [],
+    /** 已处理过结束状态的任务 id，避免轮询/启动时重复提示。 */
+    handledTryonJobId: undefined,
     detailId: undefined,
     /** 姿势生成弹窗的临时状态，不持久化。 */
     poseSelection: new Set(),
-    poseStatus: {},
-    poseErrors: {},
+    /** 模特 id → 最近一次姿势后台任务（来自 bootstrap / 轮询）。 */
+    poseJobs: {},
     /** 当前键盘操作的预设 id，用于列表重绘后恢复焦点。 */
     poseFocusId: undefined,
-    generatingPose: false,
     /** 托管模式的登录用户；本地预览没有。 */
     me: undefined,
     hosted: false,
@@ -220,7 +223,7 @@
     }
   }
 
-  /** Esc 关闭最上层可见弹窗 / 灯箱；姿势生成中不关闭姿势弹窗。 */
+  /** Esc 关闭最上层可见弹窗 / 灯箱。 */
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape') return;
     if (isColorPickerOpen()) {
@@ -236,7 +239,6 @@
     const openModals = [...document.querySelectorAll('.modal')].filter((modal) => !modal.hidden);
     const top = openModals[openModals.length - 1];
     if (!top) return;
-    if (top === poseModal && state.generatingPose) return;
     event.preventDefault();
     if (top === importModal) closeImportModal();
     else closeModalEl(top);
@@ -573,7 +575,16 @@
   }
 
   function wardrobeLocked() {
-    return Boolean(state.busy || state.wardrobeMutating);
+    return Boolean(state.busy || state.wardrobeMutating || activeTryonJob());
+  }
+
+  /** 正在生成中的后台试衣任务（没有则返回 undefined）。 */
+  function activeTryonJob() {
+    return state.tryonJobs.find((job) => job && job.status === 'running');
+  }
+
+  function latestTryonJob() {
+    return state.tryonJobs.length > 0 ? state.tryonJobs[state.tryonJobs.length - 1] : undefined;
   }
 
   /** 棚拍模特可用全部 6 个预设；原图模特沿用原来的 5 个（不含 studioOnly）。 */
@@ -632,6 +643,8 @@
 
       const pick = el('button', 'card model-pick');
       pick.type = 'button';
+      const activeJob = modelActiveJob(model.id);
+      const jobText = activeJob ? `生成中 ${poseJobDone(activeJob)}/${activeJob.items.length}` : '';
       if (cover) {
         const img = el('img');
         img.src = cover.mediaUrl;
@@ -639,15 +652,17 @@
         img.loading = 'lazy';
         pick.append(img);
       } else {
-        pick.append(el('div', 'model-pending', '等待生成'));
+        pick.append(el('div', 'model-pending', jobText || '等待生成'));
       }
       const body = el('div', 'card-body');
       const nameRow = el('div', 'model-name-row');
       nameRow.append(el('div', 'card-name', model.name));
       nameRow.append(el('span', `badge ${model.builtin ? 'builtin' : 'custom'}`, model.builtin ? '内置' : '我的'));
-      const note = model.poses.length > 0
-        ? `${model.poses.length} 个姿势`
-        : model.style === 'studio' ? '等待生成…' : '暂无姿势';
+      const note = activeJob
+        ? jobText
+        : model.poses.length > 0
+          ? `${model.poses.length} 个姿势`
+          : model.style === 'studio' ? '等待生成…' : '暂无姿势';
       body.append(nameRow, el('div', 'card-note', note));
       pick.append(body);
       pick.addEventListener('click', () => selectModel(model));
@@ -1626,8 +1641,9 @@
 
   function updateStart() {
     const ready = Boolean(currentModel() && selectedPose()) && totalGarments() > 0 && !wardrobeLocked();
-    startBtn.disabled = !ready;
-    startBtn.textContent = state.busy ? '试衣中…' : '开始试衣';
+    const generating = Boolean(state.busy || activeTryonJob());
+    startBtn.disabled = !ready || generating;
+    startBtn.textContent = generating ? '试衣中…' : '开始试衣';
     renderBatchBar();
   }
 
@@ -1974,8 +1990,6 @@
       const fromBackdrop = pressedOnBackdrop;
       pressedOnBackdrop = false;
       if (!fromBackdrop || event.target !== modal) return;
-      // 姿势生成中不允许点遮罩关闭，避免误以为取消了后台仍在跑的串行任务。
-      if (modal === poseModal && state.generatingPose) return;
       if (modal === importModal) closeImportModal();
       else closeModalEl(modal);
     });
@@ -2340,15 +2354,127 @@
   const poseCustomGenerate = $('pose-custom-generate');
   const POSE_CUSTOM_MAX = 200;
 
+  /** 当前模特（或指定模特）的最近一次姿势后台任务。 */
+  function poseJobFor(modelId) {
+    return modelId ? state.poseJobs[modelId] : undefined;
+  }
+
+  function modelActiveJob(modelId) {
+    const job = poseJobFor(modelId);
+    return job && job.active ? job : undefined;
+  }
+
+  function poseJobDone(job) {
+    return job.items.filter((item) => item.status !== 'waiting' && item.status !== 'running').length;
+  }
+
+  function jobItemForPreset(job, presetId) {
+    return job?.items?.find((item) => !item.customPrompt && item.presetId === presetId);
+  }
+
+  function poseJobFeedbackText(job) {
+    if (!job || job.active) return '';
+    const failed = job.items.filter((item) => item.status === 'failed').length;
+    const cancelled = job.items.filter((item) => item.status === 'cancelled').length;
+    const parts = [];
+    if (failed > 0) parts.push(`${failed} 张生成失败，失败原因见对应行；可重新勾选后重试。`);
+    if (cancelled > 0) parts.push(`${cancelled} 张已取消。`);
+    return parts.join(' ');
+  }
+
+  /** 用服务端任务快照替换本地状态，并把已成功的姿势合并进模特（刷新后也能恢复到最新）。 */
+  function applyPoseJobs(jobs) {
+    if (!Array.isArray(jobs)) return;
+    const next = {};
+    for (const job of jobs) {
+      if (!job || typeof job.modelId !== 'string') continue;
+      next[job.modelId] = job;
+      const model = state.models.find((item) => item.id === job.modelId);
+      if (!model || !Array.isArray(job.items)) continue;
+      for (const item of job.items) {
+        if (item.status !== 'succeeded' || !item.pose) continue;
+        if (!model.poses.some((pose) => pose.id === item.pose.id)) {
+          model.poses.push(item.pose);
+          state.poseByModel[model.id] = item.pose.id;
+        }
+        if (typeof item.sourcePoseId === 'string') model.sourcePoseId = item.sourcePoseId;
+      }
+    }
+    state.poseJobs = next;
+  }
+
+  function renderAfterPoseJobs() {
+    renderModels();
+    renderPoses();
+    renderCombo();
+    const model = currentModel();
+    if (!poseModal.hidden) {
+      renderPresetList();
+      updatePoseFooter();
+      updateCustomPoseState();
+      const text = poseJobFeedbackText(model ? poseJobFor(model.id) : undefined);
+      if (text) {
+        poseError.textContent = text;
+        poseError.hidden = false;
+      }
+    }
+    updateStart();
+  }
+
+  let posePollTimer = null;
+  let posePollBusy = false;
+
+  function hasActivePoseJob() {
+    return Object.values(state.poseJobs).some((job) => job && job.active);
+  }
+
+  /** 有任务在跑时每 2 秒拉一次任务状态；没有任务时停表。 */
+  function ensurePosePolling() {
+    if (!hasActivePoseJob()) {
+      if (posePollTimer) clearTimeout(posePollTimer);
+      posePollTimer = null;
+      return;
+    }
+    if (posePollTimer || posePollBusy) return;
+    posePollTimer = setTimeout(() => {
+      posePollTimer = null;
+      void pollPoseJobs();
+    }, 2000);
+  }
+
+  async function pollPoseJobs() {
+    if (posePollBusy) return;
+    posePollBusy = true;
+    try {
+      const response = await apiFetch('/api/pose-jobs');
+      if (response.ok) {
+        const data = await response.json().catch(() => ({}));
+        applyPoseJobs(data.jobs ?? []);
+        if (data.budget) {
+          state.budget = data.budget;
+          renderHeader();
+        }
+        renderAfterPoseJobs();
+      }
+    } catch {
+      // 网络抖动：下一次轮询再试。
+    } finally {
+      posePollBusy = false;
+      ensurePosePolling();
+    }
+  }
+
   /** 同步自定义动作字数与按钮可用性。 */
   function updateCustomPoseState() {
     if (!poseCustomInput) return;
     const length = poseCustomInput.value.length;
     if (poseCustomCount) poseCustomCount.textContent = `${length} / ${POSE_CUSTOM_MAX}`;
+    const model = currentModel();
+    const jobActive = Boolean(model && modelActiveJob(model.id));
     if (poseCustomGenerate) {
-      poseCustomGenerate.disabled = state.generatingPose || poseCustomInput.value.trim().length === 0;
+      poseCustomGenerate.disabled = jobActive || poseCustomInput.value.trim().length === 0;
     }
-    poseCustomInput.disabled = state.generatingPose;
+    poseCustomInput.disabled = jobActive;
   }
 
   function presetGenerated(model, presetId) {
@@ -2357,23 +2483,26 @@
 
   function presetStatusText(model, presetId) {
     if (presetGenerated(model, presetId)) return '已生成';
-    const status = state.poseStatus[presetId];
-    if (status === 'running') return '生成中…';
-    if (status === 'waiting') return '等待';
-    if (status === 'failed') return '失败，可重试';
+    const item = jobItemForPreset(poseJobFor(model.id), presetId);
+    if (!item) return '';
+    if (item.status === 'running') return '生成中…';
+    if (item.status === 'waiting') return '等待';
+    if (item.status === 'failed') return '失败，可重试';
+    if (item.status === 'cancelled') return '已取消';
     return '';
   }
 
   function updatePoseFooter() {
     const model = currentModel();
     if (!model) return;
+    const job = modelActiveJob(model.id);
     const selected = modelPresets(model).filter((preset) => state.poseSelection.has(preset.id) && !presetGenerated(model, preset.id));
     const available = modelPresets(model).filter((preset) => !presetGenerated(model, preset.id));
     const unit = unitCostCny();
     const poseCost = $('pose-cost');
     let poseWarn = false;
-    if (state.generatingPose) {
-      poseCost.textContent = `正在生成 ${selected.length} 张`;
+    if (job) {
+      poseCost.textContent = `后台生成中 ${poseJobDone(job)}/${job.items.length}，可以关掉弹窗做别的`;
     } else if (available.length === 0) {
       poseCost.textContent = '这个模特的姿势预设都已生成；想换一版可先删掉旧姿势。';
     } else if (selected.length === 0) {
@@ -2385,23 +2514,26 @@
     }
     poseCost.classList.toggle('is-warn', poseWarn);
     const button = $('pose-generate');
-    button.disabled = state.generatingPose || selected.length === 0;
-    const hasFailed = selected.some((preset) => state.poseStatus[preset.id] === 'failed');
-    button.textContent = state.generatingPose
+    button.disabled = Boolean(job) || selected.length === 0;
+    const hasFailed = selected.some((preset) => jobItemForPreset(poseJobFor(model.id), preset.id)?.status === 'failed');
+    button.textContent = job
       ? '生成中…'
       : selected.length > 0
         ? `${hasFailed ? '重试失败' : '开始生成'}（${selected.length} 张）`
         : '开始生成';
-    $('pose-close').disabled = state.generatingPose;
   }
 
   function renderPresetList() {
     const model = currentModel();
     presetList.textContent = '';
     if (!model) return;
+    const job = poseJobFor(model.id);
+    const jobActive = Boolean(job && job.active);
     for (const preset of modelPresets(model)) {
       const generated = presetGenerated(model, preset.id);
-      const status = state.poseStatus[preset.id];
+      const item = jobItemForPreset(job, preset.id);
+      const status = item?.status;
+      const message = item?.error;
       const row = el('label', 'preset-row');
       row.classList.toggle('generated', generated);
       row.classList.toggle('running', status === 'running');
@@ -2411,7 +2543,7 @@
       const checkbox = document.createElement('input');
       checkbox.type = 'checkbox';
       checkbox.checked = !generated && state.poseSelection.has(preset.id);
-      checkbox.disabled = generated || state.generatingPose;
+      checkbox.disabled = generated || jobActive;
       checkbox.dataset.presetId = preset.id;
       checkbox.addEventListener('focus', () => {
         state.poseFocusId = preset.id;
@@ -2419,8 +2551,6 @@
       checkbox.addEventListener('change', () => {
         if (checkbox.checked) state.poseSelection.add(preset.id);
         else state.poseSelection.delete(preset.id);
-        delete state.poseErrors[preset.id];
-        if (state.poseStatus[preset.id] === 'failed') delete state.poseStatus[preset.id];
         // 就地更新，不重建整个列表，避免键盘焦点掉回 body、无法连续勾选。
         row.classList.toggle('checked', checkbox.checked);
         row.classList.remove('failed');
@@ -2433,12 +2563,11 @@
       text.append(el('div', 'preset-name', preset.name), el('div', 'preset-note', preset.note));
       const badgeText = presetStatusText(model, preset.id);
       const badge = el('span', 'preset-status', badgeText);
-      if (status === 'failed' && state.poseErrors[preset.id]) badge.title = state.poseErrors[preset.id];
+      if (status === 'failed' && message) badge.title = message;
 
       row.append(checkbox, text, badge);
       // 失败原因除 title 外给一行可见文本，触屏也能看到。
-      if (status === 'failed' && state.poseErrors[preset.id]) {
-        const message = String(state.poseErrors[preset.id]);
+      if (status === 'failed' && message) {
         const errLine = el('div', 'preset-error', message.length > 40 ? `${message.slice(0, 40)}…` : message);
         errLine.title = message;
         row.append(errLine);
@@ -2456,12 +2585,9 @@
     const model = currentModel();
     if (!model || model.builtin) return;
     const { selectAll = false, autoStart = false } = options;
-    if (!state.generatingPose) {
-      state.poseSelection.clear();
-      state.poseStatus = {};
-      state.poseErrors = {};
-    }
-    if (selectAll && !state.generatingPose) {
+    const jobActive = Boolean(modelActiveJob(model.id));
+    if (!jobActive) state.poseSelection.clear();
+    if (selectAll && !jobActive) {
       for (const preset of modelPresets(model)) {
         if (!presetGenerated(model, preset.id)) state.poseSelection.add(preset.id);
       }
@@ -2471,11 +2597,16 @@
     const freshStudio = model.style === 'studio' && model.poses.length === 0;
     $('pose-modal-title').textContent = `${model.name} · ${freshStudio ? '生成棚拍套图' : '生成新姿势'}`;
     const baseHint = model.style === 'studio'
-      ? '每张都从上传原图单独生成：保持脸、发型、肤色和体型，换成纯白棚拍背景、纯白圆领 T 恤、深色直筒长裤和白鞋，再切换站姿；原图只作参考，不会出现在姿势里。生成后会自动再做一次脸部还原（对照原图把脸换回去），时间和费用约为单次的两倍；仍不能保证完全像本人，生成后请先看效果再使用。'
-      : '每张都从原始全身照单独生成，保持脸、体型、衣服和背景不变，只改站姿。生成后会自动再做一次脸部还原（对照原图把脸换回去），时间和费用约为单次的两倍；仍不能保证完全像本人，生成后请先看效果再使用。';
+      ? '每张都从上传原图单独生成：保持脸、发型、肤色和体型，换成纯白棚拍背景、纯白圆领 T 恤、深色直筒长裤和白鞋，再切换站姿；原图只作参考，不会出现在姿势里。通用编辑模型不能保证完全像本人，生成后请先看效果再使用；点开始后会转到后台生成，可以关掉弹窗做别的，回来再看结果。'
+      : '每张都从原始全身照单独生成，保持脸、体型、衣服和背景不变，只改站姿。通用编辑模型不能保证完全像本人，生成后请先看效果再使用；点开始后会转到后台生成，可以关掉弹窗做别的，回来再看结果。';
     $('pose-modal-hint').textContent = model.preservePrompt
       ? `${baseHint} 保真关键词：${model.preservePrompt}`
       : baseHint;
+    const finishedText = poseJobFeedbackText(poseJobFor(model.id));
+    if (finishedText) {
+      poseError.textContent = finishedText;
+      poseError.hidden = false;
+    }
     renderPresetList();
     updatePoseFooter();
     updateCustomPoseState();
@@ -2487,90 +2618,47 @@
     openPoseModal();
   });
 
+  /** 提交后台任务：立即返回，进度由轮询更新。 */
+  async function startPoseJob(model, body) {
+    const response = await apiFetch(`/api/models/${encodeURIComponent(model.id)}/pose-jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = new Error(data.error || `生成失败 HTTP ${response.status}`);
+      error.status = response.status;
+      throw error;
+    }
+    applyPoseJobs([...Object.values(state.poseJobs).filter((job) => job.modelId !== data.job.modelId), data.job]);
+    if (data.budget) {
+      state.budget = data.budget;
+      renderHeader();
+    }
+    ensurePosePolling();
+  }
+
   async function generateSelectedPoses() {
     const model = currentModel();
-    if (!model || model.builtin || state.generatingPose) return;
+    if (!model || model.builtin || modelActiveJob(model.id)) return;
     const ids = modelPresets(model)
       .map((preset) => preset.id)
       .filter((id) => state.poseSelection.has(id) && !presetGenerated(model, id));
     if (ids.length === 0) return;
 
-    state.generatingPose = true;
     poseError.hidden = true;
     poseError.textContent = '';
-    for (const id of ids) {
-      state.poseStatus[id] = 'waiting';
-      delete state.poseErrors[id];
+    try {
+      await startPoseJob(model, { presetIds: ids });
+      for (const id of ids) state.poseSelection.delete(id);
+    } catch (error) {
+      poseError.textContent = error instanceof Error ? error.message : String(error);
+      poseError.hidden = false;
     }
     renderPresetList();
     updatePoseFooter();
     updateCustomPoseState();
-
-    let faceFixWarned = 0;
-    for (const presetId of ids) {
-      if (state.poseSelection.has(presetId) === false) continue;
-      state.poseStatus[presetId] = 'running';
-      renderPresetList();
-      updatePoseFooter();
-      let stop = false;
-      try {
-        const response = await apiFetch(`/api/models/${encodeURIComponent(model.id)}/poses`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ presetId }),
-        });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) {
-          const error = new Error(data.error || `生成失败 HTTP ${response.status}`);
-          error.status = response.status;
-          throw error;
-        }
-        model.poses.push(data.pose);
-        if (typeof data.sourcePoseId === 'string') model.sourcePoseId = data.sourcePoseId;
-        state.poseByModel[model.id] = data.pose.id;
-        state.poseSelection.delete(presetId);
-        delete state.poseStatus[presetId];
-        delete state.poseErrors[presetId];
-        if (data.faceFix && data.faceFix.refined === false) faceFixWarned += 1;
-        if (data.budget) {
-          state.budget = data.budget;
-          renderHeader();
-        }
-        renderModels();
-        renderPoses();
-        renderCombo();
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        state.poseStatus[presetId] = 'failed';
-        state.poseErrors[presetId] = message;
-        // 状态冲突（如该姿势已生成）时继续发只会重复失败；其余失败继续尝试下一张。
-        stop = error && error.status === 409;
-      }
-      renderPresetList();
-      updatePoseFooter();
-      if (stop) {
-        for (const id of ids) {
-          if (state.poseStatus[id] === 'waiting') delete state.poseStatus[id];
-        }
-        break;
-      }
-    }
-
-    state.generatingPose = false;
-    renderPresetList();
-    updatePoseFooter();
-    updateCustomPoseState();
-    // 汇总失败：具体原因已在各失败行内联显示，这里只给一句引导，避免只看到最后一条。
-    const failedIds = ids.filter((id) => state.poseStatus[id] === 'failed');
-    if (failedIds.length > 0) {
-      poseError.textContent = `${failedIds.length} 张生成失败，失败原因见对应行；可重新勾选后重试。`;
-      poseError.hidden = false;
-    }
-    if (faceFixWarned > 0) {
-      const message = `${faceFixWarned} 张脸部还原未成功，已使用初版；不满意可删掉该姿势重新生成。`;
-      poseError.textContent = poseError.textContent ? `${poseError.textContent} ${message}` : message;
-      poseError.hidden = false;
-    }
     renderModels();
     renderPoses();
     renderCombo();
@@ -2581,10 +2669,10 @@
     void generateSelectedPoses();
   });
 
-  /** 生成一张自定义动作：与预设生成共用同一接口，只换请求体为 { customPrompt }。 */
+  /** 生成一张自定义动作：提交后台任务，请求体为 { customPrompt }。 */
   async function generateCustomPose() {
     const model = currentModel();
-    if (!model || model.builtin || state.generatingPose) return;
+    if (!model || model.builtin || modelActiveJob(model.id)) return;
     const customPrompt = poseCustomInput ? poseCustomInput.value.trim() : '';
     if (!customPrompt) {
       poseError.textContent = '请先填写自定义动作描述';
@@ -2592,53 +2680,22 @@
       return;
     }
 
-    state.generatingPose = true;
     poseError.hidden = true;
     poseError.textContent = '';
-    renderPresetList();
-    updatePoseFooter();
-    updateCustomPoseState();
-
     try {
-      const response = await apiFetch(`/api/models/${encodeURIComponent(model.id)}/poses`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ customPrompt }),
-      });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        const error = new Error(data.error || `生成失败 HTTP ${response.status}`);
-        error.status = response.status;
-        throw error;
-      }
-      model.poses.push(data.pose);
-      if (typeof data.sourcePoseId === 'string') model.sourcePoseId = data.sourcePoseId;
-      state.poseByModel[model.id] = data.pose.id;
+      await startPoseJob(model, { customPrompt });
       if (poseCustomInput) poseCustomInput.value = '';
-      if (data.faceFix && data.faceFix.refined === false) {
-        poseError.textContent = '姿势已生成，但脸部还原未成功，已使用初版；不满意可删掉该姿势重新生成。';
-        poseError.hidden = false;
-      }
-      if (data.budget) {
-        state.budget = data.budget;
-        renderHeader();
-      }
-      renderModels();
-      renderPoses();
-      renderCombo();
     } catch (error) {
       poseError.textContent = `自定义动作生成失败：${error instanceof Error ? error.message : String(error)}`;
       poseError.hidden = false;
-    } finally {
-      state.generatingPose = false;
-      renderPresetList();
-      updatePoseFooter();
-      updateCustomPoseState();
-      renderModels();
-      renderPoses();
-      renderCombo();
-      updateStart();
     }
+    renderPresetList();
+    updatePoseFooter();
+    updateCustomPoseState();
+    renderModels();
+    renderPoses();
+    renderCombo();
+    updateStart();
   }
 
   if (poseCustomInput) {
@@ -2750,20 +2807,28 @@
   // ---------- 提交试衣 ----------
 
   let timer;
+  let progressStartedAtMs;
 
-  /** 按等待时长给出诚实的阶段文案（同步请求拿不到真实阶段）。 */
+  /** 按等待时长给出诚实的阶段文案（拿不到真实阶段）。 */
   function progressLabel(seconds) {
     if (seconds < 5) return '正在提交…';
     if (seconds <= 90) return `云端生成中，已等待 ${seconds} 秒`;
     return `仍在生成，已等待 ${seconds} 秒（通常 30–90 秒，最长约 7 分钟）`;
   }
 
-  function startProgress() {
-    const startedAt = Date.now();
+  /** 显示进度并每秒更新；startedAtMs 用任务的服务端开始时间，刷新后恢复时等待秒数也连续。 */
+  function startProgress(startedAtMs = Date.now()) {
+    const startedAt = Number.isFinite(startedAtMs) ? startedAtMs : Date.now();
+    // 同一个任务轮询刷新时只更新时间文案，不重置计时、不重复滚动。
+    if (timer && progressStartedAtMs === startedAt) {
+      progressText.textContent = progressLabel(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+      return;
+    }
+    progressStartedAtMs = startedAt;
+    clearInterval(timer);
     progressEl.hidden = false;
-    progressText.textContent = '正在提交…';
     const tick = () => {
-      const seconds = Math.floor((Date.now() - startedAt) / 1000);
+      const seconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
       progressText.textContent = progressLabel(seconds);
     };
     tick();
@@ -2776,11 +2841,82 @@
 
   function stopProgress() {
     clearInterval(timer);
+    timer = undefined;
+    progressStartedAtMs = undefined;
     progressEl.hidden = true;
   }
 
+  // ---------- 后台试衣任务 ----------
+
+  let tryonPollTimer = null;
+  let tryonPollBusy = false;
+
+  /** 用服务端任务快照替换本地状态，并让进度区/按钮/结果区跟着当前任务状态走。 */
+  function applyTryonJobs(jobs) {
+    if (!Array.isArray(jobs)) return;
+    state.tryonJobs = jobs.filter((job) => job && typeof job.id === 'string');
+    const active = activeTryonJob();
+    if (active) {
+      resultEl.classList.add('is-stale');
+      startProgress(Date.parse(active.startedAt));
+    } else {
+      stopProgress();
+      resultEl.classList.remove('is-stale');
+    }
+    updateStart();
+    renderWardrobe();
+  }
+
+  /** 任务结束（成功或失败）只处理一次：显示结果/错误并刷新历史。 */
+  function finishTryonJob(job, options = {}) {
+    if (!job || job.status === 'running' || state.handledTryonJobId === job.id) return;
+    state.handledTryonJobId = job.id;
+    if (job.status === 'succeeded' && job.result) {
+      showResult(job.result);
+    } else {
+      showError(job.error || '试衣失败');
+    }
+    if (options.refresh !== false) void refreshHistory();
+  }
+
+  /** 有任务在跑时每 2 秒拉一次任务状态；没有任务时停表。 */
+  function ensureTryonPolling() {
+    if (!activeTryonJob()) {
+      if (tryonPollTimer) clearTimeout(tryonPollTimer);
+      tryonPollTimer = null;
+      return;
+    }
+    if (tryonPollTimer || tryonPollBusy) return;
+    tryonPollTimer = setTimeout(() => {
+      tryonPollTimer = null;
+      void pollTryonJobs();
+    }, 2000);
+  }
+
+  async function pollTryonJobs() {
+    if (tryonPollBusy) return;
+    tryonPollBusy = true;
+    try {
+      const response = await apiFetch('/api/tryon-jobs');
+      if (response.ok) {
+        const data = await response.json().catch(() => ({}));
+        if (data.budget) {
+          state.budget = data.budget;
+          renderHeader();
+        }
+        applyTryonJobs(data.jobs ?? []);
+        finishTryonJob(latestTryonJob());
+      }
+    } catch {
+      // 网络抖动：下一次轮询再试。
+    } finally {
+      tryonPollBusy = false;
+      ensureTryonPolling();
+    }
+  }
+
   startBtn.addEventListener('click', async () => {
-    if (state.busy) return;
+    if (state.busy || activeTryonJob()) return;
     clearError();
     state.busy = true;
     updateStart();
@@ -2800,7 +2936,8 @@
     };
 
     try {
-      const response = await apiFetch('/api/tryon', {
+      // 后台试衣：立即返回任务，生成在服务端继续；刷新页面后从 bootstrap / 轮询恢复。
+      const response = await apiFetch('/api/tryon-jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -2813,29 +2950,39 @@
         error.fallback = data.fallback;
         throw error;
       }
-      showResult(data);
+      if (data.budget) {
+        state.budget = data.budget;
+        renderHeader();
+      }
+      applyTryonJobs(data.job ? [data.job] : []);
+      ensureTryonPolling();
     } catch (error) {
-      showError(error instanceof Error ? error.message : String(error));
-      const code = error && typeof error === 'object' ? error.code : undefined;
-      if ((code === 'IMPORT_EXPIRED' || code === 'IMPORT_NOT_FOUND') && state.upload?.kind === 'import') {
-        state.upload = undefined;
-        state.productImport.loading = false;
-        state.productImport.result = undefined;
-        state.productImport.error = '解析结果已过期或不存在，请重新解析链接，或手动上传图片。';
-        state.productImport.fallback = true;
-        renderProductImport();
-        renderUpload();
-        renderCombo();
-        updateStart();
+      if (error && error.status === 409) {
+        // 别的标签页或刷新前提交的任务还在跑：直接接管它的进度。
+        await pollTryonJobs();
+      } else {
+        showError(error instanceof Error ? error.message : String(error));
+        const code = error && typeof error === 'object' ? error.code : undefined;
+        if ((code === 'IMPORT_EXPIRED' || code === 'IMPORT_NOT_FOUND') && state.upload?.kind === 'import') {
+          state.upload = undefined;
+          state.productImport.loading = false;
+          state.productImport.result = undefined;
+          state.productImport.error = '解析结果已过期或不存在，请重新解析链接，或手动上传图片。';
+          state.productImport.fallback = true;
+          renderProductImport();
+          renderUpload();
+          renderCombo();
+        }
       }
     } finally {
-      stopProgress();
-      resultEl.classList.remove('is-stale');
       state.busy = false;
+      // 没有后台任务在跑时才收起进度/去掉半透明；任务在跑时进度区由 applyTryonJobs 接管。
+      if (!activeTryonJob()) {
+        stopProgress();
+        resultEl.classList.remove('is-stale');
+      }
       updateStart();
       renderWardrobe();
-      // 无论成功失败都刷新历史：厂商失败也会在服务端落一条记录。
-      await refreshHistory();
     }
   });
 
@@ -4078,6 +4225,7 @@
       state.wardrobeColors = Array.isArray(wardrobePayload.colors) ? wardrobePayload.colors : [];
       state.relay = data.relay;
       state.budget = data.budget;
+      applyPoseJobs(data.poseJobs ?? []);
       if (data.me) state.me = data.me;
       applyHostedVisibility();
       hideAuthGate();
@@ -4098,6 +4246,12 @@
       state.historyHasMore = Boolean(data.historyHasMore);
       renderHistory();
       updateStart();
+      ensurePosePolling();
+      // 后台试衣任务：进行中的恢复进度并继续轮询，刚完成的直接显示结果。
+      applyTryonJobs(Array.isArray(data.tryonJobs) ? data.tryonJobs : []);
+      const latestJob = latestTryonJob();
+      if (latestJob && latestJob.status !== 'running') finishTryonJob(latestJob, { refresh: false });
+      ensureTryonPolling();
     } catch (error) {
       showError(`读取配置失败：${error instanceof Error ? error.message : String(error)}`);
     }

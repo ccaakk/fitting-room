@@ -11,6 +11,7 @@ import {
   describeGeminiFailure,
   estimateRelayCost,
   extractGeminiImage,
+  FACE_IDENTITY_SUFFIX,
   extractRelayTaskId,
   parseRelayStatus,
   planRelay,
@@ -53,11 +54,11 @@ const IMAGES = [
 test('relay prompt keeps the person and targets the right garment', () => {
   const topPrompt = buildRelayPrompt(makeCase());
   assert.match(topPrompt, /Image 1 is the person/);
-  assert.match(topPrompt, /Keep the same face/);
+  assert.match(topPrompt, /Keep the person's face/);
   assert.match(topPrompt, /Replace the person's top/);
   assert.match(topPrompt, /no logo/i);
   // 多姿势：试衣必须保留人物图的姿势和朝向，不能强制转回正面。
-  assert.match(topPrompt, /pose, viewing angle/);
+  assert.match(topPrompt, /Keep the same pose, viewing angle/);
   assert.match(topPrompt, /keeping the pose and viewing angle from image 1/);
   assert.doesNotMatch(topPrompt, /front view/i);
 
@@ -106,10 +107,12 @@ test('relay prompt demands exact garment colors and removal of original clothing
   assert.match(prompt, /never copy or swap colors, patterns or logos between different garment images/);
 });
 
-test('relay prompt keeps the face locked and asks for a real, non-AI-looking photo', () => {
+test('relay prompt keeps the face locked at the end and asks for a real, non-AI-looking photo', () => {
   const prompt = buildRelayPrompt(makeCase());
-  assert.match(prompt, /locked region copied from Image 1/);
-  assert.match(prompt, /generic or idealized face/);
+  assert.ok(prompt.endsWith(FACE_IDENTITY_SUFFIX), '锁脸后缀应压在最后一行');
+  assert.match(prompt, /facial structure/i);
+  assert.match(prompt, /Do not beautify, smooth, slim, or restyle them/i);
+  assert.equal(prompt.split("Keep the person's face").length - 1, 1);
   assert.match(prompt, /not AI-generated/i);
   assert.match(prompt, /visible pores/i);
   assert.match(prompt, /plastic or waxy skin/i);

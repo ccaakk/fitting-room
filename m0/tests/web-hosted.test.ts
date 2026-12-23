@@ -1846,3 +1846,187 @@ test('readHostedEnv parses and validates hosted environment', () => {
   assert.throws(() => readHostedEnv({ COOKIE_SECURE: 'maybe' }), /COOKIE_SECURE/);
   assert.throws(() => readHostedEnv({ TRUST_PROXY: 'maybe' }), /TRUST_PROXY/);
 });
+
+test('pose jobs are isolated per hosted user', async () => {
+  let gateResolve: (() => void) | undefined;
+  let blockNext = true;
+  const poseImage = await sharp({ create: { width: 8, height: 8, channels: 3, background: '#00ff00' } })
+    .jpeg()
+    .toBuffer();
+  const extraDeps = {
+    generatePose: async (input: { modelId: string; preset: { id: string } }): Promise<{ record: PoseRunRecord; image?: Buffer }> => {
+      if (blockNext) {
+        blockNext = false;
+        await new Promise<void>((resolve) => {
+          gateResolve = resolve;
+        });
+      }
+      const now = new Date().toISOString();
+      return {
+        record: {
+          kind: 'pose',
+          runId: `hosted-job-${input.preset.id}`,
+          modelId: input.modelId,
+          presetId: input.preset.id,
+          provider: 'relay',
+          startedAt: now,
+          finishedAt: now,
+          durationMs: 1,
+          status: 'succeeded',
+          estimatedCostCny: 0.05,
+          estimatedSummary: '托管后台任务',
+        },
+        image: poseImage,
+      };
+    },
+  };
+  const ctx = await startHosted({ extraDeps });
+  try {
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
+
+    const created = await call(ctx.port, 'POST', '/api/models', {
+      cookie: aliceCookie,
+      body: { name: 'Alice 的模特', dataUrl: await jpegDataUrl() },
+    });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    const modelId = created.json.model.id;
+
+    const started = await call(ctx.port, 'POST', `/api/models/${modelId}/pose-jobs`, {
+      cookie: aliceCookie,
+      body: { presetIds: ['side-45'] },
+    });
+    assert.equal(started.status, 200, JSON.stringify(started.json));
+    assert.equal(started.json.job.active, true);
+
+    // 同一个任务表里按用户隔离：Bob 看不到 Alice 的任务，也不能动她的模特。
+    assert.deepEqual((await call(ctx.port, 'GET', '/api/pose-jobs', { cookie: bobCookie })).json.jobs, []);
+    assert.deepEqual((await call(ctx.port, 'GET', '/api/bootstrap', { cookie: bobCookie })).json.poseJobs, []);
+    const aliceJobs = await call(ctx.port, 'GET', '/api/pose-jobs', { cookie: aliceCookie });
+    assert.equal(aliceJobs.json.jobs.length, 1);
+    assert.equal(aliceJobs.json.jobs[0].modelId, modelId);
+    const aliceBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
+    assert.equal(aliceBoot.json.poseJobs.length, 1);
+    const bobStart = await call(ctx.port, 'POST', `/api/models/${modelId}/pose-jobs`, {
+      cookie: bobCookie,
+      body: { presetIds: ['walking'] },
+    });
+    assert.equal(bobStart.status, 404);
+    const bobDelete = await call(ctx.port, 'DELETE', `/api/models/${modelId}`, { cookie: bobCookie });
+    assert.equal(bobDelete.status, 404);
+    assert.equal((await call(ctx.port, 'GET', '/api/pose-jobs', { cookie: aliceCookie })).json.jobs[0].active, true);
+
+    gateResolve!();
+    const startedAt = Date.now();
+    let finalJob: any;
+    for (;;) {
+      finalJob = (await call(ctx.port, 'GET', '/api/pose-jobs', { cookie: aliceCookie })).json.jobs[0];
+      if (finalJob && finalJob.active === false) break;
+      if (Date.now() - startedAt > 3000) throw new Error('等待后台任务结束超时');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(finalJob.items[0].status, 'succeeded');
+    assert.equal(finalJob.items[0].sourcePoseId, 'source');
+    assert.deepEqual((await call(ctx.port, 'GET', '/api/pose-jobs', { cookie: bobCookie })).json.jobs, []);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('tryon jobs are isolated per hosted user and reject over-cap submissions up front', async () => {
+  let gateResolve: (() => void) | undefined;
+  let gateBlocked = true;
+  let calls = 0;
+  const extraDeps = {
+    execute: async (): Promise<RunRecord> => {
+      calls += 1;
+      if (gateBlocked) {
+        gateBlocked = false;
+        await new Promise<void>((resolve) => {
+          gateResolve = resolve;
+        });
+      }
+      const runId = `hosted-tryon-${calls}`;
+      const now = new Date().toISOString();
+      return {
+        kind: 'tryon',
+        runId,
+        caseId: 'hosted-tryon-case',
+        provider: 'relay',
+        mode: 'single',
+        startedAt: now,
+        finishedAt: now,
+        durationMs: 1,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        estimatedSummary: '托管后台试衣',
+        resultFile: `users/1/runs/${runId}/result.jpg`,
+      };
+    },
+  };
+  const ctx = await startHosted({ extraDeps });
+  try {
+    const adminCookie = await login(ctx.port, 'admin', 'admin-password-1');
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
+
+    const started = await call(ctx.port, 'POST', '/api/tryon-jobs', {
+      cookie: aliceCookie,
+      body: { personId: 'modelFemale', garmentIds: ['topTee'] },
+    });
+    assert.equal(started.status, 200, JSON.stringify(started.json));
+    assert.equal(started.json.job.status, 'running');
+    assert.equal(calls, 1);
+
+    // 同一个任务表里按用户隔离：Bob 看不到 Alice 的任务，自己可以另开一个。
+    assert.deepEqual((await call(ctx.port, 'GET', '/api/tryon-jobs', { cookie: bobCookie })).json.jobs, []);
+    assert.deepEqual((await call(ctx.port, 'GET', '/api/bootstrap', { cookie: bobCookie })).json.tryonJobs, []);
+    const aliceJobs = await call(ctx.port, 'GET', '/api/tryon-jobs', { cookie: aliceCookie });
+    assert.equal(aliceJobs.json.jobs.length, 1);
+    assert.equal(aliceJobs.json.jobs[0].id, started.json.job.id);
+    const bobStarted = await call(ctx.port, 'POST', '/api/tryon-jobs', {
+      cookie: bobCookie,
+      body: { personId: 'modelFemale', garmentIds: ['topTee'] },
+    });
+    assert.equal(bobStarted.status, 200, JSON.stringify(bobStarted.json));
+    assert.equal(bobStarted.json.job.status, 'running');
+    assert.notEqual(bobStarted.json.job.id, started.json.job.id);
+
+    // 超月额度在入队时就拒绝，不创建任务、不调用执行。
+    const cap = await call(ctx.port, 'PATCH', `/api/admin/users/${ctx.bobId}`, {
+      cookie: adminCookie,
+      body: { monthlyCapCny: 0.01 },
+    });
+    assert.equal(cap.status, 200);
+    const overCap = await call(ctx.port, 'POST', '/api/tryon-jobs', {
+      cookie: bobCookie,
+      body: { personId: 'modelFemale', garmentIds: ['topTee'] },
+    });
+    assert.equal(overCap.status, 403, JSON.stringify(overCap.json));
+    assert.match(overCap.json.error, /本月额度不足/);
+
+    gateResolve!();
+    const startedAt = Date.now();
+    let aliceJob: any;
+    for (;;) {
+      aliceJob = (await call(ctx.port, 'GET', '/api/tryon-jobs', { cookie: aliceCookie })).json.jobs[0];
+      if (aliceJob && aliceJob.status !== 'running') break;
+      if (Date.now() - startedAt > 3000) throw new Error('等待后台试衣任务结束超时');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(aliceJob.status, 'succeeded');
+    assert.equal(aliceJob.result.resultUrl, `/media/run/${aliceJob.result.record.runId}/result`);
+
+    // 旧的同步接口仍返回原结构。
+    const legacy = await call(ctx.port, 'POST', '/api/tryon', {
+      cookie: aliceCookie,
+      body: { personId: 'modelFemale', garmentIds: ['dress'] },
+    });
+    assert.equal(legacy.status, 200, JSON.stringify(legacy.json));
+    assert.ok(legacy.json.record.runId);
+    assert.equal(legacy.json.resultUrl, `/media/run/${legacy.json.record.runId}/result`);
+    assert.ok(legacy.json.budget);
+  } finally {
+    await ctx.close();
+  }
+});

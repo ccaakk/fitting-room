@@ -9,13 +9,11 @@ import type { AppConfig } from '../src/config.ts';
 import { findPosePreset, makeCustomPosePreset } from '../src/model-presets.ts';
 import {
   assertPoseReady,
-  buildFaceFixPrompt,
-  buildFaceFixRequest,
   buildPosePrompt,
   buildPoseRequest,
   runPoseGeneration,
-  runPoseWithFaceFix,
 } from '../src/pose-gen.ts';
+import { FACE_IDENTITY_SUFFIX } from '../src/providers/relay-media.ts';
 import { RunBlockedError } from '../src/run-service.ts';
 import type { PoseRunRecord, ProviderRunResult } from '../src/types.ts';
 
@@ -48,7 +46,7 @@ async function tinyJpeg(): Promise<Buffer> {
 test('pose prompt locks identity, outfit and background but does not force front view', () => {
   const preset = findPosePreset('side-45')!;
   const prompt = buildPosePrompt(preset);
-  assert.match(prompt, /same face/i);
+  assert.match(prompt, /Keep the person's face/i);
   assert.match(prompt, /same outfit/i);
   assert.match(prompt, /same background/i);
   assert.match(prompt, /45 degrees/i);
@@ -60,7 +58,7 @@ test('studio pose prompt keeps identity but replaces outfit and background', () 
   const preset = findPosePreset('studio-front')!;
   assert.equal(preset.studioOnly, true);
   const prompt = buildPosePrompt(preset, 'studio');
-  assert.match(prompt, /same face/i);
+  assert.match(prompt, /Keep the person's face/i);
   assert.match(prompt, /plain white crew-neck T-shirt/i);
   assert.match(prompt, /plain dark straight-leg trousers/i);
   assert.match(prompt, /plain white low-top sneakers/i);
@@ -69,9 +67,9 @@ test('studio pose prompt keeps identity but replaces outfit and background', () 
   assert.match(prompt, /Remove the original clothing/i);
   assert.match(prompt, /whole body from the top of the head to the feet/i);
   assert.match(prompt, /symmetrical catalog pose/i);
-  assert.match(prompt, /Do not beautify or retouch/i);
-  assert.match(prompt, /real body shape/i);
-  assert.match(prompt, /unretouched/i);
+  assert.match(prompt, /Do not beautify, smooth, slim, or restyle/i);
+  assert.match(prompt, /same real body/i);
+  assert.match(prompt, /unedited real photo/i);
   assert.doesNotMatch(prompt, /Keep the same outfit/i);
   assert.doesNotMatch(prompt, /Keep the same background/i);
 
@@ -82,27 +80,16 @@ test('studio pose prompt keeps identity but replaces outfit and background', () 
   assert.doesNotMatch(originalPrompt, /studio backdrop/i);
 });
 
-test('pose prompts make identity preservation the top priority with concrete facial features', () => {
-  for (const mode of ['original', 'studio'] as const) {
-    const prompt = buildPosePrompt(findPosePreset('walking')!, mode);
-    assert.match(prompt, /top priority/i);
-    assert.match(prompt, /not generating a new person/i);
-    assert.match(prompt, /face shape/i);
-    assert.match(prompt, /eye shape/i);
-    assert.match(prompt, /nose shape/i);
-    assert.match(prompt, /lip shape/i);
-    assert.match(prompt, /generic or idealized face/i);
-    assert.match(prompt, /facial proportions/i);
-  }
-});
-
-test('both pose prompts name Image 1 as the reference, treat the face as locked and end with a face check', () => {
+test('both pose prompts end with the shared face identity suffix as the very last line', () => {
   for (const mode of ['original', 'studio'] as const) {
     const prompt = buildPosePrompt(findPosePreset('walking')!, mode);
     assert.match(prompt, /Image 1 is the source photo/i);
-    assert.match(prompt, /locked, read-only region/i);
-    assert.match(prompt, /copied from Image 1, not regenerated/i);
-    assert.match(prompt, /Final check: compare the face with Image 1/i);
+    assert.ok(prompt.endsWith(FACE_IDENTITY_SUFFIX), '锁脸后缀应压在最后一行');
+    assert.match(prompt, /facial structure/i);
+    assert.match(prompt, /Do not beautify, smooth, slim, or restyle them/i);
+    assert.match(prompt, /unambiguously the same person/i);
+    // 只保留一处身份约束，避免多处重复稀释重点。
+    assert.equal(prompt.split("Keep the person's face").length - 1, 1);
     // 去 AI 味：真实照片质感 + 拒绝塑料皮肤/磨皮。
     assert.match(prompt, /not AI-generated/i);
     assert.match(prompt, /visible pores/i);
@@ -196,8 +183,7 @@ test('custom pose prompt keeps identity lock and adds a Chinese-instruction hint
   for (const mode of ['original', 'studio'] as const) {
     const prompt = buildPosePrompt(preset, mode);
     assert.ok(prompt.includes('侧身倚靠，一手撩头发'));
-    assert.match(prompt, /top priority/i);
-    assert.match(prompt, /same face/i);
+    assert.match(prompt, /Keep the person's face/i);
     assert.match(prompt, /whole body from the top of the head to the feet/i);
     assert.match(prompt, /may be written in Chinese/i);
   }
@@ -492,183 +478,6 @@ test('pose generation uses the gemini generateContent endpoint end to end', asyn
     assert.match(response, /<.* bytes>/);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-
-test('face fix prompt treats Image 1 as identity and Image 2 as the pose to edit', () => {
-  const prompt = buildFaceFixPrompt('不要改动脸型和五官');
-  assert.match(prompt, /Image 1 is the original source photo/i);
-  assert.match(prompt, /Image 2 is the target image/i);
-  assert.match(prompt, /Edit Image 2 only/i);
-  assert.match(prompt, /head, face and hair in Image 2 with the exact head, face and hair from Image 1/i);
-  assert.match(prompt, /face shape/i);
-  assert.match(prompt, /Do not beautify or retouch/i);
-  assert.match(prompt, /Everything except the head, face and hair must stay exactly as in Image 2/i);
-  assert.match(prompt, /Do not take the pose, body, clothing, accessories or background from Image 1/i);
-  assert.match(prompt, /not AI-generated/i);
-  assert.match(prompt, /Final check: compare the face with Image 1/i);
-  assert.ok(prompt.includes('不要改动脸型和五官'));
-  assert.doesNotMatch(buildFaceFixPrompt(), /Additional requirements from the user/);
-});
-
-test('face fix request sends the original first and the pose second in both protocols', async () => {
-  const reference = { bytes: await tinyJpeg(), mime: 'image/jpeg' };
-  const poseBytes = await sharp({ create: { width: 24, height: 36, channels: 3, background: '#aa8844' } })
-    .jpeg()
-    .toBuffer();
-  const pose = { bytes: poseBytes, mime: 'image/jpeg' };
-
-  const media = buildFaceFixRequest(reference, pose, makeConfig().relay) as any;
-  assert.equal(media.model, 'tt-image-2.5');
-  assert.equal(media.params.images.length, 2);
-  assert.equal(media.params.images[0], `data:image/jpeg;base64,${reference.bytes.toString('base64')}`);
-  assert.equal(media.params.images[1], `data:image/jpeg;base64,${poseBytes.toString('base64')}`);
-  assert.equal(media.params.aspect_ratio, '2:3');
-  assert.equal(media.params.resolution, '2K');
-  assert.equal(media.params.version, 'flare');
-  assert.match(media.prompt, /Edit Image 2 only/i);
-
-  const gemini = buildFaceFixRequest(
-    reference,
-    pose,
-    { ...makeConfig().relay, model: 'banana-3', protocol: 'gemini' },
-  ) as any;
-  const parts = gemini.contents[0].parts as any[];
-  assert.equal(parts.length, 3);
-  assert.equal(Buffer.from(parts[0].inlineData.data, 'base64').equals(reference.bytes), true);
-  assert.equal(Buffer.from(parts[1].inlineData.data, 'base64').equals(poseBytes), true);
-  assert.match(parts[2].text, /Edit Image 2 only/i);
-  assert.deepEqual(gemini.generationConfig.imageConfig, { aspectRatio: '2:3', imageSize: '2K' });
-});
-
-test('pose generation with face fix swaps in the restored image and records both calls', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'm0-pose-facefix-'));
-  try {
-    const ledger: PoseRunRecord[] = [];
-    const prompts: string[] = [];
-    const imageCounts: number[] = [];
-    const colors = ['#cc2222', '#22aa44'];
-    let call = 0;
-    const outcome = await runPoseWithFaceFix({
-      modelId: 'md-fix',
-      preset: findPosePreset('side-45')!,
-      source: { bytes: await tinyJpeg(), mime: 'image/jpeg' },
-      config: makeConfig(),
-      runsDir: dir,
-      recordLedger: (record) => ledger.push(record),
-      execute: async (_config, body): Promise<ProviderRunResult> => {
-        prompts.push(String(body.prompt ?? ''));
-        imageCounts.push((body.params as any).images.length);
-        const color = colors[Math.min(call, colors.length - 1)]!;
-        call += 1;
-        const image = await sharp({ create: { width: 24, height: 36, channels: 3, background: color } })
-          .jpeg()
-          .toBuffer();
-        return {
-          status: 'succeeded',
-          providerTaskId: `task-${call}`,
-          resultUrl: `data:image/jpeg;base64,${image.toString('base64')}`,
-          totalLatencyMs: 10,
-        };
-      },
-    });
-
-    assert.equal(outcome.refined, true);
-    assert.equal(outcome.record.status, 'succeeded');
-    assert.match(outcome.record.estimatedSummary, /^姿势修脸 /);
-    assert.ok(outcome.image);
-    const fixedImage = outcome.image!;
-    const stats = await sharp(fixedImage).stats();
-    assert.ok(stats.channels[1]!.mean > stats.channels[0]!.mean, '返回的应是二次修脸（绿色）那张');
-    assert.equal(ledger.length, 2);
-    assert.match(ledger[0]!.estimatedSummary, /^姿势生成 /);
-    assert.match(ledger[1]!.estimatedSummary, /^姿势修脸 /);
-    assert.equal(ledger[1]!.estimatedCostCny, 0.05);
-
-    assert.equal(prompts.length, 2);
-    assert.match(prompts[0]!, /Change only the pose/i);
-    assert.deepEqual(imageCounts, [1, 2]);
-    assert.match(prompts[1]!, /Edit Image 2 only/i);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('face fix failure falls back to the first pose image instead of failing the pose', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'm0-pose-facefix-fail-'));
-  try {
-    const ledger: PoseRunRecord[] = [];
-    let call = 0;
-    const outcome = await runPoseWithFaceFix({
-      modelId: 'md-fix-fail',
-      preset: findPosePreset('side-45')!,
-      source: { bytes: await tinyJpeg(), mime: 'image/jpeg' },
-      config: makeConfig(),
-      runsDir: dir,
-      recordLedger: (record) => ledger.push(record),
-      execute: async (): Promise<ProviderRunResult> => {
-        call += 1;
-        if (call === 1) {
-          return {
-            status: 'succeeded',
-            providerTaskId: 'task-ok',
-            resultUrl: `data:image/jpeg;base64,${(await tinyJpeg()).toString('base64')}`,
-            totalLatencyMs: 10,
-          };
-        }
-        return { status: 'failed', totalLatencyMs: 5, error: '云端失败 https://signed.example/x?sign=secret' };
-      },
-    });
-
-    assert.equal(outcome.refined, false);
-    assert.equal(outcome.record.status, 'succeeded');
-    assert.ok(outcome.image && outcome.image.length > 0);
-    assert.ok(outcome.faceFixError);
-    assert.doesNotMatch(outcome.faceFixError ?? '', /sign=secret/);
-    assert.equal(ledger.length, 2);
-    assert.equal(ledger[1]!.status, 'failed');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('face fix quota rejection still returns the first pose image', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'm0-pose-facefix-quota-'));
-  try {
-    let reserves = 0;
-    const settled: string[] = [];
-    const outcome = await runPoseWithFaceFix({
-      modelId: 'md-fix-quota',
-      preset: findPosePreset('side-45')!,
-      source: { bytes: await tinyJpeg(), mime: 'image/jpeg' },
-      config: makeConfig(),
-      runsDir: dir,
-      recorder: {
-        reserve: (input: { runId: string }) => {
-          reserves += 1;
-          if (reserves > 1) throw new Error('本月额度不足');
-          return { runId: input.runId, estimate: 0.05 } as any;
-        },
-        settle: (record: PoseRunRecord) => {
-          settled.push(record.estimatedSummary);
-        },
-      } as any,
-      execute: async (): Promise<ProviderRunResult> => ({
-        status: 'succeeded',
-        providerTaskId: 'task-q',
-        resultUrl: `data:image/jpeg;base64,${(await tinyJpeg()).toString('base64')}`,
-        totalLatencyMs: 10,
-      }),
-    });
-
-    assert.equal(outcome.refined, false);
-    assert.equal(outcome.record.status, 'succeeded');
-    assert.ok(outcome.image && outcome.image.length > 0);
-    assert.match(outcome.faceFixError ?? '', /额度不足/);
-    assert.equal(settled.length, 1);
-  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

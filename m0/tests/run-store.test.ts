@@ -9,6 +9,7 @@ import { planCase } from '../src/plan.ts';
 import { runPoseGeneration } from '../src/pose-gen.ts';
 import { executeCase, AssetUrlResolver } from '../src/runner.ts';
 import {
+  assertQuotaAvailable,
   dbRunRecorder,
   getRunById,
   listAdminRuns,
@@ -622,4 +623,16 @@ test('listAdminRuns lists all users, searches and filters across users', async (
   } finally {
     ctx.cleanup();
   }
+});
+
+test('assertQuotaAvailable applies the same monthly cap rule as reserveRun', () => {
+  assert.doesNotThrow(() => assertQuotaAvailable(0, 0.05, null));
+  assert.doesNotThrow(() => assertQuotaAvailable(9.95, 0.05, 10));
+  assert.throws(
+    () => assertQuotaAvailable(9.96, 0.05, 10),
+    (error: unknown) =>
+      error instanceof QuotaExceededError &&
+      error.status === 403 &&
+      error.message === '本月额度不足：上限 ¥10.00，已用 ¥9.96，本次预估 ¥0.05',
+  );
 });

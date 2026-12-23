@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,7 +13,7 @@ import { ModelStore } from '../src/models.ts';
 import type { CasePlan } from '../src/plan.ts';
 import { RunBlockedError } from '../src/run-service.ts';
 import { RelaySettingsStore } from '../src/settings.ts';
-import type { AssetMap, PoseRunRecord, RunRecord } from '../src/types.ts';
+import type { AssetMap, PoseRunRecord, RunRecord, StoredRunRecord } from '../src/types.ts';
 import { WardrobeStore } from '../src/wardrobe.ts';
 import {
   buildTryonCase,
@@ -1542,5 +1542,240 @@ test('preview server rejects relay settings changes when no settings store is wi
     assert.match(response.json.error, /设置未初始化/);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('pose jobs run in the background, are visible after refresh and can be cancelled by deleting the model', async () => {
+  mkdirSync(RUNS_DIR, { recursive: true });
+  const dir = mkdtempSync(join(RUNS_DIR, 'test-pose-jobs-'));
+  const models = new ModelStore(dir, ASSETS, null);
+  const calls: string[] = [];
+  let firstGate: { resolve: () => void } | undefined;
+  let gateBlocked = true;
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    generatePose: async ({ modelId, preset }) => {
+      calls.push(preset.id);
+      if (gateBlocked) {
+        gateBlocked = false;
+        await new Promise<void>((resolve) => {
+          firstGate = { resolve };
+        });
+      }
+      const record: PoseRunRecord = {
+        kind: 'pose',
+        runId: `pose-job-${preset.id}`,
+        modelId,
+        presetId: preset.id,
+        provider: 'relay',
+        startedAt: '2026-12-21T00:00:00.000Z',
+        finishedAt: '2026-12-21T00:00:10.000Z',
+        durationMs: 10_000,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        estimatedSummary: '后台测试姿势',
+      };
+      return { record, image: await tinyJpeg() };
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  const waitJob = async (): Promise<any> => {
+    const startedAt = Date.now();
+    for (;;) {
+      const response = await jsonRequest(port, 'GET', '/api/pose-jobs');
+      const job = response.json.jobs?.[0];
+      if (job && job.active === false) return job;
+      if (Date.now() - startedAt > 3000) throw new Error('等待后台任务结束超时');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  try {
+    const created = await jsonRequest(port, 'POST', '/api/models', { name: '后台模特', dataUrl: await jpegDataUrl() });
+    const model = created.json.model;
+
+    const badBoth = await jsonRequest(port, 'POST', `/api/models/${model.id}/pose-jobs`, {
+      presetIds: ['side-45'],
+      customPrompt: '叉腰',
+    });
+    assert.equal(badBoth.status, 400);
+    const badPreset = await jsonRequest(port, 'POST', `/api/models/${model.id}/pose-jobs`, { presetIds: ['nope'] });
+    assert.equal(badPreset.status, 400);
+    const builtin = await jsonRequest(port, 'POST', '/api/models/modelFemale/pose-jobs', { presetIds: ['side-45'] });
+    assert.equal(builtin.status, 409);
+    const empty = await jsonRequest(port, 'POST', `/api/models/${model.id}/pose-jobs`, {});
+    assert.equal(empty.status, 400);
+    assert.equal(calls.length, 0);
+
+    const started = await jsonRequest(port, 'POST', `/api/models/${model.id}/pose-jobs`, {
+      presetIds: ['side-45', 'walking'],
+    });
+    assert.equal(started.status, 200, JSON.stringify(started.json));
+    assert.equal(started.json.job.active, true);
+    assert.deepEqual(started.json.job.items.map((item: any) => item.status), ['running', 'waiting']);
+    assert.ok(started.json.budget);
+    assert.equal(calls.length, 1);
+    assert.equal(models.get(model.id)?.poses.length, 1, '任务返回时姿势还没写进模特库');
+
+    // 生成还在进行时再次启动同一模特会被拒绝。
+    const conflict = await jsonRequest(port, 'POST', `/api/models/${model.id}/pose-jobs`, { presetIds: ['hand-hip'] });
+    assert.equal(conflict.status, 409);
+
+    // 刷新页面时的 bootstrap 和轮询接口都能看到进行中的任务。
+    const boot = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.equal(boot.json.poseJobs[0].modelId, model.id);
+    assert.equal(boot.json.poseJobs[0].active, true);
+    const polling = await jsonRequest(port, 'GET', '/api/pose-jobs');
+    assert.equal(polling.json.jobs.length, 1);
+    assert.deepEqual(polling.json.jobs[0].items.map((item: any) => item.status), ['running', 'waiting']);
+
+    firstGate!.resolve();
+    const done = await waitJob();
+    assert.deepEqual(done.items.map((item: any) => item.status), ['succeeded', 'succeeded']);
+    assert.ok(done.items.every((item: any) => item.pose && item.sourcePoseId === 'source'));
+    assert.equal(models.get(model.id)?.poses.length, 3);
+
+    const bootAfter = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.equal(bootAfter.json.poseJobs[0].active, false);
+    assert.equal(bootAfter.json.catalog.models.find((item: any) => item.id === model.id).poses.length, 3);
+
+    // 已生成过的预设不能再放进新任务。
+    const regenerate = await jsonRequest(port, 'POST', `/api/models/${model.id}/pose-jobs`, { presetIds: ['side-45'] });
+    assert.equal(regenerate.status, 409);
+
+    // 删除模特会取消正在跑的任务：正在跑的这张失败，排队中的直接取消。
+    gateBlocked = true;
+    const running = await jsonRequest(port, 'POST', `/api/models/${model.id}/pose-jobs`, {
+      presetIds: ['hand-hip', 'weight-shift'],
+    });
+    assert.equal(running.status, 200, JSON.stringify(running.json));
+    assert.equal(running.json.job.active, true);
+    const removed = await jsonRequest(port, 'DELETE', `/api/models/${model.id}`);
+    assert.equal(removed.status, 200);
+    firstGate!.resolve();
+    const finalJob = await waitJob();
+    assert.deepEqual(finalJob.items.map((item: any) => item.status), ['failed', 'cancelled']);
+    assert.equal(finalJob.items[0].error && /模特|找不到/.test(finalJob.items[0].error), true);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('tryon jobs run in the background, survive refresh and hide reserved history rows', async () => {
+  mkdirSync(RUNS_DIR, { recursive: true });
+  const dir = mkdtempSync(join(RUNS_DIR, 'test-tryon-jobs-'));
+  const uploadsDir = join(dir, 'uploads');
+  let gateResolve: (() => void) | undefined;
+  let gateBlocked = true;
+  let calls = 0;
+  const records: StoredRunRecord[] = [];
+  const base = (runId: string) => ({
+    kind: 'tryon' as const,
+    runId,
+    caseId: 'web-tryon-job',
+    provider: 'relay' as const,
+    mode: 'single' as const,
+    startedAt: '2026-12-23T04:00:00.000Z',
+    finishedAt: '2026-12-23T04:00:10.000Z',
+    durationMs: 10_000,
+    estimatedCostCny: 0.05,
+    resultFile: `runs/${runId}/result.jpg`,
+    estimatedSummary: '后台试衣',
+  });
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    listRuns: () => records,
+    refreshReport: () => undefined,
+    uploadsDir,
+    execute: async () => {
+      calls += 1;
+      const runId = `web-job-${calls}`;
+      records.push({ ...base(runId), status: 'reserved' });
+      if (gateBlocked) {
+        gateBlocked = false;
+        await new Promise<void>((resolve) => {
+          gateResolve = resolve;
+        });
+      }
+      const record: RunRecord = { ...base(runId), status: 'succeeded' };
+      records.push(record);
+      return record;
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  const waitJob = async (): Promise<any> => {
+    const startedAt = Date.now();
+    for (;;) {
+      const response = await jsonRequest(port, 'GET', '/api/tryon-jobs');
+      const job = response.json.jobs?.[0];
+      if (job && job.status !== 'running') return job;
+      if (Date.now() - startedAt > 3000) throw new Error('等待后台试衣任务结束超时');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  try {
+    const bad = await jsonRequest(port, 'POST', '/api/tryon-jobs', { personId: 'modelFemale', garmentIds: [] });
+    assert.equal(bad.status, 400);
+    assert.equal(calls, 0);
+
+    const started = await jsonRequest(port, 'POST', '/api/tryon-jobs', {
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      upload: { dataUrl: await jpegDataUrl(), filename: 'coat.png', subcategory: 'jeans' },
+    });
+    assert.equal(started.status, 200, JSON.stringify(started.json));
+    assert.equal(started.json.job.status, 'running');
+    assert.ok(started.json.budget);
+    assert.equal(calls, 1);
+    // 上传图在入队时就已落盘，后台执行不依赖请求连接。
+    assert.equal(readdirSync(uploadsDir).length, 1);
+
+    const conflict = await jsonRequest(port, 'POST', '/api/tryon-jobs', {
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+    });
+    assert.equal(conflict.status, 409);
+    assert.equal(calls, 1);
+
+    // 刷新页面：bootstrap 和轮询都能看到进行中的任务；历史里不出现预留中的行。
+    const boot = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.equal(boot.json.tryonJobs.length, 1);
+    assert.equal(boot.json.tryonJobs[0].status, 'running');
+    assert.equal(boot.json.history.length, 0);
+    const polling = await jsonRequest(port, 'GET', '/api/tryon-jobs');
+    assert.equal(polling.json.jobs[0].id, started.json.job.id);
+
+    gateResolve!();
+    const done = await waitJob();
+    assert.equal(done.status, 'succeeded');
+    assert.ok(done.finishedAt);
+    assert.equal(done.result.record.runId, 'web-job-1');
+    assert.equal(done.result.resultUrl, '/media/run/web-job-1/result');
+    assert.equal(done.result.downloadUrl, '/media/run/web-job-1/result?download=1');
+
+    const bootAfter = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.equal(bootAfter.json.tryonJobs[0].status, 'succeeded');
+    assert.equal(bootAfter.json.history.length, 1);
+    assert.equal(bootAfter.json.history[0].runId, 'web-job-1');
+
+    // 完成后可以再提交；旧的同步接口仍按原结构返回。
+    const legacy = await jsonRequest(port, 'POST', '/api/tryon', {
+      personId: 'modelFemale',
+      garmentIds: ['dress'],
+    });
+    assert.equal(legacy.status, 200, JSON.stringify(legacy.json));
+    assert.equal(legacy.json.record.runId, 'web-job-2');
+    assert.equal(legacy.json.resultUrl, '/media/run/web-job-2/result');
+    assert.ok(legacy.json.budget);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
   }
 });

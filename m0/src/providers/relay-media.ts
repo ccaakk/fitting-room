@@ -105,6 +105,13 @@ function describeGarment(garment: TestCase['garmentImages'][number], index: numb
   return `Image ${imageNo}: ${detail ?? 'an item to wear'}. Put this item on the person, matching its color, pattern and details. Keep the person's other clothing unchanged.`;
 }
 
+/**
+ * 锁脸后缀：只要生成图里有真人，就把它放在提示词的最末尾。模型对末尾的指令更敏感，
+ * 短而直接的 “保持这些、不要美化” 比前文一长串逐项约束更容易被执行。
+ */
+export const FACE_IDENTITY_SUFFIX =
+  "Keep the person's face, facial structure, freckles, moles, skin texture, age, expression and hairstyle exactly as in Image 1. Do not beautify, smooth, slim, or restyle them; the face must stay unambiguously the same person.";
+
 export function buildRelayPrompt(testCase: TestCase): string {
   const garments = testCase.garmentImages.map((garment, index) =>
     describeGarment(garment, index),
@@ -112,8 +119,7 @@ export function buildRelayPrompt(testCase: TestCase): string {
 
   return [
     'You are editing a fashion photo. Image 1 is the person; the other images are garment reference photos.',
-    'Keep the same face, hairstyle, skin tone, body shape, pose, viewing angle, hands, feet and background as image 1. Do not change the person\'s identity or pose.',
-    'Treat the person\'s head, face and hair as a locked region copied from Image 1: do not redraw, beautify, slim, smooth or de-age the face, and do not replace it with a generic or idealized face.',
+    'Keep the same pose, viewing angle, hands, feet and background as Image 1.',
     'Make it look like an unedited real photo straight out of a camera, not AI-generated: natural skin with visible pores, fine texture and small imperfections, slight natural asymmetry, individual hair strands.',
     'No beauty filter, no airbrushed or plastic or waxy skin, no glowing complexion, no over-sharpening, no HDR, no oversaturated colors, no perfectly symmetrical face or exaggeratedly perfect features.',
     'Take every garment\'s color, pattern, print and texture only from that garment\'s own reference image. Keep its true colors as shown in the reference image; do not tint, lighten, darken or recolor the garment to match the original clothing or the background of image 1.',
@@ -123,6 +129,7 @@ export function buildRelayPrompt(testCase: TestCase): string {
     ...garments.map((line) => `- ${line}`),
     'The final image must show exactly one person, full body, keeping the pose and viewing angle from image 1, photorealistic and unretouched like a real photograph taken with a real camera.',
     'No text, no logo, no watermark, no extra people, no duplicated limbs or hands.',
+    FACE_IDENTITY_SUFFIX,
   ].join('\n');
 }
 

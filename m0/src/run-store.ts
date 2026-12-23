@@ -62,19 +62,34 @@ export function monthlySpendCny(db: Db, userId: number, now: Date = new Date()):
 }
 
 /**
+ * 月度额度检查：已用 + 本次预估超过上限时抛 QuotaExceededError（403）。
+ * reserveRun 和后台任务入队前的预检共用，保证提示文案与判断规则一致。
+ */
+export function assertQuotaAvailable(
+  spentCny: number,
+  estimatedCostCny: number,
+  monthlyCapCny: number | null,
+): void {
+  if (monthlyCapCny === null) return;
+  if (spentCny + estimatedCostCny > monthlyCapCny + 1e-9) {
+    throw new QuotaExceededError(
+      `本月额度不足：上限 ¥${monthlyCapCny.toFixed(2)}，已用 ¥${spentCny.toFixed(2)}，本次预估 ¥${estimatedCostCny.toFixed(2)}`,
+    );
+  }
+}
+
+/**
  * 预留一次调用：先开事务检查月度额度，超限直接抛 QuotaExceededError 且不落行；
  * 未超则插入 status='reserved' 的 runs 行。并发请求靠 BEGIN IMMEDIATE 串行化。
  */
 export function reserveRun(db: Db, input: ReserveRunInput): void {
   transaction(db, () => {
     if (input.monthlyCapCny !== null) {
-      const spent = monthlySpendCny(db, input.userId, new Date(input.startedAt));
-      const next = spent + input.estimatedCostCny;
-      if (next > input.monthlyCapCny + 1e-9) {
-        throw new QuotaExceededError(
-          `本月额度不足：上限 ¥${input.monthlyCapCny.toFixed(2)}，已用 ¥${spent.toFixed(2)}，本次预估 ¥${input.estimatedCostCny.toFixed(2)}`,
-        );
-      }
+      assertQuotaAvailable(
+        monthlySpendCny(db, input.userId, new Date(input.startedAt)),
+        input.estimatedCostCny,
+        input.monthlyCapCny,
+      );
     }
     db.prepare(
       `INSERT INTO runs (run_id, user_id, kind, provider, model, version, status, unit_cost_cny, estimated_cost_cny, started_at)

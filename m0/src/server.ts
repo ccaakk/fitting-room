@@ -4,6 +4,7 @@ import { loadAssets } from './assets.ts';
 import { LoginLimiter } from './auth.ts';
 import { loadConfig, relayEstimateCostCny, ROOT } from './config.ts';
 import { openDb } from './db.ts';
+import { DEFAULT_DAILY_AT, startRetentionSchedule } from './retention.ts';
 import { markInterruptedRuns } from './run-store.ts';
 import { applyRelaySettings, DbRelaySettingsStore } from './settings.ts';
 import { createPreviewServer, WEB_HOST } from './web.ts';
@@ -98,6 +99,11 @@ async function main(): Promise<void> {
   server.listen(hostedEnv.port, hostedEnv.host, () => {
     console.log(`试衣间网页端已启动：http://${hostedEnv.host}:${hostedEnv.port}`);
     console.log(`数据目录：${hostedEnv.dataDir}`);
+    // 生成记录只保留最近 3 个月：启动后先清一次，之后每天定时清理。
+    startRetentionSchedule({ db, dataDir: hostedEnv.dataDir, log: (line) => console.log(line) });
+    console.log(
+      `定时清理：每天 ${String(DEFAULT_DAILY_AT.hour).padStart(2, '0')}:${String(DEFAULT_DAILY_AT.minute).padStart(2, '0')} 删除 3 个月前的生成记录（模特、衣柜不受影响）。`,
+    );
     console.log(`试衣模型：${config.relay.model} · ${config.relay.protocol} · ${config.relay.version} · 每次预估 ¥${relayEstimateCostCny(config.relay).toFixed(2)}`);
     console.log(`中转 Key：${config.relay.apiKey ? '已配置' : '未配置（试衣会被拒绝）'}`);
     if (interrupted > 0) console.log(`启动时把 ${interrupted} 条中断的预留标记为 interrupted。`);

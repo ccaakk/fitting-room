@@ -28,7 +28,13 @@ import {
   type ModelProfile,
   type ModelStyle,
 } from './models.ts';
-import { assertPoseReady, runPoseWithFaceFix } from './pose-gen.ts';
+import { assertPoseReady, runPoseGeneration } from './pose-gen.ts';
+import {
+  markPoseJobFatal,
+  PoseJobConflictError,
+  PoseJobRegistry,
+  type PoseJobItemSpec,
+} from './pose-jobs.ts';
 import { budgetSnapshot, checkRunPrerequisites, RunBlockedError, runCaseChecked } from './run-service.ts';
 import { planCase, type CasePlan } from './plan.ts';
 import { ProductImportError } from './product-import/errors.ts';
@@ -37,6 +43,7 @@ import { ProductImportStore } from './product-import/store.ts';
 import { loadRunRecords, writeReport } from './report.ts';
 import { AssetUrlResolver, executeCase } from './runner.ts';
 import {
+  assertQuotaAvailable,
   dbRunRecorder,
   getRunById,
   listAdminRuns,
@@ -46,6 +53,13 @@ import {
   type AdminRunFilter,
   type KeysetCursor,
 } from './run-store.ts';
+import {
+  TryonJobConflictError,
+  TryonJobNotFoundError,
+  TryonJobRegistry,
+  type TryonJob,
+  type TryonJobResult,
+} from './tryon-jobs.ts';
 import {
   applyRelaySettings,
   DbRelaySettingsStore,
@@ -431,7 +445,7 @@ export type PoseGenerateFn = (input: {
   preservePrompt: string;
   /** 当前请求的生效配置（托管普通用户会带上其选择的模型与协议）。 */
   config: AppConfig;
-}) => Promise<{ record: PoseRunRecord; image?: Buffer; refined?: boolean; faceFixError?: string }>;
+}) => Promise<{ record: PoseRunRecord; image?: Buffer }>;
 
 /** 托管模式配置：设置后启用登录、按用户隔离数据、关闭本机 relay 设置。 */
 export interface HostedConfig {
@@ -476,6 +490,10 @@ interface ServerDeps {
   execute?: (plan: CasePlan, config: AppConfig, assets: AssetMap) => Promise<RunRecord>;
   /** 测试时注入假姿势生成函数，默认走真实中转调用。 */
   generatePose?: PoseGenerateFn;
+  /** 姿势后台任务表；本地模式自动按 deps 创建，托管模式由 scopedDeps 传入基础 deps 共享的那份。 */
+  poseJobs?: PoseJobRegistry;
+  /** 试衣后台任务表；本地模式自动按 deps 创建，托管模式由 scopedDeps 传入基础 deps 共享的那份。 */
+  tryonJobs?: TryonJobRegistry;
   /** 测试时注入空实现，避免改写真实 runs/report.md。 */
   refreshReport?: () => unknown;
   /** 商品链接解析服务；false 表示显式关闭（仍可手动上传）。未注入时按开关创建默认实例。 */
@@ -835,7 +853,8 @@ function historyPage(
   const listRuns = deps.listRuns ?? (() => loadRunRecords());
   const rows = listRuns({ limit: query.limit + 1, before: query.before });
   const sorted = rows
-    .filter((record) => record.kind === 'tryon')
+    // 后台试衣进行中会先落一条 reserved 行，不算历史结果，避免刷新时显示成一条「失败」。
+    .filter((record) => record.kind === 'tryon' && record.status !== 'reserved')
     .sort(
       (a, b) =>
         b.startedAt.localeCompare(a.startedAt) || b.runId.localeCompare(a.runId),
@@ -860,6 +879,8 @@ function bootstrap(deps: ServerDeps): Record<string, unknown> {
     budget: budgetOf(deps),
     history: history.items,
     historyHasMore: history.hasMore,
+    poseJobs: jobsOf(deps).list(ownerKeyOf(deps)),
+    tryonJobs: tryonJobsOf(deps).list(ownerKeyOf(deps)),
   };
   if (deps.me) payload.me = deps.me();
   return payload;
@@ -1100,8 +1121,109 @@ async function handleModelImport(req: IncomingMessage, res: ServerResponse, deps
 
 function handleModelDelete(res: ServerResponse, modelId: string, deps: ServerDeps): void {
   const models = requireModels(deps);
+  // 先取消后台任务，避免删完模特后它还继续调用模型；正在跑的那张会失败，剩余条目标取消。
+  jobsOf(deps).cancel(ownerKeyOf(deps), modelId);
   if (!models.remove(modelId)) throw new WebError('模特库里没有这个模特', 404);
   sendJson(res, 200, { ok: true });
+}
+
+/** 后台任务表：本地模式按基础 deps 复用一个；托管模式由 scopedDeps 把基础 deps 的那份传进 scoped。 */
+const poseJobsCache = new WeakMap<ServerDeps, PoseJobRegistry>();
+
+function poseJobsFor(deps: ServerDeps): PoseJobRegistry {
+  let registry = poseJobsCache.get(deps);
+  if (!registry) {
+    registry = new PoseJobRegistry();
+    poseJobsCache.set(deps, registry);
+  }
+  return registry;
+}
+
+function jobsOf(deps: ServerDeps): PoseJobRegistry {
+  return deps.poseJobs ?? poseJobsFor(deps);
+}
+
+/** 试衣后台任务表：与姿势任务表同样的复用方式。 */
+const tryonJobsCache = new WeakMap<ServerDeps, TryonJobRegistry>();
+
+function tryonJobsFor(deps: ServerDeps): TryonJobRegistry {
+  let registry = tryonJobsCache.get(deps);
+  if (!registry) {
+    registry = new TryonJobRegistry();
+    tryonJobsCache.set(deps, registry);
+  }
+  return registry;
+}
+
+function tryonJobsOf(deps: ServerDeps): TryonJobRegistry {
+  return deps.tryonJobs ?? tryonJobsFor(deps);
+}
+
+/** 任务按 owner 隔离：托管模式每个用户一份，本地模式共用 local。 */
+function ownerKeyOf(deps: ServerDeps): string {
+  return deps.currentUser ? `user:${deps.currentUser.id}` : 'local';
+}
+
+/** 校验单个预设：存在、studio 限制、未生成过（已生成返回 409）。 */
+function resolvePosePreset(models: ModelStore, model: ModelProfile, modelId: string, presetId: string): PosePreset {
+  const found = findPosePreset(presetId);
+  if (!found) throw new WebError('请选择有效的姿势预设');
+  if (found.studioOnly && model.style !== 'studio') {
+    throw new WebError('这个姿势只适用于勾选“生成棚拍套图”的模特');
+  }
+  if (models.hasPreset(modelId, presetId)) {
+    throw new WebError('这个姿势已经生成过了，删掉旧图后可以重新生成', 409);
+  }
+  return found;
+}
+
+function resolveCustomPose(raw: string): PosePreset {
+  try {
+    return makeCustomPosePreset(raw);
+  } catch (error) {
+    throw new WebError(error instanceof Error ? error.message : '自定义动作描述无效');
+  }
+}
+
+interface GeneratedPose {
+  pose: ModelPose;
+  record: PoseRunRecord;
+}
+
+/** 生成一张姿势并写入模特库；同步接口和后台任务共用，失败抛中文错误。 */
+async function generatePoseForPreset(deps: ServerDeps, model: ModelProfile, preset: PosePreset): Promise<GeneratedPose> {
+  const models = requireModels(deps);
+  // 棚拍模特保存后还没有任何姿势，生成依据始终是私有原图，不是某个可见姿势。
+  const sourcePath = models.resolveReference(model.id);
+  if (!sourcePath) throw new WebError('原始全身照不存在，无法生成姿势');
+  const source = readFileSync(sourcePath);
+
+  // 付费前先做凭证检查；真实生成函数内部还会再检查一次。
+  assertPoseReady(deps.config);
+  const generate = deps.generatePose ?? ((input) => runPoseGeneration({
+    modelId: input.modelId,
+    preset: input.preset,
+    source: { bytes: input.source, mime: 'image/jpeg' },
+    style: input.style,
+    preservePrompt: input.preservePrompt,
+    config: input.config,
+  }));
+  const outcome = await generate({
+    modelId: model.id,
+    preset,
+    source,
+    style: model.style,
+    preservePrompt: model.preservePrompt,
+    config: deps.config,
+  });
+  if (outcome.record.status !== 'succeeded' || !outcome.image) {
+    throw new WebError(`生成失败：${outcome.record.error ?? '没有返回图片'}`, 502);
+  }
+
+  const pose = preset.custom
+    ? models.addCustomPose(model.id, preset, outcome.image, preset.prompt)
+    : models.addGeneratedPose(model.id, preset.id, outcome.image);
+  return { pose, record: outcome.record };
 }
 
 async function handlePoseGenerate(
@@ -1124,66 +1246,99 @@ async function handlePoseGenerate(
 
   let preset: PosePreset;
   if (presetId) {
-    const found = findPosePreset(presetId);
-    if (!found) throw new WebError('请选择有效的姿势预设');
-    if (found.studioOnly && model.style !== 'studio') {
-      throw new WebError('这个姿势只适用于勾选“生成棚拍套图”的模特');
-    }
-    if (models.hasPreset(modelId, presetId)) {
-      throw new WebError('这个姿势已经生成过了，删掉旧图后可以重新生成', 409);
-    }
-    preset = found;
+    preset = resolvePosePreset(models, model, modelId, presetId);
   } else if (customRaw.trim()) {
-    try {
-      preset = makeCustomPosePreset(customRaw);
-    } catch (error) {
-      throw new WebError(error instanceof Error ? error.message : '自定义动作描述无效');
-    }
+    preset = resolveCustomPose(customRaw);
     // 自定义动作允许重复生成，不做去重。
   } else {
     throw new WebError('请选择姿势预设或填写自定义动作');
   }
 
-  // 棚拍模特保存后还没有任何姿势，生成依据始终是私有原图，不是某个可见姿势。
-  const sourcePath = models.resolveReference(modelId);
-  if (!sourcePath) throw new WebError('原始全身照不存在，无法生成姿势');
-  const source = readFileSync(sourcePath);
-
-  // 付费前先做凭证检查；真实生成函数内部还会再检查一次。
-  assertPoseReady(deps.config);
-  const generate = deps.generatePose ?? ((input) => runPoseWithFaceFix({
-    modelId: input.modelId,
-    preset: input.preset,
-    source: { bytes: input.source, mime: 'image/jpeg' },
-    style: input.style,
-    preservePrompt: input.preservePrompt,
-    config: input.config,
-  }));
-  const outcome = await generate({
-    modelId,
-    preset,
-    source,
-    style: model.style,
-    preservePrompt: model.preservePrompt,
-    config: deps.config,
-  });
-  if (outcome.record.status !== 'succeeded' || !outcome.image) {
-    throw new WebError(`生成失败：${outcome.record.error ?? '没有返回图片'}`, 502);
-  }
-
-  const pose = preset.custom
-    ? models.addCustomPose(modelId, preset, outcome.image, preset.prompt)
-    : models.addGeneratedPose(modelId, presetId, outcome.image);
+  const outcome = await generatePoseForPreset(deps, model, preset);
   const updated = models.get(modelId);
   sendJson(res, 200, {
-    pose: posePayload(modelId, pose),
+    pose: posePayload(modelId, outcome.pose),
     sourcePoseId: updated?.sourcePoseId ?? '',
     record: outcome.record,
-    ...(outcome.refined === undefined
-      ? {}
-      : { faceFix: { refined: outcome.refined, ...(outcome.faceFixError ? { error: outcome.faceFixError } : {}) } }),
     budget: budgetOf(deps),
   });
+}
+
+/**
+ * 启动后台姿势生成任务：校验后立即返回，服务端按顺序逐张生成并写进模特库。
+ * 同一模特已有进行中的任务时返回 409。
+ */
+async function handlePoseJobStart(
+  req: IncomingMessage,
+  res: ServerResponse,
+  modelId: string,
+  deps: ServerDeps,
+): Promise<void> {
+  const models = requireModels(deps);
+  const model = models.get(modelId);
+  if (!model) throw new WebError('模特库里没有这个模特', 404);
+  if (model.builtin) throw new WebError('内置模特的姿势由命令行生成候选后登记，不能在本机直接生成', 409);
+
+  const root = asObject(await readBody(req));
+  const customRaw = typeof root.customPrompt === 'string' ? root.customPrompt : '';
+  let presetIds: string[] = [];
+  if (root.presetIds !== undefined) {
+    if (!Array.isArray(root.presetIds)) throw new WebError('presetIds 必须是数组');
+    for (const value of root.presetIds) {
+      if (typeof value !== 'string') throw new WebError('presetIds 必须是字符串数组');
+      const trimmed = value.trim();
+      if (trimmed) presetIds.push(trimmed);
+    }
+    presetIds = [...new Set(presetIds)];
+  }
+  if (presetIds.length > 0 && customRaw.trim()) throw new WebError('预设和自定义动作只能二选一');
+
+  const specs: PoseJobItemSpec[] = [];
+  if (presetIds.length > 0) {
+    for (const presetId of presetIds) {
+      const preset = resolvePosePreset(models, model, modelId, presetId);
+      specs.push({ presetId: preset.id, label: preset.name });
+    }
+  } else if (customRaw.trim()) {
+    const preset = resolveCustomPose(customRaw);
+    specs.push({ presetId: preset.id, label: preset.name, customPrompt: preset.prompt });
+  } else {
+    throw new WebError('请选择姿势预设或填写自定义动作');
+  }
+
+  const sourcePath = models.resolveReference(modelId);
+  if (!sourcePath) throw new WebError('原始全身照不存在，无法生成姿势');
+  assertPoseReady(deps.config);
+
+  let job;
+  try {
+    job = jobsOf(deps).start(ownerKeyOf(deps), modelId, specs, async (item) => {
+      const current = models.get(modelId);
+      if (!current) throw new Error('模特已被删除');
+      const preset = item.customPrompt ? makeCustomPosePreset(item.customPrompt) : findPosePreset(item.presetId)!;
+      try {
+        const generated = await generatePoseForPreset(deps, current, preset);
+        return {
+          pose: posePayload(modelId, generated.pose),
+          sourcePoseId: models.get(modelId)?.sourcePoseId ?? '',
+        };
+      } catch (error) {
+        // 额度不足之类后续条目也必然失败，标成致命让任务直接结束剩余条目。
+        if (error instanceof QuotaExceededError || (error instanceof RunBlockedError && error.status === 403)) {
+          throw markPoseJobFatal(error instanceof Error ? error : new Error(String(error)));
+        }
+        throw error;
+      }
+    });
+  } catch (error) {
+    if (error instanceof PoseJobConflictError) throw new WebError(error.message, 409);
+    throw error;
+  }
+  sendJson(res, 200, { job, budget: budgetOf(deps) });
+}
+
+function handlePoseJobList(res: ServerResponse, deps: ServerDeps): void {
+  sendJson(res, 200, { jobs: jobsOf(deps).list(ownerKeyOf(deps)), budget: budgetOf(deps) });
 }
 
 function handlePoseDelete(res: ServerResponse, modelId: string, poseId: string, deps: ServerDeps): void {
@@ -1231,7 +1386,16 @@ function handleProductImportImage(
   res.end(bytes);
 }
 
-async function handleTryon(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
+interface PreparedTryon {
+  plan: CasePlan;
+  assets: AssetMap;
+}
+
+/**
+ * 试衣前的同步准备：校验选择、把上传图/商品链接图落盘、生成用例、检查凭证，并做月度额度预检。
+ * 都在入队前完成，所以商品链接临时图 30 分钟过期不影响后台执行。
+ */
+async function prepareTryon(req: IncomingMessage, deps: ServerDeps): Promise<PreparedTryon> {
   const body = await readBody(req);
   const selection = parseTryonSelection(body, deps.wardrobe, deps.models);
   const built = await buildTryonCase(
@@ -1249,17 +1413,55 @@ async function handleTryon(req: IncomingMessage, res: ServerResponse, deps: Serv
     throw new WebError(`用例未就绪：${plan.errors.join('；')}`);
   }
   checkRunPrerequisites([plan], deps.config, built.assets);
+  // 托管模式入队前先按当前已用额度预检，超限立即 403；后台真正执行时 reserveRun 还会再查一次。
+  if (deps.currentUser && deps.budget) {
+    assertQuotaAvailable(deps.budget().reservedCny, plan.estimatedCostCny, deps.currentUser.monthlyCapCny);
+  }
+  return { plan, assets: built.assets };
+}
 
-  const execute = deps.execute ?? runCaseChecked;
-  const record = await execute(plan, deps.config, built.assets);
-  (deps.refreshReport ?? writeReport)();
+/** 把准备好的试衣入队到后台执行；同一用户已有进行中的任务时转成 409。 */
+function startTryonJob(deps: ServerDeps, prepared: PreparedTryon): TryonJob {
+  try {
+    return tryonJobsOf(deps).start(ownerKeyOf(deps), async () => {
+      const execute = deps.execute ?? runCaseChecked;
+      const record = await execute(prepared.plan, deps.config, prepared.assets);
+      (deps.refreshReport ?? writeReport)();
+      return {
+        record,
+        resultUrl: record.resultFile ? `/media/run/${encodeURIComponent(record.runId)}/result` : undefined,
+        downloadUrl: record.resultFile ? `/media/run/${encodeURIComponent(record.runId)}/result?download=1` : undefined,
+      };
+    });
+  } catch (error) {
+    if (error instanceof TryonJobConflictError) throw new WebError(error.message, 409);
+    throw error;
+  }
+}
 
-  sendJson(res, 200, {
-    record,
-    resultUrl: record.resultFile ? `/media/run/${encodeURIComponent(record.runId)}/result` : undefined,
-    downloadUrl: record.resultFile ? `/media/run/${encodeURIComponent(record.runId)}/result?download=1` : undefined,
-    budget: budgetOf(deps),
-  });
+/** 后台试衣：准备完成后立即返回任务快照，生成在服务端继续，刷新页面不会中断。 */
+async function handleTryonJobStart(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
+  const prepared = await prepareTryon(req, deps);
+  const job = startTryonJob(deps, prepared);
+  sendJson(res, 200, { job, budget: budgetOf(deps) });
+}
+
+function handleTryonJobList(res: ServerResponse, deps: ServerDeps): void {
+  sendJson(res, 200, { jobs: tryonJobsOf(deps).list(ownerKeyOf(deps)), budget: budgetOf(deps) });
+}
+
+/** 旧的同步试衣接口：内部同样走后台任务，只是等任务结束后按原结构返回（兼容旧客户端与测试）。 */
+async function handleTryon(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
+  const prepared = await prepareTryon(req, deps);
+  const job = startTryonJob(deps, prepared);
+  let result: TryonJobResult;
+  try {
+    result = await tryonJobsOf(deps).wait(ownerKeyOf(deps), job.id);
+  } catch (error) {
+    if (error instanceof TryonJobNotFoundError) throw new WebError(error.message, 404);
+    throw error;
+  }
+  sendJson(res, 200, { ...result, budget: budgetOf(deps) });
 }
 
 function parseVersionPatch(raw: unknown): RelaySettingsPatch['version'] {
@@ -1463,6 +1665,9 @@ function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
     ...deps,
     config: scopedConfig,
     hosted: undefined,
+    // 基础 deps 共享同一份任务表，每个用户按 ownerKeyOf（user:<id>）隔离。
+    poseJobs: poseJobsFor(deps),
+    tryonJobs: tryonJobsFor(deps),
     models,
     wardrobe,
     uploadsDir: paths.uploadsDir,
@@ -1492,7 +1697,7 @@ function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
   }
   if (!deps.generatePose) {
     scoped.generatePose = (input) =>
-      runPoseWithFaceFix({
+      runPoseGeneration({
         modelId: input.modelId,
         preset: input.preset,
         source: { bytes: input.source, mime: 'image/jpeg' },
@@ -1834,6 +2039,11 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
       await handlePoseGenerate(req, res, decodeURIComponent(poseMatch[1]!), deps);
       return;
     }
+    const jobMatch = /^([^/]+)\/pose-jobs$/.exec(rest);
+    if (jobMatch) {
+      await handlePoseJobStart(req, res, decodeURIComponent(jobMatch[1]!), deps);
+      return;
+    }
   }
   if (req.method === 'DELETE' && path.startsWith('/api/models/')) {
     const rest = path.slice('/api/models/'.length);
@@ -1893,6 +2103,18 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
   }
   if (req.method === 'GET' && path === '/api/bootstrap') {
     sendJson(res, 200, bootstrap(deps));
+    return;
+  }
+  if (req.method === 'GET' && path === '/api/pose-jobs') {
+    handlePoseJobList(res, deps);
+    return;
+  }
+  if (req.method === 'GET' && path === '/api/tryon-jobs') {
+    handleTryonJobList(res, deps);
+    return;
+  }
+  if (req.method === 'POST' && path === '/api/tryon-jobs') {
+    await handleTryonJobStart(req, res, deps);
     return;
   }
   if (req.method === 'POST' && path === '/api/product-imports') {
