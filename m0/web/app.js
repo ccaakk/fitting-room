@@ -550,7 +550,6 @@
         costHint.textContent = '中转 Key 未配置，无法试衣；请点右上角“模型设置”填写中转 API Key。';
       } else {
         const parts = [];
-        if (unit !== undefined) parts.push(`本次约 ${money(unit)}`);
         if (remaining !== undefined) parts.push(`本月剩余 ${money(remaining)}`);
         parts.push('按实际扣费结算');
         costHint.textContent = parts.join(' · ');
@@ -2365,17 +2364,16 @@
     const selected = modelPresets(model).filter((preset) => state.poseSelection.has(preset.id) && !presetGenerated(model, preset.id));
     const available = modelPresets(model).filter((preset) => !presetGenerated(model, preset.id));
     const unit = unitCostCny();
-    const costSuffix = (count) => (unit === undefined ? '' : ` · 约 ${money(unit * count)}`);
     const poseCost = $('pose-cost');
     let poseWarn = false;
     if (state.generatingPose) {
-      poseCost.textContent = `正在生成 ${selected.length} 张${costSuffix(selected.length)}`;
+      poseCost.textContent = `正在生成 ${selected.length} 张`;
     } else if (available.length === 0) {
       poseCost.textContent = '这个模特的姿势预设都已生成；想换一版可先删掉旧姿势。';
     } else if (selected.length === 0) {
       poseCost.textContent = '';
     } else {
-      poseCost.textContent = `已选 ${selected.length} 张${costSuffix(selected.length)}`;
+      poseCost.textContent = `已选 ${selected.length} 张`;
       const remaining = remainingBudgetCny();
       poseWarn = unit !== undefined && remaining !== undefined && remaining < unit * selected.length;
     }
