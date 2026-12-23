@@ -44,6 +44,7 @@ const IDENTITY_LOCK_LINES = [
   'Do not change the facial proportions, and keep the head and face at the same scale relative to the body and the frame as in Image 1.',
   'Keep the exact same real body shape, height, shoulder width, waist, hips, leg length and body proportions. Do not slim the body, lengthen the legs, or make the figure more idealized.',
   'The face is small in a full-body shot: still copy every facial feature faithfully from Image 1 instead of inventing a generic face.',
+  'Keep the head orientation, head tilt, gaze direction and facial expression as close as possible to Image 1; the pose change should come mostly from the body and limbs, so the face does not need to be redrawn.',
 ];
 
 /** 去 AI 味：要求真实相机直出质感，明确拒绝塑料皮肤、磨皮、HDR 等。 */
@@ -119,22 +120,61 @@ export function buildPoseRequest(
   style: ModelStyle = 'original',
   preservePrompt = '',
 ): Record<string, unknown> {
-  if (source.bytes.length === 0) fail('原图为空');
-  if (source.bytes.length > RESULT_MAX_BYTES) fail('原图超过 10MB 限制');
+  return buildPoseStyleRequest(buildPosePrompt(preset, style, preservePrompt), source, config, 'source');
+}
+
+/**
+ * 二次修脸提示词：Image 1 是原始全身照（唯一身份参考），Image 2 是刚生成的姿势图（要改的图）。
+ * 只把 Image 2 的头、脸、头发换成 Image 1 的，其余（姿势、身体、衣服、背景、构图）都保持 Image 2。
+ */
+export function buildFaceFixPrompt(preservePrompt = ''): string {
+  const lines = [
+    'Image 1 is the original source photo of the person and the only identity reference.',
+    'Image 2 is the target image: the same person in a new pose. Edit Image 2 only. This is a face restoration pass, not a new photo.',
+    'Replace the head, face and hair in Image 2 with the exact head, face and hair from Image 1, so that Image 2 shows unambiguously the same individual as Image 1.',
+    'Keep every facial feature identical to Image 1: same face shape, cheekbones, jawline and chin, eye shape, eye color and eye spacing, eyebrows, nose shape and width, lip shape, ears, hairline, hairstyle, hair color, skin tone, skin texture, and any moles or marks.',
+    'Do not beautify or retouch the face, and do not redraw, blend or average it into a generic or idealized face: do not slim the face, enlarge the eyes, smooth or lighten the skin, change age, or make the face more symmetrical.',
+    'Do not change the facial proportions. Match the head size to the body in Image 2 so the head sits naturally on Image 2\'s neck and shoulders.',
+    'Everything except the head, face and hair must stay exactly as in Image 2: same body, body pose, arms, hands, legs, feet, outfit, shoes, accessories, background, lighting, camera angle, framing and image size.',
+    'Do not take the pose, body, clothing, accessories or background from Image 1.',
+    ...REAL_PHOTO_LINES,
+    'Keep the whole body visible from the top of the head to the feet, with the same framing as Image 2. Do not crop the body.',
+    'The result must contain exactly one person, photorealistic and unretouched like a real photograph taken with a real camera, with natural skin texture, realistic body proportions, natural hands, fingers, legs and feet.',
+    'No text, no logo, no watermark, no props, no extra people, no duplicated limbs, no extra fingers.',
+  ];
+  const extra = preservePrompt.trim();
+  if (extra) {
+    lines.push(`Additional requirements from the user (they may be in Chinese; follow them strictly together with the constraints above): ${extra}`);
+  }
+  lines.push(FINAL_FACE_CHECK);
+  return lines.join('\n');
+}
+
+/** 姿势图和修脸图共用：按协议组装请求体，images 的顺序就是提示词里的 Image 1、Image 2…… */
+function buildPoseStyleRequest(
+  prompt: string,
+  image: PoseSource,
+  config: RelayConfig,
+  label: string,
+  secondImage?: PoseSource,
+): Record<string, unknown> {
+  if (image.bytes.length === 0) fail('原图为空');
+  if (image.bytes.length > RESULT_MAX_BYTES) fail('原图超过 10MB 限制');
+  if (secondImage && secondImage.bytes.length === 0) fail('图片为空');
+  if (secondImage && secondImage.bytes.length > RESULT_MAX_BYTES) fail('图片超过 10MB 限制');
 
   const model = config.model;
-  const prompt = buildPosePrompt(preset, style, preservePrompt);
   if (config.protocol === 'gemini') {
-    return buildGeminiImageBody(
-      prompt,
-      [{ label: 'source', mime: source.mime, bytes: source.bytes }],
-      { aspectRatio: POSE_ASPECT_RATIO, imageSize: POSE_RESOLUTION },
-    );
+    const images = [{ label, mime: image.mime, bytes: image.bytes }];
+    if (secondImage) images.push({ label: 'pose', mime: secondImage.mime, bytes: secondImage.bytes });
+    return buildGeminiImageBody(prompt, images, { aspectRatio: POSE_ASPECT_RATIO, imageSize: POSE_RESOLUTION });
   }
 
   const isBanana = /banana/i.test(model);
+  const dataUrls = [toDataUrl(image.bytes, image.mime)];
+  if (secondImage) dataUrls.push(toDataUrl(secondImage.bytes, secondImage.mime));
   const params: Record<string, unknown> = {
-    images: [toDataUrl(source.bytes, source.mime)],
+    images: dataUrls,
     ...(isBanana
       ? { aspectRatio: POSE_ASPECT_RATIO, imageSize: POSE_RESOLUTION }
       : { aspect_ratio: POSE_ASPECT_RATIO, resolution: POSE_RESOLUTION, quality: 'auto' }),
@@ -143,6 +183,16 @@ export function buildPoseRequest(
   if (version) params.version = version;
 
   return { model, prompt, params };
+}
+
+/** 二次修脸请求：Image 1 是原图，Image 2 是要修的姿势图。 */
+export function buildFaceFixRequest(
+  reference: PoseSource,
+  pose: PoseSource,
+  config: RelayConfig,
+  preservePrompt = '',
+): Record<string, unknown> {
+  return buildPoseStyleRequest(buildFaceFixPrompt(preservePrompt), reference, config, 'original', pose);
 }
 
 /** 调用前检查凭证；缺 Key 时抛 RunBlockedError（400）。 */
@@ -182,6 +232,11 @@ export interface PoseGenerationInput {
   style?: ModelStyle;
   /** 导入模特时填写的保真补充关键词，由服务端从模特记录读取。 */
   preservePrompt?: string;
+  /**
+   * 设置后本次不是生成姿势而是二次修脸：`source` 是要修的姿势图（Image 2），
+   * `faceFix.reference` 是原始全身照（Image 1，身份参考）。
+   */
+  faceFix?: { reference: PoseSource };
   /** 测试注入；默认走真实中转。 */
   execute?: PoseExecutor;
   /** 测试用：改写运行目录和账本写入，避免碰真实 runs/。 */
@@ -195,6 +250,13 @@ export interface PoseGenerationOutcome {
   record: PoseRunRecord;
   /** 成功时为规范化后的 JPEG；失败时为空。 */
   image?: Buffer;
+}
+
+export interface PoseWithFaceFixOutcome extends PoseGenerationOutcome {
+  /** 二次修脸是否成功并把脸换回原图；初版就失败时为 false。 */
+  refined: boolean;
+  /** 二次修脸失败的原因（不影响初版姿势图返回）。 */
+  faceFixError?: string;
 }
 
 /**
@@ -234,7 +296,9 @@ export async function runPoseGeneration(input: PoseGenerationInput): Promise<Pos
   let image: Buffer | undefined;
 
   try {
-    const body = buildPoseRequest(preset, source, config.relay, style, input.preservePrompt ?? '');
+    const body = input.faceFix
+      ? buildFaceFixRequest(input.faceFix.reference, source, config.relay, input.preservePrompt ?? '')
+      : buildPoseRequest(preset, source, config.relay, style, input.preservePrompt ?? '');
     requestSnapshot = sanitizeRelayRequest(body);
     writeJson(join(runDir, 'request.json'), requestSnapshot);
     const execute = input.execute ?? runRelayRequest;
@@ -291,11 +355,48 @@ export async function runPoseGeneration(input: PoseGenerationInput): Promise<Pos
     providerTaskId: result.providerTaskId,
     resultFile,
     error,
-    estimatedSummary: `${style === 'studio' ? '棚拍姿势生成' : '姿势生成'} ${preset.name} · ${config.relay.model}`,
+    estimatedSummary: input.faceFix
+      ? `${style === 'studio' ? '棚拍' : ''}姿势修脸 ${preset.name} · ${config.relay.model}`
+      : `${style === 'studio' ? '棚拍姿势生成' : '姿势生成'} ${preset.name} · ${config.relay.model}`,
   };
 
   writeJson(join(runDir, 'summary.json'), record);
   if (input.recorder) input.recorder.settle(record);
   else (input.recordLedger ?? appendLedger)(record);
   return { record, image };
+}
+
+/**
+ * 生成姿势并自动做一次二次修脸：先用原图生成姿势，成功后用「原图（Image 1）+ 刚生成的姿势图（Image 2）」
+ * 再调一次模型，只把脸和头发换回原图。修脸失败（含配额不足）时保留初版姿势图，不阻塞出图。
+ * 两次调用各自记账，费用约为单次的两倍。
+ */
+export async function runPoseWithFaceFix(input: PoseGenerationInput): Promise<PoseWithFaceFixOutcome> {
+  const first = await runPoseGeneration(input);
+  if (first.record.status !== 'succeeded' || !first.image) {
+    return { ...first, refined: false };
+  }
+  try {
+    const fixed = await runPoseGeneration({
+      ...input,
+      source: { bytes: first.image, mime: 'image/jpeg' },
+      faceFix: { reference: input.source },
+    });
+    if (fixed.record.status === 'succeeded' && fixed.image) {
+      return { record: fixed.record, image: fixed.image, refined: true };
+    }
+    return {
+      record: first.record,
+      image: first.image,
+      refined: false,
+      faceFixError: redactUrlsInText(fixed.record.error ?? '修脸没有返回图片'),
+    };
+  } catch (error) {
+    return {
+      record: first.record,
+      image: first.image,
+      refined: false,
+      faceFixError: redactUrlsInText(describeError(error)),
+    };
+  }
 }

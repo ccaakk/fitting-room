@@ -28,7 +28,7 @@ import {
   type ModelProfile,
   type ModelStyle,
 } from './models.ts';
-import { assertPoseReady, runPoseGeneration } from './pose-gen.ts';
+import { assertPoseReady, runPoseWithFaceFix } from './pose-gen.ts';
 import { budgetSnapshot, checkRunPrerequisites, RunBlockedError, runCaseChecked } from './run-service.ts';
 import { planCase, type CasePlan } from './plan.ts';
 import { ProductImportError } from './product-import/errors.ts';
@@ -431,7 +431,7 @@ export type PoseGenerateFn = (input: {
   preservePrompt: string;
   /** 当前请求的生效配置（托管普通用户会带上其选择的模型与协议）。 */
   config: AppConfig;
-}) => Promise<{ record: PoseRunRecord; image?: Buffer }>;
+}) => Promise<{ record: PoseRunRecord; image?: Buffer; refined?: boolean; faceFixError?: string }>;
 
 /** 托管模式配置：设置后启用登录、按用户隔离数据、关闭本机 relay 设置。 */
 export interface HostedConfig {
@@ -1151,7 +1151,7 @@ async function handlePoseGenerate(
 
   // 付费前先做凭证检查；真实生成函数内部还会再检查一次。
   assertPoseReady(deps.config);
-  const generate = deps.generatePose ?? ((input) => runPoseGeneration({
+  const generate = deps.generatePose ?? ((input) => runPoseWithFaceFix({
     modelId: input.modelId,
     preset: input.preset,
     source: { bytes: input.source, mime: 'image/jpeg' },
@@ -1179,6 +1179,9 @@ async function handlePoseGenerate(
     pose: posePayload(modelId, pose),
     sourcePoseId: updated?.sourcePoseId ?? '',
     record: outcome.record,
+    ...(outcome.refined === undefined
+      ? {}
+      : { faceFix: { refined: outcome.refined, ...(outcome.faceFixError ? { error: outcome.faceFixError } : {}) } }),
     budget: budgetOf(deps),
   });
 }
@@ -1489,7 +1492,7 @@ function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
   }
   if (!deps.generatePose) {
     scoped.generatePose = (input) =>
-      runPoseGeneration({
+      runPoseWithFaceFix({
         modelId: input.modelId,
         preset: input.preset,
         source: { bytes: input.source, mime: 'image/jpeg' },

@@ -2471,8 +2471,8 @@
     const freshStudio = model.style === 'studio' && model.poses.length === 0;
     $('pose-modal-title').textContent = `${model.name} · ${freshStudio ? '生成棚拍套图' : '生成新姿势'}`;
     const baseHint = model.style === 'studio'
-      ? '每张都从上传原图单独生成：保持脸、发型、肤色和体型，换成纯白棚拍背景、纯白圆领 T 恤、深色直筒长裤和白鞋，再切换站姿；原图只作参考，不会出现在姿势里。通用编辑模型不能保证完全像本人，生成后请先看效果再使用。'
-      : '每张都从原始全身照单独生成，保持脸、体型、衣服和背景不变，只改站姿。通用编辑模型不能保证完全像本人，生成后请先看效果再使用。';
+      ? '每张都从上传原图单独生成：保持脸、发型、肤色和体型，换成纯白棚拍背景、纯白圆领 T 恤、深色直筒长裤和白鞋，再切换站姿；原图只作参考，不会出现在姿势里。生成后会自动再做一次脸部还原（对照原图把脸换回去），时间和费用约为单次的两倍；仍不能保证完全像本人，生成后请先看效果再使用。'
+      : '每张都从原始全身照单独生成，保持脸、体型、衣服和背景不变，只改站姿。生成后会自动再做一次脸部还原（对照原图把脸换回去），时间和费用约为单次的两倍；仍不能保证完全像本人，生成后请先看效果再使用。';
     $('pose-modal-hint').textContent = model.preservePrompt
       ? `${baseHint} 保真关键词：${model.preservePrompt}`
       : baseHint;
@@ -2506,6 +2506,7 @@
     updatePoseFooter();
     updateCustomPoseState();
 
+    let faceFixWarned = 0;
     for (const presetId of ids) {
       if (state.poseSelection.has(presetId) === false) continue;
       state.poseStatus[presetId] = 'running';
@@ -2530,6 +2531,7 @@
         state.poseSelection.delete(presetId);
         delete state.poseStatus[presetId];
         delete state.poseErrors[presetId];
+        if (data.faceFix && data.faceFix.refined === false) faceFixWarned += 1;
         if (data.budget) {
           state.budget = data.budget;
           renderHeader();
@@ -2562,6 +2564,11 @@
     const failedIds = ids.filter((id) => state.poseStatus[id] === 'failed');
     if (failedIds.length > 0) {
       poseError.textContent = `${failedIds.length} 张生成失败，失败原因见对应行；可重新勾选后重试。`;
+      poseError.hidden = false;
+    }
+    if (faceFixWarned > 0) {
+      const message = `${faceFixWarned} 张脸部还原未成功，已使用初版；不满意可删掉该姿势重新生成。`;
+      poseError.textContent = poseError.textContent ? `${poseError.textContent} ${message}` : message;
       poseError.hidden = false;
     }
     renderModels();
@@ -2608,6 +2615,10 @@
       if (typeof data.sourcePoseId === 'string') model.sourcePoseId = data.sourcePoseId;
       state.poseByModel[model.id] = data.pose.id;
       if (poseCustomInput) poseCustomInput.value = '';
+      if (data.faceFix && data.faceFix.refined === false) {
+        poseError.textContent = '姿势已生成，但脸部还原未成功，已使用初版；不满意可删掉该姿势重新生成。';
+        poseError.hidden = false;
+      }
       if (data.budget) {
         state.budget = data.budget;
         renderHeader();
