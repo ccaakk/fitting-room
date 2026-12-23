@@ -1221,6 +1221,30 @@ test('admin lists and searches all users generation runs with result preview', a
     assert.equal(poseDownload.status, 200);
     assert.match(String(poseDownload.headers['content-disposition']), /attachment; filename="pose-run-admin-bob-2\.jpg"/);
 
+    // 列表缩略图：?w=320 返回 jpeg + 长缓存；下载优先给原图；非法宽度 400。
+    const thumb = await call(ctx.port, 'GET', `/api/admin/runs/${aliceRunId}/result?w=320`, { cookie: adminCookie });
+    assert.equal(thumb.status, 200);
+    assert.equal(thumb.headers['content-type'], 'image/jpeg');
+    assert.equal(thumb.headers['cache-control'], 'private, max-age=2592000, immutable');
+    const thumbDownload = await call(
+      ctx.port,
+      'GET',
+      `/api/admin/runs/${aliceRunId}/result?download=1&w=320`,
+      { cookie: adminCookie },
+    );
+    assert.equal(thumbDownload.status, 200);
+    assert.equal(thumbDownload.headers['cache-control'], 'private, no-store');
+    assert.match(String(thumbDownload.headers['content-disposition']), /attachment; filename="tryon-run-admin-alice-1\.jpg"/);
+    assert.equal(
+      (await call(ctx.port, 'GET', `/api/admin/runs/${aliceRunId}/result?w=123`, { cookie: adminCookie })).status,
+      400,
+    );
+    // 缩略图不绕过权限。
+    assert.equal(
+      (await call(ctx.port, 'GET', `/api/admin/runs/${aliceRunId}/result?w=320`, { cookie: aliceCookie })).status,
+      403,
+    );
+
     // 指向其他用户目录的行与不存在的记录 → 404；非法编码 → 404（不能 500）。
     assert.equal((await call(ctx.port, 'GET', `/api/admin/runs/${stealId}/result`, { cookie: adminCookie })).status, 404);
     assert.equal((await call(ctx.port, 'GET', '/api/admin/runs/no-such-run/result', { cookie: adminCookie })).status, 404);
@@ -1343,9 +1367,9 @@ test('history paginates per user and old result images stay reachable past the f
     const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
     const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
 
-    // bootstrap 只返回首页 30 条 + historyHasMore。
+    // bootstrap 只返回首页 20 条 + historyHasMore。
     const boot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
-    assert.equal(boot.json.history.length, 30);
+    assert.equal(boot.json.history.length, 20);
     assert.equal(boot.json.historyHasMore, true);
     assert.equal(boot.json.history.some((item: any) => item.runId === 'run-bob-1'), false);
 

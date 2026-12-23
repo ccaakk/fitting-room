@@ -108,6 +108,12 @@
     return node;
   }
 
+  /** 列表小图统一走服务端 320px 缩略图；点大图/下载仍用原图。 */
+  function thumbUrl(url) {
+    if (!url) return url;
+    return `${url}${url.includes('?') ? '&' : '?'}w=320`;
+  }
+
   function money(value) {
     return `¥${Number(value).toFixed(2)}`;
   }
@@ -890,7 +896,7 @@
 
   // ---------- 衣柜 ----------
 
-  const WARDROBE_PAGE_SIZE = 24;
+  const WARDROBE_PAGE_SIZE = 20;
   let wardrobeSeq = 0;
   let wardrobeSearchTimer;
 
@@ -1103,7 +1109,7 @@
         });
       }
       const img = el('img');
-      img.src = item.images.front;
+      img.src = thumbUrl(item.images.front);
       img.alt = item.name;
       img.loading = 'lazy';
       const body = el('div', 'card-body');
@@ -1602,7 +1608,7 @@
     for (const id of state.wardrobeIds) {
       const item = wardrobeItemById(id);
       if (!item) continue;
-      comboEl.append(comboThumb(item.images.front, item.name, () => removeSelection('wardrobe', id)));
+      comboEl.append(comboThumb(thumbUrl(item.images.front), item.name, () => removeSelection('wardrobe', id)));
       names.push(item.name);
     }
     if (state.upload) {
@@ -2901,7 +2907,7 @@
       const card = el('div', 'history-item');
       if (item.resultUrl) {
         const img = el('img');
-        img.src = item.resultUrl;
+        img.src = thumbUrl(item.resultUrl);
         img.alt = item.caseId;
         img.loading = 'lazy';
         img.tabIndex = 0;
@@ -2942,7 +2948,7 @@
     }
   }
 
-  const HISTORY_PAGE_SIZE = 30;
+  const HISTORY_PAGE_SIZE = 20;
   let historySeq = 0;
 
   /** 分页加载历史：append=false 重新拉第一页，否则用末条 (startedAt, runId) 作游标。 */
@@ -3515,7 +3521,7 @@
 
   // ---------- 生图记录（管理员，仅托管模式） ----------
 
-  const ADMIN_RUNS_PAGE_SIZE = 50;
+  const ADMIN_RUNS_PAGE_SIZE = 20;
   const adminRunsModal = $('admin-runs-modal');
   let adminRunsSeq = 0;
   let adminRunsTimer;
@@ -3548,7 +3554,7 @@
       const thumb = el('div', 'admin-run-thumb');
       if (run.resultUrl) {
         const img = el('img');
-        img.src = run.resultUrl;
+        img.src = thumbUrl(run.resultUrl);
         img.alt = run.summary || run.runId;
         img.loading = 'lazy';
         img.addEventListener('click', () => openLightbox(run.resultUrl));

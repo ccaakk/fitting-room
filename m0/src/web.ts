@@ -16,6 +16,7 @@ import {
   type SessionUser,
 } from './auth.ts';
 import { loadConfig, ROOT, relayEstimateCostCny, resolveRelayVersion, type AppConfig, type RelayConfig, type RelayModelOption } from './config.ts';
+import { ensureThumb, parseThumbWidth, THUMB_CACHE_CONTROL } from './thumbs.ts';
 import type { Db } from './db.ts';
 import { normalizeUploadImage, UPLOAD_MAX_BYTES } from './image-prep.ts';
 import { findPosePreset, makeCustomPosePreset, POSE_PRESETS, type PosePreset } from './model-presets.ts';
@@ -109,10 +110,10 @@ const MAX_BODY_BYTES = 30 * 1024 * 1024;
 /** 内置衣服 + 衣柜 + 上传图合计最多 9 件（人物图之外）；中转最多 10 张参考图，人物图占 1 张。 */
 const MAX_TRYON_GARMENTS = 9;
 /** 历史结果分页：默认每页条数与单页上限。 */
-const HISTORY_PAGE_SIZE = 30;
+const HISTORY_PAGE_SIZE = 20;
 const HISTORY_MAX_LIMIT = 100;
 /** 衣柜分页：默认每页条数、单页上限与关键词长度上限。 */
-const WARDROBE_PAGE_SIZE = 24;
+const WARDROBE_PAGE_SIZE = 20;
 const WARDROBE_MAX_LIMIT = 100;
 const WARDROBE_QUERY_MAX_LENGTH = 100;
 
@@ -694,7 +695,7 @@ function mediaTypeFor(filePath: string): string {
 function sendFile(
   res: ServerResponse,
   filePath: string,
-  options: { downloadFilename?: string; noStore?: boolean } = {},
+  options: { downloadFilename?: string; noStore?: boolean; cacheControl?: string } = {},
 ): void {
   if (!existsSync(filePath) || !statSync(filePath).isFile()) {
     sendText(res, 404, '文件不存在');
@@ -706,12 +707,51 @@ function sendFile(
     ...securityHeaders(),
   };
   // 用户照片和试衣结果不进共享缓存；静态页也统一 no-store，方便本地改动立即生效。
-  if (options.noStore) headers['Cache-Control'] = 'private, no-store';
+  // 缩略图用 cacheControl 单独指定（private 长缓存，仅浏览器自己存）。
+  if (options.cacheControl) headers['Cache-Control'] = options.cacheControl;
+  else if (options.noStore) headers['Cache-Control'] = 'private, no-store';
   if (options.downloadFilename) {
     headers['Content-Disposition'] = `attachment; filename="${options.downloadFilename}"`;
   }
   res.writeHead(200, headers);
   res.end(readFileSync(filePath));
+}
+
+/** 解析 ?w= 缩略图宽度；非法时直接回 400 并返回 null（响应已结束）。 */
+function readThumbWidth(res: ServerResponse, url: URL): number | undefined | null {
+  try {
+    return parseThumbWidth(url.searchParams.get('w'));
+  } catch (error) {
+    sendText(res, 400, error instanceof Error ? error.message : '缩略图宽度不合法');
+    return null;
+  }
+}
+
+/**
+ * 发送图片：列表请求带 ?w= 时优先发磁盘缓存的缩略图（浏览器可长缓存），
+ * 下载或缩略图生成失败时回退原图。
+ */
+async function sendImageWithOptionalThumb(
+  res: ServerResponse,
+  sourcePath: string,
+  url: URL,
+  options: { download?: boolean; downloadFilename?: string } = {},
+): Promise<void> {
+  if (!options.download) {
+    const width = readThumbWidth(res, url);
+    if (width === null) return;
+    if (width !== undefined) {
+      const thumbPath = await ensureThumb(sourcePath, width);
+      if (thumbPath) {
+        sendFile(res, thumbPath, { cacheControl: THUMB_CACHE_CONTROL });
+        return;
+      }
+    }
+  }
+  sendFile(res, sourcePath, {
+    noStore: true,
+    ...(options.download && options.downloadFilename ? { downloadFilename: options.downloadFilename } : {}),
+  });
 }
 
 async function readBody(req: IncomingMessage): Promise<unknown> {
@@ -849,7 +889,7 @@ function serveFixture(res: ServerResponse, assetId: string, assets: AssetMap): v
   sendFile(res, resolve(ROOT, definition.file), { noStore: true });
 }
 
-function serveRunResult(res: ServerResponse, runId: string, deps: ServerDeps, download = false): void {
+async function serveRunResult(res: ServerResponse, runId: string, deps: ServerDeps, url: URL): Promise<void> {
   // 优先按 runId 直查，避免受历史列表分页限制导致旧结果图取不到。
   const record = deps.getRun
     ? deps.getRun(runId)
@@ -863,14 +903,14 @@ function serveRunResult(res: ServerResponse, runId: string, deps: ServerDeps, do
     sendText(res, 404, '结果图不存在');
     return;
   }
-  sendFile(res, filePath, {
-    noStore: true,
-    ...(download ? { downloadFilename: resultDownloadFilename(record) } : {}),
+  await sendImageWithOptionalThumb(res, filePath, url, {
+    download: url.searchParams.get('download') === '1',
+    downloadFilename: resultDownloadFilename(record),
   });
 }
 
 /** 处理衣柜图片：只认记录里登记过的槽位，路径必须落在衣柜目录内。 */
-function serveWardrobeImage(res: ServerResponse, id: string, slot: string, deps: ServerDeps): void {
+async function serveWardrobeImage(res: ServerResponse, id: string, slot: string, deps: ServerDeps, url: URL): Promise<void> {
   const wardrobe = requireWardrobe(deps);
   if (!isWardrobeSlot(slot)) {
     sendText(res, 404, '没有这个图片');
@@ -881,7 +921,7 @@ function serveWardrobeImage(res: ServerResponse, id: string, slot: string, deps:
     sendText(res, 404, '图片不存在');
     return;
   }
-  sendFile(res, filePath, { noStore: true });
+  await sendImageWithOptionalThumb(res, filePath, url);
 }
 
 function wardrobeFields(root: Record<string, unknown>): Record<string, unknown> {
@@ -1598,7 +1638,7 @@ async function handleAdmin(
       sendText(res, 404, '结果图不存在');
       return;
     }
-    serveAdminRunResult(res, runId, hosted, url.searchParams.get('download') === '1');
+    await serveAdminRunResult(res, runId, hosted, url);
     return;
   }
   sendText(res, 404, '没有这个接口');
@@ -1651,7 +1691,7 @@ function parseAdminRunsFilter(url: URL): AdminRunFilter {
     throw new WebError('status 只允许 succeeded、failed 或 reserved');
   }
   const { limit, before } = parseKeysetQuery(url, {
-    defaultLimit: 100,
+    defaultLimit: 20,
     maxLimit: ADMIN_RUNS_MAX_LIMIT,
   });
   const filter: AdminRunFilter = { q, limit };
@@ -1715,7 +1755,7 @@ function adminRunsPayload(hosted: HostedConfig, url: URL): Record<string, unknow
 }
 
 /** 管理员查看任意用户的生图结果：只允许读取该条记录所属用户 runs 目录内的文件。 */
-function serveAdminRunResult(res: ServerResponse, runId: string, hosted: HostedConfig, download: boolean): void {
+async function serveAdminRunResult(res: ServerResponse, runId: string, hosted: HostedConfig, url: URL): Promise<void> {
   const row = hosted.db.prepare('SELECT user_id, kind, result_file FROM runs WHERE run_id = ?').get(runId) as
     | { user_id: number; kind: string; result_file: string | null }
     | undefined;
@@ -1728,11 +1768,9 @@ function serveAdminRunResult(res: ServerResponse, runId: string, hosted: HostedC
     sendText(res, 404, '结果图不存在');
     return;
   }
-  sendFile(res, filePath, {
-    noStore: true,
-    ...(download
-      ? { downloadFilename: resultDownloadFilename({ runId, resultFile: row.result_file, kind: row.kind }) }
-      : {}),
+  await sendImageWithOptionalThumb(res, filePath, url, {
+    download: url.searchParams.get('download') === '1',
+    downloadFilename: resultDownloadFilename({ runId, resultFile: row.result_file, kind: row.kind }),
   });
 }
 
@@ -1769,7 +1807,7 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
       sendText(res, 404, '没有这个资源');
       return;
     }
-    serveRunResult(res, decodeURIComponent(match[1]!), deps, url.searchParams.get('download') === '1');
+    await serveRunResult(res, decodeURIComponent(match[1]!), deps, url);
     return;
   }
   if (req.method === 'GET' && path.startsWith('/media/wardrobe/')) {
@@ -1779,7 +1817,7 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
       sendText(res, 404, '没有这个资源');
       return;
     }
-    serveWardrobeImage(res, decodeURIComponent(match[1]!), decodeURIComponent(match[2]!), deps);
+    await serveWardrobeImage(res, decodeURIComponent(match[1]!), decodeURIComponent(match[2]!), deps, url);
     return;
   }
   if (req.method === 'POST' && path === '/api/models') {

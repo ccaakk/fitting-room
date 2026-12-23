@@ -552,6 +552,13 @@ test('preview server imports, lists and deletes wardrobe items', async () => {
 
     const image = await jsonRequest(port, 'GET', created.json.item.images.front);
     assert.equal(image.status, 200);
+    const frontUrl = created.json.item.images.front;
+    const wardrobeThumb = await fetch(
+      `http://${WEB_HOST}:${port}${frontUrl}${frontUrl.includes('?') ? '&' : '?'}w=320`,
+    );
+    assert.equal(wardrobeThumb.status, 200);
+    assert.equal(wardrobeThumb.headers.get('content-type'), 'image/jpeg');
+    assert.equal(wardrobeThumb.headers.get('cache-control'), 'private, max-age=2592000, immutable');
     const badSlot = await jsonRequest(port, 'GET', `/media/wardrobe/${created.json.item.id}/..%2Fitems.json`);
     assert.equal(badSlot.status, 404);
 
@@ -856,6 +863,72 @@ test('preview server serves result originals with download disposition', async (
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(join(RUNS_DIR, pngRunId), { recursive: true, force: true });
     rmSync(join(RUNS_DIR, jpgRunId), { recursive: true, force: true });
+  }
+});
+
+test('preview server serves cached thumbnails for list images with ?w=', async () => {
+  const runId = `web-test-thumb-${process.pid}`;
+  const dir = join(RUNS_DIR, runId);
+  mkdirSync(dir, { recursive: true });
+  const originalBytes = await sharp({ create: { width: 800, height: 600, channels: 3, background: '#336699' } })
+    .jpeg({ quality: 95 })
+    .toBuffer();
+  writeFileSync(join(dir, 'result.jpg'), originalBytes);
+  const record: RunRecord = {
+    kind: 'tryon',
+    runId,
+    caseId: 'web-test',
+    provider: 'relay',
+    mode: 'single',
+    startedAt: '2026-12-21T00:00:00.000Z',
+    finishedAt: '2026-12-21T00:00:30.000Z',
+    durationMs: 30_000,
+    status: 'succeeded',
+    estimatedCostCny: 0.05,
+    resultFile: `runs/${runId}/result.jpg`,
+    estimatedSummary: '中转 single · 测试用例',
+  };
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    listRuns: () => [record],
+    refreshReport: () => undefined,
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  const base = `http://${WEB_HOST}:${port}`;
+  try {
+    const thumb = await fetch(`${base}/media/run/${runId}/result?w=320`);
+    assert.equal(thumb.status, 200);
+    assert.equal(thumb.headers.get('content-type'), 'image/jpeg');
+    assert.equal(thumb.headers.get('cache-control'), 'private, max-age=2592000, immutable');
+    const thumbBytes = Buffer.from(await thumb.arrayBuffer());
+    assert.ok(thumbBytes.length < originalBytes.length);
+    const meta = await sharp(thumbBytes).metadata();
+    assert.equal(meta.width, 320);
+    assert.equal(existsSync(join(dir, 'result.jpg.thumb-320.jpg')), true);
+
+    // 重复请求复用磁盘缓存，内容一致。
+    const again = await fetch(`${base}/media/run/${runId}/result?w=320`);
+    assert.deepEqual(Buffer.from(await again.arrayBuffer()), thumbBytes);
+
+    // 原图仍然 no-store，下载带 w 时也必须给原图。
+    const original = await fetch(`${base}/media/run/${runId}/result`);
+    assert.equal(original.headers.get('cache-control'), 'private, no-store');
+    assert.deepEqual(Buffer.from(await original.arrayBuffer()), originalBytes);
+    const download = await fetch(`${base}/media/run/${runId}/result?download=1&w=320`);
+    assert.equal(download.status, 200);
+    assert.match(String(download.headers.get('content-disposition')), /attachment/);
+    assert.equal(download.headers.get('cache-control'), 'private, no-store');
+    assert.deepEqual(Buffer.from(await download.arrayBuffer()), originalBytes);
+
+    for (const bad of ['w=123', 'w=abc', 'w=-1']) {
+      const res = await fetch(`${base}/media/run/${runId}/result?${bad}`);
+      assert.equal(res.status, 400, bad);
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
