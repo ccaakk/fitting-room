@@ -51,6 +51,8 @@
     vision: { available: false },
     /** 从照片导入弹窗的草稿状态，不持久化。 */
     photoImport: undefined,
+    /** 最近一次照片解析识别到的动作 { label, prompt }，用于填入姿势弹窗。 */
+    recognizedAction: undefined,
     budget: undefined,
     /** 已加载的历史记录与当前筛选：all | ok | fail。 */
     history: [],
@@ -2287,6 +2289,17 @@
   const photoImportCandidatesEl = $('photo-import-candidates');
   const photoImportFoot = $('photo-import-foot');
   const photoImportFileName = $('photo-import-file-name');
+  const photoImportActionEl = $('photo-import-action');
+  const photoImportActionLabel = $('photo-import-action-label');
+  const photoImportActionPrompt = $('photo-import-action-prompt');
+  const photoImportActionModel = $('photo-import-action-model');
+  const photoImportActionUse = $('photo-import-action-use');
+  const photoImportActionHint = $('photo-import-action-hint');
+
+  /** 动作文本归一化：去首尾空白并把连续空白压成一个空格（与后端一致）。 */
+  function normalizePoseActionText(value) {
+    return String(value ?? '').trim().replace(/\s+/g, ' ');
+  }
 
   function emptyPhotoImportDraft() {
     return {
@@ -2295,11 +2308,11 @@
       fileName: '',
       parsing: false,
       saving: false,
-      /** 正在重新生成单品图的候选 id；同一时间只允许一个请求在途。 */
-      regeneratingId: undefined,
-      /** 候选：{ id, index, subcategory, category, color, cropped, sourceImage, image, selected, saved }。 */
+      /** 候选：{ id, index, subcategory, category, color, cropped, sourceImage, image, selected, saved, regenerating, regenError }。 */
       candidates: [],
       warnings: [],
+      /** 识别到的主人物动作 { label, prompt }；没有人物时为 null。 */
+      action: null,
       nextId: 1,
     };
   }
@@ -2328,9 +2341,14 @@
     btn.title = available ? '' : '视觉识别模型未配置，请联系管理员在“模型设置”中填写';
   }
 
-  /** 解析、保存或重新生成单品图进行中都算忙，期间禁用所有会改动草稿的操作。 */
+  /** 解析、保存或任一件单品重新生成进行中都算忙，期间禁用会改动整份草稿的操作。 */
   function photoImportBusy(draft) {
-    return draft.parsing || draft.saving || draft.regeneratingId !== undefined;
+    return draft.parsing || draft.saving || draft.candidates.some((candidate) => candidate.regenerating);
+  }
+
+  /** 识别和保存会锁住所有候选卡片；重新生成只锁自己那一张。 */
+  function photoImportDraftLocked(draft) {
+    return draft.parsing || draft.saving;
   }
 
   function syncPhotoImportControls() {
@@ -2345,6 +2363,33 @@
       ? '保存中…'
       : selectedCount > 0 ? `保存所选 (${selectedCount})` : '保存所选';
     photoImportClearBtn.disabled = busy;
+    photoImportActionUse.disabled = busy || photoImportActionModel.options.length === 0;
+  }
+
+  /** 照片导入弹窗的“识别到的动作”区块：展示动作、选择目标模特并填入姿势弹窗。 */
+  function renderPhotoImportAction() {
+    const draft = photoImportState();
+    const action = draft.action;
+    photoImportActionEl.hidden = !action;
+    if (!action) return;
+    photoImportActionLabel.textContent = action.label;
+    photoImportActionPrompt.textContent = action.prompt;
+    const models = state.models.filter((model) => !model.builtin);
+    const previous = photoImportActionModel.value;
+    photoImportActionModel.textContent = '';
+    for (const model of models) {
+      const option = document.createElement('option');
+      option.value = model.id;
+      option.textContent = model.name;
+      photoImportActionModel.append(option);
+    }
+    const preferred = [state.personId, previous].find((id) => models.some((model) => model.id === id));
+    if (preferred) photoImportActionModel.value = preferred;
+    photoImportActionModel.disabled = models.length === 0;
+    photoImportActionUse.disabled = models.length === 0 || photoImportBusy(draft);
+    photoImportActionHint.textContent = models.length === 0
+      ? '还没有自己的模特：先点右上角“+ 导入模特”添加一个模特，再回来把动作填入姿势弹窗。'
+      : '会把动作提示词填入“生成新姿势”弹窗的自定义动作输入框，确认后再点“生成自定义动作”。';
   }
 
   function renderPhotoImportCandidates() {
@@ -2361,16 +2406,17 @@
     for (const warning of draft.warnings) {
       photoImportCandidatesEl.append(el('p', 'hint warning', warning));
     }
-    const busy = photoImportBusy(draft);
+    const draftLocked = photoImportDraftLocked(draft);
     for (const candidate of draft.candidates) {
       const card = el('div', 'photo-candidate');
       if (candidate.saved) card.classList.add('saved');
 
+      const locked = candidate.saved || draftLocked || candidate.regenerating;
       const check = document.createElement('input');
       check.type = 'checkbox';
       check.className = 'photo-candidate-check';
       check.checked = candidate.selected && !candidate.saved;
-      check.disabled = candidate.saved || busy;
+      check.disabled = locked;
       check.setAttribute('aria-label', `选择第 ${candidate.index + 1} 件单品`);
       check.addEventListener('change', () => {
         candidate.selected = check.checked;
@@ -2440,7 +2486,6 @@
       colorField.setAttribute('aria-label', `第 ${candidate.index + 1} 件单品颜色`);
       colorLabel.append(colorField);
 
-      const locked = candidate.saved || busy;
       groupSelect.disabled = locked;
       subSelect.disabled = locked;
       colorField.disabled = locked;
@@ -2465,26 +2510,29 @@
       const regenBtn = el(
         'button',
         'ghost small',
-        draft.regeneratingId === candidate.id ? '生成中…' : '重新生成单品图',
+        candidate.regenerating ? '生成中…' : '重新生成单品图',
       );
       regenBtn.type = 'button';
-      regenBtn.disabled = candidate.saved || busy || draft.regeneratingId !== undefined;
+      regenBtn.disabled = locked;
       regenBtn.addEventListener('click', () => void regeneratePhotoCandidate(candidate.id));
       actions.append(regenBtn);
       body.append(actions);
+      if (candidate.regenError) body.append(el('p', 'hint is-warn', candidate.regenError));
 
       card.append(check, thumb, body);
       photoImportCandidatesEl.append(card);
     }
+    renderPhotoImportAction();
   }
 
   function resetPhotoImportDraft() {
     const draft = photoImportState();
     draft.source = undefined;
     draft.fileName = '';
-    draft.regeneratingId = undefined;
     draft.candidates = [];
     draft.warnings = [];
+    draft.action = null;
+    state.recognizedAction = undefined;
     photoImportFile.value = '';
     photoImportFileName.textContent = '';
     photoImportPreview.textContent = '';
@@ -2501,6 +2549,7 @@
     if (draft && !force && photoImportBusy(draft)) return;
     closeModalEl(photoImportModal);
     state.photoImport = undefined;
+    renderPhotoImportAction();
     photoImportFile.value = '';
     photoImportFileName.textContent = '';
     photoImportPreview.textContent = '';
@@ -2543,6 +2592,8 @@
     draft.fileName = file.name || '';
     draft.candidates = [];
     draft.warnings = [];
+    draft.action = null;
+    state.recognizedAction = undefined;
     photoImportFileName.textContent = draft.fileName;
     photoImportPreview.textContent = '';
     photoImportPreview.hidden = true;
@@ -2573,6 +2624,8 @@
     draft.parsing = true;
     draft.candidates = [];
     draft.warnings = [];
+    draft.action = null;
+    state.recognizedAction = undefined;
     setPhotoImportStatus('正在识别照片里的单品，可能需要几十秒…');
     renderPhotoImportCandidates();
     syncPhotoImportControls();
@@ -2597,8 +2650,17 @@
         image: item.image,
         selected: true,
         saved: false,
+        regenerating: false,
+        regenError: '',
       }));
       draft.warnings = Array.isArray(data.warnings) ? data.warnings.filter((w) => typeof w === 'string') : [];
+      const rawAction = data.action && typeof data.action === 'object' ? data.action : null;
+      const actionPrompt = normalizePoseActionText(rawAction?.prompt);
+      const action = actionPrompt
+        ? { label: normalizePoseActionText(rawAction?.label) || '照片动作', prompt: actionPrompt }
+        : null;
+      draft.action = action;
+      state.recognizedAction = action ?? undefined;
       setPhotoImportStatus(
         draft.candidates.length === 0 ? '没有识别到可穿戴的单品，换一张更清晰的照片再试试。' : '',
       );
@@ -2623,13 +2685,14 @@
   async function regeneratePhotoCandidate(id) {
     const draft = photoImportState();
     const candidate = draft.candidates.find((entry) => entry.id === id);
-    if (!candidate || candidate.saved || photoImportBusy(draft)) return;
+    if (!candidate || candidate.saved || photoImportDraftLocked(draft) || candidate.regenerating) return;
     showPhotoImportError('');
     if (!candidate.subcategory || !subcategoryOf(candidate.subcategory)) {
       showPhotoImportError('请先为这件单品选择细分品类，再重新生成单品图');
       return;
     }
-    draft.regeneratingId = id;
+    candidate.regenerating = true;
+    candidate.regenError = '';
     renderPhotoImportCandidates();
     syncPhotoImportControls();
     try {
@@ -2649,10 +2712,10 @@
       }
     } catch (error) {
       if (state.photoImport === draft) {
-        showPhotoImportError(error instanceof Error ? error.message : String(error));
+        candidate.regenError = error instanceof Error ? error.message : String(error);
       }
     } finally {
-      draft.regeneratingId = undefined;
+      candidate.regenerating = false;
       if (state.photoImport === draft && !photoImportModal.hidden) {
         renderPhotoImportCandidates();
         syncPhotoImportControls();
@@ -2726,6 +2789,21 @@
   photoImportClearBtn.addEventListener('click', () => {
     if (photoImportBusy(photoImportState())) return;
     resetPhotoImportDraft();
+  });
+
+  photoImportActionUse.addEventListener('click', () => {
+    const draft = photoImportState();
+    const action = draft.action;
+    if (!action || photoImportBusy(draft)) return;
+    const models = state.models.filter((model) => !model.builtin);
+    const target = models.find((model) => model.id === photoImportActionModel.value) ?? models[0];
+    if (!target) {
+      showPhotoImportError('还没有自己的模特，请先点右上角“+ 导入模特”添加');
+      return;
+    }
+    showPhotoImportError('');
+    if (state.personId !== target.id) selectModel(target);
+    openPoseModal({ prefillAction: 'always' });
   });
 
   // ---------- 导入模特 ----------
@@ -2820,6 +2898,7 @@
   const poseCustomInput = $('pose-custom-input');
   const poseCustomCount = $('pose-custom-count');
   const poseCustomGenerate = $('pose-custom-generate');
+  const poseCustomSource = $('pose-custom-source');
   const POSE_CUSTOM_MAX = 200;
 
   /** 当前模特（或指定模特）的最近一次姿势后台任务。 */
@@ -2943,6 +3022,12 @@
       poseCustomGenerate.disabled = jobActive || poseCustomInput.value.trim().length === 0;
     }
     poseCustomInput.disabled = jobActive;
+    const action = state.recognizedAction;
+    const matchesAction = Boolean(action && normalizePoseActionText(poseCustomInput.value) === action.prompt);
+    if (poseCustomSource) {
+      poseCustomSource.hidden = !matchesAction;
+      poseCustomSource.textContent = matchesAction ? `已填入照片识别的动作：${action.label}，可修改` : '';
+    }
   }
 
   function presetGenerated(model, presetId) {
@@ -3052,7 +3137,7 @@
   function openPoseModal(options = {}) {
     const model = currentModel();
     if (!model || model.builtin) return;
-    const { selectAll = false, autoStart = false } = options;
+    const { selectAll = false, autoStart = false, prefillAction } = options;
     const jobActive = Boolean(modelActiveJob(model.id));
     if (!jobActive) state.poseSelection.clear();
     if (selectAll && !jobActive) {
@@ -3075,6 +3160,12 @@
       poseError.textContent = finishedText;
       poseError.hidden = false;
     }
+    const action = state.recognizedAction;
+    if (prefillAction && action && poseCustomInput) {
+      if (prefillAction === 'always' || poseCustomInput.value.trim() === '') {
+        poseCustomInput.value = action.prompt;
+      }
+    }
     renderPresetList();
     updatePoseFooter();
     updateCustomPoseState();
@@ -3083,7 +3174,7 @@
   }
 
   $('pose-open').addEventListener('click', () => {
-    openPoseModal();
+    openPoseModal({ prefillAction: 'ifEmpty' });
   });
 
   /** 提交后台任务：立即返回，进度由轮询更新。 */
@@ -3150,8 +3241,11 @@
 
     poseError.hidden = true;
     poseError.textContent = '';
+    const action = state.recognizedAction;
+    const body = { customPrompt };
+    if (action && normalizePoseActionText(customPrompt) === action.prompt) body.customLabel = action.label;
     try {
-      await startPoseJob(model, { customPrompt });
+      await startPoseJob(model, body);
       if (poseCustomInput) poseCustomInput.value = '';
     } catch (error) {
       poseError.textContent = `自定义动作生成失败：${error instanceof Error ? error.message : String(error)}`;

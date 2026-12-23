@@ -178,6 +178,27 @@ test('makeCustomPosePreset normalizes text, truncates the label and rejects empt
   assert.throws(() => makeCustomPosePreset('姿'.repeat(201)), /200/);
 });
 
+test('makeCustomPosePreset accepts an optional Chinese label for photo-recognized actions', () => {
+  const preset = makeCustomPosePreset('standing with right hand on hip, looking toward the camera', '  侧身   叉腰 ');
+  assert.equal(preset.name, '自定义：侧身 叉腰');
+  assert.equal(preset.note, 'standing with right hand on hip, looking toward the camera');
+  assert.equal(preset.prompt, 'standing with right hand on hip, looking toward the camera');
+  assert.equal(preset.customLabel, '侧身 叉腰');
+
+  // 没有标签时沿用原文截断；空白标签等同没传。
+  const fallback = makeCustomPosePreset('坐在高脚凳上翘二郎腿');
+  assert.equal(fallback.name, '自定义：坐在高脚凳上翘二郎腿');
+  assert.equal(fallback.customLabel, undefined);
+  assert.equal(makeCustomPosePreset('坐在高脚凳上翘二郎腿', '   ').name, '自定义：坐在高脚凳上翘二郎腿');
+  const truncated = makeCustomPosePreset('侧身倚靠，一手撩头发，回头看镜头');
+  assert.equal(truncated.name, '自定义：侧身倚靠，一手撩头发，回…');
+
+  // 超长标签截断到 20 字，不报错。
+  const long = makeCustomPosePreset('hand on hip', '姿'.repeat(30));
+  assert.equal(long.name, `自定义：${'姿'.repeat(20)}`);
+  assert.equal(long.customLabel, '姿'.repeat(20));
+});
+
 test('custom pose prompt keeps identity lock and adds a Chinese-instruction hint in both modes', () => {
   const preset = makeCustomPosePreset('侧身倚靠，一手撩头发');
   for (const mode of ['original', 'studio'] as const) {

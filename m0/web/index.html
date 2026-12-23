@@ -194,6 +194,17 @@
       <div id="photo-import-preview" class="photo-import-preview" hidden></div>
       <div id="photo-import-status" class="hint photo-import-status" role="status" aria-live="polite" hidden></div>
       <div id="photo-import-error" class="error" hidden></div>
+      <div id="photo-import-action" class="photo-import-action" hidden>
+        <p class="photo-import-action-title">识别到的动作：<strong id="photo-import-action-label"></strong></p>
+        <p class="hint photo-import-action-prompt" id="photo-import-action-prompt"></p>
+        <div class="photo-import-action-controls">
+          <label>目标模特
+            <select id="photo-import-action-model"></select>
+          </label>
+          <button type="button" id="photo-import-action-use" class="primary small">填入姿势弹窗</button>
+        </div>
+        <p class="hint" id="photo-import-action-hint">会把动作提示词填入“生成新姿势”弹窗的自定义动作输入框，确认后再点“生成自定义动作”。</p>
+      </div>
       <div id="photo-import-candidates" class="photo-import-candidates" hidden></div>
       <div class="photo-import-foot" id="photo-import-foot" hidden>
         <button type="button" class="ghost small" id="photo-import-clear">清空</button>
@@ -357,6 +368,7 @@
       <p class="hint">已生成的姿势不能重复勾选；想换一版，先删掉旧姿势。</p>
       <div class="custom-pose">
         <label class="custom-pose-label" for="pose-custom-input">自定义动作（用一句话描述想要的姿势）</label>
+        <p class="hint custom-pose-source" id="pose-custom-source" hidden></p>
         <textarea id="pose-custom-input" class="custom-pose-input" rows="2" maxlength="200"
           placeholder="例如：侧身倚靠，一手撩头发，回眸看镜头"></textarea>
         <div class="custom-pose-foot">

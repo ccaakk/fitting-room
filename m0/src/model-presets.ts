@@ -11,6 +11,8 @@ export interface PosePreset {
   studioOnly?: boolean;
   /** 用户在网页上自定义的动作描述（不是内置预设）。 */
   custom?: boolean;
+  /** 自定义动作的展示标签（如照片识别出的中文动作名）；未提供时由原文截断得到。 */
+  customLabel?: string;
 }
 
 export const POSE_PRESETS: PosePreset[] = [
@@ -63,22 +65,32 @@ export const MAX_CUSTOM_POSE_PROMPT_LENGTH = 200;
 /** 自定义动作在存储里的统一 presetId。 */
 export const CUSTOM_POSE_PRESET_ID = 'custom';
 
+/** 外部传入的自定义动作标签最大长度（如照片识别出的中文动作名）。 */
+export const MAX_CUSTOM_POSE_LABEL_LENGTH = 20;
+
+function normalizeLabelText(value: unknown): string {
+  return typeof value === 'string' ? value.trim().replace(/\s+/g, ' ') : '';
+}
+
 /**
  * 把用户在网页上输入的动作描述包成一个伪预设，交给和内置预设相同的生成流程。
+ * label 可选：提供时作为展示标签（截断到 20 字，不报错）；未提供时沿用原文前 12 字 + 省略号。
  * 空描述或超长抛中文错误，由调用方转成 4xx。
  */
-export function makeCustomPosePreset(raw: string): PosePreset {
+export function makeCustomPosePreset(raw: string, label?: string): PosePreset {
   const text = String(raw ?? '').trim().replace(/\s+/g, ' ');
   if (!text) throw new Error('请填写自定义动作描述');
   if (text.length > MAX_CUSTOM_POSE_PROMPT_LENGTH) {
     throw new Error(`自定义动作描述不能超过 ${MAX_CUSTOM_POSE_PROMPT_LENGTH} 个字符`);
   }
-  const label = text.length > 12 ? `${text.slice(0, 12)}…` : text;
+  const supplied = normalizeLabelText(label).slice(0, MAX_CUSTOM_POSE_LABEL_LENGTH);
+  const display = supplied || (text.length > 12 ? `${text.slice(0, 12)}…` : text);
   return {
     id: CUSTOM_POSE_PRESET_ID,
-    name: `自定义：${label}`,
+    name: `自定义：${display}`,
     note: text,
     prompt: text,
     custom: true,
+    ...(supplied ? { customLabel: supplied } : {}),
   };
 }

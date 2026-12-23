@@ -1790,20 +1790,24 @@ test('custom pose prompt persists across restart (hosted)', async () => {
 
     const res = await call(ctx.port, 'POST', `/api/models/${modelId}/poses`, {
       cookie,
-      body: { customPrompt: '靠在墙边双手插兜' },
+      body: { customPrompt: 'standing with right hand on hip', customLabel: '侧身叉腰' },
     });
     assert.equal(res.status, 200, JSON.stringify(res.json));
     assert.equal(res.json.pose.presetId, 'custom');
-    assert.equal(res.json.pose.customPrompt, '靠在墙边双手插兜');
+    assert.equal(res.json.pose.label, '自定义：侧身叉腰');
+    assert.equal(res.json.pose.customPrompt, 'standing with right hand on hip');
 
     await ctx.stop();
     ctx = await startHosted({ dir, seed: false, extraDeps });
     const after = await call(ctx.port, 'GET', '/api/bootstrap', { cookie });
-    const model = (after.json.catalog.models as Array<{ id: string; poses: Array<{ presetId: string; customPrompt?: string }> }>)
-      .find((item) => item.id === modelId);
+    const model = (after.json.catalog.models as Array<{
+      id: string;
+      poses: Array<{ presetId: string; label: string; customPrompt?: string }>;
+    }>).find((item) => item.id === modelId);
     const custom = model?.poses.find((pose) => pose.presetId === 'custom');
     assert.ok(custom, 'custom pose should survive restart');
-    assert.equal(custom?.customPrompt, '靠在墙边双手插兜');
+    assert.equal(custom?.label, '自定义：侧身叉腰');
+    assert.equal(custom?.customPrompt, 'standing with right hand on hip');
   } finally {
     await ctx.close();
   }
@@ -2057,6 +2061,7 @@ test('hosted server shares the admin vision model and scopes photo parsing per u
           },
           candidates: [],
           warnings: [],
+          action: null,
         };
       },
     },

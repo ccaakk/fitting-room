@@ -1078,6 +1078,7 @@ async function handleWardrobePhotoParse(req: IncomingMessage, res: ServerRespons
       image: `data:image/jpeg;base64,${candidate.image.toString('base64')}`,
     })),
     warnings: outcome.warnings,
+    action: outcome.action ?? null,
   });
 }
 
@@ -1276,9 +1277,9 @@ function resolvePosePreset(models: ModelStore, model: ModelProfile, modelId: str
   return found;
 }
 
-function resolveCustomPose(raw: string): PosePreset {
+function resolveCustomPose(raw: string, label?: string): PosePreset {
   try {
-    return makeCustomPosePreset(raw);
+    return makeCustomPosePreset(raw, label);
   } catch (error) {
     throw new WebError(error instanceof Error ? error.message : '自定义动作描述无效');
   }
@@ -1339,6 +1340,7 @@ async function handlePoseGenerate(
   const root = asObject(await readBody(req));
   const presetId = typeof root.presetId === 'string' ? root.presetId.trim() : '';
   const customRaw = typeof root.customPrompt === 'string' ? root.customPrompt : '';
+  const customLabel = typeof root.customLabel === 'string' ? root.customLabel : undefined;
   if (presetId && customRaw.trim()) {
     throw new WebError('预设和自定义动作只能二选一');
   }
@@ -1347,7 +1349,7 @@ async function handlePoseGenerate(
   if (presetId) {
     preset = resolvePosePreset(models, model, modelId, presetId);
   } else if (customRaw.trim()) {
-    preset = resolveCustomPose(customRaw);
+    preset = resolveCustomPose(customRaw, customLabel);
     // 自定义动作允许重复生成，不做去重。
   } else {
     throw new WebError('请选择姿势预设或填写自定义动作');
@@ -1380,6 +1382,7 @@ async function handlePoseJobStart(
 
   const root = asObject(await readBody(req));
   const customRaw = typeof root.customPrompt === 'string' ? root.customPrompt : '';
+  const customLabel = typeof root.customLabel === 'string' ? root.customLabel : undefined;
   let presetIds: string[] = [];
   if (root.presetIds !== undefined) {
     if (!Array.isArray(root.presetIds)) throw new WebError('presetIds 必须是数组');
@@ -1399,8 +1402,13 @@ async function handlePoseJobStart(
       specs.push({ presetId: preset.id, label: preset.name });
     }
   } else if (customRaw.trim()) {
-    const preset = resolveCustomPose(customRaw);
-    specs.push({ presetId: preset.id, label: preset.name, customPrompt: preset.prompt });
+    const preset = resolveCustomPose(customRaw, customLabel);
+    specs.push({
+      presetId: preset.id,
+      label: preset.name,
+      customPrompt: preset.prompt,
+      ...(preset.customLabel ? { customLabel: preset.customLabel } : {}),
+    });
   } else {
     throw new WebError('请选择姿势预设或填写自定义动作');
   }
@@ -1414,7 +1422,9 @@ async function handlePoseJobStart(
     job = jobsOf(deps).start(ownerKeyOf(deps), modelId, specs, async (item) => {
       const current = models.get(modelId);
       if (!current) throw new Error('模特已被删除');
-      const preset = item.customPrompt ? makeCustomPosePreset(item.customPrompt) : findPosePreset(item.presetId)!;
+      const preset = item.customPrompt
+        ? makeCustomPosePreset(item.customPrompt, item.customLabel)
+        : findPosePreset(item.presetId)!;
       try {
         const generated = await generatePoseForPreset(deps, current, preset);
         return {

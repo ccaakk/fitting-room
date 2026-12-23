@@ -5,6 +5,7 @@ import { visionEstimateCostCny, type AppConfig } from './config.ts';
 import { asRecord, describeError, redactUrlsDeep, redactUrlsInText } from './http.ts';
 import { normalizeUploadImage } from './image-prep.ts';
 import { appendLedger, ensureRunsDir, RUNS_DIR } from './ledger.ts';
+import { MAX_CUSTOM_POSE_PROMPT_LENGTH } from './model-presets.ts';
 import {
   buildVisionChatBody,
   runChatCompletion,
@@ -23,6 +24,16 @@ export const MAX_VISION_ITEMS = 10;
 export const VISION_COLOR_MAX_LENGTH = 40;
 /** 裁剪出的单品图长边上限。 */
 export const VISION_CROP_MAX_EDGE = 1024;
+/** 识别出的动作中文标签最多保留的字符数。 */
+export const VISION_ACTION_LABEL_MAX_LENGTH = 20;
+/** 模型只给了动作指令没给标签时的回退标签。 */
+export const VISION_ACTION_LABEL_FALLBACK = '照片动作';
+
+/** 照片里主体的动作：中文标签用于展示，英文姿势指令直接拼进姿势提示词。 */
+export interface VisionAction {
+  label: string;
+  prompt: string;
+}
 
 export interface CropRect {
   left: number;
@@ -38,7 +49,7 @@ export function buildVisionPrompt(): string {
     return `- ${group.name}: ${subs}`;
   });
   return [
-    'You are analyzing a photo to build a personal wardrobe. List every wearable garment and accessory visible in the photo.',
+    'You are analyzing a photo to build a personal wardrobe. List every wearable garment and accessory visible in the photo, and describe the pose of the main person if a person is visible.',
     'If the photo shows multiple people, describe only the main person in the foreground.',
     'Only include clothing, shoes, bags, hats, glasses, scarves, socks and jewelry. Do NOT include the person, body, hair, background, furniture or any other non-wearable object.',
     'For each item choose exactly one subcategory id from this list:',
@@ -47,14 +58,33 @@ export function buildVisionPrompt(): string {
     'Also give a bounding box around that item in the original photo: [x0, y0, x1, y1], where (x0, y0) is the top-left corner and (x1, y1) is the bottom-right corner, normalized to 0-1000 by the full image width and height (0 = left/top edge, 1000 = right/bottom edge).',
     'List each item once. If the photo shows a single garment on its own, return that one item with a box covering the garment.',
     'At most 10 items. If there are no wearable items, return an empty items array.',
+    'Also describe the main person\'s body pose/action in an "action" object:',
+    '- "label": a short Chinese label for the pose, at most 12 characters (for example 侧身叉腰, 正面站立).',
+    '- "prompt": one English pose instruction for an image editing model, under 30 words. Describe only the body posture: body orientation, arm and hand positions, leg stance, and head or gaze direction. Do NOT mention clothing, background, lighting, camera type, lens or framing, and do not describe actions that need furniture or props that are not visible in the photo.',
+    '- If no person is visible in the photo, set both "label" and "prompt" to empty strings.',
     'Reply with JSON only, no markdown, no explanation, in exactly this shape:',
-    '{"items":[{"subcategory":"tshirt","color":"白色","bbox":[120,210,480,560]}]}',
+    '{"action":{"label":"侧身叉腰","prompt":"standing with the body angled 45 degrees to the left, right hand on hip, left arm relaxed, weight on the right leg, looking toward the camera"},"items":[{"subcategory":"tshirt","color":"白色","bbox":[120,210,480,560]}]}',
   ].join('\n');
 }
 
 export type VisionOutputParse =
-  | { ok: true; items: unknown[] }
+  | { ok: true; items: unknown[]; action: VisionAction | null }
   | { ok: false; error: string };
+
+function normalizeActionText(value: unknown): string {
+  return typeof value === 'string' ? value.trim().replace(/\s+/g, ' ') : '';
+}
+
+/** 从视觉模型输出里取动作：中文标签 + 英文姿势指令；没有有效指令时返回 null。 */
+export function parseVisionAction(raw: unknown): VisionAction | null {
+  const record = asRecord(raw);
+  if (!record) return null;
+  const prompt = normalizeActionText(record.prompt).slice(0, MAX_CUSTOM_POSE_PROMPT_LENGTH);
+  if (!prompt) return null;
+  const label =
+    normalizeActionText(record.label).slice(0, VISION_ACTION_LABEL_MAX_LENGTH) || VISION_ACTION_LABEL_FALLBACK;
+  return { label, prompt };
+}
 
 /** 从模型文本里取出 JSON：兼容 Markdown 代码围栏和前后说明文字。 */
 export function parseVisionOutput(text: string): VisionOutputParse {
@@ -74,7 +104,7 @@ export function parseVisionOutput(text: string): VisionOutputParse {
   if (!record || !Array.isArray(record.items)) {
     return { ok: false, error: '视觉模型返回的 JSON 缺少 items 数组' };
   }
-  return { ok: true, items: record.items };
+  return { ok: true, items: record.items, action: parseVisionAction(record.action) };
 }
 
 /**
@@ -261,6 +291,8 @@ export interface VisionParseOutcome {
   record: WardrobeRunRecord;
   candidates: VisionCandidate[];
   warnings: string[];
+  /** 照片里主体的动作；没有人物或解析失败时为 null。 */
+  action: VisionAction | null;
 }
 
 function writeJson(path: string, value: unknown): void {
@@ -326,6 +358,7 @@ export async function runWardrobeVisionParse(input: VisionParseInput): Promise<V
   let result: ChatCompletionResult = { status: 'failed', totalLatencyMs: 0, error: '未执行' };
   let candidates: VisionCandidate[] = [];
   let warnings: string[] = [];
+  let action: VisionAction | null = null;
 
   try {
     let body = buildVisionChatBody({ model: visionModel, prompt, imageDataUrl });
@@ -345,6 +378,7 @@ export async function runWardrobeVisionParse(input: VisionParseInput): Promise<V
       } else {
         const plan = planVisionCandidates(parsed.items, width, height);
         warnings = [...plan.warnings];
+        action = parsed.action;
         for (const candidate of plan.candidates) {
           try {
             const image = candidate.rect ? await cropCandidate(normalized, candidate.rect) : normalized;
@@ -368,7 +402,10 @@ export async function runWardrobeVisionParse(input: VisionParseInput): Promise<V
     result = { status: 'failed', totalLatencyMs: Date.now() - startedAtMs, error: describeError(error) };
   }
 
-  if (result.status !== 'succeeded') candidates = [];
+  if (result.status !== 'succeeded') {
+    candidates = [];
+    action = null;
+  }
   const error = result.error ? redactUrlsInText(result.error) : undefined;
   writeJson(
     join(runDir, 'response.json'),
@@ -401,5 +438,5 @@ export async function runWardrobeVisionParse(input: VisionParseInput): Promise<V
   writeJson(join(runDir, 'summary.json'), record);
   if (input.recorder) input.recorder.settle(record);
   else (input.recordLedger ?? appendLedger)(record);
-  return { record, candidates, warnings };
+  return { record, candidates, warnings, action };
 }

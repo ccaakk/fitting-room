@@ -1666,6 +1666,93 @@ test('pose jobs run in the background, are visible after refresh and can be canc
   }
 });
 
+test('custom pose jobs keep the Chinese label for photo-recognized actions', async () => {
+  mkdirSync(RUNS_DIR, { recursive: true });
+  const dir = mkdtempSync(join(RUNS_DIR, 'test-pose-custom-label-'));
+  const models = new ModelStore(dir, ASSETS, null);
+  const presets: Array<{ name: string; prompt: string }> = [];
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    generatePose: async ({ modelId, preset }) => {
+      presets.push({ name: preset.name, prompt: preset.prompt });
+      const record: PoseRunRecord = {
+        kind: 'pose',
+        runId: `pose-label-${presets.length}`,
+        modelId,
+        presetId: preset.id,
+        provider: 'relay',
+        startedAt: '2026-12-21T00:00:00.000Z',
+        finishedAt: '2026-12-21T00:00:10.000Z',
+        durationMs: 10_000,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        estimatedSummary: '自定义动作',
+      };
+      return { record, image: await tinyJpeg() };
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  const waitLastJob = async (): Promise<any> => {
+    const startedAt = Date.now();
+    for (;;) {
+      const response = await jsonRequest(port, 'GET', '/api/pose-jobs');
+      const jobs = response.json.jobs ?? [];
+      const job = jobs[jobs.length - 1];
+      if (job && job.active === false) return job;
+      if (Date.now() - startedAt > 3000) throw new Error('等待后台任务结束超时');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  try {
+    const created = await jsonRequest(port, 'POST', '/api/models', { name: '动作模特', dataUrl: await jpegDataUrl() });
+    const model = created.json.model;
+
+    const started = await jsonRequest(port, 'POST', `/api/models/${model.id}/pose-jobs`, {
+      customPrompt: 'standing with right hand on hip, looking toward the camera',
+      customLabel: '侧身叉腰',
+    });
+    assert.equal(started.status, 200, JSON.stringify(started.json));
+    const job = await waitLastJob();
+    assert.equal(job.items[0].status, 'succeeded');
+    assert.equal(job.items[0].pose.label, '自定义：侧身叉腰');
+    assert.equal(job.items[0].pose.customPrompt, 'standing with right hand on hip, looking toward the camera');
+    // 任务执行时重建的预设也保留了中文标签。
+    assert.deepEqual(presets[0], {
+      name: '自定义：侧身叉腰',
+      prompt: 'standing with right hand on hip, looking toward the camera',
+    });
+
+    // 同步接口同样支持 customLabel。
+    const sync = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, {
+      customPrompt: 'hand on hip',
+      customLabel: '  叉腰  ',
+    });
+    assert.equal(sync.status, 200, JSON.stringify(sync.json));
+    assert.equal(sync.json.pose.label, '自定义：叉腰');
+    assert.equal(sync.json.pose.customPrompt, 'hand on hip');
+
+    // 预设任务带 customLabel 时忽略，不影响标签。
+    const presetJob = await jsonRequest(port, 'POST', `/api/models/${model.id}/pose-jobs`, {
+      presetIds: ['walking'],
+      customLabel: '不该生效',
+    });
+    assert.equal(presetJob.status, 200, JSON.stringify(presetJob.json));
+    assert.equal(presetJob.json.job.items[0].label, '自然行走');
+    const presetDone = await waitLastJob();
+    assert.equal(presetDone.items[0].status, 'succeeded');
+    assert.equal(presetDone.items[0].label, '自然行走');
+    assert.equal(presetDone.items[0].pose.label, '自然行走');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('tryon jobs run in the background, survive refresh and hide reserved history rows', async () => {
   mkdirSync(RUNS_DIR, { recursive: true });
   const dir = mkdtempSync(join(RUNS_DIR, 'test-tryon-jobs-'));
@@ -1819,6 +1906,7 @@ test('preview server parses a photo into wardrobe candidates and regenerates a g
           },
         ],
         warnings: ['提示'],
+        action: { label: '侧身叉腰', prompt: 'standing with right hand on hip' },
       };
     },
     generateGarmentImage: async (input) => {
@@ -1855,6 +1943,7 @@ test('preview server parses a photo into wardrobe candidates and regenerates a g
     assert.equal(parsed.json.candidates[0].color, '白色');
     assert.equal(parsed.json.candidates[0].cropped, false);
     assert.match(parsed.json.candidates[0].image, /^data:image\/jpeg;base64,/);
+    assert.deepEqual(parsed.json.action, { label: '侧身叉腰', prompt: 'standing with right hand on hip' });
     assert.deepEqual(seenVisionModels, ['gemini-2.5-flash']);
 
     assert.equal((await jsonRequest(port, 'POST', '/api/wardrobe/parse-photo', {})).status, 400);
@@ -1926,6 +2015,7 @@ test('preview server reports photo parse errors: unconfigured vision model is 40
       },
       candidates: [],
       warnings: [],
+      action: null,
     }),
   });
   await new Promise<void>((resolve) => failing.listen(0, WEB_HOST, resolve));

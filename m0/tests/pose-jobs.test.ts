@@ -161,13 +161,17 @@ test('finished jobs are pruned after the retention window', async () => {
   assert.equal(registry.list('local').length, 0);
 });
 
-test('custom prompt items keep their prompt on the item', async () => {
+test('custom prompt items keep their prompt and label on the item', async () => {
   const registry = new PoseJobRegistry();
-  registry.start('local', 'md-1', [{ presetId: 'custom', label: '自定义：叉腰', customPrompt: '叉腰看镜头' }], async () => ({
-    pose: { id: 'p-custom' },
-  }));
+  registry.start(
+    'local',
+    'md-1',
+    [{ presetId: 'custom', label: '自定义：侧身叉腰', customPrompt: 'hand on hip', customLabel: '侧身叉腰' }],
+    async () => ({ pose: { id: 'p-custom' } }),
+  );
   await tick();
   const job = registry.list('local')[0]!;
-  assert.equal(job.items[0]!.customPrompt, '叉腰看镜头');
+  assert.equal(job.items[0]!.customPrompt, 'hand on hip');
+  assert.equal(job.items[0]!.customLabel, '侧身叉腰');
   assert.equal(job.items[0]!.status, 'succeeded');
 });

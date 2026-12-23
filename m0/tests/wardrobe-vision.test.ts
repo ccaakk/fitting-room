@@ -58,6 +58,10 @@ test('vision prompt lists every taxonomy subcategory id and asks for JSON with n
   assert.match(prompt, /bbox/);
   assert.match(prompt, /At most 10 items/i);
   assert.match(prompt, /main person/i);
+  assert.match(prompt, /"action"/);
+  assert.match(prompt, /Chinese label/i);
+  assert.match(prompt, /English pose instruction/i);
+  assert.match(prompt, /empty strings/i);
 });
 
 test('parseVisionOutput handles plain JSON, code fences, surrounding text and malformed output', () => {
@@ -75,6 +79,39 @@ test('parseVisionOutput handles plain JSON, code fences, surrounding text and ma
   assert.equal(parseVisionOutput('not json').ok, false);
   assert.equal(parseVisionOutput('{"items": "nope"}').ok, false);
   assert.equal(parseVisionOutput('{"other": []}').ok, false);
+});
+
+test('parseVisionOutput extracts a normalized pose action and tolerates missing or empty actions', () => {
+  const withAction = parseVisionOutput(
+    JSON.stringify({
+      action: { label: '  侧身   叉腰 ', prompt: ' standing with right hand on hip,\n looking at the camera ' },
+      items: [],
+    }),
+  );
+  assert.equal(withAction.ok, true);
+  assert.deepEqual(withAction.ok && withAction.action, {
+    label: '侧身 叉腰',
+    prompt: 'standing with right hand on hip, looking at the camera',
+  });
+
+  const noAction = parseVisionOutput('{"items":[]}');
+  assert.equal(noAction.ok && noAction.action, null);
+
+  const badAction = parseVisionOutput('{"action":"hand on hip","items":[]}');
+  assert.equal(badAction.ok && badAction.action, null);
+
+  const emptyPrompt = parseVisionOutput('{"action":{"label":"叉腰","prompt":"  "},"items":[]}');
+  assert.equal(emptyPrompt.ok && emptyPrompt.action, null);
+
+  const labelFallback = parseVisionOutput('{"action":{"label":"","prompt":"hand on hip"},"items":[]}');
+  assert.deepEqual(labelFallback.ok && labelFallback.action, { label: '照片动作', prompt: 'hand on hip' });
+
+  const long = parseVisionOutput(
+    JSON.stringify({ action: { label: '一'.repeat(30), prompt: 'a'.repeat(260) }, items: [] }),
+  );
+  assert.equal(long.ok, true);
+  assert.equal(long.ok && long.action?.label.length, 20);
+  assert.equal(long.ok && long.action?.prompt.length, 200);
 });
 
 test('resolveBbox converts normalized coordinates to pixels with padding and bounds', () => {
@@ -214,6 +251,7 @@ test('vision parse succeeds, crops candidates, records the run and sanitizes the
           providerTaskId: 'chat-1',
           totalLatencyMs: 20,
           content: JSON.stringify({
+            action: { label: '侧身叉腰', prompt: 'standing with right hand on hip, looking at the camera' },
             items: [
               { subcategory: 'tshirt', color: '白色', bbox: [100, 100, 500, 400] },
               { subcategory: 'jeans', color: '蓝色', bbox: [100, 400, 500, 900] },
@@ -231,6 +269,10 @@ test('vision parse succeeds, crops candidates, records the run and sanitizes the
     assert.equal(outcome.record.estimatedCostCny, 0.05);
     assert.equal(outcome.record.estimatedSummary, '视觉识别 2 件 · gemini-2.5-flash');
     assert.equal(outcome.candidates.length, 2);
+    assert.deepEqual(outcome.action, {
+      label: '侧身叉腰',
+      prompt: 'standing with right hand on hip, looking at the camera',
+    });
     assert.equal(outcome.candidates[0]!.cropped, true);
     assert.equal(outcome.candidates[0]!.subcategory, 'tshirt');
     assert.ok(outcome.candidates[0]!.image.length > 0);
@@ -264,6 +306,7 @@ test('vision parse uses the whole photo for a single item and records invalid mo
       }),
     });
     assert.equal(single.record.status, 'succeeded');
+    assert.equal(single.action, null);
     assert.equal(single.candidates.length, 1);
     assert.equal(single.candidates[0]!.cropped, false);
     const meta = await sharp(single.candidates[0]!.image).metadata();
@@ -284,6 +327,7 @@ test('vision parse uses the whole photo for a single item and records invalid mo
     assert.equal(bad.record.status, 'failed');
     assert.match(bad.record.error ?? '', /JSON/);
     assert.deepEqual(bad.candidates, []);
+    assert.equal(bad.action, null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

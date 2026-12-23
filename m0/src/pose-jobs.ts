@@ -8,6 +8,8 @@ export interface PoseJobItemSpec {
   presetId: string;
   label: string;
   customPrompt?: string;
+  /** 自定义动作的展示标签（如照片识别出的中文动作名）。 */
+  customLabel?: string;
 }
 
 /** 运行中的任务条目：成功后带上可回传前端的姿势对象。 */
@@ -100,6 +102,7 @@ export class PoseJobRegistry {
         presetId: spec.presetId,
         label: spec.label,
         ...(spec.customPrompt ? { customPrompt: spec.customPrompt } : {}),
+        ...(spec.customLabel ? { customLabel: spec.customLabel } : {}),
         status: 'waiting',
       })),
     };
