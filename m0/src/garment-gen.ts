@@ -15,6 +15,11 @@ import {
 import { RunBlockedError } from './run-service.ts';
 import type { RunRecorder } from './run-store.ts';
 import type { ProviderRunResult, WardrobeRunRecord } from './types.ts';
+import {
+  describeGarmentAttributesEn,
+  describeVisiblePartsEn,
+  type GarmentAttributes,
+} from './garment-attributes.ts';
 import { describeGarmentDetail, findSubcategory } from './wardrobe.ts';
 
 export const GARMENT_ASPECT_RATIO = '1:1';
@@ -27,18 +32,40 @@ export interface GarmentSource {
 
 export type GarmentExecutor = (config: AppConfig, body: Record<string, unknown>) => Promise<ProviderRunResult>;
 
-/** 把裁剪图/单品照还原成干净的白底商品图。 */
-export function buildGarmentPrompt(subcategory: string, color?: string): string {
+/**
+ * 把裁剪图/单品照还原成干净的白底商品图。
+ * 始终保留真实版型，不整理成更好看的标准商品图；被遮挡的单品按可见部分补全，绝不抄外层衣服。
+ */
+export function buildGarmentPrompt(subcategory: string, color?: string, attributes?: GarmentAttributes): string {
   const detail = describeGarmentDetail(subcategory, color);
-  return [
+  const shape = describeGarmentAttributesEn(attributes);
+  const occluded = attributes?.occluded === true;
+  const visibleParts = describeVisiblePartsEn(attributes?.visibleParts);
+  const lines = [
     `Extract the garment from Image 1 and turn it into a clean standalone product photo of ${detail}.`,
-    'If a person is wearing or holding the garment, remove the person, hands, body, other clothing and the background completely. Keep only this single garment.',
+    occluded
+      ? `Image 1 shows only the visible parts of this garment${visibleParts ? ` (${visibleParts})` : ''}, with other clothing or the wearer covering the rest.`
+      : 'If a person is wearing or holding the garment, remove the person, hands, body, other clothing and the background completely.',
+    occluded
+      ? 'Reconstruct a complete, coherent garment, inferring the hidden portions only from the material, colour, construction and design shown in the visible parts.'
+      : 'Keep only this single garment.',
     'Show it flat-laid or naturally standing upright, front view, centered, filling about 80% of the frame.',
     'Keep the exact same color, pattern, print, buttons, zipper, collar, sleeve length, fabric texture and every design detail as in Image 1. Do not redesign or change the garment.',
+    'Preserve the real cut and proportions seen in Image 1: the same width, length, shoulder seam position, sleeve length, cuff position and hem landing. Do not slim, taper, lengthen, shorten, crop, flare or reshape it into a more standard or flattering product silhouette. A garment that looks loose, boxy, short or asymmetric must stay that way.',
+    ...(shape
+      ? [`Observed fit: ${shape}. The result must match these facts; they describe the garment as it is and never justify reshaping it.`]
+      : []),
+    ...(occluded
+      ? [
+          'The garment covering it is NOT part of this garment. Never copy the covering garment\'s colour, knit or fabric texture, collar, cuffs or category; the result must be the inner garment itself, not the covering garment or a hybrid.',
+          'Do not add decoration, logos or design features that the visible parts do not support. If the visible evidence does not establish the full outline, use the simplest continuous garment consistent with it.',
+        ]
+      : []),
     'Pure plain white background with soft, even studio lighting and a subtle natural shadow. Photorealistic fabric texture.',
     'No text, no logo, no watermark, no props, no extra items, no people.',
     'Output a square product photo.',
-  ].join('\n');
+  ];
+  return lines.join('\n');
 }
 
 /** 按当前中转协议组装请求体：gemini 走 inlineData，media 走 params.images（与姿势生成一致）。 */
@@ -92,6 +119,7 @@ export interface GarmentGenerationInput {
   image: Buffer;
   subcategory: string;
   color?: string;
+  garmentAttributes?: GarmentAttributes;
   config: AppConfig;
   /** 测试注入；默认走真实中转。 */
   execute?: GarmentExecutor;
@@ -152,7 +180,7 @@ export async function runGarmentImageGeneration(input: GarmentGenerationInput): 
 
   try {
     const body = buildGarmentRequest(
-      buildGarmentPrompt(subcategory, color || undefined),
+      buildGarmentPrompt(subcategory, color || undefined, input.garmentAttributes),
       { bytes: source, mime: 'image/jpeg' },
       config.relay,
     );

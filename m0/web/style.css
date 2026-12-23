@@ -2927,3 +2927,64 @@ body.auth-locked .layout {
 #pose-modal {
   z-index: 60;
 }
+
+/* ---------- 衣服版型与叠穿属性 ---------- */
+
+.card-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.tag-attr {
+  border-color: var(--line-strong);
+  color: var(--ink-soft);
+  background: var(--field);
+}
+
+.import-attributes {
+  margin: 8px 0 4px;
+}
+
+.garment-attributes-editor {
+  margin-top: 8px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  padding: 6px 8px;
+  background: var(--field);
+}
+
+.garment-attributes-editor > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--ink-soft);
+  user-select: none;
+}
+
+.garment-attr-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.garment-attr-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.garment-attr-grid select {
+  padding: 6px 8px;
+  border-radius: 2px;
+  border: 1px solid var(--line-strong);
+  background: var(--field);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  width: 100%;
+  min-width: 0;
+}

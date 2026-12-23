@@ -1,3 +1,5 @@
+import type { GarmentAttributes } from './garment-attributes.ts';
+
 export type ProviderName = 'bailian' | 'aidge' | 'relay';
 
 export type Category =
@@ -36,6 +38,8 @@ export interface GarmentImageSpec {
   label?: string;
   /** 试衣提示词里的英文描述，例如 "a black T-shirt"；目前只有 relay 使用。 */
   detail?: string;
+  /** 真实版型、层次、遮挡属性；衣柜条目带，内置/上传衣服没有。 */
+  garmentAttributes?: GarmentAttributes;
 }
 
 export interface CaseOptions {

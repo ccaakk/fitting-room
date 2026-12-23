@@ -29,6 +29,7 @@ import {
   type ModelStyle,
 } from './models.ts';
 import { assertPoseReady, runPoseGeneration } from './pose-gen.ts';
+import { parseGarmentAttributes, upperBodyLayerOrder } from './garment-attributes.ts';
 import {
   runGarmentImageGeneration,
   type GarmentGenerationOutcome,
@@ -318,9 +319,9 @@ export interface BuiltTryon {
   uploadFile?: string;
 }
 
-/** 衣柜条目 → 试衣提示词里的英文描述，例如 "a black T-shirt"。 */
+/** 衣柜条目 → 试衣提示词里的英文描述，例如 "a black T-shirt, loose fit, hem ends at the hip"。 */
 function wardrobeDetail(item: WardrobeItem): string {
-  return describeGarmentDetail(item.subcategory, item.color);
+  return describeGarmentDetail(item.subcategory, item.color, item.garmentAttributes);
 }
 
 /**
@@ -364,6 +365,7 @@ export async function buildTryonCase(
       categories: [item.category],
       label: `${name}（${findSubcategory(item.subcategory)?.name ?? '衣服'}${item.color ? ` · ${item.color}` : ''}）`,
       detail: wardrobeDetail(item),
+      garmentAttributes: item.garmentAttributes,
     });
   }
 
@@ -426,14 +428,16 @@ export async function buildTryonCase(
     poseLabel = pose.label;
   }
 
+  // 上装/外套按穿着顺序从内到外排列，图片编号即叠穿顺序；其他品类位置不变。
+  const orderedGarments = upperBodyLayerOrder(garments);
   const testCase: TestCase = {
     id: caseId,
     provider: 'relay',
-    mode: garments.length === 1 ? 'single' : 'outfit',
+    mode: orderedGarments.length === 1 ? 'single' : 'outfit',
     person: personRef,
-    garmentImages: garments,
+    garmentImages: orderedGarments,
     options: { relayAspectRatio: '2:3', relayResolution: '2K' },
-    notes: `网页预览：${personName}${poseLabel ? `（${poseLabel}）` : ''} + ${garments.map((garment) => garment.label).join(' + ')}`,
+    notes: `网页预览：${personName}${poseLabel ? `（${poseLabel}）` : ''} + ${orderedGarments.map((garment) => garment.label).join(' + ')}`,
   };
   return { testCase, assets: assetCopy, uploadFile };
 }
@@ -681,6 +685,7 @@ function wardrobePayload(item: WardrobeItem): Record<string, unknown> {
     color: item.color,
     link: item.link,
     notes: item.notes,
+    garmentAttributes: item.garmentAttributes,
     name: wardrobeDisplayName(item),
     createdAt: item.createdAt,
     updatedAt: item.updatedAt,
@@ -992,6 +997,10 @@ function wardrobeFields(root: Record<string, unknown>): Record<string, unknown> 
     color: root.color,
     link: root.link,
     notes: root.notes,
+    // 按键是否存在转发：没带 = 编辑时保留原值，null = 清空。
+    ...(Object.prototype.hasOwnProperty.call(root, 'garmentAttributes')
+      ? { garmentAttributes: root.garmentAttributes }
+      : {}),
   };
 }
 
@@ -1074,6 +1083,7 @@ async function handleWardrobePhotoParse(req: IncomingMessage, res: ServerRespons
       subcategory: candidate.subcategory,
       category: candidate.category,
       color: candidate.color,
+      garmentAttributes: candidate.garmentAttributes,
       cropped: candidate.cropped,
       image: `data:image/jpeg;base64,${candidate.image.toString('base64')}`,
     })),
@@ -1090,11 +1100,13 @@ async function handleGarmentRegenerate(req: IncomingMessage, res: ServerResponse
   if (!findSubcategory(subcategory)) throw new WebError('请选择有效的细分品类');
   const colorRaw = typeof root.color === 'string' ? root.color.trim() : '';
   const color = colorRaw.slice(0, 40);
+  const garmentAttributes = parseGarmentAttributes(root.garmentAttributes);
   const generate = deps.generateGarmentImage ?? runGarmentImageGeneration;
   const outcome = await generate({
     image: bytes,
     subcategory,
     color: color || undefined,
+    garmentAttributes,
     config: deps.config,
     runsDir: deps.runsDir,
     recorder: deps.recorder,

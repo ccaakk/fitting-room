@@ -1,5 +1,9 @@
 import type { AppConfig } from '../config.ts';
 import { relayEstimateCostCny, relayVersionParam, type RelayConfig } from '../config.ts';
+import {
+  describeVisiblePartsEn,
+  type GarmentVisiblePart,
+} from '../garment-attributes.ts';
 import { asRecord, describeError, errorSnippet, HttpError, requestJson, sleep } from '../http.ts';
 import type { ProviderRunResult, TestCase } from '../types.ts';
 
@@ -58,7 +62,36 @@ export function toDataUrl(bytes: Buffer, mime: string): string {
   return `data:${mime};base64,${bytes.toString('base64')}`;
 }
 
-function describeGarment(garment: TestCase['garmentImages'][number], index: number): string {
+/** 上装/外套叠穿时，外层衣服需要知道的「内层是谁、哪些部位要露出来」。 */
+interface UpperLayerContext {
+  innerImageNo: number;
+  innerVisibleParts?: GarmentVisiblePart[];
+}
+
+function layeredGarmentLine(
+  garment: TestCase['garmentImages'][number],
+  imageNo: number,
+  context: UpperLayerContext,
+): string | undefined {
+  const has = (category: string): boolean => garment.categories.includes(category as never);
+  const detail = garment.detail?.trim();
+  const innerNo = context.innerImageNo;
+  const visible = describeVisiblePartsEn(context.innerVisibleParts) || 'collar, cuffs and hem where they show';
+  const rules = `Keep that inner garment on the person; do not replace, remove, hide or restyle it. Keep the inner garment's ${visible} visible; do not copy this garment's fabric, colour or collar over the inner garment's visible parts. Show real layering with natural thickness and folds at the neckline, cuffs and hem, matching this garment's color, pattern, cut and details.`;
+  if (has('outwear')) {
+    return `Image ${imageNo}: ${detail ?? 'an outerwear piece'}. Put this jacket or coat on over the garment in Image ${innerNo} (the inner layer). ${rules}`;
+  }
+  if (has('tops')) {
+    return `Image ${imageNo}: ${detail ?? 'a top garment'}. Layer this garment over the garment in Image ${innerNo} (the inner layer). ${rules}`;
+  }
+  return undefined;
+}
+
+function describeGarment(
+  garment: TestCase['garmentImages'][number],
+  index: number,
+  layer?: UpperLayerContext,
+): string {
   const imageNo = index + 2; // image 1 is the person
   const categories = garment.categories;
   const has = (category: string): boolean => categories.includes(category as never);
@@ -71,6 +104,11 @@ function describeGarment(garment: TestCase['garmentImages'][number], index: numb
   if (has('tops') && (has('bottoms') || has('shoes'))) {
     const items = ['top', 'bottom', 'shoes'].filter((item) => (item === 'top' ? has('tops') : item === 'bottom' ? has('bottoms') : has('shoes')));
     return `Image ${imageNo}: a set of items. Dress the person in every item shown in this image (${items.join(', ')}), matching each item's color, pattern, cut and details.`;
+  }
+  // 已有内层上装/外套时，外层必须叠在内层之上，不能再说「替换上衣」。
+  if (layer) {
+    const layered = layeredGarmentLine(garment, imageNo, layer);
+    if (layered) return layered;
   }
   if (has('outwear')) {
     return `Image ${imageNo}: ${detail ?? 'an outerwear piece'}. Put this jacket or coat over the person's existing top, keeping the top underneath visible.`;
@@ -112,9 +150,34 @@ function describeGarment(garment: TestCase['garmentImages'][number], index: numb
 export const FACE_IDENTITY_SUFFIX =
   "Keep the person's face, facial structure, freckles, moles, skin texture, age, expression and hairstyle exactly as in Image 1. Do not beautify, smooth, slim, or restyle them; the face must stay unambiguously the same person.";
 
+/** 体型锁定：姿势和衣服可以换，骨架和比例必须来自原图。姿势生成和试衣共用同一份措辞。 */
+export const BODY_LOCK_LINE =
+  'Keep the same real body: same height, shoulder width, waist, hips, leg length and body proportions as in Image 1. Do not slim the body, lengthen the legs, or make the figure more idealized.';
+
+/** 试衣时衣服按真实版型上身，身体不为了迁就衣服而改变。 */
+export const TRYON_FIT_LINES = [
+  'Fit every garment exactly as it really is: its real width, length, cut, sleeve length, and where the hem and cuffs sit on the body. Do not slim, shorten, lengthen, crop, tuck in, blouse, flare or restyle a garment to make it look more flattering or to make it fit better.',
+  'Keep shoulder seams at the natural shoulder. A loose or oversized garment must keep visible excess fabric and natural folds; a slim garment stays slim without altering the person. Preserve natural wrinkles and imperfect drape, and use each reference garment\'s own proportions rather than a generic ideal silhouette.',
+  'Clothing conforms to this unchanged body; never change the body to make a garment look better or to make it fit. If the real garment fits loosely or tightly, show that on the body as it is.',
+];
+
 export function buildRelayPrompt(testCase: TestCase): string {
+  // 上装/外套按数组顺序从内到外排列（buildTryonCase 已按层排序）；后面的每一层都叠在上一层之上。
+  const upperIndices = testCase.garmentImages
+    .map((garment, index) => ({ garment, index }))
+    .filter(({ garment }) => garment.categories.includes('tops') || garment.categories.includes('outwear'))
+    .map(({ index }) => index);
+  const layerByIndex = new Map<number, UpperLayerContext>();
+  for (let position = 1; position < upperIndices.length; position += 1) {
+    const current = upperIndices[position]!;
+    const inner = upperIndices[position - 1]!;
+    layerByIndex.set(current, {
+      innerImageNo: inner + 2,
+      innerVisibleParts: testCase.garmentImages[inner]!.garmentAttributes?.visibleParts,
+    });
+  }
   const garments = testCase.garmentImages.map((garment, index) =>
-    describeGarment(garment, index),
+    describeGarment(garment, index, layerByIndex.get(index)),
   );
 
   return [
@@ -125,10 +188,12 @@ export function buildRelayPrompt(testCase: TestCase): string {
     'Take every garment\'s color, pattern, print and texture only from that garment\'s own reference image. Keep its true colors as shown in the reference image; do not tint, lighten, darken or recolor the garment to match the original clothing or the background of image 1.',
     'Where a garment replaces what the person is wearing in image 1, remove the original clothing completely, including collar, sleeves, cuffs and hem; do not let the original color, pattern or logo show through or blend into the new garment.',
     'Apply each garment image independently; never copy or swap colors, patterns or logos between different garment images.',
+    ...TRYON_FIT_LINES,
     'Apply only the changes described below; keep the person\'s other clothing and accessories unchanged:',
     ...garments.map((line) => `- ${line}`),
     'The final image must show exactly one person, full body, keeping the pose and viewing angle from image 1, photorealistic and unretouched like a real photograph taken with a real camera.',
     'No text, no logo, no watermark, no extra people, no duplicated limbs or hands.',
+    BODY_LOCK_LINE,
     FACE_IDENTITY_SUFFIX,
   ].join('\n');
 }

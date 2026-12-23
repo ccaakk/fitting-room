@@ -2,6 +2,17 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import sharp from 'sharp';
 import { visionEstimateCostCny, type AppConfig } from './config.ts';
+import {
+  GARMENT_CUFF_LANDMARK_VALUES,
+  GARMENT_DRAPE_VALUES,
+  GARMENT_FIT_VALUES,
+  GARMENT_HEM_LANDMARK_VALUES,
+  GARMENT_SILHOUETTE_VALUES,
+  GARMENT_SLEEVE_LENGTH_VALUES,
+  GARMENT_VISIBLE_PART_VALUES,
+  parseGarmentAttributes,
+  type GarmentAttributes,
+} from './garment-attributes.ts';
 import { asRecord, describeError, redactUrlsDeep, redactUrlsInText } from './http.ts';
 import { normalizeUploadImage } from './image-prep.ts';
 import { appendLedger, ensureRunsDir, RUNS_DIR } from './ledger.ts';
@@ -48,22 +59,34 @@ export function buildVisionPrompt(): string {
     const subs = group.subcategories.map((sub) => `${sub.id} (${sub.name} / ${sub.en})`).join(', ');
     return `- ${group.name}: ${subs}`;
   });
+  const single = (values: readonly (string | number)[]): string => values.map((value) => `"${value}"`).join(', ');
   return [
     'You are analyzing a photo to build a personal wardrobe. List every wearable garment and accessory visible in the photo, and describe the pose of the main person if a person is visible.',
     'If the photo shows multiple people, describe only the main person in the foreground.',
     'Only include clothing, shoes, bags, hats, glasses, scarves, socks and jewelry. Do NOT include the person, body, hair, background, furniture or any other non-wearable object.',
+    'Layered outfits: an inner garment that is mostly covered by another garment is still a separate item when it shows at the collar, neckline, cuffs, hem or waist. List it separately; never merge it into the garment covering it.',
     'For each item choose exactly one subcategory id from this list:',
     ...taxonomyLines,
+    'Classify an occluded item only from its own visible evidence (its collar, cuffs, hem, fabric, buttons, pattern). Never give it the subcategory of the garment covering it. If the evidence is weak, choose the closest subcategory and still mark it occluded.',
     'Also give a short color name in Chinese (for example 白色, 黑色, 牛仔蓝), at most 20 characters.',
     'Also give a bounding box around that item in the original photo: [x0, y0, x1, y1], where (x0, y0) is the top-left corner and (x1, y1) is the bottom-right corner, normalized to 0-1000 by the full image width and height (0 = left/top edge, 1000 = right/bottom edge).',
+    'For an occluded item, draw the box tight around the visible parts that identify it (for example only the collar and cuffs), not around the whole hidden area and never around the garment covering it. Boxes of layered garments may overlap.',
     'List each item once. If the photo shows a single garment on its own, return that one item with a box covering the garment.',
     'At most 10 items. If there are no wearable items, return an empty items array.',
+    'For each item also give a "garmentAttributes" object describing the garment as it really is, not an idealized version:',
+    `- "layer": 0 for an inner/base layer, 1 for a middle layer, 2 for an outer layer, judged by how the garments are worn over each other.`,
+    `- "occluded": true if part of this garment is hidden under another garment. "visibleParts": the parts you can actually see, any of ${single(GARMENT_VISIBLE_PART_VALUES)}.`,
+    `- "fit": one of ${single(GARMENT_FIT_VALUES)}; "silhouette": one of ${single(GARMENT_SILHOUETTE_VALUES)}.`,
+    `- "hemLandmark": where the hem ends on the body, one of ${single(GARMENT_HEM_LANDMARK_VALUES)}.`,
+    `- "sleeveLength": one of ${single(GARMENT_SLEEVE_LENGTH_VALUES)}; "cuffLandmark": where the cuff ends on the arm, one of ${single(GARMENT_CUFF_LANDMARK_VALUES)}.`,
+    `- "drape": how the fabric hangs, one of ${single(GARMENT_DRAPE_VALUES)}.`,
+    'Only include fit, silhouette, hemLandmark, sleeveLength, cuffLandmark and drape when that part of the garment is clearly visible enough to judge. Omit any attribute you cannot see; never guess typical proportions from the category. An occluded inner garment usually has only layer, occluded and visibleParts.',
     'Also describe the main person\'s body pose/action in an "action" object:',
     '- "label": a short Chinese label for the pose, at most 12 characters (for example 侧身叉腰, 正面站立).',
     '- "prompt": one English pose instruction for an image editing model, under 30 words. Describe only the body posture: body orientation, arm and hand positions, leg stance, and head or gaze direction. Do NOT mention clothing, background, lighting, camera type, lens or framing, and do not describe actions that need furniture or props that are not visible in the photo.',
     '- If no person is visible in the photo, set both "label" and "prompt" to empty strings.',
     'Reply with JSON only, no markdown, no explanation, in exactly this shape:',
-    '{"action":{"label":"侧身叉腰","prompt":"standing with the body angled 45 degrees to the left, right hand on hip, left arm relaxed, weight on the right leg, looking toward the camera"},"items":[{"subcategory":"tshirt","color":"白色","bbox":[120,210,480,560]}]}',
+    '{"action":{"label":"侧身叉腰","prompt":"standing with the body angled 45 degrees to the left, right hand on hip, left arm relaxed, weight on the right leg, looking toward the camera"},"items":[{"subcategory":"knit","color":"米色","bbox":[100,180,900,640],"garmentAttributes":{"layer":2,"fit":"loose","silhouette":"boxy","hemLandmark":"hip","sleeveLength":"long","cuffLandmark":"wrist","drape":"medium"}},{"subcategory":"shirt","color":"白色","bbox":[360,180,640,280],"garmentAttributes":{"layer":0,"occluded":true,"visibleParts":["collar","cuff"]}}]}',
   ].join('\n');
 }
 
@@ -174,6 +197,7 @@ export interface VisionCandidatePlan {
   subcategory: string | null;
   category: Category | null;
   color: string;
+  garmentAttributes?: GarmentAttributes;
   /** null 表示不裁剪，直接用整张规范化图。 */
   rect: CropRect | null;
 }
@@ -185,6 +209,79 @@ export interface VisionPlanResult {
   cropped: boolean;
 }
 
+/** 识别阶段的属性：不保留 reconstructed（只有单品图重生成成功后才会由前端置位）。 */
+function parseVisionAttributes(raw: unknown): GarmentAttributes | undefined {
+  const parsed = parseGarmentAttributes(raw);
+  if (!parsed) return undefined;
+  delete parsed.reconstructed;
+  return Object.keys(parsed).length > 0 ? parsed : undefined;
+}
+
+/** 归一化原始 bbox（只做反序交换和 clamp），用于叠穿重叠判断，不受裁剪外扩影响。 */
+function normalizedBbox(bbox: unknown): [number, number, number, number] | undefined {
+  if (!Array.isArray(bbox) || bbox.length !== 4) return undefined;
+  if (!bbox.every((value) => typeof value === 'number' && Number.isFinite(value))) return undefined;
+  let [x0, y0, x1, y1] = bbox as [number, number, number, number];
+  if (x1 < x0) [x0, x1] = [x1, x0];
+  if (y1 < y0) [y0, y1] = [y1, y0];
+  const clamp = (value: number): number => Math.min(1000, Math.max(0, value));
+  return [clamp(x0), clamp(y0), clamp(x1), clamp(y1)];
+}
+
+interface ParsedVisionItem {
+  subcategory: string | null;
+  category: Category | null;
+  color: string;
+  garmentAttributes?: GarmentAttributes;
+  rect: CropRect | undefined;
+  bbox: [number, number, number, number] | undefined;
+}
+
+/**
+ * 叠穿提示：一框大部分落在另一框内时，提示可能是内搭/外层关系；
+ * 只提示，不自动改品类或层数。
+ */
+function layeredWarnings(items: ParsedVisionItem[]): string[] {
+  const warnings: string[] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    for (let j = i + 1; j < items.length; j += 1) {
+      const a = items[i]!;
+      const b = items[j]!;
+      if (!a.bbox || !b.bbox) continue;
+      const [ax0, ay0, ax1, ay1] = a.bbox;
+      const [bx0, by0, bx1, by1] = b.bbox;
+      const areaA = (ax1 - ax0) * (ay1 - ay0);
+      const areaB = (bx1 - bx0) * (by1 - by0);
+      if (areaA <= 0 || areaB <= 0) continue;
+      const ix = Math.max(0, Math.min(ax1, bx1) - Math.max(ax0, bx0));
+      const iy = Math.max(0, Math.min(ay1, by1) - Math.max(ay0, by0));
+      const intersection = ix * iy;
+      if (intersection <= 0) continue;
+      const smallArea = Math.min(areaA, areaB);
+      const largeArea = Math.max(areaA, areaB);
+      // 小框至少六成落在另一框里，且两框大小有明显差距（近乎相同的框不算叠穿）。
+      if (intersection / smallArea < 0.6 || largeArea / smallArea < 1.05) continue;
+
+      const occluded = a.garmentAttributes?.occluded === true || b.garmentAttributes?.occluded === true;
+      const upperA = a.category === 'tops' || a.category === 'outwear';
+      const upperB = b.category === 'tops' || b.category === 'outwear';
+      if (occluded) {
+        warnings.push(`第 ${i + 1} 件和第 ${j + 1} 件区域重叠，疑似叠穿：请核对内外层和品类`);
+      } else if (upperA && upperB) {
+        warnings.push(`第 ${i + 1} 件和第 ${j + 1} 件区域重叠但都没有标记被遮挡：可能漏了一件内搭，请核对品类`);
+      }
+      if (
+        occluded &&
+        a.subcategory &&
+        a.subcategory === b.subcategory
+      ) {
+        warnings.push(`第 ${i + 1} 件和第 ${j + 1} 件品类相同且互相重叠：被遮挡的内搭可能被认成了外层，请核对品类`);
+      }
+    }
+  }
+  return warnings;
+}
+
 /** 校验模型输出、映射品类、计算裁剪区域；单件时不裁剪。 */
 export function planVisionCandidates(rawItems: unknown[], imageWidth: number, imageHeight: number): VisionPlanResult {
   const warnings: string[] = [];
@@ -194,16 +291,19 @@ export function planVisionCandidates(rawItems: unknown[], imageWidth: number, im
     items = items.slice(0, MAX_VISION_ITEMS);
   }
 
-  const parsed = items.map((raw) => {
+  const parsed: ParsedVisionItem[] = items.map((raw) => {
     const record = asRecord(raw) ?? {};
     const subRaw = typeof record.subcategory === 'string' ? record.subcategory.trim() : '';
     const sub = subRaw ? findSubcategory(subRaw) : undefined;
     const colorRaw = typeof record.color === 'string' ? record.color.trim() : '';
+    const rect = resolveBbox(record.bbox, imageWidth, imageHeight);
     return {
       subcategory: sub?.id ?? null,
       category: sub?.category ?? null,
       color: colorRaw.slice(0, VISION_COLOR_MAX_LENGTH),
-      rect: resolveBbox(record.bbox, imageWidth, imageHeight),
+      garmentAttributes: parseVisionAttributes(record.garmentAttributes),
+      rect,
+      bbox: rect ? normalizedBbox(record.bbox) : undefined,
     };
   });
 
@@ -212,7 +312,15 @@ export function planVisionCandidates(rawItems: unknown[], imageWidth: number, im
   if (parsed.length === 1) {
     const only = parsed[0]!;
     return {
-      candidates: [{ subcategory: only.subcategory, category: only.category, color: only.color, rect: null }],
+      candidates: [
+        {
+          subcategory: only.subcategory,
+          category: only.category,
+          color: only.color,
+          ...(only.garmentAttributes ? { garmentAttributes: only.garmentAttributes } : {}),
+          rect: null,
+        },
+      ],
       warnings,
       cropped: false,
     };
@@ -228,16 +336,26 @@ export function planVisionCandidates(rawItems: unknown[], imageWidth: number, im
   if (valid.length === 1) {
     const only = valid[0]!;
     return {
-      candidates: [{ subcategory: only.subcategory, category: only.category, color: only.color, rect: null }],
+      candidates: [
+        {
+          subcategory: only.subcategory,
+          category: only.category,
+          color: only.color,
+          ...(only.garmentAttributes ? { garmentAttributes: only.garmentAttributes } : {}),
+          rect: null,
+        },
+      ],
       warnings,
       cropped: false,
     };
   }
+  warnings.push(...layeredWarnings(valid));
   return {
     candidates: valid.map((item) => ({
       subcategory: item.subcategory,
       category: item.category,
       color: item.color,
+      ...(item.garmentAttributes ? { garmentAttributes: item.garmentAttributes } : {}),
       rect: item.rect!,
     })),
     warnings,
@@ -282,6 +400,7 @@ export interface VisionCandidate {
   subcategory: string | null;
   category: Category | null;
   color: string;
+  garmentAttributes?: GarmentAttributes;
   /** true 表示图片是按 bbox 从原图裁出来的；false 表示直接用整张原图。 */
   cropped: boolean;
   image: Buffer;
@@ -386,6 +505,7 @@ export async function runWardrobeVisionParse(input: VisionParseInput): Promise<V
               subcategory: candidate.subcategory,
               category: candidate.category,
               color: candidate.color,
+              ...(candidate.garmentAttributes ? { garmentAttributes: candidate.garmentAttributes } : {}),
               cropped: candidate.rect !== null,
               image,
             });

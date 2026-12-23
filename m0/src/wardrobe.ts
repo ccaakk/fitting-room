@@ -1,6 +1,11 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { ROOT } from './config.ts';
+import {
+  describeGarmentAttributesEn,
+  parseGarmentAttributes,
+  type GarmentAttributes,
+} from './garment-attributes.ts';
 import { normalizeUploadImage, UPLOAD_MAX_BYTES } from './image-prep.ts';
 import type { Category } from './types.ts';
 
@@ -167,18 +172,28 @@ export function categoryOfSubcategory(id: string): Category {
 
 const PLURAL_NOUNS = new Set(['earrings', 'socks', 'sunglasses', 'eyeglasses']);
 
-/** 生成 “a black T-shirt” 这类英文描述，写进试衣提示词。 */
-export function describeGarmentDetail(subcategoryId: string, color?: string): string {
+/**
+ * 生成 “a black T-shirt” 这类英文描述，写进试衣提示词；有版型属性时追加短语，例如
+ * “a white shirt, loose fit, straight cut, hem ends at the hip”。没有属性时输出与旧版一致。
+ */
+export function describeGarmentDetail(subcategoryId: string, color?: string, attributes?: GarmentAttributes): string {
   const subcategory = findSubcategory(subcategoryId);
   const noun = subcategory?.en ?? 'garment';
   const isPlural = PLURAL_NOUNS.has(noun);
   const base = isPlural ? `a pair of ${noun}` : `a ${noun}`;
   const trimmed = color?.trim();
-  if (!trimmed) return base;
-  // 英文颜色名直接拼；中文颜色原样带引号，模型也能理解。
-  const looksEnglish = /^[A-Za-z\s-]+$/.test(trimmed);
-  if (!looksEnglish) return `${base} in "${trimmed}"`;
-  return isPlural ? `a ${trimmed.toLowerCase()} pair of ${noun}` : `a ${trimmed.toLowerCase()} ${noun}`;
+  let detail = base;
+  if (trimmed) {
+    // 英文颜色名直接拼；中文颜色原样带引号，模型也能理解。
+    const looksEnglish = /^[A-Za-z\s-]+$/.test(trimmed);
+    detail = !looksEnglish
+      ? `${base} in "${trimmed}"`
+      : isPlural
+        ? `a ${trimmed.toLowerCase()} pair of ${noun}`
+        : `a ${trimmed.toLowerCase()} ${noun}`;
+  }
+  const shape = describeGarmentAttributesEn(attributes);
+  return shape ? `${detail}, ${shape}` : detail;
 }
 
 /** 前端/接口共用的展示名：品牌 + 型号，缺省回落到细分名。 */
@@ -276,6 +291,8 @@ export interface WardrobeItem {
   /** 购买链接只保存，不抓取。 */
   link?: string;
   notes?: string;
+  /** 版型、层次、遮挡等属性；旧条目可能没有。 */
+  garmentAttributes?: GarmentAttributes;
   /** 槽位 → 相对 ROOT 的图片路径。front 必有，back/细节可选。 */
   images: Partial<Record<WardrobeSlot, string>>;
   createdAt: string;
@@ -290,6 +307,8 @@ export interface WardrobeItemInput {
   color?: string;
   link?: string;
   notes?: string;
+  /** undefined = 请求里没带（编辑时保留原值）；null = 显式清空。 */
+  garmentAttributes?: GarmentAttributes | null;
 }
 
 export interface WardrobeImageInput {
@@ -331,6 +350,17 @@ export function normalizeWardrobeInput(raw: unknown): WardrobeItemInput {
     }
   }
 
+  // 只有请求里带了这个键才处理：没带 = 不改，null = 清空，其余走宽松解析。
+  let garmentAttributes: GarmentAttributes | null | undefined;
+  if (Object.prototype.hasOwnProperty.call(record, 'garmentAttributes')) {
+    const rawAttributes = record.garmentAttributes;
+    if (rawAttributes === null || rawAttributes === undefined) {
+      garmentAttributes = null;
+    } else {
+      garmentAttributes = parseGarmentAttributes(rawAttributes) ?? null;
+    }
+  }
+
   return {
     subcategory,
     brand: text('brand', 60),
@@ -338,6 +368,7 @@ export function normalizeWardrobeInput(raw: unknown): WardrobeItemInput {
     color: text('color', 40),
     link,
     notes: text('notes', 500),
+    ...(garmentAttributes !== undefined ? { garmentAttributes } : {}),
   };
 }
 
@@ -489,6 +520,7 @@ export class WardrobeStore {
       color: normalized.color,
       link: normalized.link,
       notes: normalized.notes,
+      ...(normalized.garmentAttributes ? { garmentAttributes: normalized.garmentAttributes } : {}),
       images,
       createdAt: new Date().toISOString(),
     };
@@ -562,6 +594,9 @@ export class WardrobeStore {
         images: nextImages,
         updatedAt,
       };
+      // 请求没带 garmentAttributes 时保留原值；显式 null 才清空。
+      if (normalized.garmentAttributes === null) delete updated.garmentAttributes;
+      else if (normalized.garmentAttributes !== undefined) updated.garmentAttributes = normalized.garmentAttributes;
       const nextItems = [...this.items];
       nextItems[currentIndex] = updated;
       this.persist(nextItems);

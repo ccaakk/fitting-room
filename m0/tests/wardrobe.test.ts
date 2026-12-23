@@ -64,6 +64,27 @@ test('taxonomy maps subcategories to provider categories', () => {
   assert.equal(isAccessoryCategory('dresses'), false);
 });
 
+test('garment detail appends fit attributes when present', () => {
+  assert.equal(describeGarmentDetail('shirt', '白色'), 'a shirt in "白色"');
+  assert.equal(
+    describeGarmentDetail('shirt', '白色', { fit: 'loose', silhouette: 'boxy', hemLandmark: 'hip', sleeveLength: 'long' }),
+    'a shirt in "白色", loose fit, boxy cut, hem ends at the hip, long sleeves',
+  );
+  assert.equal(describeGarmentDetail('knit', 'beige', { layer: 0, occluded: true }), 'a beige knitwear');
+});
+
+test('wardrobe input keeps, omits and clears garment attributes', () => {
+  assert.deepEqual(
+    normalizeWardrobeInput({ subcategory: 'shirt', garmentAttributes: { fit: 'loose', layer: 0, junk: 'x' } }).garmentAttributes,
+    { fit: 'loose', layer: 0 },
+  );
+  // 没带这个键时保持 undefined（编辑时保留原值）。
+  assert.equal(Object.prototype.hasOwnProperty.call(normalizeWardrobeInput({ subcategory: 'shirt' }), 'garmentAttributes'), false);
+  // 显式 null 表示清空；没有任何合法字段的对象也按清空处理。
+  assert.equal(normalizeWardrobeInput({ subcategory: 'shirt', garmentAttributes: null }).garmentAttributes, null);
+  assert.equal(normalizeWardrobeInput({ subcategory: 'shirt', garmentAttributes: { fit: 'bogus' } }).garmentAttributes, null);
+});
+
 test('garment detail produces English prompt fragments', () => {
   assert.equal(describeGarmentDetail('tshirt'), 'a T-shirt');
   assert.equal(describeGarmentDetail('jeans', 'black'), 'a black jeans');

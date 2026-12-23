@@ -203,6 +203,78 @@ test('planVisionCandidates maps subcategories, trims colors and crops only when 
   assert.deepEqual(planVisionCandidates([], 1000, 1000).candidates, []);
 });
 
+test('vision prompt asks for occluded inner layers and real fit attributes', () => {
+  const prompt = buildVisionPrompt();
+  assert.match(prompt, /an inner garment that is mostly covered by another garment is still a separate item/);
+  assert.match(prompt, /Never give it the subcategory of the garment covering it/);
+  assert.match(prompt, /draw the box tight around the visible parts that identify it/);
+  assert.match(prompt, /Omit any attribute you cannot see; never guess typical proportions/);
+  assert.match(prompt, /"occluded":true/);
+  assert.match(prompt, /"visibleParts":\["collar","cuff"\]/);
+});
+
+test('planVisionCandidates keeps valid attributes and warns about overlapping layers', () => {
+  const plan = planVisionCandidates(
+    [
+      {
+        subcategory: 'knit',
+        color: '米色',
+        bbox: [100, 100, 900, 700],
+        garmentAttributes: { layer: 2, fit: 'loose', silhouette: 'boxy', junk: 'x' },
+      },
+      {
+        subcategory: 'shirt',
+        color: '白色',
+        bbox: [300, 150, 500, 250],
+        garmentAttributes: { layer: 0, occluded: true, visibleParts: ['collar', 'cuff', 'bogus'], reconstructed: true },
+      },
+    ],
+    1000,
+    1000,
+  );
+  assert.equal(plan.candidates.length, 2);
+  assert.deepEqual(plan.candidates[0]!.garmentAttributes, { layer: 2, fit: 'loose', silhouette: 'boxy' });
+  assert.deepEqual(plan.candidates[1]!.garmentAttributes, {
+    layer: 0,
+    occluded: true,
+    visibleParts: ['collar', 'cuff'],
+  });
+  assert.match(plan.warnings.join('\n'), /第 1 件和第 2 件区域重叠，疑似叠穿/);
+
+  // 两个上装重叠但都没标遮挡：提示可能漏了内搭。
+  const missed = planVisionCandidates(
+    [
+      { subcategory: 'knit', color: '米色', bbox: [100, 100, 900, 700], garmentAttributes: { layer: 2 } },
+      { subcategory: 'shirt', color: '白色', bbox: [300, 150, 500, 250], garmentAttributes: { layer: 2 } },
+    ],
+    1000,
+    1000,
+  );
+  assert.match(missed.warnings.join('\n'), /可能漏了一件内搭/);
+
+  // 被遮挡且与外层同品类：提示品类可能认错。
+  const sameKind = planVisionCandidates(
+    [
+      { subcategory: 'knit', color: '米色', bbox: [100, 100, 900, 700], garmentAttributes: { layer: 2 } },
+      { subcategory: 'knit', color: '白色', bbox: [300, 150, 500, 250], garmentAttributes: { occluded: true } },
+    ],
+    1000,
+    1000,
+  );
+  assert.match(sameKind.warnings.join('\n'), /被遮挡的内搭可能被认成了外层/);
+
+  // 不重叠的两件不产生叠穿警告。
+  const separate = planVisionCandidates(
+    [
+      { subcategory: 'knit', color: '米色', bbox: [50, 50, 450, 450], garmentAttributes: { layer: 2 } },
+      { subcategory: 'jeans', color: '蓝色', bbox: [550, 500, 950, 950] },
+    ],
+    1000,
+    1000,
+  );
+  assert.equal(separate.warnings.length, 0);
+});
+
 test('cropCandidate extracts the requested region and caps the long edge at 1024', async () => {
   const image = await flatJpeg(2000, 3000);
   const cropped = await cropCandidate(image, { left: 100, top: 200, width: 400, height: 600 });

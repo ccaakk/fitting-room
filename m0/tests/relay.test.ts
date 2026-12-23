@@ -107,6 +107,40 @@ test('relay prompt demands exact garment colors and removal of original clothing
   assert.match(prompt, /never copy or swap colors, patterns or logos between different garment images/);
 });
 
+test('relay prompt locks body proportions and keeps the real garment fit', () => {
+  const prompt = buildRelayPrompt(makeCase());
+  assert.match(prompt, /same real body: same height, shoulder width, waist, hips/);
+  assert.match(prompt, /never change the body to make a garment look better or to make it fit/);
+  assert.match(prompt, /Do not slim, shorten, lengthen, crop, tuck in, blouse, flare or restyle/);
+  assert.match(prompt, /keep visible excess fabric and natural folds/);
+});
+
+test('relay prompt layers an outer top over an inner top instead of replacing it', () => {
+  const prompt = buildRelayPrompt(makeCase({
+    mode: 'outfit',
+    garmentImages: [
+      {
+        asset: { url: 'https://example.com/shirt.jpg' },
+        categories: ['tops'],
+        detail: 'a white shirt, regular fit',
+        garmentAttributes: { layer: 0, occluded: true, visibleParts: ['collar', 'cuff'] },
+      },
+      {
+        asset: { url: 'https://example.com/knit.jpg' },
+        categories: ['tops'],
+        detail: 'a beige knitwear, loose fit',
+        garmentAttributes: { layer: 2 },
+      },
+    ],
+  }));
+  // 只有最内层说替换上衣；外层必须叠在内层之上并保留内层。
+  assert.equal(prompt.match(/Replace the person's top/g)?.length, 1);
+  assert.match(prompt, /Image 2: a white shirt, regular fit\. Replace the person's top/);
+  assert.match(prompt, /Image 3: a beige knitwear, loose fit\. Layer this garment over the garment in Image 2/);
+  assert.match(prompt, /Keep the inner garment's collar, cuff visible/);
+  assert.doesNotMatch(prompt, /Image 3: .*Replace the person's top/);
+});
+
 test('relay prompt keeps the face locked at the end and asks for a real, non-AI-looking photo', () => {
   const prompt = buildRelayPrompt(makeCase());
   assert.ok(prompt.endsWith(FACE_IDENTITY_SUFFIX), '锁脸后缀应压在最后一行');

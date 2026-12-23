@@ -10,6 +10,7 @@ import {
   buildGeminiImageBody,
   runRelayRequest,
   actualRelayCost,
+  BODY_LOCK_LINE,
   FACE_IDENTITY_SUFFIX,
   sanitizeRelayRequest,
   toDataUrl,
@@ -38,10 +39,6 @@ const REAL_PHOTO_LINES = [
   'Make it look like an unedited real photo straight out of a camera, not AI-generated: natural skin with visible pores, fine texture and small imperfections, slight natural asymmetry, individual hair strands.',
   'No beauty filter, no airbrushed or plastic or waxy skin, no glowing complexion, no over-sharpening, no HDR, no oversaturated colors, no perfectly symmetrical face or exaggeratedly perfect features.',
 ];
-
-/** 体型锁定：姿势可以换，骨架和比例必须来自原图。 */
-const BODY_LOCK_LINE =
-  'Keep the same real body: same height, shoulder width, waist, hips, leg length and body proportions as in Image 1. Do not slim the body, lengthen the legs, or make the figure more idealized.';
 
 const SUBJECT_LINES = [
   'The result must contain exactly one person, photorealistic with natural hands, fingers, legs and feet.',

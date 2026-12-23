@@ -53,6 +53,27 @@ test('garment prompt asks for a clean white-background product photo of the garm
   assert.match(buildGarmentPrompt('jeans'), /a jeans/);
 });
 
+test('garment prompt preserves real proportions and reconstructs occluded inner garments', () => {
+  const plain = buildGarmentPrompt('shirt', '白色');
+  assert.match(plain, /Preserve the real cut and proportions/);
+  assert.match(plain, /Do not slim, taper, lengthen, shorten/);
+  assert.doesNotMatch(plain, /Reconstruct a complete/);
+  assert.doesNotMatch(plain, /covering garment is NOT part/);
+
+  const occluded = buildGarmentPrompt('shirt', '白色', {
+    occluded: true,
+    visibleParts: ['collar', 'cuff'],
+    layer: 0,
+  });
+  assert.match(occluded, /shows only the visible parts of this garment \(collar, cuff\)/);
+  assert.match(occluded, /Reconstruct a complete/);
+  assert.match(occluded, /Never copy the covering garment/);
+
+  const shaped = buildGarmentPrompt('knit', 'beige', { fit: 'loose', hemLandmark: 'hip' });
+  assert.match(shaped, /Observed fit: loose fit, hem ends at the hip/);
+  assert.match(shaped, /never justify reshaping it/);
+});
+
 test('buildGarmentRequest builds gemini inlineData bodies and media protocol params', () => {
   const source = { bytes: Buffer.from([1, 2, 3]), mime: 'image/jpeg' };
   const gemini = buildGarmentRequest('prompt text', source, {
