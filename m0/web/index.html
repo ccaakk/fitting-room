@@ -79,7 +79,7 @@
         <div id="batch-bar" class="batch-bar" hidden>
           <label class="batch-select-all">
             <input type="checkbox" id="batch-select-all" />
-            全选当前结果
+            全选已加载
           </label>
           <span class="muted" id="batch-count">已选 0 件</span>
           <button type="button" id="batch-delete" class="ghost small danger" disabled>删除选中</button>
@@ -87,21 +87,49 @@
         <div class="chips" id="wardrobe-filters"></div>
         <div id="wardrobe-error" class="error" hidden></div>
         <div class="card-grid garments" id="wardrobe-grid"></div>
+        <div class="wardrobe-foot">
+          <button type="button" class="ghost small" id="wardrobe-more" hidden>加载更多</button>
+        </div>
         <p class="hint" id="wardrobe-empty" hidden>衣柜还是空的，点“导入衣服”添加第一件。</p>
       </div>
 
       <div class="upload-block">
-        <div class="upload-row">
-          <label class="upload-btn">
-            <input type="file" id="upload-input" accept="image/jpeg,image/png,image/webp" hidden />
-            临时上传衣服图
-          </label>
-          <select id="upload-subcategory" aria-label="上传图片品类"></select>
-          <button type="button" id="upload-clear" class="ghost" hidden>移除上传图</button>
-          <span id="upload-name" class="muted"></span>
+        <!-- 商品链接抓图（爬虫）功能已停用，保留代码便于恢复
+        <div class="product-link-import">
+          <label class="product-link-label" for="product-link-input">粘贴淘宝 / 天猫 / 京东商品链接</label>
+          <div class="product-link-row">
+            <textarea
+              id="product-link-input"
+              class="product-link-input"
+              rows="2"
+              maxlength="4000"
+              placeholder="粘贴商品链接或手机端整段分享文案"
+              autocomplete="off"
+              autocapitalize="off"
+              autocorrect="off"
+              spellcheck="false"
+            ></textarea>
+            <button type="button" id="product-link-fetch" class="ghost product-link-fetch">解析主图</button>
+          </div>
+          <p id="product-link-status" class="hint product-link-status" role="status" aria-live="polite"></p>
+          <div id="product-link-results" class="product-link-results" aria-label="可选商品主图" hidden></div>
         </div>
-        <p class="hint">临时上传不存入衣柜，只用于本次试衣。</p>
-        <div id="upload-preview" class="upload-preview" hidden></div>
+
+        <div class="upload-divider"><span>或者手动上传图片</span></div>
+        -->
+        <div class="upload-drop" id="upload-drop">
+          <div class="upload-row">
+            <label class="upload-btn">
+              <input type="file" id="upload-input" accept="image/jpeg,image/png,image/webp" hidden />
+              临时上传衣服图
+            </label>
+            <select id="upload-subcategory" aria-label="上传图片品类"></select>
+            <button type="button" id="upload-clear" class="ghost" hidden>移除上传图</button>
+            <span id="upload-name" class="muted"></span>
+          </div>
+          <p class="hint">临时上传不存入衣柜，只用于本次试衣。也可以把图片拖到这里，或直接粘贴。</p>
+          <div id="upload-preview" class="upload-preview" hidden></div>
+        </div>
       </div>
 
       <h2><span class="step-no">03</span>确认组合</h2>
@@ -119,7 +147,7 @@
         <div class="spinner"></div>
         <div>
           <div id="progress-text">正在提交…</div>
-          <div class="muted" id="progress-sub">通常 30–90 秒，最多 5 分钟。</div>
+          <div class="muted" id="progress-sub">通常 30–90 秒，最长约 7 分钟。</div>
         </div>
       </div>
       <div id="error" class="error" hidden></div>
@@ -132,18 +160,23 @@
       </div>
 
       <h2>历史结果</h2>
-      <p class="hint">本机 runs/ 下已有的记录，点击图片可放大查看，点「下载原图」保存完整分辨率图片。</p>
+      <p class="hint">最近的结果记录，点击图片可放大查看，点「下载原图」保存完整分辨率图片。</p>
+      <div class="chips" id="history-filters" role="group" aria-label="按状态筛选历史"></div>
       <div class="history" id="history"></div>
+      <div class="history-foot">
+        <button type="button" class="ghost small" id="history-more" hidden>加载更多</button>
+      </div>
     </section>
   </main>
 
-  <div id="lightbox" class="lightbox" hidden>
+  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="放大查看" hidden>
+    <button type="button" id="lightbox-close" class="lightbox-close" aria-label="关闭">×</button>
     <img id="lightbox-img" alt="放大查看" />
   </div>
 
   <!-- 导入衣柜 -->
   <div id="import-modal" class="modal" hidden>
-    <div class="modal-card">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="import-modal-title">
       <div class="modal-head">
         <h2 id="import-modal-title">导入衣服到衣柜</h2>
         <button type="button" class="ghost" data-close="import-modal">关闭</button>
@@ -162,37 +195,14 @@
           <label>型号
             <input id="import-model" maxlength="80" placeholder="例如 455359" />
           </label>
-          <label>颜色
-            <input id="import-color" list="import-color-options" maxlength="40" placeholder="选择或输入，例如 黑色 / black" />
-            <datalist id="import-color-options">
-              <option value="黑色"></option>
-              <option value="白色"></option>
-              <option value="灰色"></option>
-              <option value="米白色"></option>
-              <option value="米色"></option>
-              <option value="杏色"></option>
-              <option value="卡其色"></option>
-              <option value="棕色"></option>
-              <option value="咖啡色"></option>
-              <option value="藏青色"></option>
-              <option value="深蓝色"></option>
-              <option value="蓝色"></option>
-              <option value="浅蓝色"></option>
-              <option value="牛仔蓝"></option>
-              <option value="绿色"></option>
-              <option value="军绿色"></option>
-              <option value="红色"></option>
-              <option value="酒红色"></option>
-              <option value="粉色"></option>
-              <option value="黄色"></option>
-              <option value="紫色"></option>
-              <option value="橙色"></option>
-              <option value="银色"></option>
-              <option value="金色"></option>
-              <option value="花色"></option>
-              <option value="条纹"></option>
-            </datalist>
-          </label>
+          <div class="color-field">
+            <label for="import-color">颜色</label>
+            <div class="color-combo" id="color-combo">
+              <input id="import-color" maxlength="40" placeholder="选择或输入，例如 黑色 / black" autocomplete="off" />
+              <button type="button" class="ghost color-picker-toggle" id="color-picker-toggle"
+                aria-haspopup="listbox" aria-expanded="false" aria-controls="color-picker-list">选择</button>
+            </div>
+          </div>
           <label>购买链接
             <input id="import-link" maxlength="500" placeholder="https://…（只保存，不抓取）" />
           </label>
@@ -242,11 +252,28 @@
     </div>
   </div>
 
+  <!-- 颜色选择：桌面为输入框下方的候选浮层，手机为底部弹层 -->
+  <div id="color-picker" class="color-picker" hidden>
+    <div class="color-picker-backdrop" id="color-picker-backdrop"></div>
+    <div class="color-picker-panel" id="color-picker-panel" role="dialog" aria-modal="true" aria-labelledby="color-picker-title">
+      <div class="color-picker-head">
+        <h2 id="color-picker-title">选择颜色</h2>
+        <button type="button" class="ghost" id="color-picker-close">关闭</button>
+      </div>
+      <div class="color-picker-search-wrap">
+        <input id="color-picker-search" type="search" maxlength="40" placeholder="搜索或输入新颜色"
+          aria-label="搜索颜色" autocomplete="off" />
+      </div>
+      <div id="color-picker-list" class="color-picker-list" role="listbox" aria-labelledby="color-picker-title"></div>
+      <p id="color-picker-empty" class="color-picker-empty" hidden>没有匹配的颜色，直接输入即可作为新颜色</p>
+    </div>
+  </div>
+
   <!-- 导入模特 -->
   <div id="model-import-modal" class="modal" hidden>
-    <div class="modal-card">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="model-import-title">
       <div class="modal-head">
-        <h2>导入我的模特</h2>
+        <h2 id="model-import-title">导入我的模特</h2>
         <button type="button" class="ghost" data-close="model-import-modal">关闭</button>
       </div>
       <form id="model-import-form">
@@ -292,7 +319,7 @@
 
   <!-- 生成姿势 -->
   <div id="pose-modal" class="modal" hidden>
-    <div class="modal-card">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="pose-modal-title">
       <div class="modal-head">
         <h2 id="pose-modal-title">生成新姿势</h2>
         <button type="button" class="ghost" data-close="pose-modal" id="pose-close">关闭</button>
@@ -300,6 +327,15 @@
       <p class="hint" id="pose-modal-hint">每张都从原始全身照单独生成，保持脸、体型、衣服和背景不变，只改站姿。通用编辑模型不能保证完全像本人，生成后请先看效果再使用。</p>
       <div class="preset-list" id="preset-list"></div>
       <p class="hint">已生成的姿势不能重复勾选；想换一版，先删掉旧姿势。</p>
+      <div class="custom-pose">
+        <label class="custom-pose-label" for="pose-custom-input">自定义动作（用一句话描述想要的姿势）</label>
+        <textarea id="pose-custom-input" class="custom-pose-input" rows="2" maxlength="200"
+          placeholder="例如：侧身倚靠，一手撩头发，回眸看镜头"></textarea>
+        <div class="custom-pose-foot">
+          <span id="pose-custom-count" class="muted">0 / 200</span>
+          <button type="button" class="primary small" id="pose-custom-generate">生成自定义动作</button>
+        </div>
+      </div>
       <div id="pose-error" class="error" hidden></div>
       <div class="pose-modal-foot">
         <span id="pose-cost" class="muted"></span>
@@ -310,7 +346,7 @@
 
   <!-- 衣柜条目详情 -->
   <div id="detail-modal" class="modal" hidden>
-    <div class="modal-card">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="detail-title">
       <div class="modal-head">
         <h2 id="detail-title">衣服详情</h2>
         <button type="button" class="ghost" data-close="detail-modal">关闭</button>
@@ -326,9 +362,9 @@
 
   <!-- 中转模型设置 -->
   <div id="relay-settings-modal" class="modal" hidden>
-    <div class="modal-card">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="relay-settings-title">
       <div class="modal-head">
-        <h2>中转模型设置</h2>
+        <h2 id="relay-settings-title">中转模型设置</h2>
         <button type="button" class="ghost" data-close="relay-settings-modal">关闭</button>
       </div>
       <form id="relay-settings-form">
@@ -376,8 +412,10 @@
             <option value="auto">自动（按模型名推断）</option>
             <option value="flare">flare 标准</option>
             <option value="sunburst">sunburst 增强</option>
+            <option value="standard">standard 标准（minimax 系列）</option>
+            <option value="highspeed">highspeed 高速（minimax 系列）</option>
           </select>
-          <span class="settings-field-hint">只有 tt-image 系列 + 中转媒体接口使用；banana 系列和 Gemini 接口自动忽略。</span>
+          <span class="settings-field-hint">tt-image 系列用 flare / sunburst；minimax 系列用 standard / highspeed（自动时默认 standard）；banana 系列和未知模型不传 version。</span>
         </label>
         <div id="relay-settings-error" class="error" hidden></div>
         <div class="relay-settings-foot">
@@ -432,9 +470,9 @@
 
   <!-- 生图记录（管理员） -->
   <div id="admin-runs-modal" class="modal" hidden>
-    <div class="modal-card admin-runs-card">
+    <div class="modal-card admin-runs-card" role="dialog" aria-modal="true" aria-labelledby="admin-runs-title">
       <div class="modal-head">
-        <h2>生图记录</h2>
+        <h2 id="admin-runs-title">生图记录</h2>
         <button type="button" class="ghost" data-close="admin-runs-modal">关闭</button>
       </div>
       <div class="admin-runs-toolbar">
@@ -462,9 +500,9 @@
 
   <!-- 用户管理（管理员） -->
   <div id="admin-modal" class="modal" hidden>
-    <div class="modal-card">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="admin-title">
       <div class="modal-head">
-        <h2>用户管理</h2>
+        <h2 id="admin-title">用户管理</h2>
         <button type="button" class="ghost" data-close="admin-modal">关闭</button>
       </div>
       <div id="admin-temp-password" class="admin-temp-password" hidden></div>

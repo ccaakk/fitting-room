@@ -13,7 +13,17 @@
     garmentIds: new Set(),
     /** 衣柜条目 id。 */
     wardrobeIds: new Set(),
+    /** 当前筛选下已加载的衣柜条目（服务端已过滤、排序）。 */
     wardrobe: [],
+    /** id → 条目，跨页/跨筛选累积，供已选衣服、详情、编辑按 id 取数。 */
+    wardrobeIndex: new Map(),
+    /** 全部衣柜条数（不受筛选影响）。 */
+    wardrobeTotal: 0,
+    /** 当前筛选下命中的总条数。 */
+    wardrobeMatched: 0,
+    wardrobeHasMore: false,
+    /** 全量去重颜色候选。 */
+    wardrobeColors: [],
     wardrobeFilter: 'all',
     wardrobeQuery: '',
     /** 批量管理模式的独立选择，和试衣用的 wardrobeIds 分开。 */
@@ -25,16 +35,29 @@
     editingWardrobeId: undefined,
     editDraft: undefined,
     editReplaceTarget: undefined,
-    /** 临时上传：{ dataUrl, filename, subcategory }。 */
+    /**
+     * 临时上传位（单选）：手动文件 { kind: 'file', dataUrl, filename, subcategory }
+     * 或链接导入 { kind: 'import', assetId, previewUrl, filename, subcategory }。
+     */
     upload: undefined,
+    /** 已选文件但还没选品类时暂存，选完品类自动读取，避免丢文件。 */
+    pendingUploadFile: undefined,
+    /** 商品链接解析：{ loading, seq, result, error, fallback }。 */
+    productImport: { loading: false, seq: 0, result: undefined, error: '', fallback: false },
     relay: undefined,
     budget: undefined,
+    /** 已加载的历史记录与当前筛选：all | ok | fail。 */
+    history: [],
+    historyFilter: 'all',
+    historyHasMore: false,
     busy: false,
     detailId: undefined,
     /** 姿势生成弹窗的临时状态，不持久化。 */
     poseSelection: new Set(),
     poseStatus: {},
     poseErrors: {},
+    /** 当前键盘操作的预设 id，用于列表重绘后恢复焦点。 */
+    poseFocusId: undefined,
     generatingPose: false,
     /** 托管模式的登录用户；本地预览没有。 */
     me: undefined,
@@ -55,6 +78,7 @@
   const garmentsEl = $('garments');
   const wardrobeGrid = $('wardrobe-grid');
   const wardrobeFilters = $('wardrobe-filters');
+  const historyFiltersEl = $('history-filters');
   const comboEl = $('combo');
   const startBtn = $('start');
   const costHint = $('cost-hint');
@@ -69,6 +93,11 @@
   const historyEl = $('history');
   const lightbox = $('lightbox');
   const lightboxImg = $('lightbox-img');
+  const lightboxClose = $('lightbox-close');
+  /** 灯箱打开前的焦点元素，关闭后归还。 */
+  let lightboxReturnFocus = null;
+  /** 每个弹窗打开前的焦点元素，关闭后归还。 */
+  const modalReturnFocus = new Map();
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -79,6 +108,39 @@
 
   function money(value) {
     return `¥${Number(value).toFixed(2)}`;
+  }
+
+  /** 实际扣费可能很小（如 0.0228）：最多保留 4 位小数并去掉末尾的 0。 */
+  function moneyFine(value) {
+    return `¥${Number(value).toFixed(4).replace(/\.?0+$/, '')}`;
+  }
+
+  /** 只显示消费：有中转返回的实际扣费就显示实际，拿不到时显示本次记账金额。 */
+  function costLabel(estimated, actual) {
+    if (typeof actual === 'number' && Number.isFinite(actual)) {
+      return `实际 ${moneyFine(actual)}`;
+    }
+    return moneyFine(estimated);
+  }
+
+  /** 当前生效模型的单次预估费用（元）；数据缺失时返回 undefined。 */
+  function unitCostCny() {
+    const relay = state.relay;
+    if (!relay) return undefined;
+    const base = Number(relay.unitCostCny);
+    if (!Number.isFinite(base)) return undefined;
+    // 普通用户可能选了别的模型：banana 家族按固定 ¥0.20 估算（与后端 relayEstimateCostCny 一致）。
+    const model = typeof relay.preferredModel === 'string' && relay.preferredModel ? relay.preferredModel : relay.model;
+    return /banana/i.test(String(model || '')) ? 0.2 : base;
+  }
+
+  /** 托管模式本月剩余额度（元）；本地模式或未设上限返回 undefined。 */
+  function remainingBudgetCny() {
+    if (!state.hosted) return undefined;
+    const cap = state.me?.monthlyCapCny;
+    const spent = state.budget?.reservedCny;
+    if (cap === null || cap === undefined || typeof spent !== 'number') return undefined;
+    return Math.max(0, Number(cap) - spent);
   }
 
   /** ISO 时间 → 本地 `YYYY-MM-DD HH:mm:ss`；空值或非法值原样/占位返回。 */
@@ -103,12 +165,73 @@
 
   function openLightbox(src) {
     lightboxImg.src = src;
+    lightboxReturnFocus = document.activeElement;
     lightbox.hidden = false;
+    lightboxClose.focus?.();
   }
 
-  lightbox.addEventListener('click', () => {
+  function closeLightbox() {
+    if (lightbox.hidden) return;
     lightbox.hidden = true;
     lightboxImg.removeAttribute('src');
+    if (lightboxReturnFocus && typeof lightboxReturnFocus.focus === 'function') {
+      lightboxReturnFocus.focus();
+    }
+    lightboxReturnFocus = null;
+  }
+
+  lightbox.addEventListener('click', closeLightbox);
+  if (lightboxClose) {
+    lightboxClose.addEventListener('click', (event) => {
+      event.stopPropagation();
+      closeLightbox();
+    });
+  }
+
+  // ---------- 通用弹窗：焦点归还 + Esc 关闭 ----------
+
+  /** 打开弹窗时聚焦首个可聚焦元素；关闭时把焦点还给触发元素。 */
+  function openModalEl(modal) {
+    if (!modal) return;
+    modalReturnFocus.set(modal, document.activeElement);
+    modal.hidden = false;
+    const focusable = modal.querySelector(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+    );
+    if (focusable && typeof focusable.focus === 'function') focusable.focus();
+  }
+
+  function closeModalEl(modal) {
+    if (!modal || modal.hidden) return;
+    closeColorPicker({ restoreFocus: false });
+    modal.hidden = true;
+    const previous = modalReturnFocus.get(modal);
+    modalReturnFocus.delete(modal);
+    if (previous && typeof previous.focus === 'function' && document.contains(previous)) {
+      previous.focus();
+    }
+  }
+
+  /** Esc 关闭最上层可见弹窗 / 灯箱；姿势生成中不关闭姿势弹窗。 */
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    if (isColorPickerOpen()) {
+      event.preventDefault();
+      closeColorPicker();
+      return;
+    }
+    if (!lightbox.hidden) {
+      event.preventDefault();
+      closeLightbox();
+      return;
+    }
+    const openModals = [...document.querySelectorAll('.modal')].filter((modal) => !modal.hidden);
+    const top = openModals[openModals.length - 1];
+    if (!top) return;
+    if (top === poseModal && state.generatingPose) return;
+    event.preventDefault();
+    if (top === importModal) closeImportModal();
+    else closeModalEl(top);
   });
 
   // ---------- 登录与账号（仅托管模式） ----------
@@ -303,6 +426,12 @@
   /** 按大类分组填充细分下拉；selected 可选。 */
   function fillSubcategorySelect(select, options = {}) {
     select.textContent = '';
+    if (options.placeholder) {
+      const placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = options.placeholder;
+      select.append(placeholder);
+    }
     for (const group of state.taxonomy) {
       const optgroup = document.createElement('optgroup');
       optgroup.label = group.name;
@@ -315,6 +444,7 @@
       select.append(optgroup);
     }
     if (options.selected) select.value = options.selected;
+    else if (options.placeholder) select.value = '';
   }
 
   // ---------- 顶栏与花费 ----------
@@ -385,10 +515,10 @@
     syncStudioOption();
     const relay = state.relay;
     if (relay && state.hosted) {
-      $('model-line').textContent = `当前模型：${relay.model} · ${relay.version} · 每次预估 ${money(relay.unitCostCny)}`;
+      $('model-line').textContent = `当前模型：${relay.model} · ${relay.version}`;
     } else {
       $('model-line').textContent = relay
-        ? `试衣模型：${relay.model} · ${relay.version} · 每次预估 ${money(relay.unitCostCny)} · ${relay.baseUrl}${relay.overrideActive ? ' · 本机设置' : ''}${relay.keyConfigured ? '' : ' · 中转 Key 未配置'}`
+        ? `试衣模型：${relay.model} · ${relay.version} · ${relay.baseUrl}${relay.overrideActive ? ' · 本机设置' : ''}${relay.keyConfigured ? '' : ' · 中转 Key 未配置'}`
         : '正在读取配置…';
     }
     renderUserModelPicker();
@@ -401,19 +531,30 @@
     } else if (state.hosted) {
       const cap = state.me?.monthlyCapCny;
       const label = cap === null || cap === undefined
-        ? `本月已花预估 ${money(spent)}`
-        : `本月已花预估 ${money(spent)} / 上限 ${money(cap)}`;
+        ? `本月已花 ${money(spent)}`
+        : `本月已花 ${money(spent)} / 上限 ${money(cap)}`;
       budgetEl.append(el('span', 'muted', label));
     } else {
-      budgetEl.append(el('span', 'muted', `已花预估 ${money(spent)}`));
+      budgetEl.append(el('span', 'muted', `已花 ${money(spent)}`));
     }
 
     if (relay) {
       // 托管模式只有管理员能拿到 keyConfigured；普通用户不提示配置入口。
       const keyMissing = !relay.keyConfigured && (!state.hosted || Boolean(state.me?.isAdmin));
-      costHint.textContent = keyMissing
-        ? '中转 Key 未配置，无法试衣；请点右上角“模型设置”填写中转 API Key。'
-        : `本次预估 ${money(relay.unitCostCny)}；失败调用也会按预估保守计入账本。`;
+      const unit = unitCostCny();
+      const remaining = remainingBudgetCny();
+      let warn = false;
+      if (keyMissing) {
+        costHint.textContent = '中转 Key 未配置，无法试衣；请点右上角“模型设置”填写中转 API Key。';
+      } else {
+        const parts = [];
+        if (unit !== undefined) parts.push(`本次约 ${money(unit)}`);
+        if (remaining !== undefined) parts.push(`本月剩余 ${money(remaining)}`);
+        parts.push('按实际扣费结算');
+        costHint.textContent = parts.join(' · ');
+        warn = unit !== undefined && remaining !== undefined && remaining < unit;
+      }
+      costHint.classList.toggle('is-warn', warn);
     }
     $('limit-hint').textContent = `最多 ${state.maxGarments} 件；连衣裙不能和其他衣服混选`;
   }
@@ -440,8 +581,6 @@
     if (!checkbox || !costEl) return;
     const relay = state.relay;
     const count = state.presets.length || 6;
-    const unit = relay?.unitCostCny;
-    const cost = (typeof unit === 'number' ? unit : 0) * count;
     let disabled = false;
     let text;
     if (!relay || (!state.hosted && !relay.keyConfigured)) {
@@ -449,11 +588,8 @@
       text = state.hosted
         ? '暂时不能生成棚拍套图；请联系管理员检查服务端配置（仍可不勾选保存原图）。'
         : '中转 Key 未配置，暂时不能生成棚拍套图；点右上角“模型设置”填写后即可（仍可不勾选保存原图）。';
-    } else if (typeof unit !== 'number') {
-      disabled = true;
-      text = '暂时不能生成棚拍套图；仍可不勾选保存原图。';
     } else {
-      text = `生成 ${count} 张共需 ${money(cost)}（${money(unit)} × ${count}）。保存后自动开始逐张生成，每张单独记账。`;
+      text = `生成 ${count} 张：保存后自动开始逐张生成，每张按实际消费单独记账。`;
     }
     checkbox.disabled = disabled;
     if (disabled) checkbox.checked = false;
@@ -553,6 +689,11 @@
       img.loading = 'lazy';
       const caption = el('span', 'pose-label');
       caption.textContent = pose.label;
+      // 自定义动作的完整描述放进 title，缩略图标签只显示截断名。
+      if (pose.customPrompt) {
+        caption.title = pose.customPrompt;
+        pick.title = pose.customPrompt;
+      }
       pick.append(img, caption);
       pick.addEventListener('click', () => {
         state.poseByModel[model.id] = pose.id;
@@ -629,7 +770,7 @@
     error.textContent = '';
     $('model-studio').checked = false;
     syncStudioOption();
-    $('model-import-modal').hidden = false;
+    openModalEl($('model-import-modal'));
   });
 
   // ---------- 选择规则 ----------
@@ -641,7 +782,7 @@
       if (garment) categories.push(garment.category);
     }
     for (const id of state.wardrobeIds) {
-      const item = state.wardrobe.find((entry) => entry.id === id);
+      const item = wardrobeItemById(id);
       if (item) categories.push(item.category);
     }
     if (state.upload) {
@@ -674,6 +815,7 @@
       state.wardrobeIds.clear();
       state.upload = undefined;
       renderUpload();
+      renderProductImport();
     } else if (hasDress()) {
       // 已有连衣裙：清掉连衣裙相关选择。
       state.garmentIds.clear();
@@ -681,6 +823,7 @@
       if (state.upload && subcategoryOf(state.upload.subcategory)?.category === 'dresses') {
         state.upload = undefined;
         renderUpload();
+        renderProductImport();
       }
     }
     if (totalGarments() >= state.maxGarments) {
@@ -720,7 +863,17 @@
 
   // ---------- 衣柜 ----------
 
-  function wardrobeMatches(item) {
+  const WARDROBE_PAGE_SIZE = 24;
+  let wardrobeSeq = 0;
+  let wardrobeSearchTimer;
+
+  /** 按 id 取条目：跨页跨筛选累积，筛选变化不会丢掉已加载的条目。 */
+  function wardrobeItemById(id) {
+    return state.wardrobeIndex.get(id);
+  }
+
+  /** 单条是否仍属于当前视图；仅用于增/改后决定是否留在已加载列表，不用于列表过滤。 */
+  function wardrobeItemMatchesView(item) {
     if (state.wardrobeFilter !== 'all' && item.category !== state.wardrobeFilter) return false;
     const query = state.wardrobeQuery.trim().toLowerCase();
     if (!query) return true;
@@ -731,8 +884,9 @@
     return haystack.includes(query);
   }
 
+  /** 服务端已按关键词/大类过滤并倒序排序，这里直接用已加载列表。 */
   function visibleWardrobeItems() {
-    return state.wardrobe.filter(wardrobeMatches);
+    return state.wardrobe;
   }
 
   function showWardrobeError(message) {
@@ -746,6 +900,58 @@
     if (!node) return;
     node.hidden = true;
     node.textContent = '';
+  }
+
+  /**
+   * 拉取衣柜：reset=true 从第一页重拉（搜索/品类筛选变化），否则用末条
+   * (createdAt, id) 作游标加载下一页。seq 防止旧请求覆盖新结果。
+   */
+  async function loadWardrobe(reset = true) {
+    const seq = ++wardrobeSeq;
+    const params = new URLSearchParams();
+    const query = state.wardrobeQuery.trim();
+    if (query) params.set('q', query);
+    if (state.wardrobeFilter !== 'all') params.set('category', state.wardrobeFilter);
+    params.set('limit', String(WARDROBE_PAGE_SIZE));
+    if (!reset) {
+      const last = state.wardrobe[state.wardrobe.length - 1];
+      if (last) {
+        params.set('beforeCreatedAt', last.createdAt);
+        params.set('beforeId', last.id);
+      }
+    }
+    const more = $('wardrobe-more');
+    if (more) more.disabled = true;
+    try {
+      const response = await apiFetch(`/api/wardrobe?${params.toString()}`);
+      if (seq !== wardrobeSeq) return;
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `加载衣柜失败 HTTP ${response.status}`);
+      const incoming = Array.isArray(data.items) ? data.items : [];
+      const seen = new Set(reset ? [] : state.wardrobe.map((item) => item.id));
+      if (reset) state.wardrobe = [];
+      for (const item of incoming) {
+        state.wardrobeIndex.set(item.id, item);
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        state.wardrobe.push(item);
+      }
+      state.wardrobeMatched = Number(data.matched) || 0;
+      state.wardrobeTotal = Number(data.total) || 0;
+      state.wardrobeHasMore = Boolean(data.hasMore);
+      if (Array.isArray(data.colors)) state.wardrobeColors = data.colors;
+      clearWardrobeError();
+      syncColorOptions();
+      renderWardrobe();
+    } catch (error) {
+      if (seq !== wardrobeSeq) return;
+      showWardrobeError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (seq === wardrobeSeq && more) {
+        more.disabled = false;
+        more.hidden = !state.wardrobeHasMore;
+      }
+    }
   }
 
   function renderBatchBar() {
@@ -787,14 +993,16 @@
         if (state.batchMode) state.batchIds.clear();
         clearWardrobeError();
         renderWardrobeFilters();
-        renderWardrobe();
+        void loadWardrobe(true);
       });
       wardrobeFilters.append(chip);
     }
   }
 
   function renderWardrobe() {
-    $('wardrobe-count').textContent = state.wardrobe.length > 0 ? `(${state.wardrobe.length})` : '';
+    $('wardrobe-count').textContent = state.wardrobeTotal > 0 ? `(${state.wardrobeTotal})` : '';
+    const moreBtn = $('wardrobe-more');
+    if (moreBtn) moreBtn.hidden = !state.wardrobeHasMore;
     wardrobeGrid.textContent = '';
     const items = visibleWardrobeItems();
     // 筛选或搜索变化后，不再可见的批量选择直接丢弃。
@@ -804,8 +1012,9 @@
         if (!visibleIds.has(id)) state.batchIds.delete(id);
       }
     }
-    $('wardrobe-empty').hidden = state.wardrobe.length > 0;
-    if (items.length === 0 && state.wardrobe.length > 0) {
+    const emptyEl = $('wardrobe-empty');
+    emptyEl.hidden = !(items.length === 0 && state.wardrobeTotal === 0);
+    if (items.length === 0 && state.wardrobeTotal > 0) {
       wardrobeGrid.append(el('p', 'hint', '没有匹配的衣服，换个关键词或品类试试。'));
       renderBatchBar();
       return;
@@ -842,13 +1051,25 @@
         });
         card.append(check);
       } else {
-        card.classList.toggle('selected', state.wardrobeIds.has(item.id));
-        card.addEventListener('click', () => {
+        const selectedNow = state.wardrobeIds.has(item.id);
+        card.classList.toggle('selected', selectedNow);
+        card.tabIndex = 0;
+        card.setAttribute('role', 'button');
+        card.setAttribute('aria-pressed', String(selectedNow));
+        card.setAttribute('aria-label', `${item.name}${selectedNow ? '（已选）' : ''}`);
+        const activate = () => {
           if (!toggleSelection('wardrobe', item.id, item.category)) return;
           renderGarments();
           renderWardrobe();
           renderCombo();
           updateStart();
+        };
+        card.addEventListener('click', activate);
+        card.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            activate();
+          }
         });
       }
       const img = el('img');
@@ -895,10 +1116,14 @@
     const removed = new Set(ids);
     if (removed.size === 0) return;
     state.wardrobe = state.wardrobe.filter((item) => !removed.has(item.id));
+    let gone = 0;
     for (const id of removed) {
+      if (state.wardrobeIndex.delete(id)) gone += 1;
       state.wardrobeIds.delete(id);
       state.batchIds.delete(id);
     }
+    state.wardrobeTotal = Math.max(0, state.wardrobeTotal - gone);
+    state.wardrobeMatched = Math.max(0, state.wardrobeMatched - gone);
     if (state.detailId && removed.has(state.detailId)) {
       state.detailId = undefined;
       detailModal.hidden = true;
@@ -965,7 +1190,17 @@
     }
   });
 
-  // ---------- 临时上传 ----------
+  const wardrobeMoreBtn = $('wardrobe-more');
+  if (wardrobeMoreBtn) {
+    wardrobeMoreBtn.addEventListener('click', () => {
+      void loadWardrobe(false);
+    });
+  }
+
+  // ---------- 临时上传 / 商品链接导入 ----------
+
+  const PRODUCT_LINK_HINT = '支持淘宝 / 天猫、京东商品页链接或手机分享文案；解析后点选一张主图。';
+  const PRODUCT_LINK_FALLBACK_HINT = '也可以：电脑右键 / 手机长按保存主图，再用下方“临时上传衣服图”手动上传。';
 
   function renderUpload() {
     const nameEl = $('upload-name');
@@ -983,53 +1218,307 @@
     preview.hidden = false;
     preview.textContent = '';
     const img = el('img');
-    img.src = state.upload.dataUrl;
+    img.src = state.upload.previewUrl || state.upload.dataUrl;
     img.alt = '上传的衣服图';
     preview.append(img);
+  }
+
+  /** 手动上传和链接主图共用：品类校验、连衣裙互斥、3 件上限；替换上传位不重复占名额。 */
+  function applyUploadSelection(next) {
+    if (wardrobeLocked()) return false;
+    const sub = subcategoryOf(next.subcategory);
+    if (!sub) {
+      showError('请选择衣服品类');
+      $('upload-subcategory').focus();
+      return false;
+    }
+    const isReplacing = Boolean(state.upload);
+    const others = totalGarments() - (isReplacing ? 1 : 0);
+    const existingHasDress = hasDress();
+    const oldUploadWasDress = Boolean(
+      state.upload && subcategoryOf(state.upload.subcategory)?.category === 'dresses',
+    );
+    if (sub.category === 'dresses' || existingHasDress) {
+      state.garmentIds.clear();
+      state.wardrobeIds.clear();
+      if (oldUploadWasDress && sub.category !== 'dresses') state.upload = undefined;
+    }
+    const remaining = sub.category === 'dresses' || existingHasDress ? 0 : others;
+    if (remaining >= state.maxGarments) {
+      showError(`最多同时选择 ${state.maxGarments} 件衣服`);
+      return false;
+    }
+    state.upload = {
+      kind: next.kind,
+      ...(next.kind === 'import'
+        ? { assetId: next.assetId, previewUrl: next.previewUrl }
+        : { dataUrl: next.dataUrl, previewUrl: next.dataUrl }),
+      filename: next.filename,
+      subcategory: next.subcategory,
+    };
+    clearError();
+    renderGarments();
+    renderWardrobe();
+    renderUpload();
+    renderCombo();
+    updateStart();
+    return true;
+  }
+
+  function renderProductImport() {
+    const statusEl = $('product-link-status');
+    const resultsEl = $('product-link-results');
+    const button = $('product-link-fetch');
+    // 商品链接抓图（爬虫）功能已停用，界面元素已注释掉，缺少元素时直接跳过。
+    if (!statusEl || !resultsEl || !button) return;
+    const data = state.productImport;
+    button.disabled = data.loading;
+    button.textContent = data.loading ? '解析中…' : '解析主图';
+    statusEl.className = 'hint product-link-status';
+    if (data.loading) {
+      statusEl.textContent = '正在读取商品主图，请稍候…';
+      resultsEl.hidden = true;
+      resultsEl.textContent = '';
+      return;
+    }
+    if (data.error) {
+      statusEl.classList.add(data.fallback ? 'is-warn' : 'is-error');
+      statusEl.textContent = data.fallback ? `${data.error}\n${PRODUCT_LINK_FALLBACK_HINT}` : data.error;
+      resultsEl.hidden = true;
+      resultsEl.textContent = '';
+      return;
+    }
+    const result = data.result;
+    if (!result) {
+      statusEl.textContent = PRODUCT_LINK_HINT;
+      resultsEl.hidden = true;
+      resultsEl.textContent = '';
+      return;
+    }
+    const candidates = Array.isArray(result.candidates) ? result.candidates : [];
+    statusEl.textContent = `${result.title || '商品主图'} · 共 ${candidates.length} 张主图，点选一张使用；选另一张会直接替换。`;
+    resultsEl.textContent = '';
+    resultsEl.hidden = candidates.length === 0;
+    candidates.forEach((candidate, index) => {
+      const assetId = `${result.id}:${candidate.id}`;
+      const selected = state.upload?.kind === 'import' && state.upload.assetId === assetId;
+      const card = el('button', 'product-link-card');
+      card.type = 'button';
+      card.dataset.assetId = assetId;
+      card.classList.toggle('selected', selected);
+      card.setAttribute('aria-pressed', selected ? 'true' : 'false');
+      card.setAttribute('aria-label', `主图 ${index + 1}${selected ? '，已选中' : ''}`);
+      const img = el('img');
+      img.src = candidate.thumbUrl;
+      img.alt = `主图 ${index + 1}`;
+      img.loading = 'lazy';
+      const check = el('span', 'product-link-check', '✓');
+      check.setAttribute('aria-hidden', 'true');
+      card.append(img, check);
+      card.addEventListener('click', () => selectProductImportCandidate(candidate, index));
+      resultsEl.append(card);
+    });
+  }
+
+  function selectProductImportCandidate(candidate, index) {
+    if (wardrobeLocked()) return;
+    const result = state.productImport.result;
+    if (!result) return;
+    const subcategory = $('upload-subcategory').value;
+    if (!subcategoryOf(subcategory)) {
+      const statusEl = $('product-link-status');
+      statusEl.className = 'hint product-link-status is-warn';
+      statusEl.textContent = '请先选择衣服品类，再点选要使用的主图。';
+      $('upload-subcategory').focus();
+      return;
+    }
+    const applied = applyUploadSelection({
+      kind: 'import',
+      assetId: `${result.id}:${candidate.id}`,
+      previewUrl: candidate.imageUrl,
+      filename: result.title ? `${result.title} · 主图 ${index + 1}` : `商品主图 ${index + 1}`,
+      subcategory,
+    });
+    if (applied) renderProductImport();
+  }
+
+  async function fetchProductImages() {
+    if (state.productImport.loading) return;
+    const input = $('product-link-input');
+    const text = input.value.trim();
+    const seq = state.productImport.seq + 1;
+    state.productImport.seq = seq;
+    if (!text) {
+      state.productImport.loading = false;
+      state.productImport.result = undefined;
+      state.productImport.error = '请先粘贴淘宝、天猫或京东商品链接，或整段分享文案。';
+      state.productImport.fallback = false;
+      renderProductImport();
+      input.focus();
+      return;
+    }
+    state.productImport.loading = true;
+    state.productImport.result = undefined;
+    state.productImport.error = '';
+    state.productImport.fallback = false;
+    clearError();
+    renderProductImport();
+    try {
+      const response = await apiFetch('/api/product-imports', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (seq !== state.productImport.seq) return;
+      if (!response.ok) {
+        const error = new Error(data.error || `解析主图失败 HTTP ${response.status}`);
+        error.fallback = data.fallback === 'manual';
+        throw error;
+      }
+      if (!data || typeof data.id !== 'string' || !Array.isArray(data.candidates)) {
+        const error = new Error('解析结果格式异常，请手动上传图片。');
+        error.fallback = true;
+        throw error;
+      }
+      state.productImport.result = data;
+    } catch (error) {
+      if (seq !== state.productImport.seq) return;
+      state.productImport.result = undefined;
+      state.productImport.error = error instanceof Error ? error.message : String(error);
+      state.productImport.fallback = Boolean(error && error.fallback);
+    } finally {
+      if (seq === state.productImport.seq) {
+        state.productImport.loading = false;
+        renderProductImport();
+      }
+    }
+  }
+
+  function buildUploadPayload() {
+    const upload = state.upload;
+    if (!upload) return undefined;
+    if (upload.kind === 'import') {
+      return { assetId: upload.assetId, filename: upload.filename, subcategory: upload.subcategory };
+    }
+    return { dataUrl: upload.dataUrl, filename: upload.filename, subcategory: upload.subcategory };
+  }
+
+  // 商品链接抓图（爬虫）功能已停用，入口元素已注释掉，事件绑定保留但仅在元素存在时生效。
+  const productLinkFetchButton = $('product-link-fetch');
+  const productLinkInput = $('product-link-input');
+  if (productLinkFetchButton) {
+    productLinkFetchButton.addEventListener('click', () => {
+      void fetchProductImages();
+    });
+  }
+  if (productLinkInput) {
+    productLinkInput.addEventListener('keydown', (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+        event.preventDefault();
+        void fetchProductImages();
+      }
+    });
+  }
+
+  $('upload-subcategory').addEventListener('change', () => {
+    if (state.productImport.result) renderProductImport();
+    // 先选了文件、后选了品类：这时才真正读取并应用暂存的文件。
+    if (state.pendingUploadFile) {
+      const pending = state.pendingUploadFile;
+      state.pendingUploadFile = undefined;
+      void handleUploadFile(pending);
+    }
+  });
+
+  /** 上传文件统一校验：类型、大小。返回错误文案，通过返回空串。 */
+  function validateUploadFile(file) {
+    if (!/^image\/(jpeg|png|webp)$/.test(file.type)) return '只支持 JPEG、PNG、WebP 图片';
+    if (file.size > 10 * 1024 * 1024) return '上传图片不能超过 10MB';
+    return '';
+  }
+
+  /** 读文件 → 压缩成 JPEG data URL → 应用为本次试衣的上传位。 */
+  async function handleUploadFile(file) {
+    if (wardrobeLocked()) return;
+    const invalid = validateUploadFile(file);
+    if (invalid) {
+      showError(invalid);
+      return;
+    }
+    const subcategory = $('upload-subcategory').value;
+    if (!subcategoryOf(subcategory)) {
+      // 还没有品类：先暂存文件，提示选品类，选完自动读取，不再要求重选。
+      state.pendingUploadFile = file;
+      showError('请先选择衣服品类，选好会自动读取刚才的图片');
+      $('upload-subcategory').focus();
+      return;
+    }
+    let dataUrl;
+    try {
+      dataUrl = await readImageForUpload(file, 2048);
+    } catch (error) {
+      showError(error instanceof Error ? error.message : '读取图片失败，请重试');
+      return;
+    }
+    if (!applyUploadSelection({ kind: 'file', dataUrl, previewUrl: dataUrl, filename: file.name, subcategory })) {
+      return;
+    }
+    renderProductImport();
   }
 
   $('upload-input').addEventListener('change', (event) => {
     const file = event.target.files && event.target.files[0];
     event.target.value = '';
     if (!file) return;
-    if (!/^image\/(jpeg|png|webp)$/.test(file.type)) {
-      showError('只支持 JPEG、PNG、WebP 图片');
-      return;
+    void handleUploadFile(file);
+  });
+
+  // 拖拽上传：只有拖进上传区才处理，离开时取消高亮。
+  const uploadDrop = $('upload-drop');
+  if (uploadDrop) {
+    let dragDepth = 0;
+    uploadDrop.addEventListener('dragenter', (event) => {
+      event.preventDefault();
+      dragDepth += 1;
+      uploadDrop.classList.add('drag-over');
+    });
+    uploadDrop.addEventListener('dragover', (event) => {
+      event.preventDefault();
+    });
+    uploadDrop.addEventListener('dragleave', () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) uploadDrop.classList.remove('drag-over');
+    });
+    uploadDrop.addEventListener('drop', (event) => {
+      event.preventDefault();
+      dragDepth = 0;
+      uploadDrop.classList.remove('drag-over');
+      const file = event.dataTransfer?.files && event.dataTransfer.files[0];
+      if (file) void handleUploadFile(file);
+    });
+  }
+
+  // 粘贴上传：页面任意位置粘贴图片都作为临时上传图。
+  document.addEventListener('paste', (event) => {
+    const items = event.clipboardData?.items;
+    if (!items) return;
+    for (const item of items) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) {
+          event.preventDefault();
+          void handleUploadFile(file);
+          return;
+        }
+      }
     }
-    if (file.size > 10 * 1024 * 1024) {
-      showError('上传图片不能超过 10MB');
-      return;
-    }
-    const subcategory = $('upload-subcategory').value;
-    const sub = subcategoryOf(subcategory);
-    if (!sub) {
-      showError('请选择衣服品类');
-      return;
-    }
-    if (sub.category === 'dresses' || hasDress()) {
-      state.garmentIds.clear();
-      state.wardrobeIds.clear();
-    }
-    if (totalGarments() >= state.maxGarments) {
-      showError(`最多同时选择 ${state.maxGarments} 件衣服`);
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      state.upload = { dataUrl: String(reader.result), filename: file.name, subcategory };
-      clearError();
-      renderGarments();
-      renderWardrobe();
-      renderUpload();
-      renderCombo();
-      updateStart();
-    };
-    reader.readAsDataURL(file);
   });
 
   $('upload-clear').addEventListener('click', () => {
     state.upload = undefined;
     renderUpload();
+    renderProductImport();
     renderCombo();
     updateStart();
   });
@@ -1060,7 +1549,7 @@
       names.push(garment.name);
     }
     for (const id of state.wardrobeIds) {
-      const item = state.wardrobe.find((entry) => entry.id === id);
+      const item = wardrobeItemById(id);
       if (!item) continue;
       const img = el('img');
       img.src = item.images.front;
@@ -1070,7 +1559,7 @@
     }
     if (state.upload) {
       const img = el('img');
-      img.src = state.upload.dataUrl;
+      img.src = state.upload.previewUrl || state.upload.dataUrl;
       img.alt = '上传图';
       comboEl.append(img);
       names.push(`上传图（${subcategoryOf(state.upload.subcategory)?.name ?? ''}）`);
@@ -1101,7 +1590,10 @@
     state.wardrobeQuery = event.target.value;
     if (state.batchMode) state.batchIds.clear();
     clearWardrobeError();
-    renderWardrobe();
+    clearTimeout(wardrobeSearchTimer);
+    wardrobeSearchTimer = setTimeout(() => {
+      void loadWardrobe(true);
+    }, 250);
   });
 
   // ---------- 导入衣柜 ----------
@@ -1142,7 +1634,7 @@
   }
 
   function closeImportModal() {
-    importModal.hidden = true;
+    closeModalEl(importModal);
     clearEditDraft();
     state.importMode = 'create';
     state.editingWardrobeId = undefined;
@@ -1168,7 +1660,7 @@
     clearImportError();
     state.importMode = 'create';
     state.editingWardrobeId = undefined;
-    importModal.hidden = false;
+    openModalEl(importModal);
   }
 
   function detailSlotsOf(item) {
@@ -1191,6 +1683,7 @@
 
   function openEditModal(item) {
     if (wardrobeLocked()) return;
+    closeColorPicker({ restoreFocus: false });
     clearEditDraft();
     state.importMode = 'edit';
     state.editingWardrobeId = item.id;
@@ -1216,7 +1709,7 @@
     editImages.hidden = false;
     clearImportError();
     renderEditImages();
-    importModal.hidden = false;
+    openModalEl(importModal);
   }
 
   function editDraftSource(entry) {
@@ -1412,7 +1905,7 @@
     button.addEventListener('click', () => {
       const targetId = button.dataset.close;
       if (targetId === 'import-modal') closeImportModal();
-      else $(targetId).hidden = true;
+      else closeModalEl($(targetId));
     });
   }
 
@@ -1426,8 +1919,10 @@
       const fromBackdrop = pressedOnBackdrop;
       pressedOnBackdrop = false;
       if (!fromBackdrop || event.target !== modal) return;
+      // 姿势生成中不允许点遮罩关闭，避免误以为取消了后台仍在跑的串行任务。
+      if (modal === poseModal && state.generatingPose) return;
       if (modal === importModal) closeImportModal();
-      else modal.hidden = true;
+      else closeModalEl(modal);
     });
   }
 
@@ -1472,7 +1967,7 @@
   async function submitWardrobeEdit(submit) {
     const id = state.editingWardrobeId;
     const draft = state.editDraft;
-    const item = state.wardrobe.find((entry) => entry.id === id);
+    const item = wardrobeItemById(id);
     if (!id || !draft || !item) {
       showImportError('要编辑的衣服不存在，可能已被删除');
       return;
@@ -1502,8 +1997,21 @@
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `保存失败 HTTP ${response.status}`);
       const updated = data.item;
+      state.wardrobeIndex.set(id, updated);
       const index = state.wardrobe.findIndex((entry) => entry.id === id);
-      if (index >= 0) state.wardrobe[index] = updated;
+      if (index >= 0) {
+        if (wardrobeItemMatchesView(updated)) state.wardrobe[index] = updated;
+        else {
+          state.wardrobe.splice(index, 1);
+          state.wardrobeMatched = Math.max(0, state.wardrobeMatched - 1);
+        }
+      } else if (wardrobeItemMatchesView(updated)) {
+        state.wardrobe.unshift(updated);
+      }
+      const updatedColor = updated.color?.trim();
+      if (updatedColor && !state.wardrobeColors.includes(updatedColor)) {
+        state.wardrobeColors = [...state.wardrobeColors, updatedColor];
+      }
       // 已选中的衣服改成连衣裙时，清掉其它冲突选择，只保留它。
       if (updated.category === 'dresses' && state.wardrobeIds.has(id)) {
         for (const other of [...state.wardrobeIds]) {
@@ -1512,6 +2020,7 @@
         state.garmentIds.clear();
         state.upload = undefined;
         renderUpload();
+        renderProductImport();
       }
       syncColorOptions();
       const keepDetail = state.detailId === id && !detailModal.hidden;
@@ -1567,7 +2076,16 @@
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `保存失败 HTTP ${response.status}`);
-      state.wardrobe.unshift(data.item);
+      state.wardrobeIndex.set(data.item.id, data.item);
+      state.wardrobeTotal += 1;
+      if (wardrobeItemMatchesView(data.item)) {
+        state.wardrobe.unshift(data.item);
+        state.wardrobeMatched += 1;
+      }
+      const newColor = data.item.color?.trim();
+      if (newColor && !state.wardrobeColors.includes(newColor)) {
+        state.wardrobeColors = [...state.wardrobeColors, newColor];
+      }
       syncColorOptions();
       // 新条目直接选中；若已有连衣裙冲突则先清空。
       if (data.item.category === 'dresses' || hasDress()) {
@@ -1576,13 +2094,14 @@
         state.upload = undefined;
       }
       state.wardrobeIds.add(data.item.id);
-      importModal.hidden = true;
+      closeModalEl(importModal);
       $('import-form').reset();
       importPreviews.textContent = '';
       fillImportGroups();
       renderGarments();
       renderWardrobe();
       renderUpload();
+      renderProductImport();
       renderCombo();
       updateStart();
     } catch (error) {
@@ -1742,7 +2261,7 @@
       if (!response.ok) throw new Error(data.error || `保存失败 HTTP ${response.status}`);
       state.models.push(data.model);
       state.poseByModel[data.model.id] = data.model.sourcePoseId;
-      modelImportModal.hidden = true;
+      closeModalEl(modelImportModal);
       $('model-import-form').reset();
       modelImportPreview.textContent = '';
       modelImportPreview.hidden = true;
@@ -1765,6 +2284,21 @@
   const poseModal = $('pose-modal');
   const presetList = $('preset-list');
   const poseError = $('pose-error');
+  const poseCustomInput = $('pose-custom-input');
+  const poseCustomCount = $('pose-custom-count');
+  const poseCustomGenerate = $('pose-custom-generate');
+  const POSE_CUSTOM_MAX = 200;
+
+  /** 同步自定义动作字数与按钮可用性。 */
+  function updateCustomPoseState() {
+    if (!poseCustomInput) return;
+    const length = poseCustomInput.value.length;
+    if (poseCustomCount) poseCustomCount.textContent = `${length} / ${POSE_CUSTOM_MAX}`;
+    if (poseCustomGenerate) {
+      poseCustomGenerate.disabled = state.generatingPose || poseCustomInput.value.trim().length === 0;
+    }
+    poseCustomInput.disabled = state.generatingPose;
+  }
 
   function presetGenerated(model, presetId) {
     return model.poses.some((pose) => pose.presetId === presetId);
@@ -1781,21 +2315,25 @@
 
   function updatePoseFooter() {
     const model = currentModel();
-    const relay = state.relay;
-    const unit = relay?.unitCostCny ?? 0;
     if (!model) return;
     const selected = modelPresets(model).filter((preset) => state.poseSelection.has(preset.id) && !presetGenerated(model, preset.id));
     const available = modelPresets(model).filter((preset) => !presetGenerated(model, preset.id));
-    const cost = selected.length * unit;
+    const unit = unitCostCny();
+    const costSuffix = (count) => (unit === undefined ? '' : ` · 约 ${money(unit * count)}`);
+    const poseCost = $('pose-cost');
+    let poseWarn = false;
     if (state.generatingPose) {
-      $('pose-cost').textContent = `正在生成 ${selected.length} 张 · 每张预估 ${money(unit)}`;
+      poseCost.textContent = `正在生成 ${selected.length} 张${costSuffix(selected.length)}`;
     } else if (available.length === 0) {
-      $('pose-cost').textContent = '这个模特的姿势预设都已生成；想换一版可先删掉旧姿势。';
+      poseCost.textContent = '这个模特的姿势预设都已生成；想换一版可先删掉旧姿势。';
     } else if (selected.length === 0) {
-      $('pose-cost').textContent = `每张预估 ${money(unit)}`;
+      poseCost.textContent = '';
     } else {
-      $('pose-cost').textContent = `已选 ${selected.length} 张 · 预计 ${money(cost)}`;
+      poseCost.textContent = `已选 ${selected.length} 张${costSuffix(selected.length)}`;
+      const remaining = remainingBudgetCny();
+      poseWarn = unit !== undefined && remaining !== undefined && remaining < unit * selected.length;
     }
+    poseCost.classList.toggle('is-warn', poseWarn);
     const button = $('pose-generate');
     button.disabled = state.generatingPose || selected.length === 0;
     const hasFailed = selected.some((preset) => state.poseStatus[preset.id] === 'failed');
@@ -1824,12 +2362,20 @@
       checkbox.type = 'checkbox';
       checkbox.checked = !generated && state.poseSelection.has(preset.id);
       checkbox.disabled = generated || state.generatingPose;
+      checkbox.dataset.presetId = preset.id;
+      checkbox.addEventListener('focus', () => {
+        state.poseFocusId = preset.id;
+      });
       checkbox.addEventListener('change', () => {
         if (checkbox.checked) state.poseSelection.add(preset.id);
         else state.poseSelection.delete(preset.id);
         delete state.poseErrors[preset.id];
         if (state.poseStatus[preset.id] === 'failed') delete state.poseStatus[preset.id];
-        renderPresetList();
+        // 就地更新，不重建整个列表，避免键盘焦点掉回 body、无法连续勾选。
+        row.classList.toggle('checked', checkbox.checked);
+        row.classList.remove('failed');
+        badge.textContent = presetStatusText(model, preset.id);
+        badge.removeAttribute('title');
         updatePoseFooter();
       });
 
@@ -1840,7 +2386,19 @@
       if (status === 'failed' && state.poseErrors[preset.id]) badge.title = state.poseErrors[preset.id];
 
       row.append(checkbox, text, badge);
+      // 失败原因除 title 外给一行可见文本，触屏也能看到。
+      if (status === 'failed' && state.poseErrors[preset.id]) {
+        const message = String(state.poseErrors[preset.id]);
+        const errLine = el('div', 'preset-error', message.length > 40 ? `${message.slice(0, 40)}…` : message);
+        errLine.title = message;
+        row.append(errLine);
+      }
       presetList.append(row);
+    }
+    // 全量重绘后把焦点恢复到当前操作的预设勾选框（如果仍存在）。
+    if (state.poseFocusId) {
+      const next = presetList.querySelector(`input[data-preset-id="${CSS.escape(state.poseFocusId)}"]`);
+      if (next && !next.disabled) next.focus();
     }
   }
 
@@ -1870,7 +2428,8 @@
       : baseHint;
     renderPresetList();
     updatePoseFooter();
-    poseModal.hidden = false;
+    updateCustomPoseState();
+    openModalEl(poseModal);
     if (autoStart) void generateSelectedPoses();
   }
 
@@ -1895,6 +2454,7 @@
     }
     renderPresetList();
     updatePoseFooter();
+    updateCustomPoseState();
 
     for (const presetId of ids) {
       if (state.poseSelection.has(presetId) === false) continue;
@@ -1931,8 +2491,6 @@
         const message = error instanceof Error ? error.message : String(error);
         state.poseStatus[presetId] = 'failed';
         state.poseErrors[presetId] = message;
-        poseError.textContent = message;
-        poseError.hidden = false;
         // 状态冲突（如该姿势已生成）时继续发只会重复失败；其余失败继续尝试下一张。
         stop = error && error.status === 409;
       }
@@ -1949,6 +2507,13 @@
     state.generatingPose = false;
     renderPresetList();
     updatePoseFooter();
+    updateCustomPoseState();
+    // 汇总失败：具体原因已在各失败行内联显示，这里只给一句引导，避免只看到最后一条。
+    const failedIds = ids.filter((id) => state.poseStatus[id] === 'failed');
+    if (failedIds.length > 0) {
+      poseError.textContent = `${failedIds.length} 张生成失败，失败原因见对应行；可重新勾选后重试。`;
+      poseError.hidden = false;
+    }
     renderModels();
     renderPoses();
     renderCombo();
@@ -1959,6 +2524,78 @@
     void generateSelectedPoses();
   });
 
+  /** 生成一张自定义动作：与预设生成共用同一接口，只换请求体为 { customPrompt }。 */
+  async function generateCustomPose() {
+    const model = currentModel();
+    if (!model || model.builtin || state.generatingPose) return;
+    const customPrompt = poseCustomInput ? poseCustomInput.value.trim() : '';
+    if (!customPrompt) {
+      poseError.textContent = '请先填写自定义动作描述';
+      poseError.hidden = false;
+      return;
+    }
+
+    state.generatingPose = true;
+    poseError.hidden = true;
+    poseError.textContent = '';
+    renderPresetList();
+    updatePoseFooter();
+    updateCustomPoseState();
+
+    try {
+      const response = await apiFetch(`/api/models/${encodeURIComponent(model.id)}/poses`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ customPrompt }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const error = new Error(data.error || `生成失败 HTTP ${response.status}`);
+        error.status = response.status;
+        throw error;
+      }
+      model.poses.push(data.pose);
+      if (typeof data.sourcePoseId === 'string') model.sourcePoseId = data.sourcePoseId;
+      state.poseByModel[model.id] = data.pose.id;
+      if (poseCustomInput) poseCustomInput.value = '';
+      if (data.budget) {
+        state.budget = data.budget;
+        renderHeader();
+      }
+      renderModels();
+      renderPoses();
+      renderCombo();
+    } catch (error) {
+      poseError.textContent = `自定义动作生成失败：${error instanceof Error ? error.message : String(error)}`;
+      poseError.hidden = false;
+    } finally {
+      state.generatingPose = false;
+      renderPresetList();
+      updatePoseFooter();
+      updateCustomPoseState();
+      renderModels();
+      renderPoses();
+      renderCombo();
+      updateStart();
+    }
+  }
+
+  if (poseCustomInput) {
+    poseCustomInput.addEventListener('input', updateCustomPoseState);
+    // 回车直接生成（Shift+Enter 换行）。
+    poseCustomInput.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.shiftKey) {
+        event.preventDefault();
+        void generateCustomPose();
+      }
+    });
+  }
+  if (poseCustomGenerate) {
+    poseCustomGenerate.addEventListener('click', () => {
+      void generateCustomPose();
+    });
+  }
+
   // ---------- 详情与删除 ----------
 
   const detailModal = $('detail-modal');
@@ -1966,7 +2603,7 @@
   const detailError = $('detail-error');
 
   function openDetail(id) {
-    const item = state.wardrobe.find((entry) => entry.id === id);
+    const item = wardrobeItemById(id);
     if (!item) return;
     state.detailId = id;
     detailError.hidden = true;
@@ -2008,12 +2645,12 @@
       row.append(el('span', 'muted', '链接'), link);
       detailBody.append(row);
     }
-    detailModal.hidden = false;
+    openModalEl(detailModal);
   }
 
   $('detail-edit').addEventListener('click', () => {
     if (wardrobeLocked()) return;
-    const item = state.wardrobe.find((entry) => entry.id === state.detailId);
+    const item = wardrobeItemById(state.detailId);
     if (!item) return;
     openEditModal(item);
   });
@@ -2053,16 +2690,27 @@
 
   let timer;
 
+  /** 按等待时长给出诚实的阶段文案（同步请求拿不到真实阶段）。 */
+  function progressLabel(seconds) {
+    if (seconds < 5) return '正在提交…';
+    if (seconds <= 90) return `云端生成中，已等待 ${seconds} 秒`;
+    return `仍在生成，已等待 ${seconds} 秒（通常 30–90 秒，最长约 7 分钟）`;
+  }
+
   function startProgress() {
     const startedAt = Date.now();
     progressEl.hidden = false;
     progressText.textContent = '正在提交…';
     const tick = () => {
       const seconds = Math.floor((Date.now() - startedAt) / 1000);
-      progressText.textContent = `正在生成，已等待 ${seconds} 秒`;
+      progressText.textContent = progressLabel(seconds);
     };
     tick();
     timer = setInterval(tick, 1000);
+    // 窄屏布局下进度区在左侧面板之后，点完按钮可能看不到，主动滚入视口。
+    if (typeof progressEl.scrollIntoView === 'function') {
+      progressEl.scrollIntoView({ block: 'nearest' });
+    }
   }
 
   function stopProgress() {
@@ -2076,18 +2724,18 @@
     state.busy = true;
     updateStart();
     renderWardrobe();
-    resultEl.hidden = true;
+    // 不再立刻隐藏上一次结果：生成中半透明保留，失败时还能看到旧图。
+    resultEl.classList.add('is-stale');
     startProgress();
 
     const pose = selectedPose();
+    const upload = buildUploadPayload();
     const payload = {
       personId: state.personId,
       poseId: pose?.id,
       garmentIds: [...state.garmentIds],
       wardrobeIds: [...state.wardrobeIds],
-      ...(state.upload
-        ? { upload: { dataUrl: state.upload.dataUrl, filename: state.upload.filename, subcategory: state.upload.subcategory } }
-        : {}),
+      ...(upload ? { upload } : {}),
     };
 
     try {
@@ -2098,17 +2746,35 @@
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
-        throw new Error(data.error || `请求失败 HTTP ${response.status}`);
+        const error = new Error(data.error || `请求失败 HTTP ${response.status}`);
+        error.status = response.status;
+        error.code = data.code;
+        error.fallback = data.fallback;
+        throw error;
       }
       showResult(data);
-      await refreshHistory();
     } catch (error) {
       showError(error instanceof Error ? error.message : String(error));
+      const code = error && typeof error === 'object' ? error.code : undefined;
+      if ((code === 'IMPORT_EXPIRED' || code === 'IMPORT_NOT_FOUND') && state.upload?.kind === 'import') {
+        state.upload = undefined;
+        state.productImport.loading = false;
+        state.productImport.result = undefined;
+        state.productImport.error = '解析结果已过期或不存在，请重新解析链接，或手动上传图片。';
+        state.productImport.fallback = true;
+        renderProductImport();
+        renderUpload();
+        renderCombo();
+        updateStart();
+      }
     } finally {
       stopProgress();
+      resultEl.classList.remove('is-stale');
       state.busy = false;
       updateStart();
       renderWardrobe();
+      // 无论成功失败都刷新历史：厂商失败也会在服务端落一条记录。
+      await refreshHistory();
     }
   });
 
@@ -2127,7 +2793,7 @@
     }
     resultMeta.textContent = '';
     if (record.status === 'succeeded') {
-      resultMeta.append(el('div', null, `成功 · ${(record.durationMs / 1000).toFixed(1)} 秒 · 预估 ${money(record.estimatedCostCny)}`));
+      resultMeta.append(el('div', null, `成功 · ${(record.durationMs / 1000).toFixed(1)} 秒 · ${costLabel(record.estimatedCostCny, record.actualCostCny)}`));
       resultMeta.append(el('div', null, '运行目录：'));
       resultMeta.append(el('code', null, `runs/${record.runId}/`));
     } else {
@@ -2145,10 +2811,46 @@
 
   // ---------- 历史结果 ----------
 
-  function renderHistory(items) {
+  // ---------- 历史结果 ----------
+
+  function historyStatusOf(item) {
+    return item.status === 'succeeded' ? 'ok' : 'fail';
+  }
+
+  function renderHistoryFilters() {
+    if (!historyFiltersEl) return;
+    const counts = { all: state.history.length, ok: 0, fail: 0 };
+    for (const item of state.history) counts[historyStatusOf(item)] += 1;
+    historyFiltersEl.textContent = '';
+    const defs = [
+      ['all', `全部 ${counts.all}`],
+      ['ok', `成功 ${counts.ok}`],
+      ['fail', `失败 ${counts.fail}`],
+    ];
+    for (const [key, label] of defs) {
+      const chip = el('button', `chip${state.historyFilter === key ? ' active' : ''}`, label);
+      chip.type = 'button';
+      chip.setAttribute('aria-pressed', String(state.historyFilter === key));
+      chip.addEventListener('click', () => {
+        state.historyFilter = key;
+        renderHistory();
+      });
+      historyFiltersEl.append(chip);
+    }
+  }
+
+  function renderHistory() {
+    renderHistoryFilters();
+    const more = $('history-more');
+    if (more) more.hidden = !state.historyHasMore;
     historyEl.textContent = '';
-    if (!items || items.length === 0) {
+    if (state.history.length === 0) {
       historyEl.append(el('p', 'history-empty', '还没有记录。跑一次试衣后会出现在这里。'));
+      return;
+    }
+    const items = state.history.filter((item) => state.historyFilter === 'all' || historyStatusOf(item) === state.historyFilter);
+    if (items.length === 0) {
+      historyEl.append(el('p', 'history-empty', '没有符合筛选条件的记录。'));
       return;
     }
     for (const item of items) {
@@ -2158,13 +2860,32 @@
         img.src = item.resultUrl;
         img.alt = item.caseId;
         img.loading = 'lazy';
+        img.tabIndex = 0;
+        img.setAttribute('role', 'button');
+        img.setAttribute('aria-label', `放大查看 ${item.caseId}`);
         img.addEventListener('click', () => openLightbox(item.resultUrl));
+        img.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            openLightbox(item.resultUrl);
+          }
+        });
         card.append(img);
       }
       const meta = el('div', 'history-meta');
-      const status = el('span', item.status === 'succeeded' ? 'ok' : 'fail', item.status === 'succeeded' ? '成功' : '失败');
+      const succeeded = item.status === 'succeeded';
+      const status = el('span', succeeded ? 'ok' : 'fail', succeeded ? '成功' : '失败');
       meta.append(el('div', null, item.caseId), status);
-      meta.append(el('div', null, ` ${(item.durationMs / 1000).toFixed(1)}s · ${money(item.estimatedCostCny)}`));
+      const when = formatDateTime(item.startedAt);
+      if (when && when !== '—') meta.append(el('div', 'history-time muted', when));
+      const provider = item.provider ? ` · ${item.provider}` : '';
+      meta.append(el('div', null, ` ${(item.durationMs / 1000).toFixed(1)}s${provider} · ${costLabel(item.estimatedCostCny, item.actualCostCny)}`));
+      if (!succeeded && item.error) {
+        const text = String(item.error);
+        const errLine = el('div', 'history-error', `失败原因：${text.length > 40 ? `${text.slice(0, 40)}…` : text}`);
+        errLine.title = text;
+        meta.append(errLine);
+      }
       if (item.resultUrl) {
         const download = el('a', 'history-download', '下载原图');
         download.href = item.downloadUrl ?? `${item.resultUrl}?download=1`;
@@ -2177,17 +2898,86 @@
     }
   }
 
+  const HISTORY_PAGE_SIZE = 30;
+  let historySeq = 0;
+
+  /** 分页加载历史：append=false 重新拉第一页，否则用末条 (startedAt, runId) 作游标。 */
+  async function loadHistory(append = false) {
+    const seq = ++historySeq;
+    const params = new URLSearchParams();
+    params.set('limit', String(HISTORY_PAGE_SIZE));
+    if (append) {
+      const last = state.history[state.history.length - 1];
+      if (last) {
+        params.set('beforeStartedAt', last.startedAt);
+        params.set('beforeRunId', last.runId);
+      }
+    }
+    const more = $('history-more');
+    if (more) more.disabled = true;
+    try {
+      const response = await apiFetch(`/api/history?${params.toString()}`);
+      if (seq !== historySeq) return;
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `加载历史失败 HTTP ${response.status}`);
+      const incoming = Array.isArray(data.items) ? data.items : [];
+      const seen = new Set(append ? state.history.map((item) => item.runId) : []);
+      const merged = append ? [...state.history] : [];
+      for (const item of incoming) {
+        if (seen.has(item.runId)) continue;
+        seen.add(item.runId);
+        merged.push(item);
+      }
+      state.history = merged;
+      state.historyHasMore = Boolean(data.hasMore);
+      renderHistory();
+    } catch (error) {
+      if (seq !== historySeq) return;
+      if (historyFiltersEl) historyFiltersEl.textContent = '';
+      historyEl.textContent = '';
+      const row = el('p', 'history-empty', `历史加载失败：${error instanceof Error ? error.message : String(error)}，`);
+      const retry = el('button', 'chip', '点击重试');
+      retry.type = 'button';
+      retry.addEventListener('click', () => {
+        void loadHistory(append);
+      });
+      row.append(retry);
+      historyEl.append(row);
+    } finally {
+      if (seq === historySeq && more) more.disabled = false;
+    }
+  }
+
   async function refreshHistory() {
     try {
       const response = await apiFetch('/api/bootstrap');
-      if (!response.ok) return;
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = await response.json();
       state.budget = data.budget;
+      state.history = Array.isArray(data.history) ? data.history : [];
+      state.historyHasMore = Boolean(data.historyHasMore);
       renderHeader();
-      renderHistory(data.history);
+      renderHistory();
     } catch {
-      // 历史刷新失败不影响本次结果展示。
+      // 刷新失败不再静默：在历史区给出可点击重试的一行提示。
+      if (historyFiltersEl) historyFiltersEl.textContent = '';
+      historyEl.textContent = '';
+      const row = el('p', 'history-empty', '历史刷新失败，');
+      const retry = el('button', 'chip', '点击重试');
+      retry.type = 'button';
+      retry.addEventListener('click', () => {
+        void refreshHistory();
+      });
+      row.append(retry);
+      historyEl.append(row);
     }
+  }
+
+  const historyMoreBtn = $('history-more');
+  if (historyMoreBtn) {
+    historyMoreBtn.addEventListener('click', () => {
+      void loadHistory(true);
+    });
   }
 
   // ---------- 中转模型设置 ----------
@@ -2423,7 +3213,7 @@
     $('relay-settings-version').value = relay?.versionOverride ? relay.version : 'auto';
     showRelaySettingsError('');
     syncRelaySettingsButtons();
-    relaySettingsModal.hidden = false;
+    openModalEl(relaySettingsModal);
     keyInput.focus();
   }
 
@@ -2508,7 +3298,7 @@
     // Key 留空表示保持原值，不覆盖已保存的 Key。
     if (apiKey) payload.apiKey = apiKey;
     if (!(await saveRelaySettings('PUT', payload))) return;
-    relaySettingsModal.hidden = true;
+    closeModalEl(relaySettingsModal);
   });
 
   $('relay-settings-clear-key').addEventListener('click', async () => {
@@ -2655,7 +3445,7 @@
   $('admin-users-open').addEventListener('click', () => {
     showAdminError('');
     $('admin-temp-password').hidden = true;
-    adminModal.hidden = false;
+    openModalEl(adminModal);
     void loadAdminUsers();
   });
 
@@ -2704,7 +3494,7 @@
     const runs = state.adminRuns;
     $('admin-runs-summary').textContent = runs.length === 0
       ? '共 0 条匹配记录'
-      : `共 ${state.adminRunsMatched} 条匹配记录 · 合计预估 ${money(state.adminRunsSpend)}（含失败/进行中）`;
+      : `共 ${state.adminRunsMatched} 条匹配记录 · 合计花费 ${moneyFine(state.adminRunsSpend)}`;
     if (runs.length === 0) {
       list.append(el('p', 'hint', '没有匹配的生图记录。'));
       return;
@@ -2741,7 +3531,7 @@
         formatDateTime(run.startedAt),
         modelLine,
         run.durationMs === undefined || run.durationMs === null ? null : `${(run.durationMs / 1000).toFixed(1)}s`,
-        money(run.estimatedCostCny),
+        costLabel(run.estimatedCostCny, run.actualCostCny),
       ].filter(Boolean).join(' · ');
       info.append(el('div', 'muted', meta));
       info.append(el('div', 'muted', `任务 ${run.runId}`));
@@ -2820,7 +3610,7 @@
     state.adminRunsHasMore = false;
     showAdminRunsError('');
     renderAdminRuns();
-    adminRunsModal.hidden = false;
+    openModalEl(adminRunsModal);
     void loadAdminRuns(false);
   });
 
@@ -2846,24 +3636,358 @@
 
   // ---------- 启动 ----------
 
-  // 颜色候选：默认颜色 + 当前衣柜里出现过的自定义颜色；删除/修改后重建，避免旧颜色残留。
-  let baseColorOptions;
-  function syncColorOptions() {
-    const list = $('import-color-options');
-    if (!list) return;
-    if (!baseColorOptions) baseColorOptions = [...list.options].map((option) => option.value);
+  // ---------- 颜色候选与选择器 ----------
+
+  const DEFAULT_COLOR_OPTIONS = [
+    '黑色', '白色', '灰色', '米白色', '米色', '杏色', '卡其色', '棕色', '咖啡色',
+    '藏青色', '深蓝色', '蓝色', '浅蓝色', '牛仔蓝', '绿色', '军绿色', '红色',
+    '酒红色', '粉色', '黄色', '紫色', '橙色', '银色', '金色', '花色', '条纹',
+  ];
+
+  const colorInput = $('import-color');
+  const colorCombo = $('color-combo');
+  const colorPicker = $('color-picker');
+  const colorPickerPanel = $('color-picker-panel');
+  const colorPickerList = $('color-picker-list');
+  const colorPickerEmpty = $('color-picker-empty');
+  const colorPickerSearch = $('color-picker-search');
+  const colorPickerToggle = $('color-picker-toggle');
+  const colorPickerClose = $('color-picker-close');
+  const colorPickerBackdrop = $('color-picker-backdrop');
+  const colorPickerSheetQuery = window.matchMedia('(max-width: 640px), (hover: none) and (pointer: coarse)');
+
+  let colorOptions = [];
+  let colorPickerOpen = false;
+  let colorPickerMode = 'desktop';
+  let colorPickerEntries = [];
+  let colorPickerHighlight = -1;
+  let colorPickerQuery = '';
+  let colorPickerReturnFocus = null;
+  let colorPickerSuppressOpen = false;
+
+  function isColorPickerOpen() {
+    return colorPickerOpen;
+  }
+
+  function colorPickerUsesSheet() {
+    return colorPickerSheetQuery.matches;
+  }
+
+  /** 颜色候选：内置颜色 + 全量衣柜颜色 + 已加载条目颜色 + 当前输入值，去空格去重。 */
+  function colorPickerCandidates() {
     const seen = new Set();
-    list.textContent = '';
+    const list = [];
     const append = (value) => {
-      const color = value?.trim();
+      const color = typeof value === 'string' ? value.trim() : '';
       if (!color || seen.has(color)) return;
       seen.add(color);
-      const option = document.createElement('option');
-      option.value = color;
-      list.append(option);
+      list.push(color);
     };
-    for (const value of baseColorOptions) append(value);
-    for (const item of state.wardrobe) append(item.color);
+    for (const value of DEFAULT_COLOR_OPTIONS) append(value);
+    for (const value of state.wardrobeColors) append(value);
+    for (const item of state.wardrobe) append(item?.color);
+    append(colorInput.value);
+    return list;
+  }
+
+  function syncColorOptions() {
+    colorOptions = colorPickerCandidates();
+    if (colorPickerOpen) renderColorPicker();
+  }
+
+  function renderColorPicker() {
+    const query = colorPickerQuery.trim();
+    const lower = query.toLowerCase();
+    const matches = colorOptions.filter((color) => !lower || color.toLowerCase().includes(lower));
+    const entries = matches.map((value) => ({ value, custom: false }));
+    if (colorPickerMode === 'sheet' && query && !matches.some((value) => value.toLowerCase() === lower)) {
+      entries.unshift({ value: query, custom: true });
+    }
+    colorPickerEntries = entries;
+    if (colorPickerHighlight >= entries.length) colorPickerHighlight = entries.length - 1;
+
+    const current = colorInput.value.trim();
+    colorPickerList.textContent = '';
+    entries.forEach((entry, index) => {
+      const option = document.createElement('button');
+      option.type = 'button';
+      option.id = `color-picker-option-${index}`;
+      option.className = entry.custom ? 'color-picker-option is-custom' : 'color-picker-option';
+      option.setAttribute('role', 'option');
+      option.dataset.value = entry.value;
+      const selected = !entry.custom && entry.value === current;
+      option.setAttribute('aria-selected', selected ? 'true' : 'false');
+      option.append(el('span', 'color-picker-option-label', entry.custom ? `使用「${entry.value}」` : entry.value));
+      if (selected) option.append(el('span', 'color-picker-option-check', '已选'));
+      if (index === colorPickerHighlight) option.classList.add('is-highlighted');
+      // 防止点候选时输入框失焦，桌面端浮层会因此跟着关闭。
+      option.addEventListener('mousedown', (event) => event.preventDefault());
+      option.addEventListener('click', () => selectColor(entry.value));
+      colorPickerList.append(option);
+    });
+
+    const empty = entries.length === 0;
+    colorPickerList.hidden = empty;
+    colorPickerEmpty.hidden = !empty;
+    updateColorPickerActiveDescendant();
+  }
+
+  function updateColorPickerActiveDescendant() {
+    if (colorPickerMode === 'desktop' && colorPickerOpen && colorPickerHighlight >= 0 && colorPickerHighlight < colorPickerEntries.length) {
+      colorInput.setAttribute('aria-activedescendant', `color-picker-option-${colorPickerHighlight}`);
+    } else {
+      colorInput.removeAttribute('aria-activedescendant');
+    }
+  }
+
+  function setColorPickerHighlight(index) {
+    const count = colorPickerEntries.length;
+    colorPickerHighlight = count ? Math.max(0, Math.min(count - 1, index)) : -1;
+    [...colorPickerList.children].forEach((node, i) => {
+      node.classList.toggle('is-highlighted', i === colorPickerHighlight);
+    });
+    updateColorPickerActiveDescendant();
+    const active = colorPickerList.children[colorPickerHighlight];
+    if (active && typeof active.scrollIntoView === 'function') active.scrollIntoView({ block: 'nearest' });
+  }
+
+  function positionColorPicker() {
+    if (!colorPickerOpen) return;
+    if (colorPickerMode === 'sheet') {
+      const viewport = window.visualViewport;
+      if (!viewport) {
+        colorPickerPanel.style.bottom = '';
+        colorPickerPanel.style.maxHeight = '';
+        return;
+      }
+      // 软键盘弹起时把面板抬到键盘上方，并限制在可见区域高度内。
+      const offset = Math.max(0, Math.round(window.innerHeight - (viewport.offsetTop + viewport.height)));
+      colorPickerPanel.style.bottom = `${offset}px`;
+      colorPickerPanel.style.maxHeight = `${Math.max(160, Math.round(viewport.height * 0.7))}px`;
+      return;
+    }
+    const rect = colorCombo.getBoundingClientRect();
+    const gap = 4;
+    const margin = 8;
+    const viewportWidth = window.innerWidth;
+    const viewportHeight = window.innerHeight;
+    const width = Math.min(rect.width, viewportWidth - margin * 2);
+    colorPickerPanel.style.width = `${width}px`;
+    colorPickerPanel.style.left = `${Math.max(margin, Math.min(rect.left, viewportWidth - width - margin))}px`;
+    colorPickerPanel.style.bottom = '';
+    colorPickerPanel.style.maxHeight = '';
+    const naturalHeight = colorPickerPanel.offsetHeight;
+    const below = viewportHeight - rect.bottom - gap - margin;
+    const above = rect.top - gap - margin;
+    const cap = Math.min(320, Math.round(viewportHeight * 0.5));
+    if (below >= naturalHeight || below >= above) {
+      colorPickerPanel.style.top = `${rect.bottom + gap}px`;
+      colorPickerPanel.style.maxHeight = `${Math.min(cap, Math.max(120, below))}px`;
+    } else {
+      const height = Math.min(naturalHeight, Math.max(120, above));
+      colorPickerPanel.style.top = `${Math.max(margin, rect.top - gap - height)}px`;
+      colorPickerPanel.style.maxHeight = `${Math.min(cap, Math.max(120, above))}px`;
+    }
+  }
+
+  function focusWithoutReopen(node) {
+    if (!node || typeof node.focus !== 'function') return;
+    colorPickerSuppressOpen = true;
+    try {
+      node.focus({ preventScroll: true });
+    } finally {
+      colorPickerSuppressOpen = false;
+    }
+  }
+
+  function openColorPicker(options = {}) {
+    if (colorPickerOpen) return;
+    const sheet = colorPickerUsesSheet();
+    colorPickerMode = sheet ? 'sheet' : 'desktop';
+    colorPickerReturnFocus = options.returnFocus ?? document.activeElement;
+    colorPickerQuery = options.query ?? '';
+    colorPickerSearch.value = colorPickerQuery;
+    colorPickerHighlight = -1;
+    colorPickerEntries = [];
+    colorOptions = colorPickerCandidates();
+    colorPickerOpen = true;
+    colorPicker.hidden = false;
+    colorPickerToggle.setAttribute('aria-expanded', 'true');
+    if (sheet) {
+      colorInput.removeAttribute('role');
+      colorInput.removeAttribute('aria-expanded');
+      colorInput.removeAttribute('aria-controls');
+      colorInput.removeAttribute('aria-autocomplete');
+      colorInput.removeAttribute('aria-activedescendant');
+    } else {
+      colorInput.setAttribute('role', 'combobox');
+      colorInput.setAttribute('aria-expanded', 'true');
+      colorInput.setAttribute('aria-controls', 'color-picker-list');
+      colorInput.setAttribute('aria-autocomplete', 'list');
+    }
+    renderColorPicker();
+    positionColorPicker();
+    if (sheet) {
+      // 不自动聚焦搜索框，避免软键盘立刻顶起盖住候选。
+      focusWithoutReopen(colorPickerClose);
+    }
+  }
+
+  function closeColorPicker(options = {}) {
+    if (!colorPickerOpen) return;
+    const mode = colorPickerMode;
+    const returnFocus = options.focus ?? colorPickerReturnFocus;
+    colorPickerOpen = false;
+    colorPicker.hidden = true;
+    colorPickerToggle.setAttribute('aria-expanded', 'false');
+    colorInput.removeAttribute('role');
+    colorInput.removeAttribute('aria-expanded');
+    colorInput.removeAttribute('aria-controls');
+    colorInput.removeAttribute('aria-autocomplete');
+    colorInput.removeAttribute('aria-activedescendant');
+    colorPickerQuery = '';
+    colorPickerHighlight = -1;
+    colorPickerEntries = [];
+    colorPickerList.textContent = '';
+    colorPickerList.hidden = false;
+    colorPickerSearch.value = '';
+    colorPickerEmpty.hidden = true;
+    colorPickerPanel.style.left = '';
+    colorPickerPanel.style.top = '';
+    colorPickerPanel.style.width = '';
+    colorPickerPanel.style.bottom = '';
+    colorPickerPanel.style.maxHeight = '';
+    colorPickerReturnFocus = null;
+    if (mode === 'sheet') colorPickerSearch.blur?.();
+    if (options.restoreFocus !== false && mode === 'sheet') focusWithoutReopen(returnFocus);
+  }
+
+  function selectColor(value) {
+    colorInput.value = String(value ?? '').trim().slice(0, 40);
+    const wasSheet = colorPickerMode === 'sheet';
+    const toggle = colorPickerToggle;
+    closeColorPicker({ restoreFocus: false });
+    if (wasSheet) focusWithoutReopen(toggle);
+    else focusWithoutReopen(colorInput);
+    colorOptions = colorPickerCandidates();
+  }
+
+  colorInput.addEventListener('focus', () => {
+    if (colorPickerSuppressOpen || colorPickerOpen || colorPickerUsesSheet()) return;
+    openColorPicker({ returnFocus: colorInput });
+  });
+
+  colorInput.addEventListener('click', () => {
+    if (colorPickerSuppressOpen || colorPickerOpen || colorPickerUsesSheet()) return;
+    openColorPicker({ returnFocus: colorInput });
+  });
+
+  colorInput.addEventListener('input', () => {
+    if (colorPickerUsesSheet()) return;
+    if (!colorPickerOpen) {
+      openColorPicker({ returnFocus: colorInput, query: colorInput.value });
+      return;
+    }
+    colorPickerQuery = colorInput.value;
+    colorPickerHighlight = colorPickerQuery.trim() ? 0 : -1;
+    renderColorPicker();
+  });
+
+  colorInput.addEventListener('keydown', (event) => {
+    if (colorPickerUsesSheet()) return;
+    if (!colorPickerOpen) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        openColorPicker({ returnFocus: colorInput });
+      }
+      return;
+    }
+    const count = colorPickerEntries.length;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (!count) return;
+      if (event.key === 'ArrowDown') {
+        setColorPickerHighlight(colorPickerHighlight < count - 1 ? colorPickerHighlight + 1 : 0);
+      } else {
+        setColorPickerHighlight(colorPickerHighlight > 0 ? colorPickerHighlight - 1 : count - 1);
+      }
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      if (count) setColorPickerHighlight(0);
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      if (count) setColorPickerHighlight(count - 1);
+    } else if (event.key === 'Enter') {
+      const entry = colorPickerEntries[colorPickerHighlight];
+      if (entry) {
+        event.preventDefault();
+        selectColor(entry.value);
+      }
+    } else if (event.key === 'Tab') {
+      closeColorPicker({ restoreFocus: false });
+    }
+  });
+
+  colorPickerToggle.addEventListener('click', () => {
+    if (colorPickerOpen) {
+      closeColorPicker({ restoreFocus: false });
+      return;
+    }
+    openColorPicker({ returnFocus: colorPickerToggle, query: '' });
+    if (colorPickerMode === 'desktop') focusWithoutReopen(colorInput);
+  });
+
+  colorPickerClose.addEventListener('click', () => closeColorPicker());
+  colorPickerBackdrop.addEventListener('click', () => closeColorPicker());
+
+  colorPickerSearch.addEventListener('input', () => {
+    colorPickerQuery = colorPickerSearch.value;
+    colorPickerHighlight = colorPickerQuery.trim() ? 0 : -1;
+    renderColorPicker();
+  });
+
+  colorPickerSearch.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || event.isComposing) return;
+    const entry = colorPickerEntries[colorPickerHighlight] ?? colorPickerEntries[0];
+    if (!entry) return;
+    event.preventDefault();
+    selectColor(entry.value);
+  });
+
+  document.addEventListener(
+    'pointerdown',
+    (event) => {
+      if (!colorPickerOpen || colorPickerMode !== 'desktop') return;
+      const target = event.target;
+      if (target instanceof Node && (colorCombo.contains(target) || colorPickerPanel.contains(target))) return;
+      closeColorPicker({ restoreFocus: false });
+    },
+    true,
+  );
+
+  window.addEventListener('resize', () => {
+    if (!colorPickerOpen) return;
+    if (colorPickerUsesSheet() !== (colorPickerMode === 'sheet')) {
+      closeColorPicker({ restoreFocus: false });
+      return;
+    }
+    positionColorPicker();
+  });
+
+  importModal.addEventListener(
+    'scroll',
+    () => {
+      if (colorPickerOpen && colorPickerMode === 'desktop') positionColorPicker();
+    },
+    { passive: true },
+  );
+
+  if (window.visualViewport) {
+    const reposition = () => {
+      if (colorPickerOpen && colorPickerMode === 'sheet') positionColorPicker();
+    };
+    window.visualViewport.addEventListener('resize', reposition);
+    window.visualViewport.addEventListener('scroll', reposition);
   }
 
   async function boot() {
@@ -2878,7 +4002,14 @@
       state.garments = data.catalog.garments;
       state.taxonomy = data.catalog.taxonomy;
       state.maxGarments = data.catalog.maxGarments ?? 3;
-      state.wardrobe = data.wardrobe ?? [];
+      const wardrobePayload = data.wardrobe ?? {};
+      const wardrobeItems = Array.isArray(wardrobePayload) ? wardrobePayload : (wardrobePayload.items ?? []);
+      state.wardrobe = wardrobeItems;
+      state.wardrobeIndex = new Map(wardrobeItems.map((item) => [item.id, item]));
+      state.wardrobeTotal = Number(wardrobePayload.total) || wardrobeItems.length;
+      state.wardrobeMatched = Number(wardrobePayload.matched) || wardrobeItems.length;
+      state.wardrobeHasMore = Boolean(wardrobePayload.hasMore);
+      state.wardrobeColors = Array.isArray(wardrobePayload.colors) ? wardrobePayload.colors : [];
       state.relay = data.relay;
       state.budget = data.budget;
       if (data.me) state.me = data.me;
@@ -2886,7 +4017,7 @@
       hideAuthGate();
 
       syncColorOptions();
-      fillSubcategorySelect($('upload-subcategory'));
+      fillSubcategorySelect($('upload-subcategory'), { placeholder: '请选择衣服品类' });
       fillImportGroups();
       renderHeader();
       renderModels();
@@ -2895,8 +4026,11 @@
       renderWardrobeFilters();
       renderWardrobe();
       renderUpload();
+      renderProductImport();
       renderCombo();
-      renderHistory(data.history);
+      state.history = Array.isArray(data.history) ? data.history : [];
+      state.historyHasMore = Boolean(data.historyHasMore);
+      renderHistory();
       updateStart();
     } catch (error) {
       showError(`读取配置失败：${error instanceof Error ? error.message : String(error)}`);
