@@ -28,6 +28,8 @@ export interface GarmentSubcategory {
 export interface GarmentGroup {
   id: string;
   name: string;
+  /** 配饰大类：整组都是配饰，试衣时可和连衣裙叠加。 */
+  accessory?: boolean;
   subcategories: GarmentSubcategory[];
 }
 
@@ -67,7 +69,82 @@ export const GARMENT_TAXONOMY: GarmentGroup[] = [
     name: '鞋',
     subcategories: [{ id: 'shoes', name: '鞋', en: 'shoes', category: 'shoes' }],
   },
+  {
+    id: 'hats',
+    name: '帽子',
+    accessory: true,
+    subcategories: [
+      { id: 'cap', name: '棒球帽', en: 'baseball cap', category: 'hats' },
+      { id: 'bucket-hat', name: '渔夫帽', en: 'bucket hat', category: 'hats' },
+      { id: 'beanie', name: '针织帽', en: 'knit beanie', category: 'hats' },
+      { id: 'sun-hat', name: '遮阳帽', en: 'sun hat', category: 'hats' },
+    ],
+  },
+  {
+    id: 'bags',
+    name: '包',
+    accessory: true,
+    subcategories: [
+      { id: 'handbag', name: '手提包', en: 'handbag', category: 'bags' },
+      { id: 'tote-bag', name: '托特包', en: 'tote bag', category: 'bags' },
+      { id: 'shoulder-bag', name: '单肩包', en: 'shoulder bag', category: 'bags' },
+      { id: 'crossbody-bag', name: '斜挎包', en: 'crossbody bag', category: 'bags' },
+      { id: 'backpack', name: '双肩包', en: 'backpack', category: 'bags' },
+    ],
+  },
+  {
+    id: 'glasses',
+    name: '眼镜',
+    accessory: true,
+    subcategories: [
+      { id: 'eyeglasses', name: '框架眼镜', en: 'eyeglasses', category: 'glasses' },
+      { id: 'sunglasses', name: '太阳镜', en: 'sunglasses', category: 'glasses' },
+    ],
+  },
+  {
+    id: 'scarves',
+    name: '围巾',
+    accessory: true,
+    subcategories: [
+      { id: 'scarf', name: '围巾', en: 'scarf', category: 'scarves' },
+      { id: 'shawl', name: '披肩', en: 'shawl', category: 'scarves' },
+    ],
+  },
+  {
+    id: 'socks',
+    name: '袜子',
+    accessory: true,
+    subcategories: [
+      { id: 'socks', name: '袜子', en: 'socks', category: 'socks' },
+      { id: 'stockings', name: '丝袜', en: 'stockings', category: 'socks' },
+    ],
+  },
+  {
+    id: 'jewelry',
+    name: '首饰',
+    accessory: true,
+    subcategories: [
+      { id: 'necklace', name: '项链', en: 'necklace', category: 'necklaces' },
+      { id: 'earrings', name: '耳环', en: 'earrings', category: 'earrings' },
+    ],
+  },
 ];
+
+/** 配饰大类对应的试衣接口 category；由品类表推导，前后端共用这一份。 */
+const ACCESSORY_CATEGORIES: ReadonlySet<Category> = new Set(
+  GARMENT_TAXONOMY.filter((group) => group.accessory).flatMap((group) =>
+    group.subcategories.map((sub) => sub.category),
+  ),
+);
+
+export function isAccessoryCategory(category: Category): boolean {
+  return ACCESSORY_CATEGORIES.has(category);
+}
+
+/** 衣柜筛选按大类（组）匹配：首饰组含项链/耳环、上装组含外套(outwear)；未知细分回落到存储的 category。 */
+export function groupIdOfItem(item: { category: string; subcategory: string }): string {
+  return findGroupOfSubcategory(item.subcategory)?.id ?? item.category;
+}
 
 export function findSubcategory(id: string): GarmentSubcategory | undefined {
   for (const group of GARMENT_TAXONOMY) {
@@ -88,15 +165,20 @@ export function categoryOfSubcategory(id: string): Category {
   return found.category;
 }
 
+const PLURAL_NOUNS = new Set(['earrings', 'socks', 'sunglasses', 'eyeglasses']);
+
 /** 生成 “a black T-shirt” 这类英文描述，写进试衣提示词。 */
 export function describeGarmentDetail(subcategoryId: string, color?: string): string {
   const subcategory = findSubcategory(subcategoryId);
   const noun = subcategory?.en ?? 'garment';
+  const isPlural = PLURAL_NOUNS.has(noun);
+  const base = isPlural ? `a pair of ${noun}` : `a ${noun}`;
   const trimmed = color?.trim();
-  if (!trimmed) return `a ${noun}`;
+  if (!trimmed) return base;
   // 英文颜色名直接拼；中文颜色原样带引号，模型也能理解。
   const looksEnglish = /^[A-Za-z\s-]+$/.test(trimmed);
-  return looksEnglish ? `a ${trimmed.toLowerCase()} ${noun}` : `a ${noun} in "${trimmed}"`;
+  if (!looksEnglish) return `${base} in "${trimmed}"`;
+  return isPlural ? `a ${trimmed.toLowerCase()} pair of ${noun}` : `a ${trimmed.toLowerCase()} ${noun}`;
 }
 
 /** 前端/接口共用的展示名：品牌 + 型号，缺省回落到细分名。 */
@@ -154,7 +236,7 @@ export function queryWardrobe(items: WardrobeItem[], query: WardrobeQuery = {}):
   const category = query.category && query.category !== 'all' ? query.category : undefined;
 
   const matched = items.filter(
-    (item) => (!category || item.category === category) && wardrobeMatchesQuery(item, q),
+    (item) => (!category || groupIdOfItem(item) === category) && wardrobeMatchesQuery(item, q),
   );
   const sorted = [...matched].sort(
     (a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id),

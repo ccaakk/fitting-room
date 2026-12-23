@@ -124,16 +124,67 @@ test('tryon selection requires a person and 1-3 garments', () => {
   assert.deepEqual(ok.wardrobeIds, []);
 });
 
-test('tryon selection caps at three garments including uploads', () => {
-  const upload = { dataUrl: 'data:image/jpeg;base64,AAAA', subcategory: 'tshirt' };
+test('tryon selection allows accessories with a dress but not other clothing', () => {
+  const upload = (subcategory: string) => ({ dataUrl: 'data:image/jpeg;base64,AAAA', subcategory });
+
+  // 连衣裙 + 配饰允许（配饰走上传位或衣柜位都按细分反推 category）。
+  const dressWithHat = parseTryonSelection({
+    personId: 'modelFemale',
+    garmentIds: ['dress'],
+    upload: upload('cap'),
+  });
+  assert.equal(dressWithHat.upload?.subcategory, 'cap');
+
+  // 连衣裙 + 上装/下装/鞋仍拒绝。
+  for (const subcategory of ['tshirt', 'jeans', 'shoes']) {
+    assert.throws(
+      () => parseTryonSelection({ personId: 'modelFemale', garmentIds: ['dress'], upload: upload(subcategory) }),
+      /连衣裙/,
+      subcategory,
+    );
+  }
+  // 两条连衣裙（内置 + 上传）仍拒绝。
   assert.throws(
-    () => parseTryonSelection({
-      personId: 'modelFemale',
-      garmentIds: ['topTee', 'bottomJeans', 'outfitTopBottomShoes'],
-      upload,
-    }),
-    /最多/,
+    () => parseTryonSelection({ personId: 'modelFemale', garmentIds: ['dress'], upload: upload('dress') }),
+    /连衣裙/,
   );
+});
+
+test('tryon selection caps at nine garments including uploads', () => {
+  const upload = { dataUrl: 'data:image/jpeg;base64,AAAA', subcategory: 'tshirt' };
+  const dir = mkdtempSync(join(tmpdir(), 'm0-tryon-cap-'));
+  try {
+    const wardrobeItems = Array.from({ length: 7 }, (_, index) => ({
+      id: `wd-cap-${index + 1}`,
+      category: 'tops',
+      subcategory: 'tshirt',
+      images: { front: 'wardrobe/images/cap/front.jpg' },
+      createdAt: `2026-01-0${index + 1}T00:00:00.000Z`,
+    }));
+    writeFileSync(join(dir, 'items.json'), JSON.stringify(wardrobeItems), 'utf8');
+    const store = new WardrobeStore(dir);
+    const base = ['topTee', 'bottomJeans', 'outfitTopBottomShoes'];
+    // 3 内置 + 5 衣柜 + 1 上传 = 9 件：允许。
+    const ok = parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: base,
+      wardrobeIds: wardrobeItems.slice(0, 5).map((item) => item.id),
+      upload,
+    }, store);
+    assert.equal(ok.wardrobeIds.length, 5);
+    // 再多选超过 9 件：拒绝。
+    assert.throws(
+      () => parseTryonSelection({
+        personId: 'modelFemale',
+        garmentIds: base,
+        wardrobeIds: wardrobeItems.map((item) => item.id),
+        upload,
+      }, store),
+      /最多/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
   assert.throws(
     () => parseTryonSelection({
       personId: 'modelFemale',
@@ -569,6 +620,16 @@ test('preview server filters and paginates wardrobe on the server', async () => 
     assert.equal(page2.json.items.length, 1);
     assert.equal(page2.json.hasMore, false);
     assert.equal(new Set([...all.json.items, ...page2.json.items].map((item: { id: string }) => item.id)).size, 3);
+    assert.equal((await add('cap', 'NewEra', '黑色')).status, 200);
+    assert.equal((await add('necklace', 'APM', '银色')).status, 200);
+
+    // 配饰按大类筛选：帽子单组、首饰组含项链（category=necklaces）。
+    const hats = await jsonRequest(port, 'GET', '/api/wardrobe?category=hats');
+    assert.equal(hats.json.matched, 1);
+    assert.equal(hats.json.items[0].brand, 'NewEra');
+    const jewelry = await jsonRequest(port, 'GET', '/api/wardrobe?category=jewelry');
+    assert.equal(jewelry.json.matched, 1);
+    assert.equal(jewelry.json.items[0].brand, 'APM');
 
     for (const query of ['limit=0', 'limit=101', 'limit=abc', 'category=nope', 'beforeCreatedAt=x']) {
       const bad = await jsonRequest(port, 'GET', `/api/wardrobe?${query}`);

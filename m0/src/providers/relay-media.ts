@@ -6,7 +6,7 @@ import type { ProviderRunResult, TestCase } from '../types.ts';
 export const RELAY_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export const RELAY_MAX_TOTAL_BASE64_BYTES = 30 * 1024 * 1024;
 export const RELAY_MAX_BODY_BYTES = 50 * 1024 * 1024;
-export const RELAY_MAX_IMAGES = 4;
+export const RELAY_MAX_IMAGES = 10;
 export const RELAY_MAX_GARMENTS = RELAY_MAX_IMAGES - 1;
 
 export interface RelayImage {
@@ -84,6 +84,24 @@ function describeGarment(garment: TestCase['garmentImages'][number], index: numb
   if (has('shoes')) {
     return `Image ${imageNo}: ${detail ?? 'shoes'}. Replace the person's footwear with these shoes, matching their color and details.`;
   }
+  if (has('hats')) {
+    return `Image ${imageNo}: ${detail ?? 'a hat'}. Put this hat on the person's head, matching its color, shape and details. Keep the person's face, hair and clothing unchanged.`;
+  }
+  if (has('glasses')) {
+    return `Image ${imageNo}: ${detail ?? 'glasses'}. Put these glasses on the person's face over the eyes, matching their shape and color. Keep the person's face, expression and clothing unchanged.`;
+  }
+  if (has('necklaces') || has('earrings')) {
+    return `Image ${imageNo}: ${detail ?? 'a piece of jewelry'}. Have the person wear this jewelry in its natural place (necklace around the neck, earrings on the ears), matching its color and size. Keep the person's clothing unchanged.`;
+  }
+  if (has('scarves')) {
+    return `Image ${imageNo}: ${detail ?? 'a scarf'}. Put this scarf around the person's neck over the existing clothing, matching its color, pattern and details. Keep the rest of the outfit unchanged.`;
+  }
+  if (has('bags')) {
+    return `Image ${imageNo}: ${detail ?? 'a bag'}. Have the person carry this bag naturally (on the shoulder, across the body or in hand as the pose allows), matching its color, shape and details. Do not change the pose, clothing or hands otherwise.`;
+  }
+  if (has('socks')) {
+    return `Image ${imageNo}: ${detail ?? 'socks'}. Put these socks on the person's feet, matching their color and details. Keep the person's shoes and the rest of the outfit unchanged.`;
+  }
   return `Image ${imageNo}: ${detail ?? 'an item to wear'}. Put this item on the person, matching its color, pattern and details. Keep the person's other clothing unchanged.`;
 }
 
@@ -95,7 +113,7 @@ export function buildRelayPrompt(testCase: TestCase): string {
   return [
     'You are editing a fashion photo. Image 1 is the person.',
     'Keep the same face, hairstyle, skin tone, body shape, pose, viewing angle, hands, feet and background as image 1. Do not change the person\'s identity or pose.',
-    'Replace only the clothing as described below:',
+    'Apply only the changes described below; keep the person\'s other clothing and accessories unchanged:',
     ...garments.map((line) => `- ${line}`),
     'The final image must show exactly one person, full body, keeping the pose and viewing angle from image 1, with photorealistic lighting.',
     'No text, no logo, no watermark, no extra people, no duplicated limbs or hands.',

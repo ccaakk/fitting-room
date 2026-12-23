@@ -379,6 +379,40 @@ button.ghost:hover {
   object-fit: cover;
 }
 
+.combo-item {
+  position: relative;
+  display: inline-flex;
+}
+
+.combo-remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.combo-remove:hover {
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.combo-remove:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 button.primary {
   width: 100%;
   margin-top: 18px;

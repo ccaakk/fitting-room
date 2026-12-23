@@ -7,6 +7,8 @@
     poseByModel: {},
     garments: [],
     taxonomy: [],
+    /** 配饰大类的试衣 category（由 taxonomy 里 accessory 组推导）。 */
+    accessoryCategories: new Set(),
     maxGarments: 3,
     personId: undefined,
     /** 内置衣服 id。 */
@@ -556,7 +558,7 @@
       }
       costHint.classList.toggle('is-warn', warn);
     }
-    $('limit-hint').textContent = `最多 ${state.maxGarments} 件；连衣裙不能和其他衣服混选`;
+    $('limit-hint').textContent = `最多 ${state.maxGarments} 件；连衣裙只能搭配配饰`;
   }
 
   // ---------- 模特与姿势 ----------
@@ -775,32 +777,73 @@
 
   // ---------- 选择规则 ----------
 
-  function selectedCategories() {
-    const categories = [];
+  function isAccessoryCategory(category) {
+    return state.accessoryCategories.has(category);
+  }
+
+  /** 衣柜条目的试衣类别：按细分反推，未知细分回落到存储的 category。 */
+  function categoryOfWardrobeItem(item) {
+    return subcategoryOf(item.subcategory)?.category ?? item.category;
+  }
+
+  /** 当前所有选中项（内置、衣柜、上传），带试衣类别。 */
+  function selectionEntries() {
+    const entries = [];
     for (const id of state.garmentIds) {
       const garment = state.garments.find((item) => item.id === id);
-      if (garment) categories.push(garment.category);
+      if (garment) entries.push({ kind: 'builtin', id, category: garment.category });
     }
     for (const id of state.wardrobeIds) {
       const item = wardrobeItemById(id);
-      if (item) categories.push(item.category);
+      if (item) entries.push({ kind: 'wardrobe', id, category: categoryOfWardrobeItem(item) });
     }
     if (state.upload) {
       const sub = subcategoryOf(state.upload.subcategory);
-      if (sub) categories.push(sub.category);
+      if (sub) entries.push({ kind: 'upload', id: undefined, category: sub.category });
     }
-    return categories;
+    return entries;
+  }
+
+  function selectedCategories() {
+    return selectionEntries().map((entry) => entry.category);
   }
 
   function totalGarments() {
     return state.garmentIds.size + state.wardrobeIds.size + (state.upload ? 1 : 0);
   }
 
-  function hasDress() {
-    return selectedCategories().includes('dresses');
+  /** 选 category 这件时，otherCategory 是否冲突：连衣裙只和配饰叠加，配饰不驱赶任何东西。 */
+  function conflictsWith(category, otherCategory) {
+    if (category === 'dresses') return !isAccessoryCategory(otherCategory);
+    if (isAccessoryCategory(category)) return false;
+    return otherCategory === 'dresses';
   }
 
-  /** 统一的选择切换逻辑：连衣裙互斥、最多 3 件。 */
+  /** 与 category 冲突、需要先清掉的选择；exclude 可排除某些项（如替换上传位、正在编辑的条目）。 */
+  function conflictingEntries(category, exclude) {
+    return selectionEntries().filter(
+      (entry) => !(exclude && exclude(entry)) && conflictsWith(category, entry.category),
+    );
+  }
+
+  /** 清掉冲突选择，返回清掉的条数；上传位被清时同步刷新。 */
+  function dropConflicts(category, exclude) {
+    const victims = conflictingEntries(category, exclude);
+    let uploadDropped = false;
+    for (const entry of victims) {
+      if (entry.kind === 'builtin') state.garmentIds.delete(entry.id);
+      else if (entry.kind === 'wardrobe') state.wardrobeIds.delete(entry.id);
+      else uploadDropped = true;
+    }
+    if (uploadDropped) {
+      state.upload = undefined;
+      renderUpload();
+      renderProductImport();
+    }
+    return victims.length;
+  }
+
+  /** 统一的选择切换逻辑：连衣裙只和配饰叠加、受 maxGarments 上限约束。 */
   function toggleSelection(kind, id, category) {
     if (wardrobeLocked()) return false;
     const set = kind === 'builtin' ? state.garmentIds : state.wardrobeIds;
@@ -809,27 +852,12 @@
       clearError();
       return true;
     }
-    // 选连衣裙：清掉其它所有选择。
-    if (category === 'dresses') {
-      state.garmentIds.clear();
-      state.wardrobeIds.clear();
-      state.upload = undefined;
-      renderUpload();
-      renderProductImport();
-    } else if (hasDress()) {
-      // 已有连衣裙：清掉连衣裙相关选择。
-      state.garmentIds.clear();
-      state.wardrobeIds.clear();
-      if (state.upload && subcategoryOf(state.upload.subcategory)?.category === 'dresses') {
-        state.upload = undefined;
-        renderUpload();
-        renderProductImport();
-      }
-    }
-    if (totalGarments() >= state.maxGarments) {
+    const removed = conflictingEntries(category).length;
+    if (totalGarments() - removed >= state.maxGarments) {
       showError(`最多同时选择 ${state.maxGarments} 件衣服`);
       return false;
     }
+    if (removed > 0) dropConflicts(category);
     clearError();
     set.add(id);
     return true;
@@ -874,7 +902,10 @@
 
   /** 单条是否仍属于当前视图；仅用于增/改后决定是否留在已加载列表，不用于列表过滤。 */
   function wardrobeItemMatchesView(item) {
-    if (state.wardrobeFilter !== 'all' && item.category !== state.wardrobeFilter) return false;
+    if (state.wardrobeFilter !== 'all') {
+      const itemGroup = groupOf(item.subcategory)?.id ?? item.category;
+      if (itemGroup !== state.wardrobeFilter) return false;
+    }
     const query = state.wardrobeQuery.trim().toLowerCase();
     if (!query) return true;
     const haystack = [item.brand, item.model, item.color, item.notes, item.subcategoryName, item.name]
@@ -1223,7 +1254,7 @@
     preview.append(img);
   }
 
-  /** 手动上传和链接主图共用：品类校验、连衣裙互斥、3 件上限；替换上传位不重复占名额。 */
+  /** 手动上传和链接主图共用：品类校验、连衣裙只和配饰叠加、件数上限；替换上传位不重复占名额。 */
   function applyUploadSelection(next) {
     if (wardrobeLocked()) return false;
     const sub = subcategoryOf(next.subcategory);
@@ -1233,21 +1264,15 @@
       return false;
     }
     const isReplacing = Boolean(state.upload);
-    const others = totalGarments() - (isReplacing ? 1 : 0);
-    const existingHasDress = hasDress();
-    const oldUploadWasDress = Boolean(
-      state.upload && subcategoryOf(state.upload.subcategory)?.category === 'dresses',
-    );
-    if (sub.category === 'dresses' || existingHasDress) {
-      state.garmentIds.clear();
-      state.wardrobeIds.clear();
-      if (oldUploadWasDress && sub.category !== 'dresses') state.upload = undefined;
-    }
-    const remaining = sub.category === 'dresses' || existingHasDress ? 0 : others;
+    // 替换上传位时，旧上传图要被新图替代，既不占名额也不参与冲突。
+    const exclude = isReplacing ? (entry) => entry.kind === 'upload' : undefined;
+    const removed = conflictingEntries(sub.category, exclude).length;
+    const remaining = totalGarments() - (isReplacing ? 1 : 0) - removed;
     if (remaining >= state.maxGarments) {
       showError(`最多同时选择 ${state.maxGarments} 件衣服`);
       return false;
     }
+    if (removed > 0) dropConflicts(sub.category, exclude);
     state.upload = {
       kind: next.kind,
       ...(next.kind === 'import'
@@ -1525,6 +1550,39 @@
 
   // ---------- 组合预览 ----------
 
+  /** 从本次选择里去掉一件（组合缩略图的 × 用），效果等同在卡片上取消勾选。 */
+  function removeSelection(kind, id) {
+    if (wardrobeLocked()) return;
+    if (kind === 'builtin') state.garmentIds.delete(id);
+    else if (kind === 'wardrobe') state.wardrobeIds.delete(id);
+    else state.upload = undefined;
+    clearError();
+    renderGarments();
+    renderWardrobe();
+    renderUpload();
+    renderProductImport();
+    renderCombo();
+    updateStart();
+  }
+
+  function comboThumb(src, alt, onRemove) {
+    const wrap = el('div', 'combo-item');
+    const img = el('img');
+    img.src = src;
+    img.alt = alt;
+    wrap.append(img);
+    if (onRemove) {
+      const remove = el('button', 'combo-remove', '×');
+      remove.type = 'button';
+      remove.title = `移除 ${alt}`;
+      remove.setAttribute('aria-label', `移除 ${alt}`);
+      remove.disabled = wardrobeLocked();
+      remove.addEventListener('click', onRemove);
+      wrap.append(remove);
+    }
+    return wrap;
+  }
+
   function renderCombo() {
     comboEl.textContent = '';
     const model = currentModel();
@@ -1533,35 +1591,27 @@
       comboEl.append(el('span', 'muted', '选择模特和衣服后显示组合预览'));
       return;
     }
-    const personImg = el('img');
-    personImg.src = pose.mediaUrl;
-    personImg.alt = `${model.name} · ${pose.label}`;
-    comboEl.append(personImg);
+    comboEl.append(comboThumb(pose.mediaUrl, `${model.name} · ${pose.label}`));
 
     const names = [];
     for (const id of state.garmentIds) {
       const garment = state.garments.find((item) => item.id === id);
       if (!garment) continue;
-      const img = el('img');
-      img.src = garment.mediaUrl;
-      img.alt = garment.name;
-      comboEl.append(img);
+      comboEl.append(comboThumb(garment.mediaUrl, garment.name, () => removeSelection('builtin', id)));
       names.push(garment.name);
     }
     for (const id of state.wardrobeIds) {
       const item = wardrobeItemById(id);
       if (!item) continue;
-      const img = el('img');
-      img.src = item.images.front;
-      img.alt = item.name;
-      comboEl.append(img);
+      comboEl.append(comboThumb(item.images.front, item.name, () => removeSelection('wardrobe', id)));
       names.push(item.name);
     }
     if (state.upload) {
-      const img = el('img');
-      img.src = state.upload.previewUrl || state.upload.dataUrl;
-      img.alt = '上传图';
-      comboEl.append(img);
+      comboEl.append(comboThumb(
+        state.upload.previewUrl || state.upload.dataUrl,
+        '上传图',
+        () => removeSelection('upload'),
+      ));
       names.push(`上传图（${subcategoryOf(state.upload.subcategory)?.name ?? ''}）`);
     }
     const caption = el('span', 'muted');
@@ -2012,15 +2062,9 @@
       if (updatedColor && !state.wardrobeColors.includes(updatedColor)) {
         state.wardrobeColors = [...state.wardrobeColors, updatedColor];
       }
-      // 已选中的衣服改成连衣裙时，清掉其它冲突选择，只保留它。
-      if (updated.category === 'dresses' && state.wardrobeIds.has(id)) {
-        for (const other of [...state.wardrobeIds]) {
-          if (other !== id) state.wardrobeIds.delete(other);
-        }
-        state.garmentIds.clear();
-        state.upload = undefined;
-        renderUpload();
-        renderProductImport();
+      // 已选中的衣服改成连衣裙时，清掉其它冲突选择（保留配饰）。
+      if (categoryOfWardrobeItem(updated) === 'dresses' && state.wardrobeIds.has(id)) {
+        dropConflicts('dresses', (entry) => entry.kind === 'wardrobe' && entry.id === id);
       }
       syncColorOptions();
       const keepDetail = state.detailId === id && !detailModal.hidden;
@@ -2087,13 +2131,15 @@
         state.wardrobeColors = [...state.wardrobeColors, newColor];
       }
       syncColorOptions();
-      // 新条目直接选中；若已有连衣裙冲突则先清空。
-      if (data.item.category === 'dresses' || hasDress()) {
-        state.garmentIds.clear();
-        state.wardrobeIds.clear();
-        state.upload = undefined;
+      // 新条目直接选中；若有冲突选择先清掉（配饰保留），加不下则不自动选中。
+      const newCategory = categoryOfWardrobeItem(data.item);
+      const removed = conflictingEntries(newCategory).length;
+      if (totalGarments() - removed >= state.maxGarments) {
+        showError(`最多同时选择 ${state.maxGarments} 件衣服，新衣服未自动选中`);
+      } else {
+        if (removed > 0) dropConflicts(newCategory);
+        state.wardrobeIds.add(data.item.id);
       }
-      state.wardrobeIds.add(data.item.id);
       closeModalEl(importModal);
       $('import-form').reset();
       importPreviews.textContent = '';
@@ -4001,6 +4047,11 @@
       state.presets = data.catalog.presets ?? [];
       state.garments = data.catalog.garments;
       state.taxonomy = data.catalog.taxonomy;
+      state.accessoryCategories = new Set(
+        state.taxonomy
+          .filter((group) => group.accessory)
+          .flatMap((group) => group.subcategories.map((sub) => sub.category)),
+      );
       state.maxGarments = data.catalog.maxGarments ?? 3;
       const wardrobePayload = data.wardrobe ?? {};
       const wardrobeItems = Array.isArray(wardrobePayload) ? wardrobePayload : (wardrobePayload.items ?? []);

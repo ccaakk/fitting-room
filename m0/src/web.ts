@@ -80,6 +80,7 @@ import {
   describeGarmentDetail,
   findSubcategory,
   GARMENT_TAXONOMY,
+  isAccessoryCategory,
   isWardrobeSlot,
   queryWardrobe,
   WARDROBE_MAX_DETAILS,
@@ -105,8 +106,8 @@ export const WEB_DIR = join(ROOT, 'web');
 export const UPLOADS_DIR = join(RUNS_DIR, 'uploads');
 /** 请求体上限：衣柜导入最多 6 张图，Base64 膨胀后留足余量。 */
 const MAX_BODY_BYTES = 30 * 1024 * 1024;
-/** 内置衣服 + 衣柜 + 上传图合计最多 3 件（人物图之外）。 */
-const MAX_TRYON_GARMENTS = 3;
+/** 内置衣服 + 衣柜 + 上传图合计最多 9 件（人物图之外）；中转最多 10 张参考图，人物图占 1 张。 */
+const MAX_TRYON_GARMENTS = 9;
 /** 历史结果分页：默认每页条数与单页上限。 */
 const HISTORY_PAGE_SIZE = 30;
 const HISTORY_MAX_LIMIT = 100;
@@ -251,14 +252,16 @@ export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, mod
   if (total === 0) throw new WebError('请至少选择或上传 1 件衣服');
   if (total > MAX_TRYON_GARMENTS) throw new WebError(`最多同时选择 ${MAX_TRYON_GARMENTS} 件衣服`);
 
-  // 连衣裙与其它衣服互斥；衣柜条目和上传图都按细分反推。
+  // 连衣裙只和配饰叠加，不能和上装/下装/鞋或另一条连衣裙一起选；衣柜条目和上传图都按细分反推。
   const categories: Category[] = [
     ...garmentIds.map((id) => WEB_GARMENTS.find((garment) => garment.id === id)!.category),
     ...wardrobeIds.map((id) => wardrobe!.get(id)!.category),
     ...(upload ? [categoryOfSubcategory(upload.subcategory)] : []),
   ];
-  if (categories.includes('dresses') && total > 1) {
-    throw new WebError('连衣裙不能和其他衣服一起选');
+  const dressCount = categories.filter((category) => category === 'dresses').length;
+  const nonAccessoryCount = categories.filter((category) => !isAccessoryCategory(category)).length;
+  if (dressCount > 0 && nonAccessoryCount > 1) {
+    throw new WebError('连衣裙只能搭配配饰，不能和其他衣服一起选');
   }
 
   return { personId, poseId, garmentIds, wardrobeIds, upload };

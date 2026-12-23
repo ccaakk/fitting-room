@@ -96,6 +96,36 @@ test('relay prompt includes the wardrobe detail and outwear branch', () => {
   assert.doesNotMatch(detailPrompt, /a bottom garment/);
 });
 
+test('relay prompt describes accessories and coexists with a dress', () => {
+  const promptFor = (categories: TestCase['garmentImages'][number]['categories'], detail?: string) =>
+    buildRelayPrompt(makeCase({
+      garmentImages: [
+        { asset: { url: 'https://example.com/accessory.jpg' }, categories, detail },
+      ],
+    }));
+
+  const hat = promptFor(['hats'], 'a black baseball cap');
+  assert.match(hat, /Image 2: a black baseball cap\./);
+  assert.match(hat, /on the person's head/);
+  assert.match(promptFor(['glasses'], 'a pair of sunglasses'), /over the eyes/);
+  assert.match(promptFor(['necklaces'], 'a silver necklace'), /around the neck/);
+  assert.match(promptFor(['earrings'], 'a pair of earrings'), /on the ears/);
+  assert.match(promptFor(['scarves'], 'a scarf'), /around the person's neck/);
+  assert.match(promptFor(['bags'], 'a tote bag'), /carry this bag/);
+  assert.match(promptFor(['socks'], 'a pair of socks'), /on the person's feet/);
+
+  // 连衣裙 + 配饰：两条说明都在，配饰不会被连衣裙分支吞掉。
+  const dressAndHat = buildRelayPrompt(makeCase({
+    mode: 'outfit',
+    garmentImages: [
+      { asset: { url: 'https://example.com/dress.jpg' }, categories: ['dresses'], detail: 'a navy dress' },
+      { asset: { url: 'https://example.com/hat.jpg' }, categories: ['hats'], detail: 'a straw hat' },
+    ],
+  }));
+  assert.match(dressAndHat, /Image 2: a navy dress\. Replace the person's entire outfit/);
+  assert.match(dressAndHat, /Image 3: a straw hat\. Put this hat on the person's head/);
+});
+
 test('relay plan enforces image counts per mode', () => {
   assert.equal(planRelay(makeCase()).imageCount, 2);
   assert.equal(planRelay(makeCase({ mode: 'outfit' })).imageCount, 2);
@@ -107,17 +137,16 @@ test('relay plan enforces image counts per mode', () => {
       { asset: { url: 'https://example.com/c.jpg' }, categories: ['shoes'] },
     ],
   })).imageCount, 4);
+  const accessories = (count: number) =>
+    Array.from({ length: count }, (_, index) => ({
+      asset: { url: `https://example.com/accessory-${index}.jpg` },
+      categories: ['hats' as const],
+    }));
+  // 中转最多 10 张参考图：人物 1 张 + 衣服/配饰 9 张。
+  assert.equal(planRelay(makeCase({ mode: 'outfit', garmentImages: accessories(9) })).imageCount, 10);
   assert.throws(
-    () => planRelay(makeCase({
-      mode: 'outfit',
-      garmentImages: [
-        { asset: { url: 'https://example.com/a.jpg' }, categories: ['tops'] },
-        { asset: { url: 'https://example.com/b.jpg' }, categories: ['bottoms'] },
-        { asset: { url: 'https://example.com/c.jpg' }, categories: ['shoes'] },
-        { asset: { url: 'https://example.com/d.jpg' }, categories: ['hats'] },
-      ],
-    })),
-    /最多 3 张衣服图/,
+    () => planRelay(makeCase({ mode: 'outfit', garmentImages: accessories(10) })),
+    /最多 9 张衣服图/,
   );
   assert.throws(
     () => planRelay(makeCase({

@@ -10,6 +10,7 @@ import {
   findGroupOfSubcategory,
   findSubcategory,
   GARMENT_TAXONOMY,
+  isAccessoryCategory,
   isWardrobeSlot,
   normalizeWardrobeInput,
   queryWardrobe,
@@ -44,6 +45,23 @@ test('taxonomy maps subcategories to provider categories', () => {
   assert.equal(findGroupOfSubcategory('outerwear')?.id, 'tops');
   assert.equal(findSubcategory('jeans')?.name, '牛仔裤');
   assert.ok(GARMENT_TAXONOMY.every((group) => group.subcategories.length > 0));
+
+  // 配饰大类。
+  assert.equal(categoryOfSubcategory('cap'), 'hats');
+  assert.equal(categoryOfSubcategory('backpack'), 'bags');
+  assert.equal(categoryOfSubcategory('sunglasses'), 'glasses');
+  assert.equal(categoryOfSubcategory('scarf'), 'scarves');
+  assert.equal(categoryOfSubcategory('socks'), 'socks');
+  assert.equal(categoryOfSubcategory('necklace'), 'necklaces');
+  assert.equal(categoryOfSubcategory('earrings'), 'earrings');
+  assert.equal(findGroupOfSubcategory('earrings')?.id, 'jewelry');
+  assert.equal(findGroupOfSubcategory('necklace')?.accessory, true);
+  assert.ok(['hats', 'bags', 'glasses', 'scarves', 'socks', 'necklaces', 'earrings'].every((category) =>
+    isAccessoryCategory(category as never),
+  ));
+  assert.equal(isAccessoryCategory('tops'), false);
+  assert.equal(isAccessoryCategory('shoes'), false);
+  assert.equal(isAccessoryCategory('dresses'), false);
 });
 
 test('garment detail produces English prompt fragments', () => {
@@ -51,6 +69,11 @@ test('garment detail produces English prompt fragments', () => {
   assert.equal(describeGarmentDetail('jeans', 'black'), 'a black jeans');
   assert.match(describeGarmentDetail('dress', '藏青'), /in "藏青"/);
   assert.equal(describeGarmentDetail('unknown'), 'a garment');
+  assert.equal(describeGarmentDetail('cap', 'black'), 'a black baseball cap');
+  assert.equal(describeGarmentDetail('sunglasses'), 'a pair of sunglasses');
+  assert.equal(describeGarmentDetail('sunglasses', 'black'), 'a black pair of sunglasses');
+  assert.equal(describeGarmentDetail('earrings', '黑色'), 'a pair of earrings in "黑色"');
+  assert.equal(describeGarmentDetail('socks'), 'a pair of socks');
 });
 
 test('wardrobe display name prefers brand and model', () => {
@@ -350,4 +373,32 @@ test('queryWardrobe filters, sorts newest-first, paginates and collects colors',
   assert.equal(page2.hasMore, false);
   const collected = [...page1.items, ...page2.items].map((item) => item.id);
   assert.equal(new Set(collected).size, 4);
+});
+
+test('queryWardrobe filters accessories by taxonomy group', () => {
+  const make = (id: string, subcategory: string, category: WardrobeItem['category']): WardrobeItem => ({
+    id,
+    category,
+    subcategory,
+    images: { front: `users/1/wardrobe/images/${id}/front.jpg` },
+    createdAt: '2026-01-01T00:00:00.000Z',
+  });
+  const items: WardrobeItem[] = [
+    make('wd-coat', 'outerwear', 'outwear'),
+    make('wd-cap', 'cap', 'hats'),
+    make('wd-necklace', 'necklace', 'necklaces'),
+    make('wd-earrings', 'earrings', 'earrings'),
+    make('wd-socks', 'socks', 'socks'),
+    // 未知细分的旧条目按存储的 category 回落。
+    make('wd-legacy', 'legacy-item', 'hats'),
+  ];
+  const ids = (category: string): string[] =>
+    queryWardrobe(items, { category }).items.map((item) => item.id).sort();
+
+  // 上装组包含外套（category 是 outwear）。
+  assert.deepEqual(ids('tops'), ['wd-coat']);
+  // 首饰组包含项链和耳环两个 category。
+  assert.deepEqual(ids('jewelry'), ['wd-earrings', 'wd-necklace']);
+  assert.deepEqual(ids('hats'), ['wd-cap', 'wd-legacy']);
+  assert.deepEqual(ids('socks'), ['wd-socks']);
 });
