@@ -42,7 +42,14 @@ export interface RelayConfig {
   version: RelayVersion;
   protocol: RelayProtocol;
   unitCostCny: number;
+  /** 照片解析用的视觉理解模型（OpenAI 兼容 /v1/chat/completions）；空表示功能关闭。 */
+  visionModel?: string;
+  /** 视觉解析单次预估费用（元），未设置时用默认值。 */
+  visionUnitCostCny?: number;
 }
+
+/** 视觉解析单次预估费用默认值。 */
+export const VISION_UNIT_COST_DEFAULT_CNY = 0.05;
 
 export interface AppConfig {
   sampleApiBaseUrl?: string;
@@ -137,6 +144,11 @@ export function relayEstimateCostCny(relay: Pick<RelayConfig, 'model' | 'unitCos
   return isBananaModel(relay.model) ? BANANA_ESTIMATE_CNY : relay.unitCostCny;
 }
 
+/** 视觉解析单次预估费用：未配置时用默认值。 */
+export function visionEstimateCostCny(relay: Pick<RelayConfig, 'visionUnitCostCny'>): number {
+  return relay.visionUnitCostCny ?? VISION_UNIT_COST_DEFAULT_CNY;
+}
+
 /**
  * 按模型家族解析 version：
  * - minimax 系列只接受 standard / highspeed，默认 standard（配置里残留 flare/sunburst 时也回落到 standard）；
@@ -207,6 +219,15 @@ export function loadConfig(): AppConfig {
       throw new Error('环境变量 RELAY_UNIT_COST_CNY 必须大于 0');
     }
   }
+  const visionModel = optionalEnv('RELAY_VISION_MODEL');
+  const visionUnitCostRaw = optionalEnv('RELAY_VISION_UNIT_COST_CNY');
+  let visionUnitCostCny = VISION_UNIT_COST_DEFAULT_CNY;
+  if (visionUnitCostRaw !== undefined) {
+    visionUnitCostCny = Number(visionUnitCostRaw);
+    if (!Number.isFinite(visionUnitCostCny) || visionUnitCostCny <= 0) {
+      throw new Error('环境变量 RELAY_VISION_UNIT_COST_CNY 必须大于 0');
+    }
+  }
 
   return {
     sampleApiBaseUrl,
@@ -220,6 +241,8 @@ export function loadConfig(): AppConfig {
       version: relayVersion,
       protocol: relayProtocol,
       unitCostCny: relayUnitCostCny,
+      visionModel,
+      visionUnitCostCny,
     },
     dashscopeApiKey: optionalEnv('DASHSCOPE_API_KEY'),
     dashscopeBaseUrl: (optionalEnv('DASHSCOPE_BASE_URL') ?? 'https://dashscope.aliyuncs.com/api/v1').replace(/\/+$/, ''),

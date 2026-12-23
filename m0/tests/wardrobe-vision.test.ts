@@ -1,0 +1,377 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import sharp from 'sharp';
+import type { AppConfig } from '../src/config.ts';
+import type { ChatCompletionResult } from '../src/providers/relay-vision.ts';
+import { RunBlockedError } from '../src/run-service.ts';
+import { QuotaExceededError, type RunReservation } from '../src/run-store.ts';
+import type { PoseRunRecord, RunRecord, WardrobeRunRecord } from '../src/types.ts';
+import {
+  buildVisionPrompt,
+  cropCandidate,
+  parseVisionOutput,
+  planVisionCandidates,
+  resolveBbox,
+  runWardrobeVisionParse,
+} from '../src/wardrobe-vision.ts';
+import { GARMENT_TAXONOMY } from '../src/wardrobe.ts';
+
+function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
+  return {
+    sampleModel: 'gpt-image-1',
+    relay: {
+      apiKey: 'fake-key',
+      baseUrl: 'https://relay.invalid',
+      model: 'tt-image-2.5',
+      version: 'flare',
+      protocol: 'media',
+      unitCostCny: 0.05,
+      visionModel: 'gemini-2.5-flash',
+    },
+    dashscopeBaseUrl: 'https://dashscope.aliyuncs.com/api/v1',
+    bailianModel: 'aitryon-plus',
+    aidgeEndpoint: 'https://aidge.invalid/',
+    signedUrlTtlSeconds: 3600,
+    pollIntervalMs: 5000,
+    pollTimeoutMs: 300_000,
+    costs: { bailianUnitCny: 0.5, aidge1kUnitCny: 0.4, aidge2kUnitCny: 0.5 },
+    ...overrides,
+  };
+}
+
+async function flatJpeg(width = 200, height = 300): Promise<Buffer> {
+  return sharp({ create: { width, height, channels: 3, background: '#445566' } }).jpeg().toBuffer();
+}
+
+test('vision prompt lists every taxonomy subcategory id and asks for JSON with normalized bboxes', () => {
+  const prompt = buildVisionPrompt();
+  for (const group of GARMENT_TAXONOMY) {
+    for (const sub of group.subcategories) {
+      assert.ok(prompt.includes(sub.id), `prompt 缺少细分 ${sub.id}`);
+    }
+  }
+  assert.match(prompt, /JSON only/i);
+  assert.match(prompt, /0-1000/);
+  assert.match(prompt, /bbox/);
+  assert.match(prompt, /At most 10 items/i);
+  assert.match(prompt, /main person/i);
+});
+
+test('parseVisionOutput handles plain JSON, code fences, surrounding text and malformed output', () => {
+  const plain = parseVisionOutput('{"items":[{"subcategory":"tshirt","color":"白色","bbox":[1,2,3,4]}]}');
+  assert.equal(plain.ok, true);
+  assert.equal(plain.ok && plain.items.length, 1);
+
+  const fenced = parseVisionOutput('```json\n{"items":[]}\n```');
+  assert.equal(fenced.ok, true);
+  assert.deepEqual(fenced.ok && fenced.items, []);
+
+  const chatty = parseVisionOutput('Here you go:\n{"items":[{"subcategory":"jeans"}]}\nDone.');
+  assert.equal(chatty.ok, true);
+
+  assert.equal(parseVisionOutput('not json').ok, false);
+  assert.equal(parseVisionOutput('{"items": "nope"}').ok, false);
+  assert.equal(parseVisionOutput('{"other": []}').ok, false);
+});
+
+test('resolveBbox converts normalized coordinates to pixels with padding and bounds', () => {
+  // 1000x2000 图，bbox 覆盖像素 [100,400]-[300,800]：宽 200 高 400，外扩 6% → 宽 224 高 448。
+  assert.deepEqual(resolveBbox([100, 200, 300, 400], 1000, 2000), {
+    left: 88,
+    top: 376,
+    width: 224,
+    height: 448,
+  });
+  // 反序坐标先交换。
+  assert.deepEqual(resolveBbox([300, 400, 100, 200], 1000, 2000), {
+    left: 88,
+    top: 376,
+    width: 224,
+    height: 448,
+  });
+  // 越界坐标 clamp 后贴边时向内平移。
+  assert.deepEqual(resolveBbox([900, 900, 1200, 1200], 1000, 2000), {
+    left: 888,
+    top: 1776,
+    width: 112,
+    height: 224,
+  });
+  // 极小区域扩到最小尺寸（≥48px）。
+  const tiny = resolveBbox([500, 500, 500, 500], 1000, 1000);
+  assert.ok(tiny);
+  assert.ok(tiny.width >= 48 && tiny.height >= 48);
+  assert.ok(tiny.left >= 0 && tiny.top >= 0);
+  assert.ok(tiny.left + tiny.width <= 1000 && tiny.top + tiny.height <= 1000);
+
+  assert.equal(resolveBbox([1, 2, 3], 1000, 1000), undefined);
+  assert.equal(resolveBbox(['a', 1, 2, 3], 1000, 1000), undefined);
+  assert.equal(resolveBbox([Number.NaN, 0, 1, 1], 1000, 1000), undefined);
+  assert.equal(resolveBbox(null, 1000, 1000), undefined);
+});
+
+test('planVisionCandidates maps subcategories, trims colors and crops only when multiple items exist', () => {
+  const multi = planVisionCandidates(
+    [
+      { subcategory: 'tshirt', color: ' 白色 ', bbox: [100, 200, 300, 400] },
+      { subcategory: 'unknown-id', color: 'x'.repeat(60), bbox: [10, 10, 20, 20] },
+      { subcategory: 'jeans', color: '蓝色', bbox: 'bad' },
+    ],
+    1000,
+    2000,
+  );
+  assert.equal(multi.cropped, true);
+  assert.equal(multi.candidates.length, 2);
+  assert.deepEqual(multi.candidates[0], {
+    subcategory: 'tshirt',
+    category: 'tops',
+    color: '白色',
+    rect: { left: 88, top: 376, width: 224, height: 448 },
+  });
+  assert.equal(multi.candidates[1]!.subcategory, null);
+  assert.equal(multi.candidates[1]!.category, null);
+  assert.equal(multi.candidates[1]!.color.length, 40);
+  assert.equal(multi.warnings.length, 1);
+  assert.match(multi.warnings[0]!, /1 件单品的裁剪区域无效/);
+
+  // 只有 1 件：不裁剪，直接用整张图（即使 bbox 缺失）。
+  const single = planVisionCandidates([{ subcategory: 'dress', color: '黑色' }], 1000, 2000);
+  assert.equal(single.cropped, false);
+  assert.deepEqual(single.candidates, [{ subcategory: 'dress', category: 'dresses', color: '黑色', rect: null }]);
+
+  // 超过 10 件截断并提示。
+  const many = Array.from({ length: 12 }, (_, index) => ({
+    subcategory: 'tshirt',
+    color: '白色',
+    bbox: [index * 10, index * 10, index * 10 + 100, index * 10 + 100],
+  }));
+  const capped = planVisionCandidates(many, 1000, 1000);
+  assert.equal(capped.candidates.length, 10);
+  assert.match(capped.warnings.join('\n'), /只保留前 10 件/);
+
+  // 多件但全部没有有效 bbox：空候选。
+  const noneValid = planVisionCandidates(
+    [
+      { subcategory: 'tshirt', color: '白色', bbox: 'x' },
+      { subcategory: 'jeans', color: '蓝色' },
+    ],
+    1000,
+    1000,
+  );
+  assert.deepEqual(noneValid.candidates, []);
+  assert.match(noneValid.warnings.join('\n'), /没有识别到有效的单品位置/);
+
+  assert.deepEqual(planVisionCandidates([], 1000, 1000).candidates, []);
+});
+
+test('cropCandidate extracts the requested region and caps the long edge at 1024', async () => {
+  const image = await flatJpeg(2000, 3000);
+  const cropped = await cropCandidate(image, { left: 100, top: 200, width: 400, height: 600 });
+  const meta = await sharp(cropped).metadata();
+  assert.equal(meta.format, 'jpeg');
+  assert.ok(Math.max(meta.width ?? 0, meta.height ?? 0) <= 1024);
+  // 2:3 的裁剪比例保持。
+  assert.ok(Math.abs((meta.width ?? 0) / (meta.height ?? 1) - 400 / 600) < 0.02);
+});
+
+test('vision parse refuses to run without a vision model and never reserves quota', async () => {
+  const config = makeConfig();
+  config.relay.visionModel = undefined;
+  let reserved = false;
+  await assert.rejects(
+    () =>
+      runWardrobeVisionParse({
+        image: Buffer.from('x'),
+        config,
+        recorder: {
+          reserve: () => {
+            reserved = true;
+          },
+          settle: () => {},
+        },
+      }),
+    (error: unknown) => error instanceof RunBlockedError && error.status === 409,
+  );
+  assert.equal(reserved, false);
+});
+
+test('vision parse succeeds, crops candidates, records the run and sanitizes the request snapshot', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-vision-parse-'));
+  try {
+    const ledger: WardrobeRunRecord[] = [];
+    let seenBody: Record<string, unknown> | undefined;
+    const outcome = await runWardrobeVisionParse({
+      image: await flatJpeg(1000, 1500),
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: (record) => ledger.push(record),
+      execute: async (_config, body): Promise<ChatCompletionResult> => {
+        seenBody = body;
+        return {
+          status: 'succeeded',
+          providerTaskId: 'chat-1',
+          totalLatencyMs: 20,
+          content: JSON.stringify({
+            items: [
+              { subcategory: 'tshirt', color: '白色', bbox: [100, 100, 500, 400] },
+              { subcategory: 'jeans', color: '蓝色', bbox: [100, 400, 500, 900] },
+            ],
+          }),
+          usage: { total_tokens: 500 },
+        };
+      },
+    });
+
+    assert.equal(outcome.record.status, 'succeeded');
+    assert.equal(outcome.record.kind, 'vision');
+    assert.equal(outcome.record.model, 'gemini-2.5-flash');
+    assert.equal(outcome.record.itemCount, 2);
+    assert.equal(outcome.record.estimatedCostCny, 0.05);
+    assert.equal(outcome.record.estimatedSummary, '视觉识别 2 件 · gemini-2.5-flash');
+    assert.equal(outcome.candidates.length, 2);
+    assert.equal(outcome.candidates[0]!.cropped, true);
+    assert.equal(outcome.candidates[0]!.subcategory, 'tshirt');
+    assert.ok(outcome.candidates[0]!.image.length > 0);
+    assert.equal(ledger.length, 1);
+    assert.equal(seenBody?.model, 'gemini-2.5-flash');
+
+    const runDir = join(dir, outcome.record.runId);
+    assert.ok(existsSync(join(runDir, 'request.json')));
+    assert.ok(existsSync(join(runDir, 'response.json')));
+    assert.ok(existsSync(join(runDir, 'summary.json')));
+    const request = readFileSync(join(runDir, 'request.json'), 'utf8');
+    assert.doesNotMatch(request, /base64,[A-Za-z0-9+/]{40}/);
+    assert.match(request, /<.* bytes>/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('vision parse uses the whole photo for a single item and records invalid model output as failed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-vision-single-'));
+  try {
+    const single = await runWardrobeVisionParse({
+      image: await flatJpeg(600, 800),
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (): Promise<ChatCompletionResult> => ({
+        status: 'succeeded',
+        totalLatencyMs: 5,
+        content: '{"items":[{"subcategory":"dress","color":"红色","bbox":[1,1,999,999]}]}',
+      }),
+    });
+    assert.equal(single.record.status, 'succeeded');
+    assert.equal(single.candidates.length, 1);
+    assert.equal(single.candidates[0]!.cropped, false);
+    const meta = await sharp(single.candidates[0]!.image).metadata();
+    assert.equal(meta.width, 600);
+    assert.equal(meta.height, 800);
+
+    const bad = await runWardrobeVisionParse({
+      image: await flatJpeg(600, 800),
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (): Promise<ChatCompletionResult> => ({
+        status: 'succeeded',
+        totalLatencyMs: 5,
+        content: 'sorry, I cannot help with that',
+      }),
+    });
+    assert.equal(bad.record.status, 'failed');
+    assert.match(bad.record.error ?? '', /JSON/);
+    assert.deepEqual(bad.candidates, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('vision parse reserves quota before calling the model and settles failures', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-vision-quota-'));
+  try {
+    const image = await flatJpeg(600, 800);
+    const reservations: RunReservation[] = [];
+    const settled: WardrobeRunRecord[] = [];
+    const recorder = {
+      reserve: (input: RunReservation) => {
+        reservations.push(input);
+        throw new QuotaExceededError('本月额度不足');
+      },
+      settle: (record: RunRecord | PoseRunRecord | WardrobeRunRecord) =>
+        settled.push(record as WardrobeRunRecord),
+    };
+    let called = false;
+    await assert.rejects(
+      () =>
+        runWardrobeVisionParse({
+          image,
+          config: makeConfig(),
+          runsDir: dir,
+          recorder,
+          execute: async () => {
+            called = true;
+            return { status: 'failed', totalLatencyMs: 1, error: 'nope' };
+          },
+        }),
+      (error: unknown) => error instanceof QuotaExceededError,
+    );
+    assert.equal(called, false);
+    assert.equal(settled.length, 0);
+    assert.equal(reservations.length, 1);
+    assert.equal(reservations[0]!.kind, 'vision');
+    assert.equal(reservations[0]!.model, 'gemini-2.5-flash');
+    assert.equal(reservations[0]!.estimatedCostCny, 0.05);
+
+    // 模型调用失败也结算（费用已发生）。
+    const failed = await runWardrobeVisionParse({
+      image,
+      config: makeConfig(),
+      runsDir: dir,
+      recorder: { reserve: () => {}, settle: (record) => settled.push(record as WardrobeRunRecord) },
+      execute: async () => ({ status: 'failed', totalLatencyMs: 1, error: 'upstream exploded' }),
+    });
+    assert.equal(failed.record.status, 'failed');
+    assert.equal(settled.length, 1);
+    assert.equal(settled[0]!.status, 'failed');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('vision parse retries once without response_format when the relay rejects it', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-vision-retry-'));
+  try {
+    const bodies: Array<Record<string, unknown>> = [];
+    const outcome = await runWardrobeVisionParse({
+      image: await flatJpeg(600, 800),
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (_config, body): Promise<ChatCompletionResult> => {
+        bodies.push(body);
+        if (bodies.length === 1) {
+          return {
+            status: 'failed',
+            totalLatencyMs: 1,
+            error: '视觉模型请求失败 HTTP 400: message=response_format is not supported',
+          };
+        }
+        return {
+          status: 'succeeded',
+          totalLatencyMs: 5,
+          content: '{"items":[{"subcategory":"tshirt","color":"白色","bbox":[0,0,1000,1000]}]}',
+        };
+      },
+    });
+    assert.equal(bodies.length, 2);
+    assert.ok('response_format' in bodies[0]!);
+    assert.equal('response_format' in bodies[1]!, false);
+    assert.equal(outcome.record.status, 'succeeded');
+    assert.equal(outcome.candidates.length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

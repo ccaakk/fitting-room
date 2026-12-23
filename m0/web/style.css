@@ -2726,3 +2726,149 @@ body.auth-locked .layout {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* 从照片导入衣柜 */
+
+.photo-import-card {
+  width: min(760px, 100%);
+}
+
+.photo-import-source {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 12px 0;
+}
+
+#photo-import-file-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.photo-import-preview {
+  margin-bottom: 12px;
+}
+
+.photo-import-preview img {
+  display: block;
+  max-width: 100%;
+  max-height: 260px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--well);
+}
+
+.photo-import-status {
+  margin: 8px 0;
+}
+
+.photo-import-candidates {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.photo-candidate {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--paper);
+}
+
+.photo-candidate.saved {
+  opacity: 0.65;
+}
+
+.photo-candidate-check {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 4px 0 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.photo-candidate-thumb {
+  flex: none;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--well);
+  cursor: zoom-in;
+  overflow: hidden;
+}
+
+.photo-candidate-thumb img {
+  display: block;
+  width: 84px;
+  height: 112px;
+  object-fit: cover;
+}
+
+.photo-candidate-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.photo-candidate-fields {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.photo-candidate-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.photo-candidate-fields select,
+.photo-candidate-fields input {
+  padding: 6px 8px;
+  border-radius: 2px;
+  border: 1px solid var(--line-strong);
+  background: var(--field);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  width: 100%;
+  min-width: 0;
+}
+
+.photo-candidate-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.photo-import-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+@media (max-width: 640px) {
+  .photo-candidate-fields {
+    grid-template-columns: 1fr;
+  }
+
+  .photo-candidate-thumb img {
+    width: 64px;
+    height: 86px;
+  }
+}

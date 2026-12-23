@@ -1,6 +1,6 @@
 import type { Db } from './db.ts';
 import { transaction } from './db.ts';
-import type { PoseRunRecord, RunRecord, StoredRunRecord, StoredRunStatus } from './types.ts';
+import type { PoseRunRecord, RunKind, RunRecord, StoredRunRecord, StoredRunStatus, WardrobeRunRecord } from './types.ts';
 
 /** 超过月度额度时抛出；status 映射为 HTTP 403。 */
 export class QuotaExceededError extends Error {
@@ -15,7 +15,7 @@ export class QuotaExceededError extends Error {
 /** 一次付费调用开始前要预留的内容（不含用户和额度，由 recorder 绑定）。 */
 export interface RunReservation {
   runId: string;
-  kind: 'tryon' | 'pose';
+  kind: RunKind;
   provider: string;
   model?: string;
   version?: string;
@@ -35,7 +35,7 @@ export interface ReserveRunInput extends RunReservation {
  */
 export interface RunRecorder {
   reserve(input: RunReservation): void;
-  settle(record: RunRecord | PoseRunRecord): void;
+  settle(record: RunRecord | PoseRunRecord | WardrobeRunRecord): void;
 }
 
 /** 当前 UTC 自然月的 ISO 起止；started_at 都是 ISO 字符串，可直接按字典序比较。 */
@@ -109,7 +109,7 @@ export function reserveRun(db: Db, input: ReserveRunInput): void {
 }
 
 /** 结算一次调用：把完整记录写进 summary_json，并把状态/结果文件等列更新到位。 */
-export function settleRun(db: Db, record: RunRecord | PoseRunRecord): void {
+export function settleRun(db: Db, record: RunRecord | PoseRunRecord | WardrobeRunRecord): void {
   db.prepare(
     `UPDATE runs SET status = ?, finished_at = ?, duration_ms = ?, result_file = ?, error = ?,
        estimated_cost_cny = ?, actual_cost_cny = ?, summary_json = ?
@@ -118,7 +118,7 @@ export function settleRun(db: Db, record: RunRecord | PoseRunRecord): void {
     record.status,
     record.finishedAt,
     record.durationMs,
-    record.resultFile ?? null,
+    ('resultFile' in record ? record.resultFile : undefined) ?? null,
     record.error ?? null,
     record.estimatedCostCny,
     record.actualCostCny ?? null,
@@ -176,6 +176,12 @@ export interface KeysetCursor {
   runId: string;
 }
 
+/** runs 表的 kind 列 → 已知调用类型；未知值按试衣处理（兼容旧记录）。 */
+function rowKind(kind: string): RunKind {
+  if (kind === 'pose' || kind === 'vision' || kind === 'garment') return kind;
+  return 'tryon';
+}
+
 /** runs 表一行 → 展示记录；summary_json 损坏或缺失时回退到列字段。 */
 function mapRunRow(row: RunRow): StoredRunRecord {
   if (row.summary_json) {
@@ -196,7 +202,7 @@ function mapRunRow(row: RunRow): StoredRunRecord {
     }
   }
   return {
-    kind: row.kind === 'pose' ? ('pose' as const) : ('tryon' as const),
+    kind: rowKind(row.kind),
     runId: row.run_id,
     caseId: '',
     provider: (row.provider ?? 'relay') as RunRecord['provider'],
@@ -219,7 +225,7 @@ const RUN_COLUMNS = `run_id, kind, provider, model, version, status, estimated_c
 export function listRuns(
   db: Db,
   userId: number,
-  options: { kind?: 'tryon' | 'pose'; limit?: number; before?: KeysetCursor } = {},
+  options: { kind?: RunKind; limit?: number; before?: KeysetCursor } = {},
 ): StoredRunRecord[] {
   const where = ['user_id = ?'];
   const params: Array<string | number> = [userId];
@@ -255,7 +261,7 @@ export function dbRunRecorder(db: Db, userId: number, monthlyCapCny: number | nu
     reserve(input: RunReservation): void {
       reserveRun(db, { ...input, userId, monthlyCapCny });
     },
-    settle(record: RunRecord | PoseRunRecord): void {
+    settle(record: RunRecord | PoseRunRecord | WardrobeRunRecord): void {
       settleRun(db, record);
     },
   };
@@ -265,7 +271,7 @@ export function dbRunRecorder(db: Db, userId: number, monthlyCapCny: number | nu
 export interface AdminRunFilter {
   /** 关键词：用户名、run_id、模型、渠道、错误信息或 summary_json 里的字段。 */
   q?: string;
-  kind?: 'tryon' | 'pose';
+  kind?: RunKind;
   status?: StoredRunStatus;
   limit?: number;
   /** keyset 分页：上一页最后一行的 (started_at, run_id)。 */
@@ -277,7 +283,7 @@ export interface AdminRunRow {
   runId: string;
   userId: number;
   username: string;
-  kind: 'tryon' | 'pose';
+  kind: RunKind;
   provider: string;
   model?: string;
   version?: string;
@@ -386,7 +392,7 @@ export function listAdminRuns(db: Db, filter: AdminRunFilter = {}): AdminRunPage
       runId: row.run_id,
       userId: row.user_id,
       username: row.username ?? `用户#${row.user_id}`,
-      kind: row.kind === 'pose' ? 'pose' : 'tryon',
+      kind: rowKind(row.kind),
       provider: row.provider ?? 'relay',
       model: row.model ?? undefined,
       version: row.version ?? undefined,

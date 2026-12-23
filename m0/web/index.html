@@ -74,6 +74,7 @@
         <div class="wardrobe-toolbar">
           <input type="search" id="wardrobe-search" placeholder="搜索品牌、型号、颜色、备注" />
           <button type="button" id="wardrobe-batch-toggle" class="ghost small">批量管理</button>
+          <button type="button" id="wardrobe-photo-import" class="ghost small" disabled>从照片导入</button>
           <button type="button" id="wardrobe-import" class="primary small">导入衣服</button>
         </div>
         <div id="batch-bar" class="batch-bar" hidden>
@@ -172,6 +173,33 @@
   <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="放大查看" hidden>
     <button type="button" id="lightbox-close" class="lightbox-close" aria-label="关闭">×</button>
     <img id="lightbox-img" alt="放大查看" />
+  </div>
+
+  <!-- 从照片导入衣柜 -->
+  <div id="photo-import-modal" class="modal" hidden>
+    <div class="modal-card photo-import-card" role="dialog" aria-modal="true" aria-labelledby="photo-import-title">
+      <div class="modal-head">
+        <h2 id="photo-import-title">从照片导入</h2>
+        <button type="button" class="ghost" data-close="photo-import-modal">关闭</button>
+      </div>
+      <p class="hint">上传模特穿搭照或单件衣服照片，由视觉模型识别照片里的单品，勾选后保存到“我的衣柜”。照片会发送给视觉模型服务（<span id="photo-import-model">未配置</span>）识别，可能需要几十秒；照片本身不会存入衣柜。</p>
+      <div class="photo-import-source">
+        <label class="upload-btn">
+          <input type="file" id="photo-import-file" accept="image/jpeg,image/png,image/webp" hidden />
+          选择照片
+        </label>
+        <button type="button" id="photo-import-parse" class="primary small" disabled>开始识别</button>
+        <span id="photo-import-file-name" class="muted"></span>
+      </div>
+      <div id="photo-import-preview" class="photo-import-preview" hidden></div>
+      <div id="photo-import-status" class="hint photo-import-status" role="status" aria-live="polite" hidden></div>
+      <div id="photo-import-error" class="error" hidden></div>
+      <div id="photo-import-candidates" class="photo-import-candidates" hidden></div>
+      <div class="photo-import-foot" id="photo-import-foot" hidden>
+        <button type="button" class="ghost small" id="photo-import-clear">清空</button>
+        <button type="button" class="primary small" id="photo-import-save" disabled>保存所选</button>
+      </div>
+    </div>
   </div>
 
   <!-- 导入衣柜 -->
@@ -400,6 +428,10 @@
             <button type="button" class="ghost small" id="relay-settings-models-reset" hidden>恢复默认列表</button>
           </div>
         </div>
+        <label>视觉识别模型
+          <input id="relay-settings-vision-model" autocomplete="off" spellcheck="false" placeholder="例如 gemini-2.5-flash；留空则照片导入不可用" />
+          <span class="settings-field-hint">用于衣柜“从照片导入”识别照片里的单品，走中转 /v1/chat/completions，全站共享、仅管理员可改；留空则照片导入不可用。</span>
+        </label>
         <label>接口协议
           <select id="relay-settings-protocol">
             <option value="media">中转媒体接口（/v1/media/generate，异步轮询）</option>
@@ -481,6 +513,8 @@
           <option value="">全部类型</option>
           <option value="tryon">试衣</option>
           <option value="pose">姿势</option>
+          <option value="vision">视觉识别</option>
+          <option value="garment">单品图</option>
         </select>
         <select id="admin-runs-status" aria-label="状态">
           <option value="">全部状态</option>

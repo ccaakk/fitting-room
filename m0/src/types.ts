@@ -72,9 +72,12 @@ export type StoredRunStatus = RunStatus | 'reserved';
 
 /** 从 runs 表读出的记录：预留中/中断的尝试没有完整 summary，只保证这几个基础字段。 */
 export type StoredRunRecord = Omit<RunRecord, 'kind' | 'status'> & {
-  kind?: 'tryon' | 'pose';
+  kind?: RunKind;
   status: StoredRunStatus;
 };
+
+/** 一次付费调用的类型：试衣、姿势生成、照片视觉解析、单品图重生成。 */
+export type RunKind = 'tryon' | 'pose' | 'vision' | 'garment';
 
 export interface ProviderRunResult {
   status: RunStatus;
@@ -128,4 +131,27 @@ export interface PoseRunRecord {
   resultFile?: string;
   error?: string;
   estimatedSummary: string;
+}
+
+/** 照片解析 / 单品图重生成一次尝试的记录；和试衣记录共用账本。 */
+export interface WardrobeRunRecord {
+  kind: 'vision' | 'garment';
+  runId: string;
+  provider: 'relay';
+  model: string;
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  status: RunStatus;
+  estimatedCostCny: number;
+  /** 中转返回的实际扣费（元）；没有时由 estimatedCostCny 兜底。 */
+  actualCostCny?: number;
+  providerTaskId?: string;
+  error?: string;
+  estimatedSummary: string;
+  /** 视觉解析识别到的单品数。 */
+  itemCount?: number;
+  /** 单品图重生成的品类和颜色。 */
+  subcategory?: string;
+  color?: string;
 }

@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ROOT } from './config.ts';
-import type { PoseRunRecord, RunRecord, RunStatus } from './types.ts';
+import type { PoseRunRecord, RunRecord, RunStatus, WardrobeRunRecord } from './types.ts';
 
 export const RUNS_DIR = join(ROOT, 'runs');
 const LEDGER_FILE = join(RUNS_DIR, 'ledger.jsonl');
@@ -22,7 +22,7 @@ export interface SampleLedgerRecord {
   error?: string;
 }
 
-export type LedgerRecord = RunRecord | SampleLedgerRecord | PoseRunRecord;
+export type LedgerRecord = RunRecord | SampleLedgerRecord | PoseRunRecord | WardrobeRunRecord;
 
 export function ensureRunsDir(): void {
   mkdirSync(RUNS_DIR, { recursive: true });

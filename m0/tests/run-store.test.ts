@@ -21,7 +21,7 @@ import {
   settleRun,
 } from '../src/run-store.ts';
 import type { AppConfig } from '../src/config.ts';
-import type { AssetMap, PoseRunRecord, ProviderRunResult, RunRecord } from '../src/types.ts';
+import type { AssetMap, PoseRunRecord, ProviderRunResult, RunRecord, WardrobeRunRecord } from '../src/types.ts';
 import { createUserWithPassword } from '../src/users.ts';
 
 function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
@@ -635,4 +635,71 @@ test('assertQuotaAvailable applies the same monthly cap rule as reserveRun', () 
       error.status === 403 &&
       error.message === '本月额度不足：上限 ¥10.00，已用 ¥9.96，本次预估 ¥0.05',
   );
+});
+
+test('vision and garment runs keep their own kind in lists and admin rows', async () => {
+  const ctx = await setup();
+  try {
+    const records: WardrobeRunRecord[] = [
+      {
+        kind: 'vision',
+        runId: 'vision-1',
+        provider: 'relay',
+        model: 'gemini-2.5-flash',
+        startedAt: new Date(Date.now() - 120000).toISOString(),
+        finishedAt: new Date(Date.now() - 115000).toISOString(),
+        durationMs: 5000,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        estimatedSummary: '视觉识别 2 件 · gemini-2.5-flash',
+        itemCount: 2,
+      },
+      {
+        kind: 'garment',
+        runId: 'garment-1',
+        provider: 'relay',
+        model: 'tt-image-2.5',
+        startedAt: new Date(Date.now() - 60000).toISOString(),
+        finishedAt: new Date(Date.now() - 30000).toISOString(),
+        durationMs: 30000,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        estimatedSummary: '单品图 白色 T恤 · tt-image-2.5',
+        subcategory: 'tshirt',
+        color: '白色',
+      },
+    ];
+    for (const record of records) {
+      reserveRun(ctx.db, {
+        runId: record.runId,
+        userId: ctx.alice,
+        kind: record.kind,
+        provider: 'relay',
+        model: record.model,
+        unitCostCny: 0.05,
+        estimatedCostCny: 0.05,
+        startedAt: record.startedAt,
+        monthlyCapCny: null,
+      });
+      settleRun(ctx.db, record);
+    }
+
+    assert.equal(listRuns(ctx.db, ctx.alice, { kind: 'tryon' }).length, 0);
+    assert.deepEqual(listRuns(ctx.db, ctx.alice, { kind: 'vision' }).map((row) => row.kind), ['vision']);
+    assert.deepEqual(listRuns(ctx.db, ctx.alice, { kind: 'garment' }).map((row) => row.kind), ['garment']);
+
+    const admin = listAdminRuns(ctx.db, {});
+    assert.deepEqual(
+      admin.rows.map((row) => [row.runId, row.kind]),
+      [
+        ['garment-1', 'garment'],
+        ['vision-1', 'vision'],
+      ],
+    );
+    assert.equal(admin.rows.every((row) => row.hasResult === false), true);
+    assert.deepEqual(listAdminRuns(ctx.db, { kind: 'vision' }).rows.map((row) => row.runId), ['vision-1']);
+    assert.equal(monthlySpendCny(ctx.db, ctx.alice), 0.1);
+  } finally {
+    ctx.cleanup();
+  }
 });

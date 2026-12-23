@@ -30,6 +30,14 @@ import {
 } from './models.ts';
 import { assertPoseReady, runPoseGeneration } from './pose-gen.ts';
 import {
+  runGarmentImageGeneration,
+  type GarmentGenerationOutcome,
+} from './garment-gen.ts';
+import {
+  runWardrobeVisionParse,
+  type VisionParseOutcome,
+} from './wardrobe-vision.ts';
+import {
   markPoseJobFatal,
   PoseJobConflictError,
   PoseJobRegistry,
@@ -52,6 +60,7 @@ import {
   QuotaExceededError,
   type AdminRunFilter,
   type KeysetCursor,
+  type RunRecorder,
 } from './run-store.ts';
 import {
   TryonJobConflictError,
@@ -490,6 +499,24 @@ interface ServerDeps {
   execute?: (plan: CasePlan, config: AppConfig, assets: AssetMap) => Promise<RunRecord>;
   /** 测试时注入假姿势生成函数，默认走真实中转调用。 */
   generatePose?: PoseGenerateFn;
+  /** 测试时注入假照片解析函数，默认走真实视觉模型调用。 */
+  parseWardrobePhoto?: (input: {
+    image: Buffer;
+    config: AppConfig;
+    runsDir?: string;
+    recorder?: RunRecorder;
+  }) => Promise<VisionParseOutcome>;
+  /** 测试时注入假单品图生成函数，默认走真实中转生图。 */
+  generateGarmentImage?: (input: {
+    image: Buffer;
+    subcategory: string;
+    color?: string;
+    config: AppConfig;
+    runsDir?: string;
+    recorder?: RunRecorder;
+  }) => Promise<GarmentGenerationOutcome>;
+  /** 托管模式按用户绑定的记账器；本地模式不设置（写账本）。 */
+  recorder?: RunRecorder;
   /** 姿势后台任务表；本地模式自动按 deps 创建，托管模式由 scopedDeps 传入基础 deps 共享的那份。 */
   poseJobs?: PoseJobRegistry;
   /** 试衣后台任务表；本地模式自动按 deps 创建，托管模式由 scopedDeps 传入基础 deps 共享的那份。 */
@@ -588,6 +615,17 @@ function relayPayload(deps: ServerDeps): Record<string, unknown> {
     modelsOverride: Boolean(override.models),
     overrideActive: Object.keys(override).length > 0,
     versionOverride: Boolean(override.version),
+    visionModel: relay.visionModel ?? '',
+    visionConfigured: Boolean(relay.visionModel && relay.apiKey),
+  };
+}
+
+/** 照片解析功能的可用性（所有用户可见，不含 Key / 地址）。 */
+function visionPayload(deps: ServerDeps): Record<string, unknown> {
+  const model = deps.config.relay.visionModel?.trim() ?? '';
+  return {
+    available: Boolean(model && deps.config.relay.apiKey),
+    model: model || undefined,
   };
 }
 
@@ -876,6 +914,7 @@ function bootstrap(deps: ServerDeps): Record<string, unknown> {
     catalog: catalogPayload(deps.assets, deps.models),
     wardrobe: wardrobePagePayload(deps.wardrobe?.list() ?? [], { limit: WARDROBE_PAGE_SIZE }),
     relay: deps.currentUser && !deps.currentUser.isAdmin ? relayPublicPayload(deps) : relayPayload(deps),
+    vision: visionPayload(deps),
     budget: budgetOf(deps),
     history: history.items,
     historyHasMore: history.hasMore,
@@ -1003,6 +1042,66 @@ async function handleWardrobeImport(req: IncomingMessage, res: ServerResponse, d
     throw new WebError((error as Error).message);
   }
   sendJson(res, 200, { item: wardrobePayload(item) });
+}
+
+/** 解析请求体里的单张 data URL 图片；缺省或格式不对抛 400。 */
+function parseDataUrlImage(value: unknown, label: string): Buffer {
+  if (typeof value !== 'string' || !value) throw new WebError(`请上传${label}`);
+  try {
+    return decodeUploadDataUrl(value);
+  } catch (error) {
+    throw new WebError(`${label}：${(error as Error).message}`, error instanceof WebError ? error.status : 400);
+  }
+}
+
+/** 从照片解析衣柜候选单品：视觉模型识别 + 按 bbox 裁剪（单件用整张原图）。 */
+async function handleWardrobePhotoParse(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
+  const root = asObject(await readBody(req));
+  const bytes = parseDataUrlImage(root.image, '照片');
+  const parse = deps.parseWardrobePhoto ?? runWardrobeVisionParse;
+  const outcome = await parse({
+    image: bytes,
+    config: deps.config,
+    runsDir: deps.runsDir,
+    recorder: deps.recorder,
+  });
+  if (outcome.record.status !== 'succeeded') {
+    throw new WebError(outcome.record.error ?? '照片解析失败，请重试', 502);
+  }
+  sendJson(res, 200, {
+    candidates: outcome.candidates.map((candidate, index) => ({
+      index,
+      subcategory: candidate.subcategory,
+      category: candidate.category,
+      color: candidate.color,
+      cropped: candidate.cropped,
+      image: `data:image/jpeg;base64,${candidate.image.toString('base64')}`,
+    })),
+    warnings: outcome.warnings,
+  });
+}
+
+/** 用中转生图模型把一件单品还原成干净的白底商品图。 */
+async function handleGarmentRegenerate(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
+  const root = asObject(await readBody(req));
+  const bytes = parseDataUrlImage(root.image, '单品图');
+  const subcategory = typeof root.subcategory === 'string' ? root.subcategory.trim() : '';
+  if (!findSubcategory(subcategory)) throw new WebError('请选择有效的细分品类');
+  const colorRaw = typeof root.color === 'string' ? root.color.trim() : '';
+  const color = colorRaw.slice(0, 40);
+  const generate = deps.generateGarmentImage ?? runGarmentImageGeneration;
+  const outcome = await generate({
+    image: bytes,
+    subcategory,
+    color: color || undefined,
+    config: deps.config,
+    runsDir: deps.runsDir,
+    recorder: deps.recorder,
+  });
+  if (outcome.record.status !== 'succeeded' || !outcome.image) {
+    throw new WebError(outcome.record.error ?? '生成单品图失败，请重试', 502);
+  }
+  sendJson(res, 200, { image: `data:image/jpeg;base64,${outcome.image.toString('base64')}` });
 }
 
 /** 解析编辑请求：元数据全量，images 里省略=不变、null=删除、data URL=替换/新增。 */
@@ -1509,6 +1608,10 @@ async function handleRelaySettingsSave(req: IncomingMessage, res: ServerResponse
   if (version !== undefined) patch.version = version;
   const protocol = parseProtocolPatch(root.protocol);
   if (protocol !== undefined) patch.protocol = protocol;
+  if (root.visionModel !== undefined) {
+    if (typeof root.visionModel !== 'string') throw new WebError('visionModel 必须是文本');
+    patch.visionModel = root.visionModel;
+  }
   if (root.models !== undefined) {
     if (!Array.isArray(root.models)) throw new WebError('models 必须是数组');
     for (const item of root.models) {
@@ -1674,6 +1777,7 @@ function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
     runsDir: paths.runsDir,
     allowedRoots,
     currentUser: user,
+    recorder,
     budget: () => ({ reservedCny: round4(monthlySpendCny(hosted.db, user.id)) }),
     me: () => userPayload(hosted, user),
     listRuns: (query) =>
@@ -1891,8 +1995,8 @@ function parseAdminRunsFilter(url: URL): AdminRunFilter {
     throw new WebError(`搜索关键词不能超过 ${ADMIN_RUNS_QUERY_MAX_LENGTH} 个字符`);
   }
   const kindRaw = (params.get('kind') ?? '').trim();
-  if (kindRaw && kindRaw !== 'tryon' && kindRaw !== 'pose') {
-    throw new WebError('kind 只允许 tryon 或 pose');
+  if (kindRaw && kindRaw !== 'tryon' && kindRaw !== 'pose' && kindRaw !== 'vision' && kindRaw !== 'garment') {
+    throw new WebError('kind 只允许 tryon、pose、vision 或 garment');
   }
   const statusRaw = (params.get('status') ?? '').trim();
   if (statusRaw && statusRaw !== 'succeeded' && statusRaw !== 'failed' && statusRaw !== 'reserved') {
@@ -1903,7 +2007,9 @@ function parseAdminRunsFilter(url: URL): AdminRunFilter {
     maxLimit: ADMIN_RUNS_MAX_LIMIT,
   });
   const filter: AdminRunFilter = { q, limit };
-  if (kindRaw === 'tryon' || kindRaw === 'pose') filter.kind = kindRaw;
+  if (kindRaw === 'tryon' || kindRaw === 'pose' || kindRaw === 'vision' || kindRaw === 'garment') {
+    filter.kind = kindRaw;
+  }
   if (statusRaw === 'succeeded' || statusRaw === 'failed' || statusRaw === 'reserved') filter.status = statusRaw;
   if (before) filter.before = before;
   return filter;
@@ -2060,6 +2166,14 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
   }
   if (req.method === 'POST' && path === '/api/wardrobe/batch-delete') {
     await handleWardrobeBatchDelete(req, res, deps);
+    return;
+  }
+  if (req.method === 'POST' && path === '/api/wardrobe/parse-photo') {
+    await handleWardrobePhotoParse(req, res, deps);
+    return;
+  }
+  if (req.method === 'POST' && path === '/api/wardrobe/regenerate-garment') {
+    await handleGarmentRegenerate(req, res, deps);
     return;
   }
   if (path === '/api/wardrobe') {

@@ -2030,3 +2030,106 @@ test('tryon jobs are isolated per hosted user and reject over-cap submissions up
     await ctx.close();
   }
 });
+
+test('hosted server shares the admin vision model and scopes photo parsing per user', async () => {
+  const seen: Array<{ visionModel?: string; runsDir?: string; hasRecorder: boolean }> = [];
+  const ctx = await startHosted({
+    extraDeps: {
+      parseWardrobePhoto: async (input: { config: AppConfig; runsDir?: string; recorder?: unknown }) => {
+        seen.push({
+          visionModel: input.config.relay.visionModel,
+          runsDir: input.runsDir,
+          hasRecorder: Boolean(input.recorder),
+        });
+        return {
+          record: {
+            kind: 'vision',
+            runId: 'vision-hosted',
+            provider: 'relay',
+            model: input.config.relay.visionModel ?? '',
+            startedAt: new Date().toISOString(),
+            finishedAt: new Date().toISOString(),
+            durationMs: 1,
+            status: 'succeeded',
+            estimatedCostCny: 0.05,
+            estimatedSummary: '视觉识别 0 件',
+            itemCount: 0,
+          },
+          candidates: [],
+          warnings: [],
+        };
+      },
+    },
+  });
+  try {
+    const adminCookie = await login(ctx.port, 'admin', 'admin-password-1');
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+
+    // 普通用户不能修改视觉模型（全局共享设置只有管理员能改）。
+    const forbidden = await call(ctx.port, 'PUT', '/api/settings/relay', {
+      cookie: aliceCookie,
+      body: { visionModel: 'evil-model' },
+    });
+    assert.equal(forbidden.status, 403);
+
+    // 未配置时普通用户看到功能不可用。
+    const beforeBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
+    assert.deepEqual(beforeBoot.json.vision, { available: false });
+
+    const saved = await call(ctx.port, 'PUT', '/api/settings/relay', {
+      cookie: adminCookie,
+      body: { visionModel: ' gemini-2.5-flash ' },
+    });
+    assert.equal(saved.status, 200, JSON.stringify(saved.json));
+    assert.equal(saved.json.relay.visionModel, 'gemini-2.5-flash');
+    assert.equal(saved.json.relay.visionConfigured, true);
+
+    const aliceBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
+    assert.deepEqual(aliceBoot.json.vision, { available: true, model: 'gemini-2.5-flash' });
+    assert.equal('visionModel' in aliceBoot.json.relay, false);
+
+    // 普通用户切换自己的生图模型偏好，不影响视觉识别模型。
+    const pref = await call(ctx.port, 'PUT', '/api/me/model', { cookie: aliceCookie, body: { model: 'banana-3' } });
+    assert.equal(pref.status, 200, JSON.stringify(pref.json));
+
+    const parsed = await call(ctx.port, 'POST', '/api/wardrobe/parse-photo', {
+      cookie: aliceCookie,
+      body: { image: await jpegDataUrl() },
+    });
+    assert.equal(parsed.status, 200, JSON.stringify(parsed.json));
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]!.visionModel, 'gemini-2.5-flash');
+    assert.equal(seen[0]!.hasRecorder, true);
+    assert.match(seen[0]!.runsDir ?? '', /users/);
+
+    // 管理员记录按类型筛选：视觉识别/单品图只返回对应类型。
+    const insertRun = ctx.db.prepare(
+      `INSERT INTO runs (run_id, user_id, kind, provider, status, estimated_cost_cny, started_at)
+       VALUES (?, ?, ?, 'relay', 'succeeded', 0.05, ?)`,
+    );
+    const startedAt = new Date().toISOString();
+    insertRun.run('run-tryon-1', ctx.aliceId, 'tryon', startedAt);
+    insertRun.run('run-pose-1', ctx.aliceId, 'pose', startedAt);
+    insertRun.run('run-vision-1', ctx.aliceId, 'vision', startedAt);
+    insertRun.run('run-garment-1', ctx.aliceId, 'garment', startedAt);
+
+    const adminRuns = await call(ctx.port, 'GET', '/api/admin/runs?kind=vision', { cookie: adminCookie });
+    assert.equal(adminRuns.status, 200);
+    assert.deepEqual(
+      adminRuns.json.runs.map((run: { kind: string }) => run.kind),
+      ['vision'],
+    );
+    const garmentRuns = await call(ctx.port, 'GET', '/api/admin/runs?kind=garment', { cookie: adminCookie });
+    assert.equal(garmentRuns.status, 200);
+    assert.deepEqual(
+      garmentRuns.json.runs.map((run: { kind: string }) => run.kind),
+      ['garment'],
+    );
+    assert.equal(
+      (await call(ctx.port, 'GET', '/api/admin/runs?kind=nope', { cookie: adminCookie })).status,
+      400,
+    );
+  } finally {
+    await ctx.close();
+  }
+});

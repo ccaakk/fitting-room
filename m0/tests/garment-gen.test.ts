@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import sharp from 'sharp';
+import type { AppConfig } from '../src/config.ts';
+import {
+  buildGarmentPrompt,
+  buildGarmentRequest,
+  GARMENT_ASPECT_RATIO,
+  runGarmentImageGeneration,
+} from '../src/garment-gen.ts';
+import { RunBlockedError } from '../src/run-service.ts';
+import type { ProviderRunResult, WardrobeRunRecord } from '../src/types.ts';
+
+function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
+  return {
+    sampleModel: 'gpt-image-1',
+    relay: {
+      apiKey: 'fake-key',
+      baseUrl: 'https://relay.invalid',
+      model: 'tt-image-2.5',
+      version: 'flare',
+      protocol: 'media',
+      unitCostCny: 0.05,
+    },
+    dashscopeBaseUrl: 'https://dashscope.aliyuncs.com/api/v1',
+    bailianModel: 'aitryon-plus',
+    aidgeEndpoint: 'https://aidge.invalid/',
+    signedUrlTtlSeconds: 3600,
+    pollIntervalMs: 5000,
+    pollTimeoutMs: 300_000,
+    costs: { bailianUnitCny: 0.5, aidge1kUnitCny: 0.4, aidge2kUnitCny: 0.5 },
+    ...overrides,
+  };
+}
+
+async function tinyJpeg(): Promise<Buffer> {
+  return sharp({ create: { width: 24, height: 36, channels: 3, background: '#445566' } }).jpeg().toBuffer();
+}
+
+test('garment prompt asks for a clean white-background product photo of the garment only', () => {
+  const prompt = buildGarmentPrompt('tshirt', '白色');
+  assert.match(prompt, /a T-shirt in "白色"/);
+  assert.match(buildGarmentPrompt('tshirt', 'white'), /a white T-shirt/);
+  assert.match(prompt, /remove the person/i);
+  assert.match(prompt, /white background/i);
+  assert.match(prompt, /Keep the exact same color, pattern/i);
+  assert.match(prompt, /No text, no logo, no watermark/i);
+
+  // 没填颜色时退化为品类本身。
+  assert.match(buildGarmentPrompt('jeans'), /a jeans/);
+});
+
+test('buildGarmentRequest builds gemini inlineData bodies and media protocol params', () => {
+  const source = { bytes: Buffer.from([1, 2, 3]), mime: 'image/jpeg' };
+  const gemini = buildGarmentRequest('prompt text', source, {
+    ...makeConfig().relay,
+    model: 'banana-3',
+    protocol: 'gemini',
+  });
+  const contents = gemini.contents as Array<{ parts: Array<Record<string, unknown>> }>;
+  assert.deepEqual(contents[0]!.parts[0], { inlineData: { mimeType: 'image/jpeg', data: 'AQID' } });
+  assert.deepEqual(contents[0]!.parts[1], { text: 'prompt text' });
+  const config = gemini.generationConfig as { imageConfig: { aspectRatio: string } };
+  assert.equal(config.imageConfig.aspectRatio, GARMENT_ASPECT_RATIO);
+
+  const media = buildGarmentRequest('prompt text', source, makeConfig().relay);
+  assert.equal(media.model, 'tt-image-2.5');
+  assert.equal(media.prompt, 'prompt text');
+  const params = media.params as Record<string, unknown>;
+  assert.deepEqual(params.images, ['data:image/jpeg;base64,AQID']);
+  assert.equal(params.aspect_ratio, '1:1');
+  assert.equal(params.resolution, '1K');
+  assert.equal(params.version, 'flare');
+
+  const bananaMedia = buildGarmentRequest('p', source, {
+    ...makeConfig().relay,
+    model: 'banana-3',
+    protocol: 'media',
+  });
+  assert.equal((bananaMedia.params as Record<string, unknown>).aspectRatio, '1:1');
+});
+
+test('garment generation succeeds, normalizes the image, records the run and never writes a result file', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-garment-'));
+  try {
+    const ledger: WardrobeRunRecord[] = [];
+    const generated = await tinyJpeg();
+    const outcome = await runGarmentImageGeneration({
+      image: await tinyJpeg(),
+      subcategory: 'tshirt',
+      color: '白色',
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: (record) => ledger.push(record),
+      execute: async (): Promise<ProviderRunResult> => ({
+        status: 'succeeded',
+        providerTaskId: 'task-g1',
+        resultUrl: `data:image/jpeg;base64,${generated.toString('base64')}`,
+        totalLatencyMs: 10,
+        usage: { cost: 0.03 },
+      }),
+    });
+
+    assert.equal(outcome.record.status, 'succeeded');
+    assert.equal(outcome.record.kind, 'garment');
+    assert.equal(outcome.record.model, 'tt-image-2.5');
+    assert.equal(outcome.record.subcategory, 'tshirt');
+    assert.equal(outcome.record.color, '白色');
+    assert.equal(outcome.record.estimatedSummary, '单品图 T恤 白色 · tt-image-2.5');
+    assert.equal(outcome.record.actualCostCny, 0.03);
+    assert.ok(outcome.image && outcome.image.length > 0);
+    assert.equal(ledger.length, 1);
+
+    const runDir = join(dir, outcome.record.runId);
+    assert.ok(existsSync(join(runDir, 'request.json')));
+    assert.ok(existsSync(join(runDir, 'response.json')));
+    assert.ok(existsSync(join(runDir, 'summary.json')));
+    assert.equal(existsSync(join(runDir, 'result.jpg')), false);
+    const request = readFileSync(join(runDir, 'request.json'), 'utf8');
+    assert.doesNotMatch(request, /base64,[A-Za-z0-9+/]{40}/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('garment generation refuses without a relay key and settles failures', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-garment-fail-'));
+  try {
+    const noKey = makeConfig();
+    noKey.relay.apiKey = undefined;
+    await assert.rejects(
+      () =>
+        runGarmentImageGeneration({
+          image: Buffer.from('x'),
+          subcategory: 'tshirt',
+          config: noKey,
+          runsDir: dir,
+          recordLedger: () => {},
+        }),
+      (error: unknown) => error instanceof RunBlockedError,
+    );
+
+    const ledger: WardrobeRunRecord[] = [];
+    const failed = await runGarmentImageGeneration({
+      image: await tinyJpeg(),
+      subcategory: 'jeans',
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: (record) => ledger.push(record),
+      execute: async (): Promise<ProviderRunResult> => ({
+        status: 'failed',
+        totalLatencyMs: 3,
+        error: 'upstream failed',
+      }),
+    });
+    assert.equal(failed.record.status, 'failed');
+    assert.equal(failed.image, undefined);
+    assert.equal(ledger.length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

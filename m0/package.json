@@ -11,7 +11,7 @@
     "create-admin": "tsx scripts/create-admin.ts",
     "import-legacy": "tsx scripts/import-legacy.ts",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/providers.test.ts tests/sample.test.ts tests/temp-upload.test.ts tests/relay.test.ts tests/web.test.ts tests/wardrobe.test.ts tests/models.test.ts tests/pose.test.ts tests/pose-jobs.test.ts tests/tryon-jobs.test.ts tests/settings.test.ts tests/auth.test.ts tests/users.test.ts tests/store-db.test.ts tests/run-store.test.ts tests/web-hosted.test.ts tests/import-legacy.test.ts tests/product-import-links.test.ts tests/product-import-safe-fetch.test.ts tests/product-import-adapters.test.ts tests/product-import-store.test.ts tests/product-import-service.test.ts tests/product-import-web.test.ts tests/retention.test.ts"
+    "test": "tsx --test tests/providers.test.ts tests/sample.test.ts tests/temp-upload.test.ts tests/relay.test.ts tests/web.test.ts tests/wardrobe.test.ts tests/models.test.ts tests/pose.test.ts tests/pose-jobs.test.ts tests/tryon-jobs.test.ts tests/settings.test.ts tests/auth.test.ts tests/users.test.ts tests/store-db.test.ts tests/run-store.test.ts tests/web-hosted.test.ts tests/import-legacy.test.ts tests/product-import-links.test.ts tests/product-import-safe-fetch.test.ts tests/product-import-adapters.test.ts tests/product-import-store.test.ts tests/product-import-service.test.ts tests/product-import-web.test.ts tests/retention.test.ts tests/vision-settings.test.ts tests/relay-vision.test.ts tests/wardrobe-vision.test.ts tests/garment-gen.test.ts"
   },
   "engines": {
     "node": ">=22.13"

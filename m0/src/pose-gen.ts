@@ -152,7 +152,7 @@ export function assertPoseReady(config: AppConfig): void {
   }
 }
 
-async function downloadGenerated(url: string): Promise<Buffer> {
+export async function downloadGenerated(url: string): Promise<Buffer> {
   const response = await fetch(url, { signal: AbortSignal.timeout(60_000) });
   if (!response.ok) throw new Error(`下载生成图片失败 HTTP ${response.status}`);
   const declared = Number(response.headers.get('content-length'));

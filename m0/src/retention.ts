@@ -105,7 +105,7 @@ export function pruneExpiredRuns(db: Db, dataDir: string, options: RetentionOpti
   let expired: ExpiredRunRow[];
   try {
     expired = db
-      .prepare(`SELECT run_id, user_id FROM runs WHERE kind IN ('tryon', 'pose') AND started_at < ?`)
+      .prepare(`SELECT run_id, user_id FROM runs WHERE kind IN ('tryon', 'pose', 'vision', 'garment') AND started_at < ?`)
       .all(result.cutoff) as unknown as ExpiredRunRow[];
   } catch (error) {
     result.errors += 1;

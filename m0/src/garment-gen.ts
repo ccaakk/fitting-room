@@ -1,0 +1,220 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { relayEstimateCostCny, relayVersionParam, type AppConfig, type RelayConfig } from './config.ts';
+import { describeError, redactUrlsDeep, redactUrlsInText } from './http.ts';
+import { normalizeUploadImage } from './image-prep.ts';
+import { appendLedger, ensureRunsDir, RUNS_DIR } from './ledger.ts';
+import { downloadGenerated } from './pose-gen.ts';
+import {
+  buildGeminiImageBody,
+  runRelayRequest,
+  actualRelayCost,
+  sanitizeRelayRequest,
+  toDataUrl,
+} from './providers/relay-media.ts';
+import { RunBlockedError } from './run-service.ts';
+import type { RunRecorder } from './run-store.ts';
+import type { ProviderRunResult, WardrobeRunRecord } from './types.ts';
+import { describeGarmentDetail, findSubcategory } from './wardrobe.ts';
+
+export const GARMENT_ASPECT_RATIO = '1:1';
+export const GARMENT_RESOLUTION = '1K';
+
+export interface GarmentSource {
+  bytes: Buffer;
+  mime: string;
+}
+
+export type GarmentExecutor = (config: AppConfig, body: Record<string, unknown>) => Promise<ProviderRunResult>;
+
+/** 把裁剪图/单品照还原成干净的白底商品图。 */
+export function buildGarmentPrompt(subcategory: string, color?: string): string {
+  const detail = describeGarmentDetail(subcategory, color);
+  return [
+    `Extract the garment from Image 1 and turn it into a clean standalone product photo of ${detail}.`,
+    'If a person is wearing or holding the garment, remove the person, hands, body, other clothing and the background completely. Keep only this single garment.',
+    'Show it flat-laid or naturally standing upright, front view, centered, filling about 80% of the frame.',
+    'Keep the exact same color, pattern, print, buttons, zipper, collar, sleeve length, fabric texture and every design detail as in Image 1. Do not redesign or change the garment.',
+    'Pure plain white background with soft, even studio lighting and a subtle natural shadow. Photorealistic fabric texture.',
+    'No text, no logo, no watermark, no props, no extra items, no people.',
+    'Output a square product photo.',
+  ].join('\n');
+}
+
+/** 按当前中转协议组装请求体：gemini 走 inlineData，media 走 params.images（与姿势生成一致）。 */
+export function buildGarmentRequest(
+  prompt: string,
+  source: GarmentSource,
+  config: RelayConfig,
+): Record<string, unknown> {
+  if (source.bytes.length === 0) throw new Error('[garment] 参考图为空');
+
+  const model = config.model;
+  if (config.protocol === 'gemini') {
+    const images = [{ label: 'source', mime: source.mime, bytes: source.bytes }];
+    return buildGeminiImageBody(prompt, images, {
+      aspectRatio: GARMENT_ASPECT_RATIO,
+      imageSize: GARMENT_RESOLUTION,
+    });
+  }
+
+  const isBanana = /banana/i.test(model);
+  const params: Record<string, unknown> = {
+    images: [toDataUrl(source.bytes, source.mime)],
+    ...(isBanana
+      ? { aspectRatio: GARMENT_ASPECT_RATIO, imageSize: GARMENT_RESOLUTION }
+      : { aspect_ratio: GARMENT_ASPECT_RATIO, resolution: GARMENT_RESOLUTION, quality: 'auto' }),
+  };
+  const version = relayVersionParam(model, config.version);
+  if (version) params.version = version;
+  return { model, prompt, params };
+}
+
+/** 调用前检查凭证；缺 Key 时抛 RunBlockedError（400）。 */
+export function assertGarmentReady(config: AppConfig): void {
+  if (!config.relay.apiKey) {
+    throw new RunBlockedError('生成单品图需要 RELAY_API_KEY 或 SAMPLE_API_KEY');
+  }
+}
+
+function writeJson(path: string, value: unknown): void {
+  writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+}
+
+function makeGarmentRunId(): string {
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('.', '-').replace('Z', '');
+  const suffix = Math.random().toString(36).slice(2, 6);
+  return `garment-${stamp}-${suffix}`;
+}
+
+export interface GarmentGenerationInput {
+  /** 参考图：通常是照片里裁出来的单品图。 */
+  image: Buffer;
+  subcategory: string;
+  color?: string;
+  config: AppConfig;
+  /** 测试注入；默认走真实中转。 */
+  execute?: GarmentExecutor;
+  /** 测试用：改写运行目录和账本写入，避免碰真实 runs/。 */
+  runsDir?: string;
+  recordLedger?: (record: WardrobeRunRecord) => void;
+  /** 托管模式的记账/配额钩子；设置后替代 recordLedger。 */
+  recorder?: RunRecorder;
+}
+
+export interface GarmentGenerationOutcome {
+  record: WardrobeRunRecord;
+  /** 成功时为规范化后的 JPEG；失败时为空。 */
+  image?: Buffer;
+}
+
+/**
+ * 重新生成单品图：凭证检查 → 预留额度 → 保存脱敏请求 → 调中转生图 → 下载规范化 → 写运行记录和账本。
+ * 结果只返回给调用方，不落 result 文件（用户保存后由衣柜自己落盘）。
+ */
+export async function runGarmentImageGeneration(input: GarmentGenerationInput): Promise<GarmentGenerationOutcome> {
+  const { config, subcategory } = input;
+  assertGarmentReady(config);
+
+  let source: Buffer;
+  try {
+    source = await normalizeUploadImage(input.image);
+  } catch (error) {
+    throw new RunBlockedError(describeError(error), 400);
+  }
+
+  const color = input.color?.trim() ?? '';
+  const runsRoot = input.runsDir ?? RUNS_DIR;
+  const runId = makeGarmentRunId();
+  const startedAtMs = Date.now();
+  const startedAt = new Date(startedAtMs).toISOString();
+  const estimatedCostCny = relayEstimateCostCny(config.relay);
+
+  // 付费前预留额度：超限时在这里抛出，中转调用不会发生，也不建运行目录。
+  input.recorder?.reserve({
+    runId,
+    kind: 'garment',
+    provider: 'relay',
+    model: config.relay.model,
+    version: config.relay.version,
+    unitCostCny: estimatedCostCny,
+    estimatedCostCny,
+    startedAt,
+  });
+
+  if (input.runsDir) mkdirSync(runsRoot, { recursive: true });
+  else ensureRunsDir();
+  const runDir = join(runsRoot, runId);
+  mkdirSync(runDir, { recursive: true });
+
+  let result: ProviderRunResult = { status: 'failed', totalLatencyMs: 0, error: '未执行' };
+  let image: Buffer | undefined;
+
+  try {
+    const body = buildGarmentRequest(
+      buildGarmentPrompt(subcategory, color || undefined),
+      { bytes: source, mime: 'image/jpeg' },
+      config.relay,
+    );
+    writeJson(join(runDir, 'request.json'), sanitizeRelayRequest(body));
+    const execute = input.execute ?? runRelayRequest;
+    result = await execute(config, body);
+  } catch (error) {
+    result = {
+      status: 'failed',
+      totalLatencyMs: Date.now() - startedAtMs,
+      error: describeError(error),
+    };
+  }
+
+  if (result.status === 'succeeded' && result.resultUrl) {
+    try {
+      const downloaded = await downloadGenerated(result.resultUrl);
+      image = await normalizeUploadImage(downloaded);
+    } catch (error) {
+      image = undefined;
+      result = {
+        ...result,
+        status: 'failed',
+        error: `云端生成成功但结果图片处理失败：${describeError(error)}`,
+      };
+    }
+  }
+
+  const error = result.error ? redactUrlsInText(result.error) : undefined;
+  writeJson(
+    join(runDir, 'response.json'),
+    redactUrlsDeep({
+      providerTaskId: result.providerTaskId,
+      status: result.status,
+      usage: result.usage,
+      error,
+      rawSubmit: result.rawSubmit,
+      rawFinal: result.rawFinal,
+    }),
+  );
+
+  const subcategoryName = findSubcategory(subcategory)?.name ?? subcategory;
+  const record: WardrobeRunRecord = {
+    kind: 'garment',
+    runId,
+    provider: 'relay',
+    model: config.relay.model,
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    durationMs: Date.now() - startedAtMs,
+    status: result.status,
+    estimatedCostCny,
+    actualCostCny: actualRelayCost(result.usage),
+    providerTaskId: result.providerTaskId,
+    error,
+    estimatedSummary: `单品图 ${subcategoryName}${color ? ` ${color}` : ''} · ${config.relay.model}`,
+    subcategory,
+    ...(color ? { color } : {}),
+  };
+
+  writeJson(join(runDir, 'summary.json'), record);
+  if (input.recorder) input.recorder.settle(record);
+  else (input.recordLedger ?? appendLedger)(record);
+  return { record, image };
+}

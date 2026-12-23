@@ -1779,3 +1779,170 @@ test('tryon jobs run in the background, survive refresh and hide reserved histor
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('preview server parses a photo into wardrobe candidates and regenerates a garment image', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-photo-parse-'));
+  const store = new WardrobeStore(dir);
+  const base = makeConfig();
+  const config = { ...base, relay: { ...base.relay, visionModel: 'gemini-2.5-flash' } };
+  const seenVisionModels: Array<string | undefined> = [];
+  const seenRegenerate: Array<{ subcategory: string; color?: string }> = [];
+  const server = createPreviewServer({
+    config,
+    assets: ASSETS,
+    wardrobe: store,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    parseWardrobePhoto: async (input) => {
+      seenVisionModels.push(input.config.relay.visionModel);
+      return {
+        record: {
+          kind: 'vision',
+          runId: 'vision-1',
+          provider: 'relay',
+          model: 'gemini-2.5-flash',
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          durationMs: 1,
+          status: 'succeeded',
+          estimatedCostCny: 0.05,
+          estimatedSummary: '视觉识别 1 件 · gemini-2.5-flash',
+          itemCount: 1,
+        },
+        candidates: [
+          {
+            subcategory: 'tshirt',
+            category: 'tops',
+            color: '白色',
+            cropped: false,
+            image: await tinyJpeg('#ffffff'),
+          },
+        ],
+        warnings: ['提示'],
+      };
+    },
+    generateGarmentImage: async (input) => {
+      seenRegenerate.push({ subcategory: input.subcategory, color: input.color });
+      return {
+        record: {
+          kind: 'garment',
+          runId: 'garment-1',
+          provider: 'relay',
+          model: 'tt-image-2.5',
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          durationMs: 1,
+          status: 'succeeded',
+          estimatedCostCny: 0.05,
+          estimatedSummary: '单品图 T恤 白色 · tt-image-2.5',
+          subcategory: input.subcategory,
+          color: input.color,
+        },
+        image: await tinyJpeg('#00ff00'),
+      };
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const parsed = await jsonRequest(port, 'POST', '/api/wardrobe/parse-photo', { image: await jpegDataUrl() });
+    assert.equal(parsed.status, 200);
+    assert.deepEqual(parsed.json.warnings, ['提示']);
+    assert.equal(parsed.json.candidates.length, 1);
+    assert.equal(parsed.json.candidates[0].index, 0);
+    assert.equal(parsed.json.candidates[0].subcategory, 'tshirt');
+    assert.equal(parsed.json.candidates[0].category, 'tops');
+    assert.equal(parsed.json.candidates[0].color, '白色');
+    assert.equal(parsed.json.candidates[0].cropped, false);
+    assert.match(parsed.json.candidates[0].image, /^data:image\/jpeg;base64,/);
+    assert.deepEqual(seenVisionModels, ['gemini-2.5-flash']);
+
+    assert.equal((await jsonRequest(port, 'POST', '/api/wardrobe/parse-photo', {})).status, 400);
+    assert.equal(
+      (await jsonRequest(port, 'POST', '/api/wardrobe/parse-photo', { image: 'data:text/plain;base64,AAAA' })).status,
+      400,
+    );
+
+    const regenerated = await jsonRequest(port, 'POST', '/api/wardrobe/regenerate-garment', {
+      image: await jpegDataUrl(),
+      subcategory: 'tshirt',
+      color: ' 白色 ',
+    });
+    assert.equal(regenerated.status, 200);
+    assert.match(regenerated.json.image, /^data:image\/jpeg;base64,/);
+    assert.deepEqual(seenRegenerate, [{ subcategory: 'tshirt', color: '白色' }]);
+
+    assert.equal(
+      (await jsonRequest(port, 'POST', '/api/wardrobe/regenerate-garment', { image: await jpegDataUrl(), subcategory: 'nope' })).status,
+      400,
+    );
+    assert.equal(
+      (await jsonRequest(port, 'POST', '/api/wardrobe/regenerate-garment', { subcategory: 'tshirt' })).status,
+      400,
+    );
+
+    const boot = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.deepEqual(boot.json.vision, { available: true, model: 'gemini-2.5-flash' });
+    assert.equal(boot.json.relay.visionModel, 'gemini-2.5-flash');
+    assert.equal(boot.json.relay.visionConfigured, true);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('preview server reports photo parse errors: unconfigured vision model is 409, failed parse is 502', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-photo-parse-fail-'));
+  const store = new WardrobeStore(dir);
+  const plain = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    wardrobe: store,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+  });
+  await new Promise<void>((resolve) => plain.listen(0, WEB_HOST, resolve));
+  const plainPort = (plain.address() as { port: number }).port;
+  const failing = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    wardrobe: store,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    parseWardrobePhoto: async () => ({
+      record: {
+        kind: 'vision',
+        runId: 'vision-fail',
+        provider: 'relay',
+        model: 'gemini-2.5-flash',
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        durationMs: 1,
+        status: 'failed',
+        estimatedCostCny: 0.05,
+        estimatedSummary: '视觉识别 0 件 · gemini-2.5-flash',
+        error: '视觉模型返回的 JSON 无法解析',
+        itemCount: 0,
+      },
+      candidates: [],
+      warnings: [],
+    }),
+  });
+  await new Promise<void>((resolve) => failing.listen(0, WEB_HOST, resolve));
+  const failingPort = (failing.address() as { port: number }).port;
+  try {
+    const unconfigured = await jsonRequest(plainPort, 'POST', '/api/wardrobe/parse-photo', { image: await jpegDataUrl() });
+    assert.equal(unconfigured.status, 409);
+    assert.match(unconfigured.json.error, /视觉模型未配置/);
+    const boot = await jsonRequest(plainPort, 'GET', '/api/bootstrap');
+    assert.deepEqual(boot.json.vision, { available: false });
+
+    const failed = await jsonRequest(failingPort, 'POST', '/api/wardrobe/parse-photo', { image: await jpegDataUrl() });
+    assert.equal(failed.status, 502);
+    assert.match(failed.json.error, /JSON/);
+  } finally {
+    await new Promise<void>((resolve) => plain.close(() => resolve()));
+    await new Promise<void>((resolve) => failing.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

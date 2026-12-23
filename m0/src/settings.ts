@@ -51,6 +51,8 @@ export interface RelaySettings {
   protocol?: RelayProtocol;
   /** 自定义的可选 AI 模型列表（每条带接口协议）；未设置时用 DEFAULT_RELAY_MODELS。 */
   models?: RelayModelOption[];
+  /** 照片解析用的视觉理解模型（OpenAI 兼容 /v1/chat/completions）；未设置时回退环境变量。 */
+  visionModel?: string;
 }
 
 /** 网页保存时的增量修改：undefined 表示保持不变。 */
@@ -67,6 +69,8 @@ export interface RelaySettingsPatch {
   protocol?: RelayProtocol | '';
   /** undefined = 保持；[] = 移除覆盖（回退默认列表）；非空 = 规范化后设置。 */
   models?: RelayModelOptionInput[];
+  /** undefined = 保持；'' = 移除覆盖（回退环境变量）；其他 = 规范化后设置。 */
+  visionModel?: string;
 }
 
 /** 中转根地址：只接受 http(s)，去掉尾部斜杠以及误粘的 /v1 及之后任何接口路径。 */
@@ -176,7 +180,10 @@ export function resolveRelayConfig(defaults: RelayConfig, override: RelaySetting
   const protocol = override.protocol ?? defaults.protocol;
   const baseUrl = override.baseUrl ?? defaults.baseUrl;
   const apiKey = override.apiKey === '' ? undefined : (override.apiKey ?? defaults.apiKey);
-  return { ...defaults, apiKey, baseUrl, model, version, protocol };
+  const resolved: RelayConfig = { ...defaults, apiKey, baseUrl, model, version, protocol };
+  const visionModel = override.visionModel || defaults.visionModel;
+  if (visionModel) resolved.visionModel = visionModel;
+  return resolved;
 }
 
 function describeFile(file: string): string {
@@ -236,6 +243,10 @@ function parseOverride(label: string, parsed: unknown): RelaySettings {
     }
     override.protocol = raw.protocol;
   }
+  if (raw.visionModel !== undefined) {
+    if (typeof raw.visionModel !== 'string') throw new RelaySettingsError(`${name} 里的 relay.visionModel 必须是文本`);
+    if (raw.visionModel.trim()) override.visionModel = normalizeRelayModel(raw.visionModel);
+  }
   if (raw.models !== undefined) {
     // 读取时宽松：手改文件/库里坏掉的列表直接忽略（回退默认列表），不让 bootstrap 因脏数据整体失败。
     try {
@@ -284,6 +295,12 @@ export function mergeRelaySettings(current: RelaySettings, patch: RelaySettingsP
     const models = normalizeRelayModelOptions(patch.models);
     if (models.length > 0) next.models = models;
     else delete next.models;
+  }
+
+  if (patch.visionModel !== undefined) {
+    const visionModel = patch.visionModel.trim() ? normalizeRelayModel(patch.visionModel) : '';
+    if (visionModel) next.visionModel = visionModel;
+    else delete next.visionModel;
   }
 
   return next;

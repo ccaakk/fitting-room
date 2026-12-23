@@ -45,7 +45,7 @@ function insertRun(
   db: ReturnType<typeof openDb>,
   runId: string,
   userId: number,
-  kind: 'tryon' | 'pose',
+  kind: 'tryon' | 'pose' | 'vision' | 'garment',
   startedAt: string,
   status = 'succeeded',
 ): void {
@@ -164,6 +164,35 @@ test('pruneExpiredRuns 删除过期记录、run 目录和上传图，保留近�
       },
       { runsDeleted: 0, dirsDeleted: 0, orphansDeleted: 0, uploadsDeleted: 0, errors: 0 },
     );
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('pruneExpiredRuns 清理过期的视觉识别和单品图记录及目录', async () => {
+  const ctx = await setup();
+  try {
+    const paths = userPaths(ctx.dataDir, ctx.userId);
+    insertRun(ctx.db, 'vision-old-1', ctx.userId, 'vision', '2026-08-01T00:00:00.000Z');
+    insertRun(ctx.db, 'garment-old-2', ctx.userId, 'garment', '2026-08-15T00:00:00.000Z');
+    const visionDir = join(paths.runsDir, 'vision-old-1');
+    writeAgedFile(join(visionDir, 'summary.json'), '{}', OLD);
+    age(visionDir, OLD);
+    const garmentDir = join(paths.runsDir, 'garment-old-2');
+    writeAgedFile(join(garmentDir, 'summary.json'), '{}', OLD);
+    age(garmentDir, OLD);
+    insertRun(ctx.db, 'vision-new-1', ctx.userId, 'vision', '2026-12-01T00:00:00.000Z');
+
+    const result = pruneExpiredRuns(ctx.db, ctx.dataDir, { now: NOW });
+
+    assert.equal(result.runsDeleted, 2);
+    assert.equal(result.dirsDeleted, 2);
+    assert.equal(result.errors, 0);
+    assert.equal(rowExists(ctx.db, 'vision-old-1'), false);
+    assert.equal(rowExists(ctx.db, 'garment-old-2'), false);
+    assert.equal(rowExists(ctx.db, 'vision-new-1'), true);
+    assert.equal(existsSync(visionDir), false);
+    assert.equal(existsSync(garmentDir), false);
   } finally {
     ctx.cleanup();
   }
