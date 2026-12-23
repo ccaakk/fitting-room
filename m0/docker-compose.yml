@@ -13,7 +13,9 @@ services:
       DATA_DIR: /data
       PORT: "8787"
       HOST: 0.0.0.0
-      COOKIE_SECURE: "1"
+      # 未备案 HTTP 过渡期临时设 0：HTTP 明文下浏览器会丢弃带 Secure 的会话 cookie（登录后一刷新回登录页）。
+      # 切回 HTTPS（域名或 IP 证书）时必须改回 "1"。
+      COOKIE_SECURE: "0"
       TRUST_PROXY: "1"
     volumes:
       - fitting-data:/data
@@ -21,7 +23,8 @@ services:
       - "8787"
 
   caddy:
-    image: caddy:2
+    # 2.10+ 兼容之后切回 IP 证书（见 deploy/Caddyfile.compose）
+    image: caddy:2.10
     restart: unless-stopped
     depends_on:
       - app
