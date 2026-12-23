@@ -1530,11 +1530,12 @@ function serveAdminRunResult(res: ServerResponse, runId: string, hosted: HostedC
 /** 本地模式与托管模式共用的路由表；deps 在托管模式下已经是当前用户的作用域。 */
 async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps, url: URL): Promise<void> {
   const path = url.pathname;
-  if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
+  const isHeadOrGet = req.method === 'GET' || req.method === 'HEAD';
+  if (isHeadOrGet && (path === '/' || path === '/index.html')) {
     sendFile(res, join(WEB_DIR, 'index.html'), { noStore: true });
     return;
   }
-  if (req.method === 'GET' && (path === '/app.js' || path === '/style.css')) {
+  if (isHeadOrGet && (path === '/app.js' || path === '/style.css')) {
     sendFile(res, join(WEB_DIR, path.slice(1)), { noStore: true });
     return;
   }
@@ -1651,16 +1652,17 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, deps: Se
   const path = url.pathname;
   const method = req.method ?? 'GET';
 
-  // 静态页面、静态资源和健康检查：两种模式都无需登录。
-  if (method === 'GET' && (path === '/' || path === '/index.html')) {
+  // 静态页面、静态资源和健康检查：两种模式都无需登录；HEAD 按 HTTP 语义与 GET 同响应（body 由 Node 丢弃）。
+  const isHeadOrGet = method === 'GET' || method === 'HEAD';
+  if (isHeadOrGet && (path === '/' || path === '/index.html')) {
     sendFile(res, join(WEB_DIR, 'index.html'), { noStore: true });
     return;
   }
-  if (method === 'GET' && (path === '/app.js' || path === '/style.css')) {
+  if (isHeadOrGet && (path === '/app.js' || path === '/style.css')) {
     sendFile(res, join(WEB_DIR, path.slice(1)), { noStore: true });
     return;
   }
-  if (method === 'GET' && path === '/healthz') {
+  if (isHeadOrGet && path === '/healthz') {
     sendJson(res, 200, { ok: true });
     return;
   }

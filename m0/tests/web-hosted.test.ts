@@ -181,6 +181,10 @@ test('hosted server requires login for API and media but serves the page and hea
     const health = await call(ctx.port, 'GET', '/healthz');
     assert.equal(health.status, 200);
     assert.equal(health.json.ok, true);
+    const headPage = await call(ctx.port, 'HEAD', '/');
+    assert.equal(headPage.status, 200);
+    assert.equal(headPage.json, '');
+    assert.equal((await call(ctx.port, 'HEAD', '/healthz')).status, 200);
   } finally {
     await ctx.close();
   }
