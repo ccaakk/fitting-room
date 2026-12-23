@@ -33,16 +33,35 @@ function fail(message: string): never {
 }
 
 /**
- * 两种姿势风格共用的锁脸约束：身份保真放第一位，五官逐项列出，禁止美颜/平均化成通用脸。
- * 2K 分辨率下脸部像素更多，配合这些约束减少生成姿势的脸部漂移。
+ * 两种姿势风格共用的锁脸约束：把头和脸当作 Image 1 的只读区域做最小编辑，身份保真放第一位，
+ * 五官逐项列出，禁止美颜/平均化成通用脸。2K 分辨率下脸部像素更多，配合这些约束减少脸部漂移。
  */
 const IDENTITY_LOCK_LINES = [
-  'Identity preservation is the top priority: this is an edit of the source photo, not generating a new person.',
-  'Keep exactly the same person as in Image 1: same face shape, cheekbones, jawline and chin, eye shape, eye color and eye spacing, eyebrows, nose shape and width, lip shape, ears, hairline, hairstyle, skin tone, skin texture, and any moles or marks.',
+  'Image 1 is the only person reference. Treat the head, face and hair as a locked, read-only region copied from Image 1.',
+  'This is a minimal edit of Image 1, not generating a new person. Identity preservation is the top priority.',
+  'Keep exactly the same face as in Image 1: same face shape, cheekbones, jawline and chin, eye shape, eye color and eye spacing, eyebrows, nose shape and width, lip shape, ears, hairline, hairstyle, skin tone, skin texture, and any moles or marks.',
+  'Do not beautify or retouch the person, and do not redraw, blend or average the face into a generic or idealized face: do not slim the face, enlarge the eyes, smooth or lighten the skin, change age, or make the face more symmetrical.',
+  'Do not change the facial proportions, and keep the head and face at the same scale relative to the body and the frame as in Image 1.',
   'Keep the exact same real body shape, height, shoulder width, waist, hips, leg length and body proportions. Do not slim the body, lengthen the legs, or make the figure more idealized.',
-  'Do not beautify or retouch the person: do not slim the face, enlarge the eyes, smooth or lighten the skin, change age, or replace, blend or average the face into a generic or idealized face.',
-  'Do not change the facial proportions or expression, and keep the head and face at the same scale relative to the body and the frame as in Image 1.',
+  'The face is small in a full-body shot: still copy every facial feature faithfully from Image 1 instead of inventing a generic face.',
 ];
+
+/** 去 AI 味：要求真实相机直出质感，明确拒绝塑料皮肤、磨皮、HDR 等。 */
+const REAL_PHOTO_LINES = [
+  'Make it look like an unedited real photo straight out of a camera, not AI-generated: natural skin with visible pores, fine texture and small imperfections, slight natural asymmetry, individual hair strands.',
+  'No beauty filter, no airbrushed or plastic or waxy skin, no glowing complexion, no over-sharpening, no HDR, no oversaturated colors, no perfectly symmetrical face or exaggeratedly perfect features.',
+];
+
+const FINAL_FACE_CHECK =
+  'Final check: compare the face with Image 1 — it must be unambiguously the same individual; if not, redo the face so that it is.';
+
+function joinWithPreserve(lines: string[], extra: string): string {
+  if (extra) {
+    lines.push(`Additional requirements from the user (they may be in Chinese; follow them strictly together with the constraints above): ${extra}`);
+  }
+  lines.push(FINAL_FACE_CHECK);
+  return lines.join('\n');
+}
 
 /**
  * original：身份、服装、背景都不变，只改姿势；
@@ -56,42 +75,41 @@ export function buildPosePrompt(
   preservePrompt = '',
 ): string {
   const extra = preservePrompt.trim();
-  const withPreserve = (lines: string[]): string => {
-    if (extra) {
-      lines.push(`Additional requirements from the user (they may be in Chinese; follow them strictly together with the constraints above): ${extra}`);
-    }
-    return lines.join('\n');
-  };
   // 自定义动作的文字可能是中文，追加一句解释性提示，避免被忽略。
   const customLine = preset.custom
     ? 'The pose instruction above is a user description that may be written in Chinese; interpret it faithfully and apply it as the body pose while keeping every constraint above unchanged.'
     : null;
 
   if (style === 'studio') {
-    return withPreserve([
-      'You are editing a full-body source photo of one person to create a clean studio catalog photo.',
+    return joinWithPreserve([
+      'Edit Image 1 into a clean studio photo of the exact same person. Image 1 is the source photo and the only person reference.',
       ...IDENTITY_LOCK_LINES,
-      'Replace the entire outfit with a plain white crew-neck T-shirt, plain dark straight-leg trousers and plain white low-top sneakers. Remove the original clothing, hats, bags, jewelry and other accessories.',
-      'Place the person in front of a seamless plain bright white studio backdrop with soft, even studio lighting and a subtle natural floor shadow. Remove the original background completely.',
-      `Use this pose: ${preset.prompt}`,
+      'Change ONLY these three things, and nothing else:',
+      '1) Outfit: replace the entire outfit with a plain white crew-neck T-shirt, plain dark straight-leg trousers and plain white low-top sneakers. Remove the original clothing, hats, bags, jewelry and other accessories.',
+      '2) Background: Remove the original background completely. Place the person in front of a seamless plain bright white studio backdrop with soft, even studio lighting and a subtle natural floor shadow.',
+      `3) Pose: ${preset.prompt}`,
       ...(customLine ? [customLine] : []),
+      'Everything else stays exactly as in Image 1: the head, face, hair, skin tone and body shape are copied from Image 1, not regenerated.',
+      ...REAL_PHOTO_LINES,
       'Show the whole body from the top of the head to the feet, centered, with a little space above the head and below the feet. Do not crop the body.',
-      'The result must contain exactly one person, photorealistic and unretouched like a real fashion catalog photograph, with natural skin texture, realistic body proportions, natural hands, fingers, legs and feet.',
+      'The result must contain exactly one person, photorealistic and unretouched like a real photograph taken with a real camera, with natural skin texture, realistic body proportions, natural hands, fingers, legs and feet.',
       'No text, no logo, no watermark, no props, no extra people, no duplicated limbs, no extra fingers.',
-    ]);
+    ], extra);
   }
 
-  return withPreserve([
-    'You are editing a full-body fashion photo. Image 1 is the source photo of one person.',
+  return joinWithPreserve([
+    'Edit Image 1. Image 1 is the source photo of one person and the only person reference.',
     ...IDENTITY_LOCK_LINES,
-    'Keep the same outfit, shoes and accessories, with their exact colors, patterns, fit and details. Do not change the clothing.',
-    'Keep the same background, lighting and photographic style.',
     `Change only the pose: ${preset.prompt}`,
     ...(customLine ? [customLine] : []),
+    'Keep the same outfit, shoes and accessories, with their exact colors, patterns, fit and details. Do not change the clothing.',
+    'Keep the same background, lighting, camera angle and photographic style.',
+    'Everything else stays exactly as in Image 1: the head, face, hair, skin tone and body shape are copied from Image 1, not regenerated.',
+    ...REAL_PHOTO_LINES,
     'Show the whole body from the top of the head to the feet, with a little space above the head and below the feet. Do not crop the body.',
-    'The result must contain exactly one person, photorealistic and unretouched like a real photograph, with natural skin texture, realistic body proportions, natural hands, fingers, legs and feet.',
+    'The result must contain exactly one person, photorealistic and unretouched like a real photograph taken with a real camera, with natural skin texture, realistic body proportions, natural hands, fingers, legs and feet.',
     'No text, no logo, no watermark, no extra people, no duplicated limbs, no extra fingers.',
-  ]);
+  ], extra);
 }
 
 export function buildPoseRequest(

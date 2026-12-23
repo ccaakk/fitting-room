@@ -106,6 +106,17 @@ test('relay prompt demands exact garment colors and removal of original clothing
   assert.match(prompt, /never copy or swap colors, patterns or logos between different garment images/);
 });
 
+test('relay prompt keeps the face locked and asks for a real, non-AI-looking photo', () => {
+  const prompt = buildRelayPrompt(makeCase());
+  assert.match(prompt, /locked region copied from Image 1/);
+  assert.match(prompt, /generic or idealized face/);
+  assert.match(prompt, /not AI-generated/i);
+  assert.match(prompt, /visible pores/i);
+  assert.match(prompt, /plastic or waxy skin/i);
+  assert.match(prompt, /no HDR/i);
+  assert.match(prompt, /unretouched like a real photograph/i);
+});
+
 test('relay prompt describes accessories and coexists with a dress', () => {
   const promptFor = (categories: TestCase['garmentImages'][number]['categories'], detail?: string) =>
     buildRelayPrompt(makeCase({

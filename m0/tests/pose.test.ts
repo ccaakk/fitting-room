@@ -93,6 +93,24 @@ test('pose prompts make identity preservation the top priority with concrete fac
   }
 });
 
+test('both pose prompts name Image 1 as the reference, treat the face as locked and end with a face check', () => {
+  for (const mode of ['original', 'studio'] as const) {
+    const prompt = buildPosePrompt(findPosePreset('walking')!, mode);
+    assert.match(prompt, /Image 1 is the source photo/i);
+    assert.match(prompt, /locked, read-only region/i);
+    assert.match(prompt, /copied from Image 1, not regenerated/i);
+    assert.match(prompt, /Final check: compare the face with Image 1/i);
+    // 去 AI 味：真实照片质感 + 拒绝塑料皮肤/磨皮。
+    assert.match(prompt, /not AI-generated/i);
+    assert.match(prompt, /visible pores/i);
+    assert.match(prompt, /plastic or waxy skin/i);
+    assert.match(prompt, /no HDR/i);
+  }
+  const studio = buildPosePrompt(findPosePreset('studio-front')!, 'studio');
+  assert.match(studio, /Edit Image 1/i);
+  assert.match(studio, /Change ONLY these three things/i);
+});
+
 test('pose request carries one source image and tt-image parameters', async () => {
   const preset = findPosePreset('walking')!;
   const source = { bytes: await tinyJpeg(), mime: 'image/jpeg' };
