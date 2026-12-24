@@ -44,6 +44,10 @@
      * 或链接导入 { kind: 'import', assetId, previewUrl, filename, subcategory }。
      */
     upload: undefined,
+    /** 本次试衣的外套穿着方式：单品身份 → open | closed | half-open | draped；未记录按敞开。 */
+    outerwearWear: new Map(),
+    /** 本次试衣的包包携带方式：单品身份 → 携带方式；未记录按自然携带。 */
+    bagCarry: new Map(),
     /** 已选文件但还没选品类时暂存，选完品类自动读取，避免丢文件。 */
     pendingUploadFile: undefined,
     /** 商品链接解析：{ loading, seq, result, error, fallback }。 */
@@ -570,11 +574,30 @@
         if (select.value === '') delete attributes[field.key];
         else attributes[field.key] = field.numeric ? Number(select.value) : select.value;
         if (field.key === 'layer' && options.onLayerChange) options.onLayerChange();
+        if (options.onChange) options.onChange();
       });
       label.append(select);
       grid.append(label);
     }
     details.append(grid);
+    if (attributes?.occluded) {
+      const hintLabel = document.createElement('label');
+      hintLabel.className = 'garment-reconstruction-hint';
+      hintLabel.append('补全说明（可选）');
+      const hintInput = document.createElement('input');
+      hintInput.type = 'text';
+      hintInput.maxLength = 200;
+      hintInput.value = attributes.reconstructionHint || '';
+      hintInput.placeholder = '例如：纯白衬衫，不要羊毛内衬、不要格纹';
+      hintInput.setAttribute('aria-label', '补全说明（可选）');
+      hintInput.addEventListener('input', () => {
+        if (hintInput.value.trim()) attributes.reconstructionHint = hintInput.value;
+        else delete attributes.reconstructionHint;
+        if (options.onChange) options.onChange();
+      });
+      hintLabel.append(hintInput);
+      details.append(hintLabel);
+    }
     container.append(details);
   }
 
@@ -604,6 +627,7 @@
     if (attributes.layer !== undefined) parts.unshift(GARMENT_LAYER_LABELS[attributes.layer] ?? '');
     if (attributes.occluded) parts.push('被遮挡');
     if (attributes.visibleParts?.length) parts.push(`可见部位 ${attributes.visibleParts.join(', ')}`);
+    if (attributes.reconstructionHint) parts.push(`补全说明 ${attributes.reconstructionHint}`);
     if (attributes.reconstructed) parts.push('含推断部分');
     return parts.filter(Boolean).join(' · ');
   }
@@ -958,20 +982,73 @@
     return subcategoryOf(item.subcategory)?.category ?? item.category;
   }
 
-  /** 当前所有选中项（内置、衣柜、上传），带试衣类别。 */
+  /** 上装的穿着层：衣柜条目可显式指定，缺省时外套算外层、其余算内搭。 */
+  function upperLayerOf(category, attributes) {
+    const explicit = attributes?.layer;
+    if (explicit !== undefined) return explicit;
+    return category === 'outwear' ? 2 : 0;
+  }
+
+  /**
+   * 单品的穿着槽位：同一槽位只能留一件。
+   * 上装/外套按穿着层分为内搭、中间层、外层；配饰按品类各占一个槽位；
+   * 连衣裙占据全身槽位，与上装层、下装和鞋冲突（服务端也只允许连衣裙搭配配饰）。
+   */
+  function slotOf({ category, layer }) {
+    if (category === 'dresses') return 'dress';
+    if (category === 'tops' || category === 'outwear') {
+      return `upper:${layer !== undefined ? layer : upperLayerOf(category)}`;
+    }
+    if (category === 'bottoms') return 'bottom';
+    if (category === 'shoes') return 'shoes';
+    if (isAccessoryCategory(category)) return `accessory:${category}`;
+    return `category:${category}`;
+  }
+
+  /** 两个槽位是否不能同时存在：同槽互斥，连衣裙与非配饰的服装槽位互斥。 */
+  function slotsConflict(a, b) {
+    if (a === b) return true;
+    if (a === 'dress') return b.startsWith('upper:') || b === 'bottom' || b === 'shoes';
+    if (b === 'dress') return a.startsWith('upper:') || a === 'bottom' || a === 'shoes';
+    return false;
+  }
+
+  /** 当前所有选中项（内置、衣柜、上传），带试衣类别和穿着层。 */
   function selectionEntries() {
     const entries = [];
     for (const id of state.garmentIds) {
       const garment = state.garments.find((item) => item.id === id);
-      if (garment) entries.push({ kind: 'builtin', id, category: garment.category });
+      if (garment) {
+        entries.push({
+          kind: 'builtin',
+          id,
+          category: garment.category,
+          layer: upperLayerOf(garment.category, garment.garmentAttributes),
+        });
+      }
     }
     for (const id of state.wardrobeIds) {
       const item = wardrobeItemById(id);
-      if (item) entries.push({ kind: 'wardrobe', id, category: categoryOfWardrobeItem(item) });
+      if (item) {
+        const category = categoryOfWardrobeItem(item);
+        entries.push({
+          kind: 'wardrobe',
+          id,
+          category,
+          layer: upperLayerOf(category, item.garmentAttributes),
+        });
+      }
     }
     if (state.upload) {
       const sub = subcategoryOf(state.upload.subcategory);
-      if (sub) entries.push({ kind: 'upload', id: undefined, category: sub.category });
+      if (sub) {
+        entries.push({
+          kind: 'upload',
+          id: undefined,
+          category: sub.category,
+          layer: upperLayerOf(sub.category, state.upload.garmentAttributes),
+        });
+      }
     }
     return entries;
   }
@@ -984,23 +1061,17 @@
     return state.garmentIds.size + state.wardrobeIds.size + (state.upload ? 1 : 0);
   }
 
-  /** 选 category 这件时，otherCategory 是否冲突：连衣裙只和配饰叠加，配饰不驱赶任何东西。 */
-  function conflictsWith(category, otherCategory) {
-    if (category === 'dresses') return !isAccessoryCategory(otherCategory);
-    if (isAccessoryCategory(category)) return false;
-    return otherCategory === 'dresses';
-  }
-
-  /** 与 category 冲突、需要先清掉的选择；exclude 可排除某些项（如替换上传位、正在编辑的条目）。 */
-  function conflictingEntries(category, exclude) {
+  /** 与候选槽位冲突、需要先清掉的选择；exclude 可排除某些项（如替换上传位、正在编辑的条目）。 */
+  function conflictingEntries(category, layer, exclude) {
+    const slot = slotOf({ category, layer });
     return selectionEntries().filter(
-      (entry) => !(exclude && exclude(entry)) && conflictsWith(category, entry.category),
+      (entry) => !(exclude && exclude(entry)) && slotsConflict(slot, slotOf(entry)),
     );
   }
 
   /** 清掉冲突选择，返回清掉的条数；上传位被清时同步刷新。 */
-  function dropConflicts(category, exclude) {
-    const victims = conflictingEntries(category, exclude);
+  function dropConflicts(category, layer, exclude) {
+    const victims = conflictingEntries(category, layer, exclude);
     let uploadDropped = false;
     for (const entry of victims) {
       if (entry.kind === 'builtin') state.garmentIds.delete(entry.id);
@@ -1015,8 +1086,8 @@
     return victims.length;
   }
 
-  /** 统一的选择切换逻辑：连衣裙只和配饰叠加、受 maxGarments 上限约束。 */
-  function toggleSelection(kind, id, category) {
+  /** 统一的选择切换逻辑：同槽位替换、连衣裙与上装/下装互斥、受 maxGarments 上限约束。 */
+  function toggleSelection(kind, id, category, layer) {
     if (wardrobeLocked()) return false;
     const set = kind === 'builtin' ? state.garmentIds : state.wardrobeIds;
     if (set.has(id)) {
@@ -1024,12 +1095,12 @@
       clearError();
       return true;
     }
-    const removed = conflictingEntries(category).length;
+    const removed = conflictingEntries(category, layer).length;
     if (totalGarments() - removed >= state.maxGarments) {
       showError(`最多同时选择 ${state.maxGarments} 件衣服`);
       return false;
     }
-    if (removed > 0) dropConflicts(category);
+    if (removed > 0) dropConflicts(category, layer);
     clearError();
     set.add(id);
     return true;
@@ -1051,7 +1122,7 @@
       card.append(img, body);
       card.classList.toggle('selected', state.garmentIds.has(garment.id));
       card.addEventListener('click', () => {
-        if (!toggleSelection('builtin', garment.id, garment.category)) return;
+        if (!toggleSelection('builtin', garment.id, garment.category, garment.garmentAttributes?.layer)) return;
         renderGarments();
         renderWardrobe();
         renderCombo();
@@ -1277,7 +1348,7 @@
         card.setAttribute('aria-pressed', String(selectedNow));
         card.setAttribute('aria-label', `${item.name}${selectedNow ? '（已选）' : ''}`);
         const activate = () => {
-          if (!toggleSelection('wardrobe', item.id, item.category)) return;
+          if (!toggleSelection('wardrobe', item.id, categoryOfWardrobeItem(item), item.garmentAttributes?.layer)) return;
           renderGarments();
           renderWardrobe();
           renderCombo();
@@ -1302,6 +1373,7 @@
       );
       const badges = el('div', 'card-badges');
       appendGarmentAttributeBadges(badges, item.garmentAttributes);
+      if (item.frontShapeStale) badges.append(el('span', 'tag tag-warn', '单品图版型未同步'));
       if (badges.childElementCount > 0) body.append(badges);
       const bodyWrap = el('div', 'card-body-wrap');
       if (state.batchMode) {
@@ -1457,13 +1529,14 @@
     const isReplacing = Boolean(state.upload);
     // 替换上传位时，旧上传图要被新图替代，既不占名额也不参与冲突。
     const exclude = isReplacing ? (entry) => entry.kind === 'upload' : undefined;
-    const removed = conflictingEntries(sub.category, exclude).length;
+    const layer = upperLayerOf(sub.category);
+    const removed = conflictingEntries(sub.category, layer, exclude).length;
     const remaining = totalGarments() - (isReplacing ? 1 : 0) - removed;
     if (remaining >= state.maxGarments) {
       showError(`最多同时选择 ${state.maxGarments} 件衣服`);
       return false;
     }
-    if (removed > 0) dropConflicts(sub.category, exclude);
+    if (removed > 0) dropConflicts(sub.category, layer, exclude);
     state.upload = {
       kind: next.kind,
       ...(next.kind === 'import'
@@ -1774,7 +1847,144 @@
     return wrap;
   }
 
+  const OUTERWEAR_WEAR_OPTIONS = [
+    ['open', '敞开'],
+    ['closed', '扣上 / 拉上'],
+    ['half-open', '半开'],
+    ['draped', '披在肩上'],
+  ];
+
+  function selectionEntryKey(entry) {
+    return entry.kind === 'upload' ? 'upload' : `${entry.kind}:${entry.id}`;
+  }
+
+  function outerwearWearStyleOf(entry) {
+    return state.outerwearWear.get(selectionEntryKey(entry)) ?? 'open';
+  }
+
+  function selectionEntryLabel(entry) {
+    if (entry.kind === 'builtin') {
+      return state.garments.find((item) => item.id === entry.id)?.name ?? '内置单品';
+    }
+    if (entry.kind === 'wardrobe') {
+      return wardrobeItemById(entry.id)?.name ?? '衣柜单品';
+    }
+    return `上传图（${subcategoryOf(state.upload?.subcategory)?.name ?? '单品'}）`;
+  }
+
+  /** 选中的外套 → 本次试衣临时穿着方式；未选择时返回空数组。 */
+  function selectedOuterwearWear() {
+    return selectionEntries()
+      .filter((entry) => entry.category === 'outwear')
+      .map((entry) => ({
+        source: entry.kind,
+        ...(entry.kind === 'upload' ? {} : { id: entry.id }),
+        style: outerwearWearStyleOf(entry),
+      }));
+  }
+
+  /** 只有选中外套时显示；换掉外套后清掉旧记录，重新选中回到默认敞开。 */
+  function renderOuterwearWear() {
+    const wrap = $('outerwear-wear');
+    const list = $('outerwear-wear-list');
+    const outerwear = selectionEntries().filter((entry) => entry.category === 'outwear');
+    const activeKeys = new Set(outerwear.map(selectionEntryKey));
+    for (const key of state.outerwearWear.keys()) {
+      if (!activeKeys.has(key)) state.outerwearWear.delete(key);
+    }
+    list.textContent = '';
+    wrap.hidden = outerwear.length === 0;
+    if (outerwear.length === 0) return;
+
+    for (const entry of outerwear) {
+      const key = selectionEntryKey(entry);
+      const row = el('div', 'outerwear-wear-row');
+      row.append(el('span', 'outerwear-wear-name', selectionEntryLabel(entry)));
+      const options = el('div', 'chips');
+      const current = outerwearWearStyleOf(entry);
+      for (const [value, label] of OUTERWEAR_WEAR_OPTIONS) {
+        const button = el('button', 'chip', label);
+        button.type = 'button';
+        button.classList.toggle('active', current === value);
+        button.setAttribute('aria-pressed', String(current === value));
+        button.addEventListener('click', () => {
+          if (value === 'open') state.outerwearWear.delete(key);
+          else state.outerwearWear.set(key, value);
+          renderOuterwearWear();
+        });
+        options.append(button);
+      }
+      row.append(options);
+      list.append(row);
+    }
+  }
+
+  const BAG_CARRY_OPTIONS = [
+    ['', '自动（自然携带）'],
+    ['shoulder', '单肩背'],
+    ['crossbody', '斜挎'],
+    ['handheld', '手提'],
+    ['backpack', '双肩背'],
+    ['forearm', '手挽在臂弯'],
+    ['clutch', '手拿 / 夹在腋下'],
+    ['wrist', '挂在手腕'],
+    ['front', '背在胸前'],
+  ];
+
+  function bagCarryStyleOf(entry) {
+    return state.bagCarry.get(selectionEntryKey(entry)) ?? '';
+  }
+
+  /** 选中的包包里明确指定了携带方式的条目；自动时返回空数组。 */
+  function selectedBagCarry() {
+    return selectionEntries()
+      .filter((entry) => entry.category === 'bags')
+      .map((entry) => ({
+        source: entry.kind,
+        ...(entry.kind === 'upload' ? {} : { id: entry.id }),
+        style: bagCarryStyleOf(entry),
+      }))
+      .filter((item) => item.style);
+  }
+
+  /** 只有选中包包时显示；换掉包包后清掉旧记录，重新选中回到自然携带。 */
+  function renderBagCarry() {
+    const wrap = $('bag-carry');
+    const list = $('bag-carry-list');
+    const bags = selectionEntries().filter((entry) => entry.category === 'bags');
+    const activeKeys = new Set(bags.map(selectionEntryKey));
+    for (const key of state.bagCarry.keys()) {
+      if (!activeKeys.has(key)) state.bagCarry.delete(key);
+    }
+    list.textContent = '';
+    wrap.hidden = bags.length === 0;
+    if (bags.length === 0) return;
+
+    for (const entry of bags) {
+      const key = selectionEntryKey(entry);
+      const row = el('div', 'outerwear-wear-row');
+      row.append(el('span', 'outerwear-wear-name', selectionEntryLabel(entry)));
+      const select = document.createElement('select');
+      select.setAttribute('aria-label', `${selectionEntryLabel(entry)} 携带方式`);
+      for (const [value, label] of BAG_CARRY_OPTIONS) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        select.append(option);
+      }
+      select.value = bagCarryStyleOf(entry);
+      select.addEventListener('change', () => {
+        if (select.value) state.bagCarry.set(key, select.value);
+        else state.bagCarry.delete(key);
+      });
+      row.append(select);
+      list.append(row);
+    }
+  }
+
   function renderCombo() {
+    renderOuterwearWear();
+    renderBagCarry();
     comboEl.textContent = '';
     const model = currentModel();
     const pose = selectedPose(model);
@@ -1808,31 +2018,15 @@
     const caption = el('span', 'muted');
     caption.textContent = `${model.name}（${pose.label}）${names.length > 0 ? ` + ${names.join(' + ')}` : ' · 还没选衣服'}`;
     comboEl.append(caption);
-    const layerWarning = upperLayerTieWarning();
-    if (layerWarning) comboEl.append(el('span', 'hint is-warn', layerWarning));
-  }
-
-  /** 选中的上装/外套里有效层重复时，提醒用户叠穿顺序由选择顺序决定。 */
-  function upperLayerTieWarning() {
-    const layers = [];
-    for (const entry of selectionEntries()) {
-      if (entry.category !== 'tops' && entry.category !== 'outwear') continue;
-      const item = entry.kind === 'wardrobe' ? wardrobeItemById(entry.id) : undefined;
-      const explicit = item?.garmentAttributes?.layer;
-      const layer = explicit !== undefined ? explicit : entry.category === 'outwear' ? 2 : 0;
-      layers.push({ layer, name: item?.name ?? (entry.kind === 'upload' ? '上传图' : '内置衣服') });
+    const staleNames = [...state.wardrobeIds]
+      .map((id) => wardrobeItemById(id))
+      .filter((item) => item?.frontShapeStale)
+      .map((item) => item.name);
+    if (staleNames.length > 0) {
+      comboEl.append(
+        el('span', 'hint is-warn', `${staleNames.join('、')} 的单品图版型未同步，试衣可能仍按旧单品图的版型`),
+      );
     }
-    const seen = new Set();
-    const ties = new Set();
-    for (const { layer, name } of layers) {
-      if (seen.has(layer)) ties.add(layer);
-      seen.add(layer);
-    }
-    if (ties.size === 0) return '';
-    const names = layers
-      .filter(({ layer }) => ties.has(layer))
-      .map(({ name, layer }) => `${name}（${GARMENT_LAYER_LABELS[layer]}）`);
-    return `叠穿顺序按当前选择顺序处理（内层先、外层后）：${names.join('、')} 属于同一层，可到衣柜里调整穿着层。`;
   }
 
   function updateStart() {
@@ -1879,8 +2073,35 @@
     importAttributeHadValues = hasGarmentAttributes(copy);
     fillGarmentAttributeControls($('import-attributes'), copy, {
       open: importAttributeHadValues,
-      onLayerChange: () => fillGarmentAttributeControls($('import-attributes'), copy, { open: true }),
+      onLayerChange: () => fillGarmentAttributeControls($('import-attributes'), copy, { open: true, onChange: () => updateEditShapeHint() }),
+      onChange: () => updateEditShapeHint(),
     });
+  }
+
+  /** 版型属性的稳定签名，用来判断编辑草稿里的版型是否改动过。 */
+  function attributesSignature(attributes) {
+    if (!attributes) return '';
+    const keys = ['fit', 'silhouette', 'hemLandmark', 'sleeveLength', 'cuffLandmark', 'drape', 'layer', 'occluded', 'reconstructionHint', 'reconstructed'];
+    return JSON.stringify(keys.map((key) => attributes[key] ?? null).concat([(attributes.visibleParts ?? []).join(',')]));
+  }
+
+  /** 编辑弹窗：版型改过但正面图没重新生成时提示，引导先点“按当前版型重新生成”。 */
+  function updateEditShapeHint() {
+    const hint = $('edit-shape-hint');
+    if (!hint) return;
+    const item = state.importMode === 'edit' && state.editingWardrobeId
+      ? wardrobeItemById(state.editingWardrobeId)
+      : undefined;
+    const draft = state.editDraft;
+    if (!item || !draft) {
+      hint.hidden = true;
+      return;
+    }
+    const frontPending = draft.front && draft.front.kind === 'new';
+    const changed = attributesSignature(importAttributeDraft) !== attributesSignature(item.garmentAttributes);
+    const show = (changed || item.frontShapeStale) && !frontPending && !state.editRegenerating;
+    hint.hidden = !show;
+    hint.textContent = show ? '版型已改动，但正面单品图还没按新版型重新生成；直接保存后试衣可能仍按旧版型。建议先点「按当前版型重新生成」。' : '';
   }
 
   /** 表单里的属性提交值：有值发对象；编辑时原本有值又被清空则发 null；否则不带这个键。 */
@@ -2118,6 +2339,7 @@
       regenBtn.disabled = locked || Boolean(state.editRegenerating);
       regenBtn.textContent = state.editRegenerating ? '生成中…' : '按当前版型重新生成';
     }
+    updateEditShapeHint();
   }
 
   /**
@@ -2393,9 +2615,13 @@
       if (updatedColor && !state.wardrobeColors.includes(updatedColor)) {
         state.wardrobeColors = [...state.wardrobeColors, updatedColor];
       }
-      // 已选中的衣服改成连衣裙时，清掉其它冲突选择（保留配饰）。
-      if (categoryOfWardrobeItem(updated) === 'dresses' && state.wardrobeIds.has(id)) {
-        dropConflicts('dresses', (entry) => entry.kind === 'wardrobe' && entry.id === id);
+      // 已选中的衣服改了品类或穿着层时，按新槽位清掉其它冲突选择。
+      if (state.wardrobeIds.has(id)) {
+        dropConflicts(
+          categoryOfWardrobeItem(updated),
+          updated.garmentAttributes?.layer,
+          (entry) => entry.kind === 'wardrobe' && entry.id === id,
+        );
       }
       syncColorOptions();
       const keepDetail = state.detailId === id && !detailModal.hidden;
@@ -2454,13 +2680,14 @@
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `保存失败 HTTP ${response.status}`);
       addWardrobeItemToState(data.item);
-      // 新条目直接选中；若有冲突选择先清掉（配饰保留），加不下则不自动选中。
+      // 新条目直接选中；若有冲突选择先清掉，加不下则不自动选中。
       const newCategory = categoryOfWardrobeItem(data.item);
-      const removed = conflictingEntries(newCategory).length;
+      const newLayer = data.item.garmentAttributes?.layer;
+      const removed = conflictingEntries(newCategory, newLayer).length;
       if (totalGarments() - removed >= state.maxGarments) {
         showError(`最多同时选择 ${state.maxGarments} 件衣服，新衣服未自动选中`);
       } else {
-        if (removed > 0) dropConflicts(newCategory);
+        if (removed > 0) dropConflicts(newCategory, newLayer);
         state.wardrobeIds.add(data.item.id);
       }
       closeModalEl(importModal);
@@ -2814,7 +3041,7 @@
         },
       });
       if (locked) {
-        for (const select of attributesBox.querySelectorAll('select')) select.disabled = true;
+        for (const control of attributesBox.querySelectorAll('select, input')) control.disabled = true;
       }
       body.append(attributesBox);
       if (candidate.garmentAttributes?.occluded) {
@@ -3005,12 +3232,15 @@
     void parsePhotoImport();
   });
 
-  /** 改品类后，按旧品类补全过的单品图不再可信：回到原始裁剪图并去掉推断标记。 */
+  /** 改品类后，按旧品类补全过的单品图和说明不再可信：回到原始裁剪图并去掉推断标记。 */
   function invalidateReconstructedCandidate(candidate) {
-    if (!candidate.garmentAttributes?.reconstructed) return;
+    const reconstructed = Boolean(candidate.garmentAttributes?.reconstructed);
+    const hasHint = Boolean(candidate.garmentAttributes?.reconstructionHint);
+    if (!reconstructed && !hasHint) return;
     candidate.garmentAttributes = { ...candidate.garmentAttributes };
     delete candidate.garmentAttributes.reconstructed;
-    candidate.image = candidate.sourceImage;
+    delete candidate.garmentAttributes.reconstructionHint;
+    if (reconstructed) candidate.image = candidate.sourceImage;
   }
 
   async function regeneratePhotoCandidate(id) {
@@ -3643,6 +3873,15 @@
       gallery.append(box);
     }
     detailBody.append(gallery);
+    if (item.frontShapeStale) {
+      detailBody.append(
+        el(
+          'p',
+          'hint is-warn',
+          '版型改过了，但正面单品图还没按新版型重新生成；建议点「编辑 → 按当前版型重新生成」并保存后再试衣。',
+        ),
+      );
+    }
 
     const rows = [
       ['品类', `${groupOf(item.subcategory)?.name ?? ''} · ${item.subcategoryName ?? ''}`],
@@ -3831,12 +4070,16 @@
 
     const pose = selectedPose();
     const upload = buildUploadPayload();
+    const outerwearWear = selectedOuterwearWear();
+    const bagCarry = selectedBagCarry();
     const payload = {
       personId: state.personId,
       poseId: pose?.id,
       garmentIds: [...state.garmentIds],
       wardrobeIds: [...state.wardrobeIds],
       ...(upload ? { upload } : {}),
+      ...(outerwearWear.length > 0 ? { outerwearWear } : {}),
+      ...(bagCarry.length > 0 ? { bagCarry } : {}),
     };
 
     try {

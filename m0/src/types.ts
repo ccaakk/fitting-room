@@ -1,4 +1,4 @@
-import type { GarmentAttributes } from './garment-attributes.ts';
+import type { BagCarryStyle, GarmentAttributes, OuterwearWearStyle } from './garment-attributes.ts';
 
 export type ProviderName = 'bailian' | 'aidge' | 'relay';
 
@@ -40,6 +40,10 @@ export interface GarmentImageSpec {
   detail?: string;
   /** 真实版型、层次、遮挡属性；衣柜条目带，内置/上传衣服没有。 */
   garmentAttributes?: GarmentAttributes;
+  /** 本次试衣的外套穿着方式；只对 outwear 单品有效。 */
+  wearStyle?: OuterwearWearStyle;
+  /** 本次试衣的包包携带方式；只对 bags 单品有效。 */
+  carryStyle?: BagCarryStyle;
 }
 
 export interface CaseOptions {
@@ -57,6 +61,8 @@ export interface CaseOptions {
   relayAspectRatio?: string;
   relayVersion?: 'flare' | 'sunburst';
   relayResolution?: '1K' | '2K' | '4K';
+  /** 模特的保真补充关键词（导入模特时填写），试衣时与姿势生成一样附在锁脸后缀之前。 */
+  preservePrompt?: string;
 }
 
 export interface TestCase {

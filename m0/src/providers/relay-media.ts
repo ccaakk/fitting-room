@@ -2,8 +2,11 @@ import type { AppConfig } from '../config.ts';
 import { relayEstimateCostCny, relayVersionParam, type RelayConfig } from '../config.ts';
 import {
   describeGarmentAttributesEn,
+  describeGarmentShapeInstructionsEn,
   describeVisiblePartsEn,
   type GarmentVisiblePart,
+  type BagCarryStyle,
+  type OuterwearWearStyle,
 } from '../garment-attributes.ts';
 import { asRecord, describeError, errorSnippet, HttpError, requestJson, sleep } from '../http.ts';
 import type { ProviderRunResult, TestCase } from '../types.ts';
@@ -69,6 +72,70 @@ interface UpperLayerContext {
   innerVisibleParts?: GarmentVisiblePart[];
 }
 
+/** 带版型属性时不写 "cut"，避免模型照参考图抄剪裁；剪裁由提示词末尾的版型区块指定。 */
+function matchDetailsPhrase(hasShape: boolean): string {
+  return hasShape ? 'color, pattern and details' : 'color, pattern, cut and details';
+}
+
+/** 敞开以外的外套穿着方式；没有内搭时覆盖人物原有着装，而不是保留内搭。 */
+function styledOuterwearLine(
+  garment: TestCase['garmentImages'][number],
+  imageNo: number,
+  style: OuterwearWearStyle,
+  innerImageNo?: number,
+  innerVisibleParts?: GarmentVisiblePart[],
+): string {
+  const detail = garment.detail?.trim();
+  const phrase = matchDetailsPhrase(describeGarmentAttributesEn(garment.garmentAttributes) !== '');
+  const start = `Image ${imageNo}: ${detail ?? 'an outerwear piece'}.`;
+  const inner = innerImageNo
+    ? `the garment in Image ${innerImageNo} (the inner layer)`
+    : `the person's existing top`;
+  const keepInner = innerImageNo
+    ? `Keep the inner garment on the person; do not replace, remove or restyle it.`
+    : `Keep the person's pose, body and the rest of their outfit unchanged.`;
+
+  if (style === 'closed') {
+    const covered = innerImageNo
+      ? `Keep the inner garment on but mostly covered; let it show only where it naturally peeks out at the collar, cuffs or hem.`
+      : `The existing top is mostly covered and should show only where it naturally peeks out at the collar, cuffs or hem.`;
+    return `${start} Put this jacket or coat on over ${inner} and wear it fully closed: fasten its buttons or zip it up according to its own closure so the front is closed. ${covered} ${keepInner} Do not copy this garment's fabric, colour or collar over the inner garment. Show natural thickness and folds, matching this garment's ${phrase}.`;
+  }
+  if (style === 'half-open') {
+    const opening = innerImageNo
+      ? `leaving an open section that shows the inner garment underneath. Keep the inner garment on and visible through the opening; do not replace, remove or restyle it.`
+      : `leaving part of the person's existing top visible through the opening. Keep the existing top otherwise unchanged.`;
+    return `${start} Put this jacket or coat on over ${inner} and wear it half-open: fasten or zip only part of the front (for example, button or zip it halfway), ${opening} Do not copy this garment's fabric, colour or collar over the inner garment. Show real layering with natural thickness and folds, matching this garment's ${phrase}.`;
+  }
+  if (style === 'draped') {
+    const visible = describeVisiblePartsEn(innerVisibleParts) || 'collar, cuffs and hem where they show';
+    const innerRule = innerImageNo
+      ? `Keep the inner garment on and visible, including its ${visible}; do not replace, remove or restyle it.`
+      : `Keep the existing top visible and unchanged.`;
+    return `${start} Drape this jacket or coat over the person's shoulders without putting the arms through the sleeves; both sleeves hang naturally down at the sides and the front stays open. ${innerRule} Keep the person's arms and hands as in Image 1. Match this garment's ${phrase}.`;
+  }
+  return start;
+}
+
+/** 指定包包的携带方式；未指定时沿用旧的「自然携带」文案。 */
+function bagCarryLine(
+  imageNo: number,
+  detail: string | undefined,
+  style: BagCarryStyle,
+): string {
+  const actions: Record<BagCarryStyle, string> = {
+    shoulder: 'Wear this bag on one shoulder, with the strap resting on the shoulder and the bag hanging at the person\'s side.',
+    crossbody: 'Wear this bag crossbody, with the strap crossing the torso diagonally and the bag resting at the opposite hip.',
+    handheld: 'Have the person hold this bag by its top handle in one hand, with the bag hanging at their side.',
+    backpack: 'Have the person wear this bag on their back with both shoulder straps on.',
+    forearm: 'Carry this bag hooked over the forearm at the crook of the elbow, with the handles resting at the inner elbow.',
+    clutch: 'Have the person hold this bag in one hand or tuck it under the arm against the body.',
+    wrist: 'Hang this bag from the person\'s wrist by its strap or short handle.',
+    front: 'Wear this bag crossbody with the strap crossing the torso and the bag positioned in front of the chest.',
+  };
+  return `Image ${imageNo}: ${detail ?? 'a bag'}. ${actions[style]} Keep the bag's color, shape and details exact. Adjust only the arm or shoulder position needed to carry it; keep the rest of the pose, body and clothing unchanged. Do not add other bags or props.`;
+}
+
 function layeredGarmentLine(
   garment: TestCase['garmentImages'][number],
   imageNo: number,
@@ -78,8 +145,12 @@ function layeredGarmentLine(
   const detail = garment.detail?.trim();
   const innerNo = context.innerImageNo;
   const visible = describeVisiblePartsEn(context.innerVisibleParts) || 'collar, cuffs and hem where they show';
-  const rules = `Keep that inner garment on the person; do not replace, remove, hide or restyle it. Keep the inner garment's ${visible} visible; do not copy this garment's fabric, colour or collar over the inner garment's visible parts. Show real layering with natural thickness and folds at the neckline, cuffs and hem, matching this garment's color, pattern, cut and details.`;
+  const phrase = matchDetailsPhrase(describeGarmentAttributesEn(garment.garmentAttributes) !== '');
+  const rules = `Keep that inner garment on the person; do not replace, remove, hide or restyle it. Keep the inner garment's ${visible} visible; do not copy this garment's fabric, colour or collar over the inner garment's visible parts. Show real layering with natural thickness and folds at the neckline, cuffs and hem, matching this garment's ${phrase}.`;
   if (has('outwear')) {
+    if (garment.wearStyle && garment.wearStyle !== 'open') {
+      return styledOuterwearLine(garment, imageNo, garment.wearStyle, innerNo, context.innerVisibleParts);
+    }
     return `Image ${imageNo}: ${detail ?? 'an outerwear piece'}. Put this jacket or coat on over the garment in Image ${innerNo} (the inner layer). ${rules}`;
   }
   if (has('tops')) {
@@ -104,7 +175,8 @@ function describeGarmentBase(
   }
   if (has('tops') && (has('bottoms') || has('shoes'))) {
     const items = ['top', 'bottom', 'shoes'].filter((item) => (item === 'top' ? has('tops') : item === 'bottom' ? has('bottoms') : has('shoes')));
-    return `Image ${imageNo}: a set of items. Dress the person in every item shown in this image (${items.join(', ')}), matching each item's color, pattern, cut and details.`;
+    const phrase = matchDetailsPhrase(describeGarmentAttributesEn(garment.garmentAttributes) !== '');
+    return `Image ${imageNo}: a set of items. Dress the person in every item shown in this image (${items.join(', ')}), matching each item's ${phrase}.`;
   }
   // 已有内层上装/外套时，外层必须叠在内层之上，不能再说「替换上衣」。
   if (layer) {
@@ -112,13 +184,18 @@ function describeGarmentBase(
     if (layered) return layered;
   }
   if (has('outwear')) {
+    if (garment.wearStyle && garment.wearStyle !== 'open') {
+      return styledOuterwearLine(garment, imageNo, garment.wearStyle);
+    }
     return `Image ${imageNo}: ${detail ?? 'an outerwear piece'}. Put this jacket or coat over the person's existing top, keeping the top underneath visible.`;
   }
   if (has('tops')) {
-    return `Image ${imageNo}: ${detail ?? 'a top garment'}. Replace the person's top with this garment, matching its color, pattern, cut and details.`;
+    const phrase = matchDetailsPhrase(describeGarmentAttributesEn(garment.garmentAttributes) !== '');
+    return `Image ${imageNo}: ${detail ?? 'a top garment'}. Replace the person's top with this garment, matching its ${phrase}.`;
   }
   if (has('bottoms')) {
-    return `Image ${imageNo}: ${detail ?? 'a bottom garment'}. Replace the person's trousers or skirt with this garment, matching its color, pattern, cut and details.`;
+    const phrase = matchDetailsPhrase(describeGarmentAttributesEn(garment.garmentAttributes) !== '');
+    return `Image ${imageNo}: ${detail ?? 'a bottom garment'}. Replace the person's trousers or skirt with this garment, matching its ${phrase}.`;
   }
   if (has('shoes')) {
     return `Image ${imageNo}: ${detail ?? 'shoes'}. Replace the person's footwear with these shoes, matching their color and details.`;
@@ -136,24 +213,13 @@ function describeGarmentBase(
     return `Image ${imageNo}: ${detail ?? 'a scarf'}. Put this scarf around the person's neck over the existing clothing, matching its color, pattern and details. Keep the rest of the outfit unchanged.`;
   }
   if (has('bags')) {
+    if (garment.carryStyle) return bagCarryLine(imageNo, detail, garment.carryStyle);
     return `Image ${imageNo}: ${detail ?? 'a bag'}. Have the person carry this bag naturally (on the shoulder, across the body or in hand as the pose allows), matching its color, shape and details. Do not change the pose, clothing or hands otherwise.`;
   }
   if (has('socks')) {
     return `Image ${imageNo}: ${detail ?? 'socks'}. Put these socks on the person's feet, matching their color and details. Keep the person's shoes and the rest of the outfit unchanged.`;
   }
   return `Image ${imageNo}: ${detail ?? 'an item to wear'}. Put this item on the person, matching its color, pattern and details. Keep the person's other clothing unchanged.`;
-}
-
-/** 带版型属性的单品追加一句权威说明：属性描述覆盖参考图里看到的剪裁和长短。 */
-function describeGarment(
-  garment: TestCase['garmentImages'][number],
-  index: number,
-  layer?: UpperLayerContext,
-): string {
-  const line = describeGarmentBase(garment, index, layer);
-  const shape = describeGarmentAttributesEn(garment.garmentAttributes);
-  if (!shape) return line;
-  return `${line} This garment's fit and shape must be exactly: ${shape}; this description is authoritative and overrides the reference photo where they differ.`;
 }
 
 /**
@@ -169,8 +235,8 @@ export const BODY_LOCK_LINE =
 
 /** 试衣时衣服按描述上身：带版型属性以属性为准，没有属性时按参考图；身体不为了迁就衣服而改变。 */
 export const TRYON_FIT_LINES = [
-  'Fit every garment as its description states it: its width, length, cut, sleeve length, and where the hem and cuffs sit on the body. Where a garment line below gives a fit or shape description, that description is authoritative and overrides the reference photo; otherwise match the reference photo exactly. Do not slim, shorten, lengthen, crop, tuck in, blouse, flare or restyle a garment beyond its described shape to make it look more flattering or to make it fit better.',
-  'Keep shoulder seams at the natural shoulder. A loose or oversized garment must keep visible excess fabric and natural folds; a slim garment stays slim without altering the person. Preserve natural wrinkles and imperfect drape, and use each garment\'s described shape, or the reference photo\'s own proportions when none is given, rather than a generic ideal silhouette.',
+  'Fit every garment as its description states it: its width, length, cut, sleeve length, and where the hem and cuffs sit on the body. Where the GARMENT FIT AND SHAPE section or a garment line gives a fit or shape description, that description is authoritative and overrides the reference photo; otherwise match the reference photo exactly. Do not slim, shorten, lengthen, crop, tuck in, blouse, flare or restyle a garment beyond its described shape to make it look more flattering or to make it fit better.',
+  'Keep shoulder seams at the natural shoulder unless a garment is explicitly described as oversized or dropped-shoulder. A loose or oversized garment must keep visible excess fabric and natural folds; a slim garment stays slim without altering the person. Preserve natural wrinkles and imperfect drape, and use each garment\'s described shape, or the reference photo\'s own proportions when none is given, rather than a generic ideal silhouette.',
   'Clothing conforms to this unchanged body; never change the body to make a garment look better or to make it fit. If the described garment fits loosely or tightly, show that on the body as it is.',
 ];
 
@@ -190,8 +256,26 @@ export function buildRelayPrompt(testCase: TestCase): string {
     });
   }
   const garments = testCase.garmentImages.map((garment, index) =>
-    describeGarment(garment, index, layerByIndex.get(index)),
+    describeGarmentBase(garment, index, layerByIndex.get(index)),
   );
+  // 版型要求单独成块，放到提示词靠后（在身体/脸锁定之前）：模型对末尾指令更敏感，
+  // 且带版型属性的单品已在上面去掉了「按参考图抄 cut」的说法，这里明确以文字为准。
+  const shapeLines = testCase.garmentImages.flatMap((garment, index) => {
+    const instructions = describeGarmentShapeInstructionsEn(garment.garmentAttributes);
+    if (instructions.length === 0) return [];
+    const detail = garment.detail?.trim() || 'this garment';
+    return [`- Image ${index + 2} (${detail}): ${instructions.join(' ')}`];
+  });
+  const shapeBlock =
+    shapeLines.length > 0
+      ? [
+          'GARMENT FIT AND SHAPE — HIGHEST PRIORITY. These requirements override the width, cut and length visible in the garment reference photos:',
+          ...shapeLines,
+          "Draw every listed garment on the person with exactly this shape, even where its reference photo shows a different cut; do not keep the reference photo's proportions for these garments.",
+        ]
+      : [];
+
+  const preservePrompt = testCase.options?.preservePrompt?.trim() ?? '';
 
   return [
     'You are editing a fashion photo. Image 1 is the person; the other images are garment reference photos.',
@@ -206,6 +290,12 @@ export function buildRelayPrompt(testCase: TestCase): string {
     ...garments.map((line) => `- ${line}`),
     'The final image must show exactly one person, full body, keeping the pose and viewing angle from image 1, photorealistic and unretouched like a real photograph taken with a real camera.',
     'No text, no logo, no watermark, no extra people, no duplicated limbs or hands.',
+    ...shapeBlock,
+    ...(preservePrompt
+      ? [
+          `Additional requirements from the user (they may be in Chinese; follow them strictly together with the constraints above and keep the face unchanged): ${preservePrompt}`,
+        ]
+      : []),
     BODY_LOCK_LINE,
     FACE_IDENTITY_SUFFIX,
   ].join('\n');

@@ -107,6 +107,14 @@ test('relay prompt demands exact garment colors and removal of original clothing
   assert.match(prompt, /never copy or swap colors, patterns or logos between different garment images/);
 });
 
+test('relay prompt appends the model preserve prompt before the face lock', () => {
+  const prompt = buildRelayPrompt(makeCase({ options: { preservePrompt: '  右眼角有痣，脸型偏圆  ' } }));
+  assert.match(prompt, /Additional requirements from the user .*右眼角有痣，脸型偏圆/);
+  assert.ok(prompt.indexOf('右眼角有痣，脸型偏圆') < prompt.indexOf(FACE_IDENTITY_SUFFIX));
+  assert.ok(prompt.endsWith(FACE_IDENTITY_SUFFIX));
+  assert.doesNotMatch(buildRelayPrompt(makeCase()), /Additional requirements from the user/);
+});
+
 test('relay prompt locks body proportions and keeps the real garment fit', () => {
   const prompt = buildRelayPrompt(makeCase());
   assert.match(prompt, /same real body: same height, shoulder width, waist, hips/);
@@ -126,10 +134,19 @@ test('relay prompt treats garment fit attributes as authoritative over the refer
       },
     ],
   }));
-  assert.match(
-    prompt,
-    /This garment's fit and shape must be exactly: oversized fit, boxy cut, hem ends at the hip; this description is authoritative and overrides the reference photo/,
-  );
+  assert.match(prompt, /GARMENT FIT AND SHAPE — HIGHEST PRIORITY/);
+  assert.match(prompt, /Image 2 \(a white shirt, oversized fit, boxy cut, hem ends at the hip\): It is deliberately oversized/);
+  assert.match(prompt, /shoulder seams falling beyond the natural shoulder/);
+  assert.match(prompt, /The hem must end exactly at the hip bone/);
+  // 带版型的单品行不能再说“按参考图抄 cut”，否则和末尾的版型区块打架。
+  assert.match(prompt, /Replace the person's top with this garment, matching its color, pattern and details\./);
+  assert.doesNotMatch(prompt, /matching its color, pattern, cut and details/);
+  // 版型区块在单品列表之后、身体和脸的锁定之前。
+  const shapeIndex = prompt.lastIndexOf('GARMENT FIT AND SHAPE — HIGHEST PRIORITY');
+  const bodyLockIndex = prompt.indexOf('Keep the same real body: same height, shoulder width, waist, hips');
+  assert.ok(shapeIndex > prompt.indexOf('- Image 2:'));
+  assert.ok(shapeIndex < bodyLockIndex);
+  assert.ok(bodyLockIndex < prompt.indexOf(FACE_IDENTITY_SUFFIX));
   assert.match(prompt, /or the reference photo's own proportions when none is given/);
 });
 
@@ -157,6 +174,92 @@ test('relay prompt layers an outer top over an inner top instead of replacing it
   assert.match(prompt, /Image 3: a beige knitwear, loose fit\. Layer this garment over the garment in Image 2/);
   assert.match(prompt, /Keep the inner garment's collar, cuff visible/);
   assert.doesNotMatch(prompt, /Image 3: .*Replace the person's top/);
+});
+
+test('relay prompt follows the selected outerwear wear style', () => {
+  const makeLayered = (wearStyle?: 'open' | 'closed' | 'half-open' | 'draped') => buildRelayPrompt(makeCase({
+    mode: 'outfit',
+    garmentImages: [
+      {
+        asset: { url: 'https://example.com/shirt.jpg' },
+        categories: ['tops'],
+        detail: 'a white shirt',
+        garmentAttributes: { layer: 0, visibleParts: ['collar', 'cuff'] },
+      },
+      {
+        asset: { url: 'https://example.com/coat.jpg' },
+        categories: ['outwear'],
+        detail: 'a black coat',
+        ...(wearStyle ? { wearStyle } : {}),
+      },
+    ],
+  }));
+
+  const open = makeLayered();
+  assert.match(open, /Put this jacket or coat on over the garment in Image 2 \(the inner layer\)/);
+  assert.match(open, /Keep the inner garment's collar, cuff visible/);
+  assert.equal(makeLayered('open'), open);
+
+  const closed = makeLayered('closed');
+  assert.match(closed, /wear it fully closed: fasten its buttons or zip it up/);
+  assert.match(closed, /mostly covered/);
+  assert.doesNotMatch(closed, /Keep the inner garment's collar, cuff visible/);
+
+  const halfOpen = makeLayered('half-open');
+  assert.match(halfOpen, /wear it half-open: fasten or zip only part of the front/);
+  assert.match(halfOpen, /shows the inner garment underneath/);
+
+  const draped = makeLayered('draped');
+  assert.match(draped, /Drape this jacket or coat over the person's shoulders without putting the arms through the sleeves/);
+  assert.match(draped, /both sleeves hang naturally down at the sides/);
+
+  const singleClosed = buildRelayPrompt(makeCase({
+    mode: 'single',
+    garmentImages: [{
+      asset: { url: 'https://example.com/coat.jpg' },
+      categories: ['outwear'],
+      detail: 'a black coat',
+      wearStyle: 'closed',
+    }],
+  }));
+  assert.match(singleClosed, /over the person's existing top and wear it fully closed/);
+  assert.doesNotMatch(singleClosed, /keeping the top underneath visible/);
+});
+
+test('relay prompt follows the selected bag carry style', () => {
+  const bagCase = (carryStyle?: 'shoulder' | 'crossbody' | 'handheld' | 'backpack' | 'forearm' | 'clutch' | 'wrist' | 'front') =>
+    buildRelayPrompt(makeCase({
+      garmentImages: [{
+        asset: { url: 'https://example.com/bag.jpg' },
+        categories: ['bags'],
+        detail: 'a black handbag',
+        ...(carryStyle ? { carryStyle } : {}),
+      }],
+    }));
+
+  const natural = bagCase();
+  assert.match(natural, /carry this bag naturally/);
+  assert.doesNotMatch(natural, /carry this bag crossbody/);
+
+  const expected: Array<[
+    'shoulder' | 'crossbody' | 'handheld' | 'backpack' | 'forearm' | 'clutch' | 'wrist' | 'front',
+    RegExp,
+  ]> = [
+    ['shoulder', /Wear this bag on one shoulder/],
+    ['crossbody', /Wear this bag crossbody/],
+    ['handheld', /hold this bag by its top handle/],
+    ['backpack', /wear this bag on their back with both shoulder straps/],
+    ['forearm', /hooked over the forearm at the crook of the elbow/],
+    ['clutch', /hold this bag in one hand or tuck it under the arm/],
+    ['wrist', /Hang this bag from the person's wrist/],
+    ['front', /bag positioned in front of the chest/],
+  ];
+  for (const [style, pattern] of expected) {
+    const prompt = bagCase(style);
+    assert.match(prompt, pattern, style);
+    assert.doesNotMatch(prompt, /carry this bag naturally/, style);
+    assert.match(prompt, /Keep the bag's color, shape and details exact/);
+  }
 });
 
 test('relay prompt keeps the face locked at the end and asks for a real, non-AI-looking photo', () => {

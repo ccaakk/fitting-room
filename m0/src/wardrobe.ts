@@ -293,6 +293,8 @@ export interface WardrobeItem {
   notes?: string;
   /** 版型、层次、遮挡等属性；旧条目可能没有。 */
   garmentAttributes?: GarmentAttributes;
+  /** 当前正面单品图对应的版型描述（describeGarmentAttributesEn）；undefined = 旧数据/未知，不提示过期。 */
+  frontShapeText?: string;
   /** 槽位 → 相对 ROOT 的图片路径。front 必有，back/细节可选。 */
   images: Partial<Record<WardrobeSlot, string>>;
   createdAt: string;
@@ -521,6 +523,8 @@ export class WardrobeStore {
       link: normalized.link,
       notes: normalized.notes,
       ...(normalized.garmentAttributes ? { garmentAttributes: normalized.garmentAttributes } : {}),
+      // 新建时正面图和版型同时确定，视为已同步。
+      frontShapeText: describeGarmentAttributesEn(normalized.garmentAttributes ?? undefined),
       images,
       createdAt: new Date().toISOString(),
     };
@@ -597,6 +601,14 @@ export class WardrobeStore {
       // 请求没带 garmentAttributes 时保留原值；显式 null 才清空。
       if (normalized.garmentAttributes === null) delete updated.garmentAttributes;
       else if (normalized.garmentAttributes !== undefined) updated.garmentAttributes = normalized.garmentAttributes;
+      // 正面图换了（上传/重生成）就重新同步；只改版型属性不换图时保留旧描述，从而标记为过期。
+      const nextShapeText = describeGarmentAttributesEn(updated.garmentAttributes);
+      if (Object.prototype.hasOwnProperty.call(imageChanges, 'front') && imageChanges.front !== null) {
+        updated.frontShapeText = nextShapeText;
+      } else if (nextShapeText !== describeGarmentAttributesEn(current.garmentAttributes)) {
+        updated.frontShapeText =
+          current.frontShapeText !== undefined ? current.frontShapeText : describeGarmentAttributesEn(current.garmentAttributes);
+      }
       const nextItems = [...this.items];
       nextItems[currentIndex] = updated;
       this.persist(nextItems);
@@ -656,6 +668,14 @@ export class WardrobeStore {
     rmSync(join(this.imagesDir, id), { recursive: true, force: true });
     return true;
   }
+}
+
+/** 版型属性改过但正面单品图还没按新版型重生成；旧数据（无 frontShapeText）不算过期。 */
+export function isFrontShapeStale(
+  item: Pick<WardrobeItem, 'garmentAttributes' | 'frontShapeText'>,
+): boolean {
+  if (item.frontShapeText === undefined) return false;
+  return item.frontShapeText !== describeGarmentAttributesEn(item.garmentAttributes);
 }
 
 /** 测试和调试用：清空目录下的衣柜数据。 */

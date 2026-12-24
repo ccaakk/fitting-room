@@ -68,9 +68,27 @@ test('garment prompt preserves real proportions and reconstructs occluded inner 
   assert.match(occluded, /shows only the visible parts of this garment \(collar, cuff\)/);
   assert.match(occluded, /Reconstruct a complete/);
   assert.match(occluded, /Never copy the covering garment/);
+  assert.doesNotMatch(occluded, /USER NOTES FOR THE HIDDEN PARTS/);
+
+  const hinted = buildGarmentPrompt('shirt', '白色', {
+    occluded: true,
+    visibleParts: ['collar', 'cuff'],
+    reconstructionHint: '纯白衬衫，不要羊毛内衬',
+  });
+  assert.match(hinted, /USER NOTES FOR THE HIDDEN PARTS/);
+  assert.match(hinted, /纯白衬衫，不要羊毛内衬/);
+  assert.match(hinted, /authoritative over guesses from the visible parts/);
+  assert.match(hinted, /or invent hidden details the notes rule out/);
+
+  // 非遮挡单品即使带了说明，也不能进入提示词。
+  const notOccluded = buildGarmentPrompt('shirt', '白色', { reconstructionHint: '不要羊毛内衬' });
+  assert.doesNotMatch(notOccluded, /USER NOTES FOR THE HIDDEN PARTS/);
+  assert.doesNotMatch(notOccluded, /不要羊毛内衬/);
 
   const shaped = buildGarmentPrompt('knit', 'beige', { fit: 'loose', hemLandmark: 'hip' });
-  assert.match(shaped, /fit and shape must be exactly: loose fit, hem ends at the hip/);
+  assert.match(shaped, /GARMENT FIT AND SHAPE — HIGHEST PRIORITY/);
+  assert.match(shaped, /hangs loosely away from the body/);
+  assert.match(shaped, /The hem must end exactly at the hip bone/);
   assert.match(shaped, /authoritative and overrides the cut visible in Image 1/);
   assert.doesNotMatch(shaped, /Preserve the real cut and proportions/);
 });

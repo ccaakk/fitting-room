@@ -55,6 +55,23 @@ export type GarmentDrape = (typeof GARMENT_DRAPE_VALUES)[number];
 export const GARMENT_LAYER_VALUES = [0, 1, 2] as const;
 export type GarmentLayer = (typeof GARMENT_LAYER_VALUES)[number];
 
+/** 外套本次试衣的穿着方式；只随单次请求传递，不存进衣柜属性。 */
+export const OUTERWEAR_WEAR_VALUES = ['open', 'closed', 'half-open', 'draped'] as const;
+export type OuterwearWearStyle = (typeof OUTERWEAR_WEAR_VALUES)[number];
+
+/** 包包本次试衣的携带方式；只随单次请求传递，不存进衣柜属性。 */
+export const BAG_CARRY_VALUES = [
+  'shoulder',
+  'crossbody',
+  'handheld',
+  'backpack',
+  'forearm',
+  'clutch',
+  'wrist',
+  'front',
+] as const;
+export type BagCarryStyle = (typeof BAG_CARRY_VALUES)[number];
+
 /** 被外层衣服挡住时还能看到的部分。 */
 export const GARMENT_VISIBLE_PART_VALUES = [
   'collar',
@@ -73,6 +90,7 @@ export const GARMENT_VISIBLE_PART_VALUES = [
 export type GarmentVisiblePart = (typeof GARMENT_VISIBLE_PART_VALUES)[number];
 
 export const MAX_VISIBLE_PARTS = 8;
+export const MAX_RECONSTRUCTION_HINT_LENGTH = 200;
 
 export interface GarmentAttributes {
   fit?: GarmentFit;
@@ -86,6 +104,8 @@ export interface GarmentAttributes {
   occluded?: boolean;
   /** 被遮挡时能看到的部位；不被遮挡时通常为空。 */
   visibleParts?: GarmentVisiblePart[];
+  /** 用户对被遮挡部分补全的单行补充说明，只用于单品图重生成，不写进试衣提示词。 */
+  reconstructionHint?: string;
   /** 单品图里有按可见部分推断补全的内容（只有重生成成功后才会置位）。 */
   reconstructed?: boolean;
 }
@@ -125,6 +145,15 @@ export function parseGarmentAttributes(raw: unknown): GarmentAttributes | undefi
   if (drape !== undefined) attrs.drape = drape;
   const layer = pickEnum(record.layer, GARMENT_LAYER_VALUES);
   if (layer !== undefined) attrs.layer = layer;
+
+  if (typeof record.reconstructionHint === 'string') {
+    const hint = record.reconstructionHint
+      .trim()
+      .replace(/\s+/g, ' ')
+      .slice(0, MAX_RECONSTRUCTION_HINT_LENGTH)
+      .trim();
+    if (hint) attrs.reconstructionHint = hint;
+  }
 
   if (typeof record.occluded === 'boolean') attrs.occluded = record.occluded;
   if (typeof record.reconstructed === 'boolean') attrs.reconstructed = record.reconstructed;
@@ -213,6 +242,75 @@ export function describeGarmentAttributesEn(attrs: GarmentAttributes | undefined
   if (attrs.cuffLandmark) phrases.push(CUFF_PHRASES[attrs.cuffLandmark]);
   if (attrs.drape) phrases.push(DRAPE_PHRASES[attrs.drape]);
   return phrases.join(', ');
+}
+
+const FIT_INSTRUCTIONS: Record<GarmentFit, string> = {
+  slim: 'It is cut slim, sitting close to the body with almost no spare fabric.',
+  regular: 'It has a small amount of ease, following the body without being tight or baggy.',
+  loose: 'It hangs loosely away from the body, with visible spare fabric and natural folds.',
+  oversized:
+    'It is deliberately oversized: much wider than the body, shoulder seams falling beyond the natural shoulder toward the upper arms, and excess fabric hanging away from the torso in folds.',
+};
+
+const SILHOUETTE_INSTRUCTIONS: Record<GarmentSilhouette, string> = {
+  fitted: 'Its shape is fitted, following the curves of the waist and torso.',
+  straight: 'It is straight-sided from top to bottom, with no waist shaping.',
+  boxy: 'Its torso is square and straight-sided, with a boxy outline and no waist shaping.',
+  relaxed: 'It has an easy, slightly loose straight shape with soft drape.',
+  'a-line': 'It is narrower at the shoulders and waist and widens toward the hem.',
+  flared: 'It is fitted through the upper part and flares outward toward the hem.',
+  wrap: 'Its front panels cross over each other diagonally.',
+  tapered: 'It is wider at the top and narrows toward the bottom.',
+};
+
+const HEM_INSTRUCTIONS: Record<GarmentHemLandmark, string> = {
+  waist: 'The hem must end exactly at the waist, not shorter and not longer.',
+  'high-hip': 'The hem must end exactly at the high hip, not shorter and not longer.',
+  hip: 'The hem must end exactly at the hip bone, not shorter and not longer.',
+  'upper-thigh': 'The hem must end exactly at the upper thigh, not shorter and not longer.',
+  knee: 'The hem must end exactly at the knee, not shorter and not longer.',
+  'mid-calf': 'The hem must end exactly at mid-calf, not shorter and not longer.',
+  ankle: 'The hem must end exactly at the ankle, not shorter and not longer.',
+  floor: 'The hem must reach the floor.',
+};
+
+const SLEEVE_INSTRUCTIONS: Record<GarmentSleeveLength, string> = {
+  sleeveless: 'It has no sleeves; the shoulders and arms are bare.',
+  cap: 'It has cap sleeves ending at the top of the shoulder.',
+  short: 'It has short sleeves ending above the elbow.',
+  elbow: 'It has sleeves ending exactly at the elbow.',
+  'three-quarter': 'It has three-quarter sleeves ending below the elbow.',
+  long: 'It has long sleeves reaching down the arm.',
+};
+
+const CUFF_INSTRUCTIONS: Record<GarmentCuffLandmark, string> = {
+  'upper-arm': 'The cuffs must end at the upper arm.',
+  elbow: 'The cuffs must end at the elbow.',
+  forearm: 'The cuffs must end at the forearm.',
+  wrist: 'The cuffs must end at the wrist.',
+  hand: 'The cuffs must cover the hands.',
+};
+
+const DRAPE_INSTRUCTIONS: Record<GarmentDrape, string> = {
+  structured: 'The fabric is structured and holds its own shape.',
+  medium: 'The fabric has a medium drape and holds a soft shape.',
+  fluid: 'The fabric is fluid and drapes softly, following gravity.',
+};
+
+/**
+ * 具体到画面几何的版型要求（试衣和单品图重生共用）。相比 "boxy cut" 这类标签，
+ * 逐条写清宽度、肩线、下摆落点，图生图模型才更可能按文字而不是参考图像素走。
+ */
+export function describeGarmentShapeInstructionsEn(attrs: GarmentAttributes | undefined): string[] {
+  if (!attrs) return [];
+  const lines: string[] = [];
+  if (attrs.fit) lines.push(FIT_INSTRUCTIONS[attrs.fit]);
+  if (attrs.silhouette) lines.push(SILHOUETTE_INSTRUCTIONS[attrs.silhouette]);
+  if (attrs.hemLandmark) lines.push(HEM_INSTRUCTIONS[attrs.hemLandmark]);
+  if (attrs.sleeveLength) lines.push(SLEEVE_INSTRUCTIONS[attrs.sleeveLength]);
+  if (attrs.cuffLandmark) lines.push(CUFF_INSTRUCTIONS[attrs.cuffLandmark]);
+  if (attrs.drape) lines.push(DRAPE_INSTRUCTIONS[attrs.drape]);
+  return lines;
 }
 
 /** 试衣提示词里内搭露出部位的说法，例如 "collar and cuffs"。 */

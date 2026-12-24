@@ -29,7 +29,14 @@ import {
   type ModelStyle,
 } from './models.ts';
 import { assertPoseReady, runPoseGeneration } from './pose-gen.ts';
-import { parseGarmentAttributes, upperBodyLayerOrder } from './garment-attributes.ts';
+import {
+  BAG_CARRY_VALUES,
+  OUTERWEAR_WEAR_VALUES,
+  parseGarmentAttributes,
+  upperBodyLayerOrder,
+  type BagCarryStyle,
+  type OuterwearWearStyle,
+} from './garment-attributes.ts';
 import {
   runGarmentImageGeneration,
   type GarmentGenerationOutcome,
@@ -109,6 +116,7 @@ import {
   findSubcategory,
   GARMENT_TAXONOMY,
   isAccessoryCategory,
+  isFrontShapeStale,
   isWardrobeSlot,
   queryWardrobe,
   WARDROBE_MAX_DETAILS,
@@ -183,12 +191,26 @@ export interface UploadPayload {
   subcategory: string;
 }
 
+export interface OuterwearWearSelection {
+  source: 'builtin' | 'wardrobe' | 'upload';
+  id?: string;
+  style: OuterwearWearStyle;
+}
+
+export interface BagCarrySelection {
+  source: 'builtin' | 'wardrobe' | 'upload';
+  id?: string;
+  style: BagCarryStyle;
+}
+
 export interface TryonSelection {
   personId: string;
   poseId?: string;
   garmentIds: string[];
   wardrobeIds: string[];
   upload?: UploadPayload;
+  outerwearWear?: OuterwearWearSelection[];
+  bagCarry?: BagCarrySelection[];
 }
 
 /** 网页请求错误：status 直接映射为 HTTP 状态码。 */
@@ -293,7 +315,104 @@ export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, mod
     throw new WebError('连衣裙只能搭配配饰，不能和其他衣服一起选');
   }
 
-  return { personId, poseId, garmentIds, wardrobeIds, upload };
+  const outerwearWear: OuterwearWearSelection[] = [];
+  if (root.outerwearWear !== undefined && root.outerwearWear !== null) {
+    if (!Array.isArray(root.outerwearWear)) throw new WebError('outerwearWear 必须是数组');
+    const seen = new Set<string>();
+    for (const rawEntry of root.outerwearWear) {
+      const entry = asObject(rawEntry);
+      const source = entry.source;
+      if (source !== 'builtin' && source !== 'wardrobe' && source !== 'upload') {
+        throw new WebError('外套穿着方式的来源不合法');
+      }
+      const style = entry.style;
+      if (
+        typeof style !== 'string' ||
+        !(OUTERWEAR_WEAR_VALUES as readonly string[]).includes(style)
+      ) {
+        throw new WebError('外套穿着方式不合法');
+      }
+
+      let id: string | undefined;
+      let category: Category | undefined;
+      let key: string;
+      if (source === 'upload') {
+        if (!upload) throw new WebError('穿着方式对应的外套不在本次选择中');
+        category = categoryOfSubcategory(upload.subcategory);
+        key = 'upload';
+      } else {
+        if (typeof entry.id !== 'string' || !entry.id) {
+          throw new WebError('外套穿着方式缺少单品 id');
+        }
+        id = entry.id;
+        if (source === 'builtin') {
+          if (!garmentIds.includes(id)) throw new WebError('穿着方式对应的外套不在本次选择中');
+          category = WEB_GARMENTS.find((garment) => garment.id === id)?.category;
+        } else {
+          if (!wardrobeIds.includes(id)) throw new WebError('穿着方式对应的外套不在本次选择中');
+          category = wardrobe!.get(id)?.category;
+        }
+        key = `${source}:${id}`;
+      }
+      if (category !== 'outwear') throw new WebError('只有外套可以设置穿着方式');
+      if (seen.has(key)) throw new WebError('同一件外套只能设置一种穿着方式');
+      seen.add(key);
+      outerwearWear.push({
+        source,
+        ...(id !== undefined ? { id } : {}),
+        style: style as OuterwearWearStyle,
+      });
+    }
+  }
+
+  const bagCarry: BagCarrySelection[] = [];
+  if (root.bagCarry !== undefined && root.bagCarry !== null) {
+    if (!Array.isArray(root.bagCarry)) throw new WebError('bagCarry 必须是数组');
+    const seen = new Set<string>();
+    for (const rawEntry of root.bagCarry) {
+      const entry = asObject(rawEntry);
+      const source = entry.source;
+      if (source !== 'builtin' && source !== 'wardrobe' && source !== 'upload') {
+        throw new WebError('包包携带方式的来源不合法');
+      }
+      const style = entry.style;
+      if (typeof style !== 'string' || !(BAG_CARRY_VALUES as readonly string[]).includes(style)) {
+        throw new WebError('包包携带方式不合法');
+      }
+
+      let id: string | undefined;
+      let category: Category | undefined;
+      let key: string;
+      if (source === 'upload') {
+        if (!upload) throw new WebError('携带方式对应的包包不在本次选择中');
+        category = categoryOfSubcategory(upload.subcategory);
+        key = 'upload';
+      } else {
+        if (typeof entry.id !== 'string' || !entry.id) {
+          throw new WebError('包包携带方式缺少单品 id');
+        }
+        id = entry.id;
+        if (source === 'builtin') {
+          if (!garmentIds.includes(id)) throw new WebError('携带方式对应的包包不在本次选择中');
+          category = WEB_GARMENTS.find((garment) => garment.id === id)?.category;
+        } else {
+          if (!wardrobeIds.includes(id)) throw new WebError('携带方式对应的包包不在本次选择中');
+          category = wardrobe!.get(id)?.category;
+        }
+        key = `${source}:${id}`;
+      }
+      if (category !== 'bags') throw new WebError('只有包包可以设置携带方式');
+      if (seen.has(key)) throw new WebError('同一只包包只能设置一种携带方式');
+      seen.add(key);
+      bagCarry.push({
+        source,
+        ...(id !== undefined ? { id } : {}),
+        style: style as BagCarryStyle,
+      });
+    }
+  }
+
+  return { personId, poseId, garmentIds, wardrobeIds, upload, outerwearWear, bagCarry };
 }
 
 /** 解析 data:image/...;base64,...，只接受常见图片类型和 10MB 以内。 */
@@ -328,6 +447,46 @@ function wardrobeDetail(item: WardrobeItem): string {
   return describeGarmentDetail(item.subcategory, item.color, item.garmentAttributes);
 }
 
+const OUTERWEAR_WEAR_LABELS: Record<OuterwearWearStyle, string> = {
+  open: '敞开',
+  closed: '扣上/拉上',
+  'half-open': '半开',
+  draped: '披肩',
+};
+
+/** 查找某件选中外套的临时穿着方式；未指定时返回 undefined，提示词按敞开处理。 */
+function outerwearWearStyleOf(
+  selection: TryonSelection,
+  source: OuterwearWearSelection['source'],
+  id?: string,
+): OuterwearWearStyle | undefined {
+  return (selection.outerwearWear ?? []).find(
+    (entry) => entry.source === source && (source === 'upload' || entry.id === id),
+  )?.style;
+}
+
+const BAG_CARRY_LABELS: Record<BagCarryStyle, string> = {
+  shoulder: '单肩背',
+  crossbody: '斜挎',
+  handheld: '手提',
+  backpack: '双肩背',
+  forearm: '手挽在臂弯',
+  clutch: '手拿/夹在腋下',
+  wrist: '挂在手腕',
+  front: '背在胸前',
+};
+
+/** 查找某件选中包包的临时携带方式；未指定时返回 undefined，保持自然携带。 */
+function bagCarryStyleOf(
+  selection: TryonSelection,
+  source: BagCarrySelection['source'],
+  id?: string,
+): BagCarryStyle | undefined {
+  return (selection.bagCarry ?? []).find(
+    (entry) => entry.source === source && (source === 'upload' || entry.id === id),
+  )?.style;
+}
+
 /**
  * 把网页选择转换成标准 TestCase：固定模特 + 内置衣服 + 衣柜条目 + 可选上传图。
  * 上传图会先规范成 JPEG 写到 runs/uploads/；衣柜只用正面图，再以相对路径注册进 assets 副本。
@@ -348,11 +507,16 @@ export async function buildTryonCase(
 
   for (const id of selection.garmentIds) {
     const garment = WEB_GARMENTS.find((item) => item.id === id)!;
+    const wearStyle = outerwearWearStyleOf(selection, 'builtin', id);
+    const carryStyle = bagCarryStyleOf(selection, 'builtin', id);
+    const styleLabel = wearStyle ? OUTERWEAR_WEAR_LABELS[wearStyle] : carryStyle ? BAG_CARRY_LABELS[carryStyle] : '';
     garments.push({
       asset: id,
       categories: [garment.category],
-      label: `${garment.name}（${garment.note}）`,
+      label: `${garment.name}（${garment.note}）${styleLabel ? ` · ${styleLabel}` : ''}`,
       detail: garment.subcategory ? describeGarmentDetail(garment.subcategory) : undefined,
+      ...(wearStyle ? { wearStyle } : {}),
+      ...(carryStyle ? { carryStyle } : {}),
     });
   }
 
@@ -364,12 +528,17 @@ export async function buildTryonCase(
     const assetId = `${webId}-wd-${id}`;
     assetCopy[assetId] = { file: toRootRelative(frontPath), note: '衣柜正面图' };
     const name = wardrobeDisplayName(item);
+    const wearStyle = outerwearWearStyleOf(selection, 'wardrobe', id);
+    const carryStyle = bagCarryStyleOf(selection, 'wardrobe', id);
+    const styleLabel = wearStyle ? OUTERWEAR_WEAR_LABELS[wearStyle] : carryStyle ? BAG_CARRY_LABELS[carryStyle] : '';
     garments.push({
       asset: assetId,
       categories: [item.category],
-      label: `${name}（${findSubcategory(item.subcategory)?.name ?? '衣服'}${item.color ? ` · ${item.color}` : ''}）`,
+      label: `${name}（${findSubcategory(item.subcategory)?.name ?? '衣服'}${item.color ? ` · ${item.color}` : ''}）${styleLabel ? ` · ${styleLabel}` : ''}`,
       detail: wardrobeDetail(item),
       garmentAttributes: item.garmentAttributes,
+      ...(wearStyle ? { wearStyle } : {}),
+      ...(carryStyle ? { carryStyle } : {}),
     });
   }
 
@@ -407,17 +576,23 @@ export async function buildTryonCase(
     const assetId = `${webId}-upload`;
     assetCopy[assetId] = { file: toRootRelative(absolute), note: '网页上传的衣服图' };
     const subcategory = findSubcategory(selection.upload.subcategory)!;
+    const wearStyle = outerwearWearStyleOf(selection, 'upload');
+    const carryStyle = bagCarryStyleOf(selection, 'upload');
+    const styleLabel = wearStyle ? OUTERWEAR_WEAR_LABELS[wearStyle] : carryStyle ? BAG_CARRY_LABELS[carryStyle] : '';
     garments.push({
       asset: assetId,
       categories: [subcategory.category],
-      label: `上传图片（${subcategory.name}）`,
+      label: `上传图片（${subcategory.name}）${styleLabel ? ` · ${styleLabel}` : ''}`,
       detail: describeGarmentDetail(selection.upload.subcategory),
+      ...(wearStyle ? { wearStyle } : {}),
+      ...(carryStyle ? { carryStyle } : {}),
     });
   }
 
   let personRef = selection.personId;
   let personName = WEB_PERSONS.find((item) => item.id === selection.personId)?.name ?? selection.personId;
   let poseLabel = '';
+  let preservePrompt = '';
   if (models) {
     const model = models.get(selection.personId);
     if (!model) throw new WebError('请选择一个有效的模特');
@@ -430,6 +605,7 @@ export async function buildTryonCase(
     personRef = assetId;
     personName = model.name;
     poseLabel = pose.label;
+    preservePrompt = model.preservePrompt?.trim() ?? '';
   }
 
   // 上装/外套按穿着顺序从内到外排列，图片编号即叠穿顺序；其他品类位置不变。
@@ -443,7 +619,11 @@ export async function buildTryonCase(
     personId: selection.personId,
     personName,
     garmentImages: orderedGarments,
-    options: { relayAspectRatio: '2:3', relayResolution: '2K' },
+    options: {
+      relayAspectRatio: '2:3',
+      relayResolution: '2K',
+      ...(preservePrompt ? { preservePrompt } : {}),
+    },
     notes: `网页预览：${personName}${poseLabel ? `（${poseLabel}）` : ''} + ${orderedGarments.map((garment) => garment.label).join(' + ')}`,
   };
   return { testCase, assets: assetCopy, uploadFile };
@@ -695,6 +875,7 @@ function wardrobePayload(item: WardrobeItem): Record<string, unknown> {
     link: item.link,
     notes: item.notes,
     garmentAttributes: item.garmentAttributes,
+    frontShapeStale: isFrontShapeStale(item),
     name: wardrobeDisplayName(item),
     createdAt: item.createdAt,
     updatedAt: item.updatedAt,

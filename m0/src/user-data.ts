@@ -160,6 +160,7 @@ interface WardrobeRow {
   notes: string | null;
   images_json: string;
   garment_attributes_json: string | null;
+  front_shape_text: string | null;
   created_at: string;
   updated_at: string | null;
 }
@@ -179,7 +180,7 @@ export function dbWardrobePersistence(db: Db, userId: number): WardrobePersisten
     load(): WardrobeItem[] {
       const rows = db
         .prepare(
-          `SELECT id, category, subcategory, brand, model, color, link, notes, images_json, garment_attributes_json, created_at, updated_at
+          `SELECT id, category, subcategory, brand, model, color, link, notes, images_json, garment_attributes_json, front_shape_text, created_at, updated_at
            FROM wardrobe_items WHERE user_id = ? ORDER BY created_at, id`,
         )
         .all(userId) as unknown as WardrobeRow[];
@@ -193,6 +194,7 @@ export function dbWardrobePersistence(db: Db, userId: number): WardrobePersisten
         link: row.link ?? undefined,
         notes: row.notes ?? undefined,
         garmentAttributes: parseStoredGarmentAttributes(row.garment_attributes_json),
+        frontShapeText: row.front_shape_text ?? undefined,
         images: JSON.parse(row.images_json) as Partial<Record<WardrobeSlot, string>>,
         createdAt: row.created_at,
         updatedAt: row.updated_at ?? undefined,
@@ -203,8 +205,8 @@ export function dbWardrobePersistence(db: Db, userId: number): WardrobePersisten
       transaction(db, () => {
         db.prepare('DELETE FROM wardrobe_items WHERE user_id = ?').run(userId);
         const insert = db.prepare(
-          `INSERT INTO wardrobe_items (id, user_id, category, subcategory, brand, model, color, link, notes, images_json, garment_attributes_json, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO wardrobe_items (id, user_id, category, subcategory, brand, model, color, link, notes, images_json, garment_attributes_json, front_shape_text, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         for (const item of items) {
           insert.run(
@@ -219,6 +221,7 @@ export function dbWardrobePersistence(db: Db, userId: number): WardrobePersisten
             item.notes ?? null,
             JSON.stringify(item.images),
             item.garmentAttributes ? JSON.stringify(item.garmentAttributes) : null,
+            item.frontShapeText ?? null,
             item.createdAt,
             item.updatedAt ?? null,
           );

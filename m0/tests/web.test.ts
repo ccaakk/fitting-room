@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
 import { ROOT, type AppConfig } from '../src/config.ts';
@@ -148,6 +148,167 @@ test('tryon selection allows accessories with a dress but not other clothing', (
     () => parseTryonSelection({ personId: 'modelFemale', garmentIds: ['dress'], upload: upload('dress') }),
     /连衣裙/,
   );
+});
+
+test('tryon selection validates per-tryon outerwear wear styles', async () => {
+  const upload = (subcategory: string) => ({ dataUrl: 'data:image/jpeg;base64,AAAA', subcategory });
+
+  // 上传的外套：合法方式；非外套、未知方式、未选中的上传位都拒绝。
+  const parsedUpload = parseTryonSelection({
+    personId: 'modelFemale',
+    garmentIds: ['topTee'],
+    upload: upload('outerwear'),
+    outerwearWear: [{ source: 'upload', style: 'draped' }],
+  });
+  assert.deepEqual(parsedUpload.outerwearWear, [{ source: 'upload', style: 'draped' }]);
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      upload: upload('tshirt'),
+      outerwearWear: [{ source: 'upload', style: 'closed' }],
+    }),
+    /只有外套/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      upload: upload('outerwear'),
+      outerwearWear: [{ source: 'upload', style: 'unknown' }],
+    }),
+    /穿着方式不合法/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      outerwearWear: [{ source: 'upload', style: 'closed' }],
+    }),
+    /不在本次选择中/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      upload: upload('outerwear'),
+      outerwearWear: [
+        { source: 'upload', style: 'closed' },
+        { source: 'upload', style: 'open' },
+      ],
+    }),
+    /只能设置一种/,
+  );
+
+  // 衣柜里的外套：按衣柜条目的 category 校验，并把方式带进用例而不改 garmentAttributes。
+  const dir = mkdtempSync(join(ROOT, '.tmp-outerwear-wear-'));
+  try {
+    writeFileSync(join(dir, 'items.json'), JSON.stringify([{
+      id: 'wd-coat',
+      category: 'outwear',
+      subcategory: 'outerwear',
+      garmentAttributes: { layer: 2, fit: 'loose' },
+      images: { front: `${basename(dir)}/front.jpg` },
+      createdAt: '2026-01-01T00:00:00.000Z',
+    }]), 'utf8');
+    const store = new WardrobeStore(dir);
+    const selection = parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      wardrobeIds: ['wd-coat'],
+      outerwearWear: [{ source: 'wardrobe', id: 'wd-coat', style: 'closed' }],
+    }, store);
+    const built = await buildTryonCase(selection, ASSETS, store);
+    const coat = built.testCase.garmentImages.find((garment) => garment.categories.includes('outwear'));
+    assert.equal(coat?.wearStyle, 'closed');
+    assert.deepEqual(coat?.garmentAttributes, { layer: 2, fit: 'loose' });
+    assert.match(coat?.label ?? '', /扣上\/拉上/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 上传外套的用例也挂上方式，并保留原用例标签。
+  let uploadFile: string | undefined;
+  try {
+    const selection = parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      upload: { dataUrl: await jpegDataUrl(), filename: 'coat.png', subcategory: 'outerwear' },
+      outerwearWear: [{ source: 'upload', style: 'half-open' }],
+    });
+    const built = await buildTryonCase(selection, ASSETS);
+    uploadFile = built.uploadFile;
+    const coat = built.testCase.garmentImages.find((garment) => garment.categories.includes('outwear'));
+    assert.equal(coat?.wearStyle, 'half-open');
+    assert.match(coat?.label ?? '', /半开/);
+  } finally {
+    if (uploadFile) rmSync(uploadFile, { force: true });
+  }
+});
+
+test('tryon selection validates per-tryon bag carry styles', async () => {
+  const upload = (subcategory: string) => ({ dataUrl: 'data:image/jpeg;base64,AAAA', subcategory });
+  const styles = ['shoulder', 'crossbody', 'handheld', 'backpack', 'forearm', 'clutch', 'wrist', 'front'];
+  for (const style of styles) {
+    const parsed = parseTryonSelection({
+      personId: 'modelFemale',
+      upload: upload('handbag'),
+      bagCarry: [{ source: 'upload', style }],
+    });
+    assert.deepEqual(parsed.bagCarry, [{ source: 'upload', style }]);
+  }
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      upload: upload('tshirt'),
+      bagCarry: [{ source: 'upload', style: 'crossbody' }],
+    }),
+    /只有包包/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      upload: upload('handbag'),
+      bagCarry: [{ source: 'upload', style: 'unknown' }],
+    }),
+    /携带方式不合法/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      bagCarry: [{ source: 'upload', style: 'crossbody' }],
+    }),
+    /不在本次选择中/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      upload: upload('handbag'),
+      bagCarry: [
+        { source: 'upload', style: 'crossbody' },
+        { source: 'upload', style: 'handheld' },
+      ],
+    }),
+    /只能设置一种/,
+  );
+
+  let uploadFile: string | undefined;
+  try {
+    const selection = parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      upload: { dataUrl: await jpegDataUrl(), filename: 'bag.png', subcategory: 'handbag' },
+      bagCarry: [{ source: 'upload', style: 'crossbody' }],
+    });
+    const built = await buildTryonCase(selection, ASSETS);
+    uploadFile = built.uploadFile;
+    const bag = built.testCase.garmentImages.find((garment) => garment.categories.includes('bags'));
+    assert.equal(bag?.carryStyle, 'crossbody');
+    assert.match(bag?.label ?? '', /斜挎/);
+  } finally {
+    if (uploadFile) rmSync(uploadFile, { force: true });
+  }
 });
 
 test('tryon selection caps at nine garments including uploads', () => {
@@ -2086,6 +2247,31 @@ test('preview server reports photo parse errors: unconfigured vision model is 40
   } finally {
     await new Promise<void>((resolve) => plain.close(() => resolve()));
     await new Promise<void>((resolve) => failing.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('buildTryonCase carries the model preserve prompt into tryon options', async () => {
+  mkdirSync(RUNS_DIR, { recursive: true });
+  const dir = mkdtempSync(join(RUNS_DIR, 'test-preserve-prompt-'));
+  try {
+    const models = new ModelStore(dir, ASSETS, null);
+    const model = await models.add(
+      { name: '带关键词' },
+      decodeUploadDataUrl(await jpegDataUrl()),
+      { preservePrompt: '右眼角有痣，脸型偏圆' },
+    );
+    const built = await buildTryonCase(
+      { personId: model.id, poseId: 'source', garmentIds: ['topTee'], wardrobeIds: [] },
+      ASSETS,
+      undefined,
+      models,
+    );
+    assert.equal(built.testCase.options?.preservePrompt, '右眼角有痣，脸型偏圆');
+
+    const plain = await buildTryonCase({ personId: 'modelFemale', garmentIds: ['topTee'], wardrobeIds: [], poseId: 'front' }, ASSETS, undefined, models);
+    assert.equal(plain.testCase.options?.preservePrompt, undefined);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

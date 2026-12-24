@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
+import { describeGarmentShapeInstructionsEn } from '../src/garment-attributes.ts';
 import {
   categoryOfSubcategory,
   describeGarmentDetail,
@@ -11,6 +12,7 @@ import {
   findSubcategory,
   GARMENT_TAXONOMY,
   isAccessoryCategory,
+  isFrontShapeStale,
   isWardrobeSlot,
   normalizeWardrobeInput,
   queryWardrobe,
@@ -71,6 +73,11 @@ test('garment detail appends fit attributes when present', () => {
     'a shirt in "白色", loose fit, boxy cut, hem ends at the hip, long sleeves',
   );
   assert.equal(describeGarmentDetail('knit', 'beige', { layer: 0, occluded: true }), 'a beige knitwear');
+  // 补全说明只用于单品图重生成，不进入单品描述。
+  assert.equal(
+    describeGarmentDetail('shirt', '白色', { occluded: true, reconstructionHint: '不要羊毛内衬' }),
+    'a shirt in "白色"',
+  );
 });
 
 test('wardrobe input keeps, omits and clears garment attributes', () => {
@@ -78,11 +85,58 @@ test('wardrobe input keeps, omits and clears garment attributes', () => {
     normalizeWardrobeInput({ subcategory: 'shirt', garmentAttributes: { fit: 'loose', layer: 0, junk: 'x' } }).garmentAttributes,
     { fit: 'loose', layer: 0 },
   );
+  assert.deepEqual(
+    normalizeWardrobeInput({
+      subcategory: 'shirt',
+      garmentAttributes: { occluded: true, reconstructionHint: '  纯白\n 衬衫  ' },
+    }).garmentAttributes,
+    { occluded: true, reconstructionHint: '纯白 衬衫' },
+  );
+  const longHint = normalizeWardrobeInput({
+    subcategory: 'shirt',
+    garmentAttributes: { occluded: true, reconstructionHint: '衬'.repeat(250) },
+  }).garmentAttributes;
+  assert.equal(longHint?.reconstructionHint?.length, 200);
   // 没带这个键时保持 undefined（编辑时保留原值）。
   assert.equal(Object.prototype.hasOwnProperty.call(normalizeWardrobeInput({ subcategory: 'shirt' }), 'garmentAttributes'), false);
   // 显式 null 表示清空；没有任何合法字段的对象也按清空处理。
   assert.equal(normalizeWardrobeInput({ subcategory: 'shirt', garmentAttributes: null }).garmentAttributes, null);
   assert.equal(normalizeWardrobeInput({ subcategory: 'shirt', garmentAttributes: { fit: 'bogus' } }).garmentAttributes, null);
+});
+
+test('front shape text tracks whether the front image matches edited attributes', async () => {
+  assert.deepEqual(describeGarmentShapeInstructionsEn(undefined), []);
+  const lines = describeGarmentShapeInstructionsEn({ fit: 'oversized', silhouette: 'boxy', hemLandmark: 'hip' });
+  assert.ok(lines.some((line) => /deliberately oversized/.test(line)));
+  assert.ok(lines.some((line) => /hip bone/.test(line)));
+
+  const dir = mkdtempSync(join(tmpdir(), 'm0-wardrobe-shape-'));
+  try {
+    const store = new WardrobeStore(dir);
+    const created = await store.add(
+      { subcategory: 'shirt', garmentAttributes: { fit: 'loose', hemLandmark: 'hip' } },
+      await imageFiles(0),
+    );
+    assert.equal(isFrontShapeStale(created), false);
+    assert.equal(created.frontShapeText, 'loose fit, hem ends at the hip');
+
+    // 只改版型不换正面图 → 过期。
+    const edited = await store.update(created.id, {
+      subcategory: 'shirt',
+      garmentAttributes: { fit: 'oversized', hemLandmark: 'hip' },
+    });
+    assert.equal(isFrontShapeStale(edited!), true);
+
+    // 重新生成正面图并保存 → 同步。
+    const regen = await store.update(created.id, { subcategory: 'shirt' }, { front: await jpeg('#abcdef') });
+    assert.equal(isFrontShapeStale(regen!), false);
+    assert.equal(regen!.frontShapeText, 'oversized fit, hem ends at the hip');
+
+    // 旧数据没有 frontShapeText 时不提示过期。
+    assert.equal(isFrontShapeStale({ garmentAttributes: { fit: 'oversized' } }), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('garment detail produces English prompt fragments', () => {

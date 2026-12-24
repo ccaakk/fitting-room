@@ -16,7 +16,7 @@ import { RunBlockedError } from './run-service.ts';
 import type { RunRecorder } from './run-store.ts';
 import type { ProviderRunResult, WardrobeRunRecord } from './types.ts';
 import {
-  describeGarmentAttributesEn,
+  describeGarmentShapeInstructionsEn,
   describeVisiblePartsEn,
   type GarmentAttributes,
 } from './garment-attributes.ts';
@@ -39,9 +39,10 @@ export type GarmentExecutor = (config: AppConfig, body: Record<string, unknown>)
  */
 export function buildGarmentPrompt(subcategory: string, color?: string, attributes?: GarmentAttributes): string {
   const detail = describeGarmentDetail(subcategory, color);
-  const shape = describeGarmentAttributesEn(attributes);
+  const shape = describeGarmentShapeInstructionsEn(attributes);
   const occluded = attributes?.occluded === true;
   const visibleParts = describeVisiblePartsEn(attributes?.visibleParts);
+  const hint = occluded ? attributes?.reconstructionHint?.replace(/\s+/g, ' ').trim() : '';
   const lines = [
     `Extract the garment from Image 1 and turn it into a clean standalone product photo of ${detail}.`,
     occluded
@@ -50,10 +51,19 @@ export function buildGarmentPrompt(subcategory: string, color?: string, attribut
     occluded
       ? 'Reconstruct a complete, coherent garment, inferring the hidden portions only from the material, colour, construction and design shown in the visible parts.'
       : 'Keep only this single garment.',
+    ...(hint
+      ? [
+          `USER NOTES FOR THE HIDDEN PARTS — the user knows this garment and may be adding their own judgment: "${hint}". Apply these notes to the portions covered in Image 1 and treat them as authoritative over guesses from the visible parts. They do not override clear evidence in Image 1: keep every visible color and design detail exactly as shown, and do not add features the notes do not ask for or invent hidden details the notes rule out.`,
+        ]
+      : []),
     'Show it flat-laid or naturally standing upright, front view, centered, filling about 80% of the frame.',
     'Keep the exact same color, pattern, print, buttons, zipper, collar, fabric texture and design details as in Image 1. Do not redesign these design details.',
-    shape
-      ? `The garment's fit and shape must be exactly: ${shape}. This description is authoritative and overrides the cut visible in Image 1: reshape the garment's silhouette, width, length, shoulder seam position, sleeve length, cuff position and hem landing to match it, even where the photo shows a different cut. The resulting shape must be clearly visible in the product photo.`
+    shape.length > 0
+      ? [
+          "GARMENT FIT AND SHAPE — HIGHEST PRIORITY. This description is authoritative and overrides the cut visible in Image 1: reshape the garment's silhouette, width, length, shoulder seam position, sleeve length, cuff position and hem landing to match it, even where the photo shows a different cut.",
+          ...shape,
+          'The resulting shape must be clearly visible in the product photo.',
+        ].join(' ')
       : 'Preserve the real cut and proportions seen in Image 1: the same width, length, shoulder seam position, sleeve length, cuff position and hem landing. Do not slim, taper, lengthen, shorten, crop, flare or reshape it into a more standard or flattering product silhouette. A garment that looks loose, boxy, short or asymmetric must stay that way.',
     ...(occluded
       ? [

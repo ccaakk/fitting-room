@@ -138,6 +138,16 @@
         <span class="muted">选择模特和衣服后显示组合预览</span>
       </div>
 
+      <div class="outerwear-wear" id="outerwear-wear" hidden>
+        <span class="outerwear-wear-title">外套穿着方式</span>
+        <div id="outerwear-wear-list"></div>
+      </div>
+
+      <div class="outerwear-wear" id="bag-carry" hidden>
+        <span class="outerwear-wear-title">包包携带方式</span>
+        <div id="bag-carry-list"></div>
+      </div>
+
       <button id="start" class="primary" disabled>开始试衣</button>
       <p class="hint" id="cost-hint"></p>
     </section>
@@ -301,6 +311,7 @@
           <input type="file" id="edit-detail-input" accept="image/jpeg,image/png,image/webp" multiple hidden />
           <p class="hint">正面图不可删除，只能替换；背面和细节图可移除或替换；细节图最多 4 张。图片只存本机 wardrobe/，试衣时只用正面图。</p>
           <p class="hint">改完上面的“版型与叠穿”后，点“按当前版型重新生成”会按当前品类、颜色和版型重画正面图（原正面图会保留为原图，之后重生成都基于原图）。</p>
+          <p class="hint is-warn" id="edit-shape-hint" hidden></p>
         </div>
         <div id="import-error" class="error" hidden></div>
         <button type="submit" class="primary" id="import-submit">保存到衣柜</button>
