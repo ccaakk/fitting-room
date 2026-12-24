@@ -128,6 +128,7 @@
   const historyFiltersEl = $('history-filters');
   const comboEl = $('combo');
   const comboDock = $('combo-dock');
+  const comboClearBtn = $('combo-clear');
   const comboOptionsPanel = $('combo-options');
   const comboOptionsToggle = $('combo-options-toggle');
   const startBtn = $('start');
@@ -2438,6 +2439,29 @@
     updateStart();
   }
 
+  /** 清空当前搭配里的所有单品（保留模特和姿势）；效果等同逐件点 ×。 */
+  function clearComboSelection() {
+    if (wardrobeLocked()) return;
+    // 清空后整栏会隐藏，先收起浮层，避免下次再出现时莫名处于展开态
+    comboOptionsOpen = false;
+    if (selectionEntries().length > 0) dropSelectionEntries(selectionEntries());
+    state.garmentIds.clear();
+    state.wardrobeIds.clear();
+    state.upload = undefined;
+    cleanupLayerState();
+    clearError();
+    renderGarments();
+    renderWardrobe();
+    renderUpload();
+    renderProductImport();
+    renderCombo();
+    updateStart();
+  }
+
+  if (comboClearBtn) {
+    comboClearBtn.addEventListener('click', clearComboSelection);
+  }
+
   function comboThumb(src, alt, onRemove) {
     const wrap = el('div', 'combo-item');
     const img = el('img');
@@ -2849,6 +2873,7 @@
     const generating = Boolean(state.busy || activeTryonJob());
     startBtn.disabled = !ready || generating;
     startBtn.textContent = generating ? '试衣中…' : '开始试衣';
+    if (comboClearBtn) comboClearBtn.disabled = wardrobeLocked();
     renderBatchBar();
   }
 

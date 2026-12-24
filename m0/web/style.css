@@ -600,7 +600,7 @@ button.ghost:hover {
 }
 
 .combo .hint.is-warn {
-  order: 5;
+  order: 6;
   flex-basis: 100%;
 }
 
@@ -610,8 +610,13 @@ button.ghost:hover {
   background: var(--paper-deep);
 }
 
-#combo-options-toggle {
+.combo-clear {
   order: 3;
+  white-space: nowrap;
+}
+
+#combo-options-toggle {
+  order: 4;
 }
 
 /* 搭配选项：浮在底栏上方，不推高页面、不占选衣服的空间 */
@@ -639,7 +644,7 @@ button.ghost:hover {
 
 /* 余额 / 扣费说明顶栏已有；只有警告（未配置 Key、余额不足）才占第二行 */
 .combo-dock-foot #cost-hint {
-  order: 6;
+  order: 7;
   display: none;
   margin: 0;
   font-size: 12px;
@@ -652,7 +657,7 @@ button.ghost:hover {
 }
 
 .combo-dock-foot #start {
-  order: 4;
+  order: 5;
   width: auto;
   min-width: 120px;
   margin: 0;
@@ -671,6 +676,10 @@ button.ghost:hover {
 
   .combo img {
     height: 36px;
+  }
+
+  .combo-clear {
+    padding: 6px 8px;
   }
 
   .combo-dock-foot #start {
