@@ -55,6 +55,22 @@ export type GarmentDrape = (typeof GARMENT_DRAPE_VALUES)[number];
 export const GARMENT_LAYER_VALUES = [0, 1, 2] as const;
 export type GarmentLayer = (typeof GARMENT_LAYER_VALUES)[number];
 
+/** 只有上装/外套参与穿着层次编排。 */
+export function isUpperBodyCategory(category: Category | undefined): category is 'tops' | 'outwear' {
+  return category === 'tops' || category === 'outwear';
+}
+
+export function defaultLayerOf(category: 'tops' | 'outwear'): GarmentLayer {
+  return category === 'outwear' ? 2 : 0;
+}
+
+export interface GarmentLayerProfile {
+  /** 这件衣服可以穿在哪些层，升序去重。 */
+  allowed: GarmentLayer[];
+  /** 默认优先使用的层次，一定在 allowed 内。 */
+  preferred: GarmentLayer;
+}
+
 /** 外套本次试衣的穿着方式；只随单次请求传递，不存进衣柜属性。 */
 export const OUTERWEAR_WEAR_VALUES = ['open', 'closed', 'half-open', 'draped'] as const;
 export type OuterwearWearStyle = (typeof OUTERWEAR_WEAR_VALUES)[number];
@@ -99,7 +115,10 @@ export interface GarmentAttributes {
   sleeveLength?: GarmentSleeveLength;
   cuffLandmark?: GarmentCuffLandmark;
   drape?: GarmentDrape;
+  /** 识别时看到的层次 / 默认优先层次。 */
   layer?: GarmentLayer;
+  /** 可穿层次能力；只有多个层次时才保存，缺省时按 layer 或品类默认单层处理。 */
+  layers?: GarmentLayer[];
   /** 在照片里被其他衣服部分挡住。 */
   occluded?: boolean;
   /** 被遮挡时能看到的部位；不被遮挡时通常为空。 */
@@ -146,6 +165,21 @@ export function parseGarmentAttributes(raw: unknown): GarmentAttributes | undefi
   const layer = pickEnum(record.layer, GARMENT_LAYER_VALUES);
   if (layer !== undefined) attrs.layer = layer;
 
+  if (Array.isArray(record.layers)) {
+    const layers: GarmentLayer[] = [];
+    for (const value of record.layers) {
+      const parsedLayer = pickEnum(value, GARMENT_LAYER_VALUES);
+      if (parsedLayer !== undefined && !layers.includes(parsedLayer)) layers.push(parsedLayer);
+    }
+    layers.sort((a, b) => a - b);
+    if (layers.length === 1) {
+      attrs.layer = layers[0]!;
+    } else if (layers.length > 1) {
+      attrs.layers = layers;
+      if (attrs.layer !== undefined && !layers.includes(attrs.layer)) delete attrs.layer;
+    }
+  }
+
   if (typeof record.reconstructionHint === 'string') {
     const hint = record.reconstructionHint
       .trim()
@@ -171,12 +205,64 @@ export function parseGarmentAttributes(raw: unknown): GarmentAttributes | undefi
   return Object.keys(attrs).length > 0 ? attrs : undefined;
 }
 
+/**
+ * 解析上装/外套的层次能力：旧数据只有 layer 时视为只能穿那一层；
+ * 多个可穿层时优先层必须在 allowed 内，否则回落到品类默认层或最高允许层。
+ */
+export function resolveLayerProfile(
+  attrs: GarmentAttributes | undefined,
+  category: Category | undefined,
+): GarmentLayerProfile | undefined {
+  if (!isUpperBodyCategory(category)) return undefined;
+  const defaultLayer = defaultLayerOf(category);
+  let allowed: GarmentLayer[];
+  if (attrs?.layers && attrs.layers.length > 0) {
+    allowed = [...new Set(attrs.layers)].sort((a, b) => a - b);
+  } else if (attrs?.layer !== undefined) {
+    allowed = [attrs.layer];
+  } else {
+    allowed = [defaultLayer];
+  }
+  const explicit = attrs?.layer;
+  const preferred =
+    explicit !== undefined && allowed.includes(explicit)
+      ? explicit
+      : allowed.includes(defaultLayer)
+        ? defaultLayer
+        : allowed[allowed.length - 1]!;
+  return { allowed, preferred };
+}
+
 /** 没显式给层数时：外套最外、上装当内搭，其余品类不分层。 */
 export function effectiveLayer(attrs: GarmentAttributes | undefined, category: Category): GarmentLayer | undefined {
-  if (attrs?.layer !== undefined) return attrs.layer;
-  if (category === 'outwear') return 2;
-  if (category === 'tops') return 0;
-  return undefined;
+  return resolveLayerProfile(attrs, category)?.preferred;
+}
+
+/**
+ * 保存前规范化层次字段：只保留上装/外套的层次，去重排序；
+ * 单层只写 layer，多层写 layers 并让 layer 保持在允许集合里。
+ */
+export function normalizeGarmentLayerAttributes(
+  attrs: GarmentAttributes | undefined,
+  category: Category | undefined,
+): GarmentAttributes | undefined {
+  if (!attrs) return undefined;
+  const next: GarmentAttributes = { ...attrs };
+  const hadLayer = attrs.layer !== undefined || attrs.layers !== undefined;
+  delete next.layer;
+  delete next.layers;
+  if (isUpperBodyCategory(category) && hadLayer) {
+    const profile = resolveLayerProfile(attrs, category);
+    if (profile) {
+      if (profile.allowed.length > 1) {
+        next.layers = profile.allowed;
+        next.layer = profile.preferred;
+      } else {
+        next.layer = profile.allowed[0]!;
+      }
+    }
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
 }
 
 const FIT_PHRASES: Record<GarmentFit, string> = {
@@ -319,14 +405,15 @@ export function describeVisiblePartsEn(parts: GarmentVisiblePart[] | undefined):
   return parts.map((part) => part.replace('-', ' ')).join(', ');
 }
 
-/** 上装/外套条目的排序依据：层数升序，平层时外套靠后（再按原顺序）。 */
+/** 上装/外套条目的排序依据：优先层次升序，平层时外套靠后（再按原顺序）。 */
 export function upperBodyLayerRank(
   attrs: GarmentAttributes | undefined,
   categories: Category[],
 ): { layer: GarmentLayer; outerwearBias: number } {
   const isTop = categories.includes('tops');
   const isOuterwear = categories.includes('outwear');
-  const layer: GarmentLayer = attrs?.layer ?? (isTop ? 0 : isOuterwear ? 2 : 0);
+  const category = isOuterwear ? 'outwear' : isTop ? 'tops' : undefined;
+  const layer = resolveLayerProfile(attrs, category)?.preferred ?? 0;
   return { layer, outerwearBias: !isTop && isOuterwear ? 1 : 0 };
 }
 

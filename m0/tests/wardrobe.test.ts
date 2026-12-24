@@ -4,7 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
-import { describeGarmentShapeInstructionsEn } from '../src/garment-attributes.ts';
+import {
+  describeGarmentAttributesEn,
+  describeGarmentShapeInstructionsEn,
+  normalizeGarmentLayerAttributes,
+  parseGarmentAttributes,
+  resolveLayerProfile,
+} from '../src/garment-attributes.ts';
 import {
   categoryOfSubcategory,
   describeGarmentDetail,
@@ -102,6 +108,63 @@ test('wardrobe input keeps, omits and clears garment attributes', () => {
   // 显式 null 表示清空；没有任何合法字段的对象也按清空处理。
   assert.equal(normalizeWardrobeInput({ subcategory: 'shirt', garmentAttributes: null }).garmentAttributes, null);
   assert.equal(normalizeWardrobeInput({ subcategory: 'shirt', garmentAttributes: { fit: 'bogus' } }).garmentAttributes, null);
+});
+
+test('garment layer capability parses, defaults and normalizes compatibly', () => {
+  // 旧数据只有单层：视作只能穿这一层。
+  assert.deepEqual(resolveLayerProfile({ layer: 1 }, 'tops'), { allowed: [1], preferred: 1 });
+  assert.deepEqual(resolveLayerProfile(undefined, 'tops'), { allowed: [0], preferred: 0 });
+  assert.deepEqual(resolveLayerProfile(undefined, 'outwear'), { allowed: [2], preferred: 2 });
+  assert.equal(resolveLayerProfile({ layer: 2 }, 'bottoms'), undefined);
+
+  // 多层能力去重升序；优先层不在集合里时回落到品类默认或最高层。
+  assert.deepEqual(
+    parseGarmentAttributes({ layer: 2, layers: ['2', 1, 2, 9] }),
+    { layer: 2, layers: [1, 2] },
+  );
+  assert.deepEqual(resolveLayerProfile({ layer: 2, layers: [1, 2] }, 'outwear'), {
+    allowed: [1, 2],
+    preferred: 2,
+  });
+  assert.deepEqual(resolveLayerProfile({ layers: [1, 2] }, 'tops'), {
+    allowed: [1, 2],
+    preferred: 2,
+  });
+  assert.deepEqual(resolveLayerProfile({ layer: 2, layers: [0, 1] }, 'tops'), {
+    allowed: [0, 1],
+    preferred: 0,
+  });
+  // 单元素 layers 收敛成旧 layer 写法。
+  assert.deepEqual(parseGarmentAttributes({ layer: 2, layers: [1] }), { layer: 1 });
+
+  // 保存前规范化：非上装清掉层次，上装单层只写 layer，多层写 layers + layer。
+  assert.deepEqual(
+    normalizeGarmentLayerAttributes({ layer: 2, layers: [1, 2], fit: 'loose' }, 'tops'),
+    { layer: 2, layers: [1, 2], fit: 'loose' },
+  );
+  assert.deepEqual(normalizeGarmentLayerAttributes({ layer: 1, layers: [1] }, 'tops'), { layer: 1 });
+  assert.deepEqual(
+    normalizeGarmentLayerAttributes({ layer: 2, layers: [1, 2], fit: 'loose' }, 'bottoms'),
+    { fit: 'loose' },
+  );
+  // 没有层次字段时保留品类默认语义，不主动注入 layer。
+  assert.deepEqual(normalizeGarmentLayerAttributes({ fit: 'loose' }, 'tops'), { fit: 'loose' });
+
+  // 层次不进入版型描述，不会改变单品图/正面版型文本。
+  assert.equal(describeGarmentAttributesEn({ layer: 2, layers: [1, 2] }), '');
+
+  // 衣柜保存时规范化层次：多层保留、非上装丢弃。
+  assert.deepEqual(
+    normalizeWardrobeInput({
+      subcategory: 'knit',
+      garmentAttributes: { layers: [2, 1, 2], layer: 0, fit: 'loose' },
+    }).garmentAttributes,
+    { layer: 2, layers: [1, 2], fit: 'loose' },
+  );
+  assert.deepEqual(
+    normalizeWardrobeInput({ subcategory: 'jeans', garmentAttributes: { layer: 2, fit: 'loose' } }).garmentAttributes,
+    { fit: 'loose' },
+  );
 });
 
 test('front shape text tracks whether the front image matches edited attributes', async () => {
@@ -449,6 +512,127 @@ test('queryWardrobe filters, sorts newest-first, paginates and collects colors',
   assert.equal(page2.hasMore, false);
   const collected = [...page1.items, ...page2.items].map((item) => item.id);
   assert.equal(new Set(collected).size, 4);
+});
+
+test('temporary wardrobe entries expire exactly seven days after creation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-wardrobe-temporary-'));
+  try {
+    let nowMs = Date.parse('2026-01-01T00:00:00.000Z');
+    const now = () => new Date(nowMs);
+    const store = new WardrobeStore(dir, undefined, now);
+    const permanent = await store.add({ subcategory: 'jeans', brand: 'Levi' }, await imageFiles(0));
+    const temporary = await store.add({ subcategory: 'tshirt', brand: 'UNIQLO' }, await imageFiles(0), 'temporary');
+
+    assert.equal(permanent.expiresAt, undefined);
+    assert.equal(temporary.createdAt, '2026-01-01T00:00:00.000Z');
+    assert.equal(temporary.expiresAt, '2026-01-08T00:00:00.000Z');
+    assert.deepEqual(store.list().map((item) => item.id), [permanent.id]);
+    assert.deepEqual(store.list('temporary').map((item) => item.id), [temporary.id]);
+    assert.deepEqual(store.counts(), { permanent: 1, temporary: 1 });
+
+    const frontPath = store.resolveImage(temporary.id, 'front')!;
+    const edited = await store.update(temporary.id, { subcategory: 'tshirt', brand: 'Edited' });
+    assert.equal(edited?.expiresAt, temporary.expiresAt);
+
+    // 到期前一毫秒仍可用，刚好到期即不可见；编辑和取图都不能续期。
+    nowMs = Date.parse('2026-01-08T00:00:00.000Z') - 1;
+    assert.ok(store.get(temporary.id));
+    assert.equal(store.resolveImage(temporary.id, 'front'), frontPath);
+    nowMs = Date.parse('2026-01-08T00:00:00.000Z');
+    assert.equal(store.get(temporary.id), undefined);
+    assert.equal(store.resolveImage(temporary.id, 'front'), undefined);
+    assert.deepEqual(store.list('temporary'), []);
+    assert.deepEqual(store.counts(), { permanent: 1, temporary: 0 });
+    assert.equal(await store.update(temporary.id, { subcategory: 'tshirt' }), undefined);
+    assert.equal(store.promote(temporary.id), undefined);
+    assert.equal(store.remove(temporary.id), false);
+    assert.ok(existsSync(frontPath));
+
+    const pruned = store.pruneExpired();
+    assert.deepEqual(pruned.deleted, [temporary.id]);
+    assert.equal(existsSync(frontPath), false);
+    assert.ok(existsSync(store.resolveImage(permanent.id, 'front')!));
+
+    const reloaded = new WardrobeStore(dir, undefined, now);
+    assert.deepEqual(reloaded.list().map((item) => item.id), [permanent.id]);
+    assert.deepEqual(reloaded.list('temporary'), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('promoting a temporary wardrobe item keeps it permanently', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-wardrobe-promote-'));
+  try {
+    let nowMs = Date.parse('2026-01-01T00:00:00.000Z');
+    const store = new WardrobeStore(dir, undefined, () => new Date(nowMs));
+    const temporary = await store.add({ subcategory: 'shirt', brand: 'UNIQLO' }, await imageFiles(1), 'temporary');
+    const frontPath = store.resolveImage(temporary.id, 'front')!;
+    const frontBytes = readFileSync(frontPath);
+
+    const promoted = store.promote(temporary.id);
+    assert.ok(promoted);
+    assert.equal(promoted.id, temporary.id);
+    assert.equal(promoted.createdAt, temporary.createdAt);
+    assert.equal(promoted.updatedAt, temporary.updatedAt);
+    assert.equal(promoted.expiresAt, undefined);
+    assert.equal(store.resolveImage(temporary.id, 'front'), frontPath);
+    assert.deepEqual(readFileSync(frontPath), frontBytes);
+    assert.deepEqual(store.counts(), { permanent: 1, temporary: 0 });
+
+    // 重复转长期不改变数据；即使已过原到期时间也仍是长期单品。
+    const again = store.promote(temporary.id);
+    assert.deepEqual(again, promoted);
+    nowMs = Date.parse('2026-02-01T00:00:00.000Z');
+    assert.deepEqual(store.list().map((item) => item.id), [temporary.id]);
+    assert.deepEqual(new WardrobeStore(dir, undefined, () => new Date(nowMs)).list().map((item) => item.id), [temporary.id]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pruning expires only overdue temporary items', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-wardrobe-prune-'));
+  try {
+    let nowMs = Date.parse('2026-01-01T00:00:00.000Z');
+    const store = new WardrobeStore(dir, undefined, () => new Date(nowMs));
+    const expired = await store.add({ subcategory: 'tshirt', brand: 'Old' }, await imageFiles(0), 'temporary');
+    nowMs = Date.parse('2026-01-09T00:00:00.000Z');
+    const fresh = await store.add({ subcategory: 'tshirt', brand: 'New' }, await imageFiles(0), 'temporary');
+
+    const pruned = store.pruneExpired();
+    assert.deepEqual(pruned.deleted, [expired.id]);
+    assert.equal(existsSync(join(dir, 'images', expired.id)), false);
+    assert.ok(store.get(fresh.id));
+    assert.ok(existsSync(join(dir, 'images', fresh.id)));
+
+    // 没有到期项时重复清理无副作用。
+    assert.deepEqual(store.pruneExpired(), { deleted: [] });
+    assert.deepEqual(store.list('temporary').map((item) => item.id), [fresh.id]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pruning while an update is processing images leaves no resurrected files', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-wardrobe-update-race-'));
+  try {
+    let nowMs = Date.parse('2026-01-01T00:00:00.000Z');
+    const store = new WardrobeStore(dir, undefined, () => new Date(nowMs));
+    const item = await store.add({ subcategory: 'tshirt', brand: 'Old' }, await imageFiles(0), 'temporary');
+    const newFront = await jpeg('#ff0000');
+
+    // 更新通过到期检查后立刻到期并清理，规范化图片期间条目已从内存和磁盘消失。
+    nowMs = Date.parse('2026-01-07T23:59:59.999Z');
+    const updating = store.update(item.id, { subcategory: 'tshirt', brand: 'New' }, { front: newFront });
+    nowMs = Date.parse('2026-01-08T00:00:00.000Z');
+    assert.deepEqual(store.pruneExpired(), { deleted: [item.id] });
+    assert.equal(await updating, undefined);
+    assert.equal(existsSync(join(dir, 'images', item.id)), false);
+    assert.deepEqual(new WardrobeStore(dir, undefined, () => new Date(nowMs)).list('temporary'), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('queryWardrobe filters accessories by taxonomy group', () => {

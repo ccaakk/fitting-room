@@ -3,6 +3,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { ROOT } from './config.ts';
 import {
   describeGarmentAttributesEn,
+  normalizeGarmentLayerAttributes,
   parseGarmentAttributes,
   type GarmentAttributes,
 } from './garment-attributes.ts';
@@ -12,6 +13,32 @@ import type { Category } from './types.ts';
 export const WARDROBE_DIR = join(ROOT, 'wardrobe');
 export const WARDROBE_ITEMS_FILE = join(WARDROBE_DIR, 'items.json');
 export const WARDROBE_IMAGES_DIR = join(WARDROBE_DIR, 'images');
+
+/** 临时衣柜单品从创建起固定保留 7×24 小时，编辑和试衣都不续期。 */
+export const TEMPORARY_WARDROBE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+export type WardrobeScope = 'permanent' | 'temporary';
+
+export interface WardrobeCounts {
+  permanent: number;
+  temporary: number;
+}
+
+export function isWardrobeScope(value: unknown): value is WardrobeScope {
+  return value === 'permanent' || value === 'temporary';
+}
+
+/** 有到期时间的是临时单品；旧数据和长期单品都没有这个字段。 */
+export function wardrobeScopeOf(item: Pick<WardrobeItem, 'expiresAt'>): WardrobeScope {
+  return item.expiresAt ? 'temporary' : 'permanent';
+}
+
+/** 到期时刻本身即视为过期；异常到期值也按过期处理，避免坏数据一直被展示。 */
+export function isWardrobeItemExpired(item: Pick<WardrobeItem, 'expiresAt'>, now: Date = new Date()): boolean {
+  if (!item.expiresAt) return false;
+  const expiresAt = Date.parse(item.expiresAt);
+  return !Number.isFinite(expiresAt) || expiresAt <= now.getTime();
+}
 
 /** 衣柜图片的槽位：正面、背面、原图（重生成前的照片，用于反复重生成不劣化）和若干细节。 */
 export type WardrobeSlot = 'front' | 'back' | 'source' | `detail-${number}`;
@@ -297,6 +324,8 @@ export interface WardrobeItem {
   frontShapeText?: string;
   /** 槽位 → 相对 ROOT 的图片路径。front 必有，back/细节可选。 */
   images: Partial<Record<WardrobeSlot, string>>;
+  /** 临时单品的绝对到期时间；缺省表示长期单品。 */
+  expiresAt?: string;
   createdAt: string;
   /** 最近一次编辑时间；用于给替换后的图片地址加版本参数。 */
   updatedAt?: string;
@@ -359,7 +388,9 @@ export function normalizeWardrobeInput(raw: unknown): WardrobeItemInput {
     if (rawAttributes === null || rawAttributes === undefined) {
       garmentAttributes = null;
     } else {
-      garmentAttributes = parseGarmentAttributes(rawAttributes) ?? null;
+      const parsedAttributes = parseGarmentAttributes(rawAttributes);
+      garmentAttributes =
+        normalizeGarmentLayerAttributes(parsedAttributes, findSubcategory(subcategory)!.category) ?? null;
     }
   }
 
@@ -439,6 +470,7 @@ export class WardrobeStore {
   constructor(
     readonly dir: string = WARDROBE_DIR,
     private readonly persistence?: WardrobePersistence,
+    private readonly now: () => Date = () => new Date(),
   ) {
     this.items = persistence ? persistence.load() : this.load();
   }
@@ -467,12 +499,31 @@ export class WardrobeStore {
     writeJsonAtomic(this.itemsFile, items);
   }
 
-  list(): WardrobeItem[] {
-    return [...this.items];
+  /** 只返回该范围里尚未到期的单品；清理内部仍可看到完整列表。 */
+  list(scope: WardrobeScope = 'permanent'): WardrobeItem[] {
+    const now = this.now();
+    return this.items.filter((item) => wardrobeScopeOf(item) === scope && !isWardrobeItemExpired(item, now));
   }
 
-  get(id: string): WardrobeItem | undefined {
+  /** 两个范围的可展示数量，不受搜索、分类和分页影响。 */
+  counts(): WardrobeCounts {
+    const now = this.now();
+    const counts: WardrobeCounts = { permanent: 0, temporary: 0 };
+    for (const item of this.items) {
+      if (isWardrobeItemExpired(item, now)) continue;
+      counts[wardrobeScopeOf(item)] += 1;
+    }
+    return counts;
+  }
+
+  private findRaw(id: string): WardrobeItem | undefined {
     return this.items.find((item) => item.id === id);
+  }
+
+  /** 对外的单品读取一律排除已到期记录。 */
+  get(id: string): WardrobeItem | undefined {
+    const item = this.findRaw(id);
+    return item && !isWardrobeItemExpired(item, this.now()) ? item : undefined;
   }
 
   /** 只解析登记过的槽位，且路径必须落在衣柜目录内。 */
@@ -486,7 +537,8 @@ export class WardrobeStore {
     return absolute.startsWith(wardrobeRoot) ? absolute : undefined;
   }
 
-  async add(input: unknown, files: WardrobeImageInput): Promise<WardrobeItem> {
+  async add(input: unknown, files: WardrobeImageInput, scope: WardrobeScope = 'permanent'): Promise<WardrobeItem> {
+    if (!isWardrobeScope(scope)) throw new Error('衣柜范围只能是 permanent 或 temporary');
     const normalized = normalizeWardrobeInput(input);
     validateWardrobeImages(files);
 
@@ -513,6 +565,7 @@ export class WardrobeStore {
       throw error;
     }
 
+    const createdAt = this.now();
     const item: WardrobeItem = {
       id,
       category: categoryOfSubcategory(normalized.subcategory),
@@ -526,7 +579,10 @@ export class WardrobeStore {
       // 新建时正面图和版型同时确定，视为已同步。
       frontShapeText: describeGarmentAttributesEn(normalized.garmentAttributes ?? undefined),
       images,
-      createdAt: new Date().toISOString(),
+      ...(scope === 'temporary'
+        ? { expiresAt: new Date(createdAt.getTime() + TEMPORARY_WARDROBE_RETENTION_MS).toISOString() }
+        : {}),
+      createdAt: createdAt.toISOString(),
     };
     this.items.push(item);
     this.persist(this.items);
@@ -538,9 +594,8 @@ export class WardrobeStore {
     input: unknown,
     imageChanges: WardrobeImageChanges = {},
   ): Promise<WardrobeItem | undefined> {
-    const index = this.items.findIndex((item) => item.id === id);
-    if (index < 0) return undefined;
-    const existing = this.items[index]!;
+    const existing = this.findRaw(id);
+    if (!existing || isWardrobeItemExpired(existing, this.now())) return undefined;
     const normalized = normalizeWardrobeInput(input);
     validateWardrobeImageChanges(imageChanges);
 
@@ -566,10 +621,11 @@ export class WardrobeStore {
       });
     }
 
-    // 等待图片规范化期间条目可能已被删除。
+    // 等待图片规范化期间条目可能已被删除或到期清理。
     const currentIndex = this.items.findIndex((item) => item.id === id);
     if (currentIndex < 0) return undefined;
     const current = this.items[currentIndex]!;
+    if (isWardrobeItemExpired(current, this.now())) return undefined;
     const itemDir = join(this.imagesDir, id);
     mkdirSync(itemDir, { recursive: true });
 
@@ -642,31 +698,58 @@ export class WardrobeStore {
     }
   }
 
+  private deleteRaw(ids: string[]): void {
+    const toDelete = new Set(ids);
+    const nextItems = this.items.filter((item) => !toDelete.has(item.id));
+    // 先保存元数据，成功后再删图片；保存失败时内存和文件都保持原样。
+    this.persist(nextItems);
+    this.items = nextItems;
+    for (const id of ids) {
+      rmSync(join(this.imagesDir, id), { recursive: true, force: true });
+    }
+  }
+
   removeMany(ids: string[]): { deleted: string[]; missing: string[] } {
     const unique = [...new Set(ids)];
-    const existingIds = new Set(this.items.map((item) => item.id));
-    const deleted = unique.filter((id) => existingIds.has(id));
-    const missing = unique.filter((id) => !existingIds.has(id));
-    if (deleted.length > 0) {
-      const toDelete = new Set(deleted);
-      const nextItems = this.items.filter((item) => !toDelete.has(item.id));
-      this.persist(nextItems);
-      this.items = nextItems;
-      for (const id of deleted) {
-        rmSync(join(this.imagesDir, id), { recursive: true, force: true });
-      }
-    }
+    const now = this.now();
+    const availableIds = new Set(
+      this.items.filter((item) => !isWardrobeItemExpired(item, now)).map((item) => item.id),
+    );
+    const deleted = unique.filter((id) => availableIds.has(id));
+    const missing = unique.filter((id) => !availableIds.has(id));
+    if (deleted.length > 0) this.deleteRaw(deleted);
     return { deleted, missing };
   }
 
   remove(id: string): boolean {
+    const item = this.findRaw(id);
+    if (!item || isWardrobeItemExpired(item, this.now())) return false;
+    this.deleteRaw([id]);
+    return true;
+  }
+
+  /** 临时转长期：只清空到期时间，保留 id、创建时间、图片和版本时间。 */
+  promote(id: string): WardrobeItem | undefined {
     const index = this.items.findIndex((item) => item.id === id);
-    if (index < 0) return false;
-    const nextItems = this.items.filter((item) => item.id !== id);
+    if (index < 0) return undefined;
+    const item = this.items[index]!;
+    if (isWardrobeItemExpired(item, this.now())) return undefined;
+    if (!item.expiresAt) return item;
+    const { expiresAt: _expiresAt, ...promoted } = item;
+    const nextItems = [...this.items];
+    nextItems[index] = promoted;
     this.persist(nextItems);
     this.items = nextItems;
-    rmSync(join(this.imagesDir, id), { recursive: true, force: true });
-    return true;
+    return promoted;
+  }
+
+  /** 物理删除已到期临时单品；准确到期由对外读取过滤保证，这里只做每日兜底清理。 */
+  pruneExpired(now: Date = this.now()): { deleted: string[] } {
+    const deleted = this.items
+      .filter((item) => isWardrobeItemExpired(item, now))
+      .map((item) => item.id);
+    if (deleted.length > 0) this.deleteRaw(deleted);
+    return { deleted };
   }
 }
 

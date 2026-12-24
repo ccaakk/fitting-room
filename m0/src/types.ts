@@ -73,6 +73,8 @@ export interface TestCase {
   /** 网页试衣选中的模特 id 与名称；CLI 用例没有，历史结果只对带模特信息的记录支持按模特筛选。 */
   personId?: string;
   personName?: string;
+  /** 网页试衣选中的姿势不是原图时，附在最后一张图的同一人原始全身照，只作身份参考。 */
+  identityReference?: AssetRef;
   garmentImages: GarmentImageSpec[];
   options?: CaseOptions;
   notes?: string;

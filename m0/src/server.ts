@@ -4,10 +4,12 @@ import { loadAssets } from './assets.ts';
 import { LoginLimiter } from './auth.ts';
 import { loadConfig, relayEstimateCostCny, ROOT } from './config.ts';
 import { openDb } from './db.ts';
-import { DEFAULT_DAILY_AT, startRetentionSchedule } from './retention.ts';
+import { DEFAULT_DAILY_AT, pruneExpiredRuns, startDailySchedule } from './retention.ts';
 import { markInterruptedRuns } from './run-store.ts';
 import { applyRelaySettings, DbRelaySettingsStore } from './settings.ts';
+import { createUserWardrobeStore } from './user-data.ts';
 import { createPreviewServer, WEB_HOST } from './web.ts';
+import { pruneExpiredTemporaryWardrobe, WardrobeStoreRegistry } from './wardrobe-registry.ts';
 
 /** 托管网页端默认端口；由环境变量 PORT 覆盖。 */
 export const HOSTED_PORT = 8787;
@@ -75,10 +77,15 @@ async function main(): Promise<void> {
   // .env 解析结果作为默认值；管理员在网页“模型设置”保存的共享设置存数据库，覆盖默认值并立即生效。
   const settings = new DbRelaySettingsStore(db, { ...config.relay });
   applyRelaySettings(config, settings);
+  // Web 请求和每日清理必须共用同一份每用户衣柜快照，避免清理结果被后续保存写回。
+  const wardrobeStores = new WardrobeStoreRegistry((userId) =>
+    createUserWardrobeStore(db, hostedEnv.dataDir, userId),
+  );
   const server = createPreviewServer({
     config,
     assets,
     settings,
+    wardrobeStores,
     hosted: {
       db,
       dataDir: hostedEnv.dataDir,
@@ -99,10 +106,29 @@ async function main(): Promise<void> {
   server.listen(hostedEnv.port, hostedEnv.host, () => {
     console.log(`试衣间网页端已启动：http://${hostedEnv.host}:${hostedEnv.port}`);
     console.log(`数据目录：${hostedEnv.dataDir}`);
-    // 生成记录只保留最近 3 个月：启动后先清一次，之后每天定时清理。
-    startRetentionSchedule({ db, dataDir: hostedEnv.dataDir, log: (line) => console.log(line) });
+    // 生成记录和临时衣柜各自独立清理：启动后先跑一次，之后每天定时运行，一项失败不影响另一项。
+    startDailySchedule({
+      log: (line) => console.log(line),
+      run: () => {
+        try {
+          pruneExpiredRuns(db, hostedEnv.dataDir, { log: (line) => console.log(line) });
+        } catch (error) {
+          console.log(`[retention] 清理任务异常：${error instanceof Error ? error.message : String(error)}`);
+        }
+        try {
+          const result = pruneExpiredTemporaryWardrobe(db, wardrobeStores, {
+            log: (line) => console.log(line),
+          });
+          console.log(
+            `[wardrobe-retention] 清理到期临时单品：users=${result.usersChecked} items=${result.itemsDeleted} errors=${result.errors}`,
+          );
+        } catch (error) {
+          console.log(`[wardrobe-retention] 清理任务异常：${error instanceof Error ? error.message : String(error)}`);
+        }
+      },
+    });
     console.log(
-      `定时清理：每天 ${String(DEFAULT_DAILY_AT.hour).padStart(2, '0')}:${String(DEFAULT_DAILY_AT.minute).padStart(2, '0')} 删除 3 个月前的生成记录（模特、衣柜不受影响）。`,
+      `定时清理：每天 ${String(DEFAULT_DAILY_AT.hour).padStart(2, '0')}:${String(DEFAULT_DAILY_AT.minute).padStart(2, '0')} 删除 3 个月前的生成记录和 7 天前到期的临时衣柜单品（模特、长期衣柜不受影响）。`,
     );
     console.log(`试衣模型：${config.relay.model} · ${config.relay.protocol} · ${config.relay.version} · 每次预估 ¥${relayEstimateCostCny(config.relay).toFixed(2)}`);
     console.log(`中转 Key：${config.relay.apiKey ? '已配置' : '未配置（试衣会被拒绝）'}`);

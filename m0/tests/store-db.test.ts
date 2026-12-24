@@ -112,6 +112,26 @@ test('wardrobe persists to the database per user and isolates users', async () =
   }
 });
 
+test('temporary wardrobe expiry persists to the database', async () => {
+  const ctx = await setup();
+  try {
+    const wardrobe = createUserWardrobeStore(ctx.db, ctx.dir, ctx.alice);
+    const item = await wardrobe.add({ subcategory: 'tshirt', brand: 'Temporary' }, { front: await tinyJpeg() }, 'temporary');
+    assert.ok(item.expiresAt);
+    assert.equal(Date.parse(item.expiresAt!) - Date.parse(item.createdAt), 7 * 24 * 60 * 60 * 1000);
+
+    const reloaded = createUserWardrobeStore(ctx.db, ctx.dir, ctx.alice);
+    assert.equal(reloaded.get(item.id)?.expiresAt, item.expiresAt);
+    assert.deepEqual(reloaded.counts(), { permanent: 0, temporary: 1 });
+
+    const promoted = reloaded.promote(item.id);
+    assert.equal(promoted?.expiresAt, undefined);
+    assert.equal(createUserWardrobeStore(ctx.db, ctx.dir, ctx.alice).get(item.id)?.expiresAt, undefined);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
 test('ModelStore and WardrobeStore without persistence keep the JSON files (local mode)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'fr-store-json-'));
   try {

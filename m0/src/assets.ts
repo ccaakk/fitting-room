@@ -113,6 +113,7 @@ export function caseAssetRefs(testCase: TestCase): Array<{ ref: AssetRef; role: 
       ref: garment.asset,
       role: `garmentImages[${index}]${garment.label ? `(${garment.label})` : ''}`,
     })),
+    ...(testCase.identityReference ? [{ ref: testCase.identityReference, role: 'identityReference' }] : []),
   ];
 }
 

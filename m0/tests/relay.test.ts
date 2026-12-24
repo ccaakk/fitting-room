@@ -4,6 +4,7 @@ import test from 'node:test';
 import { relayVersionParam, resolveRelayBaseUrl, resolveRelayVersion } from '../src/config.ts';
 import {
   actualRelayCost,
+  bodyLockLine,
   buildGeminiImageBody,
   buildGeminiUrl,
   buildRelayPrompt,
@@ -12,6 +13,7 @@ import {
   estimateRelayCost,
   extractGeminiImage,
   FACE_IDENTITY_SUFFIX,
+  faceIdentitySuffix,
   extractRelayTaskId,
   parseRelayStatus,
   planRelay,
@@ -336,6 +338,65 @@ test('relay plan enforces image counts per mode', () => {
     })),
     /single 模式/,
   );
+});
+
+test('relay plan counts the identity reference image and enforces the total cap', () => {
+  assert.equal(
+    planRelay(makeCase({ identityReference: { url: 'https://example.com/identity.jpg' } })).imageCount,
+    3,
+  );
+  const accessories = (count: number) =>
+    Array.from({ length: count }, (_, index) => ({
+      asset: { url: `https://example.com/accessory-${index}.jpg` },
+      categories: ['hats' as const],
+    }));
+  // 人物 1 + 衣服 8 + 身份参考 1 = 10 张。
+  assert.equal(planRelay(makeCase({
+    mode: 'outfit',
+    garmentImages: accessories(8),
+    identityReference: { url: 'https://example.com/identity.jpg' },
+  })).imageCount, 10);
+  assert.throws(
+    () => planRelay(makeCase({
+      mode: 'outfit',
+      garmentImages: accessories(9),
+      identityReference: { url: 'https://example.com/identity.jpg' },
+    })),
+    /身份参考图/,
+  );
+});
+
+test('relay prompt with an identity reference points the face lock at the original photo', () => {
+  const prompt = buildRelayPrompt(makeCase({
+    identityReference: { url: 'https://example.com/identity.jpg' },
+  }));
+  // 人物 1 + 衣服 1 + 身份参考 = Image 3。
+  assert.match(prompt, /Image 1 is the person in the chosen pose/);
+  assert.match(prompt, /Image 2 is a garment reference photo/);
+  assert.match(prompt, /last image \(Image 3\) is the original photo of the same person/);
+  assert.match(prompt, /Use it only to copy the person's identity/);
+  assert.match(prompt, /Do not copy its pose, clothing or background/);
+  assert.match(prompt, /Where the face in Image 1 differs from Image 3, keep the original identity from Image 3/);
+  // 衣服编号不变；锁脸和体型都指向身份参考图，并压在最后。
+  assert.match(prompt, /Image 2: .*Replace the person's top/);
+  assert.ok(prompt.endsWith(faceIdentitySuffix(3)));
+  assert.ok(prompt.indexOf(bodyLockLine(3)) < prompt.indexOf(faceIdentitySuffix(3)));
+  assert.ok(!prompt.includes(FACE_IDENTITY_SUFFIX), '带身份图时锁脸不能再指向 Image 1');
+});
+
+test('relay prompt hardens the head as a read-only region for try-on', () => {
+  for (const prompt of [
+    buildRelayPrompt(makeCase()),
+    buildRelayPrompt(makeCase({ identityReference: { url: 'https://example.com/identity.jpg' } })),
+  ]) {
+    assert.match(prompt, /This is a clothing edit, not a face edit/);
+    assert.match(prompt, /read-only region/);
+    assert.match(prompt, /The face is small in a full-body shot/);
+  }
+  const plain = buildRelayPrompt(makeCase());
+  assert.match(plain, /Image 1 is the person; the other images are garment reference photos/);
+  assert.doesNotMatch(plain, /identity reference/);
+  assert.ok(plain.endsWith(FACE_IDENTITY_SUFFIX));
 });
 
 test('data URLs are stable and carry the mime type', () => {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
 import { ROOT, type AppConfig } from '../src/config.ts';
@@ -202,7 +202,9 @@ test('tryon selection validates per-tryon outerwear wear styles', async () => {
 
   // 衣柜里的外套：按衣柜条目的 category 校验，并把方式带进用例而不改 garmentAttributes。
   const dir = mkdtempSync(join(ROOT, '.tmp-outerwear-wear-'));
+  const uploadsDir = mkdtempSync(join(tmpdir(), 'm0-outerwear-wear-uploads-'));
   try {
+    writeFileSync(join(dir, 'front.jpg'), await tinyJpeg());
     writeFileSync(join(dir, 'items.json'), JSON.stringify([{
       id: 'wd-coat',
       category: 'outwear',
@@ -218,13 +220,14 @@ test('tryon selection validates per-tryon outerwear wear styles', async () => {
       wardrobeIds: ['wd-coat'],
       outerwearWear: [{ source: 'wardrobe', id: 'wd-coat', style: 'closed' }],
     }, store);
-    const built = await buildTryonCase(selection, ASSETS, store);
+    const built = await buildTryonCase(selection, ASSETS, store, undefined, uploadsDir);
     const coat = built.testCase.garmentImages.find((garment) => garment.categories.includes('outwear'));
     assert.equal(coat?.wearStyle, 'closed');
     assert.deepEqual(coat?.garmentAttributes, { layer: 2, fit: 'loose' });
     assert.match(coat?.label ?? '', /扣上\/拉上/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+    rmSync(uploadsDir, { recursive: true, force: true });
   }
 
   // 上传外套的用例也挂上方式，并保留原用例标签。
@@ -308,6 +311,170 @@ test('tryon selection validates per-tryon bag carry styles', async () => {
     assert.match(bag?.label ?? '', /斜挎/);
   } finally {
     if (uploadFile) rmSync(uploadFile, { force: true });
+  }
+});
+
+test('tryon selection validates and applies per-tryon upper layer assignments', async () => {
+  const dir = mkdtempSync(join(ROOT, '.tmp-tryon-layers-'));
+  const uploadsDir = mkdtempSync(join(tmpdir(), 'm0-tryon-layers-uploads-'));
+  let uploadFile: string | undefined;
+  try {
+    writeFileSync(join(dir, 'front.jpg'), await tinyJpeg());
+    writeFileSync(join(dir, 'items.json'), JSON.stringify([
+      {
+        id: 'wd-cardigan',
+        name: '米色开衫',
+        category: 'tops',
+        subcategory: 'knit',
+        color: '米色',
+        garmentAttributes: { layer: 0, layers: [1, 2], fit: 'loose' },
+        images: { front: `${basename(dir)}/front.jpg` },
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+      {
+        id: 'wd-fixed-top',
+        name: '白色衬衫',
+        category: 'tops',
+        subcategory: 'shirt',
+        color: '白色',
+        garmentAttributes: { layer: 0 },
+        images: { front: `${basename(dir)}/front.jpg` },
+        createdAt: '2026-01-02T00:00:00.000Z',
+      },
+    ]), 'utf8');
+    const store = new WardrobeStore(dir);
+
+    const selection = parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      wardrobeIds: ['wd-cardigan'],
+      upload: { dataUrl: await jpegDataUrl(), filename: 'coat.png', subcategory: 'outerwear' },
+      layerAssignments: [
+        { source: 'builtin', id: 'topTee', layer: 0 },
+        { source: 'wardrobe', id: 'wd-cardigan', layer: 1 },
+        { source: 'upload', layer: 2 },
+      ],
+    }, store);
+    assert.deepEqual(selection.layerAssignments, [
+      { source: 'builtin', id: 'topTee', layer: 0 },
+      { source: 'wardrobe', id: 'wd-cardigan', layer: 1 },
+      { source: 'upload', layer: 2 },
+    ]);
+    const built = await buildTryonCase(selection, ASSETS, store, undefined, uploadsDir);
+    uploadFile = built.uploadFile;
+    assert.equal(built.testCase.garmentImages.length, 3);
+    assert.equal(built.testCase.garmentImages[0]!.asset, 'topTee');
+    assert.match(String(built.testCase.garmentImages[1]!.asset), /-wd-wd-cardigan$/);
+    assert.match(String(built.testCase.garmentImages[2]!.asset), /-upload$/);
+    // 本次层次不写回衣柜属性。
+    assert.deepEqual(store.get('wd-cardigan')!.garmentAttributes, {
+      layer: 0,
+      layers: [1, 2],
+      fit: 'loose',
+    });
+
+    // 明确层次会重排上装输入顺序（只重排上装原位置）。
+    const reordered = parseTryonSelection({
+      personId: 'modelFemale',
+      wardrobeIds: ['wd-cardigan', 'wd-fixed-top'],
+      layerAssignments: [
+        { source: 'wardrobe', id: 'wd-fixed-top', layer: 0 },
+        { source: 'wardrobe', id: 'wd-cardigan', layer: 2 },
+      ],
+    }, store);
+    const reorderedBuilt = await buildTryonCase(reordered, ASSETS, store, undefined, uploadsDir);
+    assert.match(String(reorderedBuilt.testCase.garmentImages[0]!.asset), /-wd-wd-fixed-top$/);
+    assert.match(String(reorderedBuilt.testCase.garmentImages[1]!.asset), /-wd-wd-cardigan$/);
+
+    // 旧客户端不传时按可穿层次自动求解。
+    const fallback = parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      wardrobeIds: ['wd-cardigan'],
+      upload: { dataUrl: await jpegDataUrl(), subcategory: 'outerwear' },
+    }, store);
+    assert.deepEqual(fallback.layerAssignments, [
+      { source: 'builtin', id: 'topTee', layer: 0 },
+      { source: 'wardrobe', id: 'wd-cardigan', layer: 1 },
+      { source: 'upload', layer: 2 },
+    ]);
+
+    // 越界层次、漏项、重复层、重复单品、非上装、未选中、非法值都拒绝。
+    assert.throws(
+      () => parseTryonSelection({
+        personId: 'modelFemale',
+        garmentIds: ['topTee'],
+        wardrobeIds: ['wd-cardigan'],
+        layerAssignments: [
+          { source: 'builtin', id: 'topTee', layer: 1 },
+          { source: 'wardrobe', id: 'wd-cardigan', layer: 2 },
+        ],
+      }, store),
+      /不能穿在所选层次/,
+    );
+    assert.throws(
+      () => parseTryonSelection({
+        personId: 'modelFemale',
+        garmentIds: ['topTee'],
+        wardrobeIds: ['wd-cardigan'],
+        layerAssignments: [{ source: 'builtin', id: 'topTee', layer: 0 }],
+      }, store),
+      /都需要指定/,
+    );
+    assert.throws(
+      () => parseTryonSelection({
+        personId: 'modelFemale',
+        garmentIds: ['topTee'],
+        wardrobeIds: ['wd-fixed-top'],
+        layerAssignments: [
+          { source: 'builtin', id: 'topTee', layer: 0 },
+          { source: 'wardrobe', id: 'wd-fixed-top', layer: 0 },
+        ],
+      }, store),
+      /同一穿着层次/,
+    );
+    assert.throws(
+      () => parseTryonSelection({
+        personId: 'modelFemale',
+        wardrobeIds: ['wd-cardigan'],
+        layerAssignments: [
+          { source: 'wardrobe', id: 'wd-cardigan', layer: 1 },
+          { source: 'wardrobe', id: 'wd-cardigan', layer: 2 },
+        ],
+      }, store),
+      /同一件上装/,
+    );
+    assert.throws(
+      () => parseTryonSelection({
+        personId: 'modelFemale',
+        garmentIds: ['bottomJeans'],
+        layerAssignments: [{ source: 'builtin', id: 'bottomJeans', layer: 0 }],
+      }, store),
+      /只有上装或外套/,
+    );
+    assert.throws(
+      () => parseTryonSelection({
+        personId: 'modelFemale',
+        garmentIds: ['topTee'],
+        layerAssignments: [
+          { source: 'builtin', id: 'topTee', layer: 0 },
+          { source: 'wardrobe', id: 'wd-cardigan', layer: 1 },
+        ],
+      }, store),
+      /不在本次选择中/,
+    );
+    assert.throws(
+      () => parseTryonSelection({
+        personId: 'modelFemale',
+        garmentIds: ['topTee'],
+        layerAssignments: [{ source: 'builtin', id: 'topTee', layer: 3 }],
+      }, store),
+      /层次不合法/,
+    );
+  } finally {
+    if (uploadFile) rmSync(uploadFile, { force: true });
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(uploadsDir, { recursive: true, force: true });
   }
 });
 
@@ -633,7 +800,11 @@ test('preview server batch-deletes wardrobe items idempotently', async () => {
       ids: [b.id, 'wd-missing', b.id, a.id],
     });
     assert.equal(first.status, 200);
-    assert.deepEqual(first.json, { deleted: [b.id, a.id], missing: ['wd-missing'] });
+    assert.deepEqual(first.json, {
+      deleted: [b.id, a.id],
+      missing: ['wd-missing'],
+      counts: { permanent: 1, temporary: 0 },
+    });
     assert.deepEqual(store.list().map((item) => item.id), [c.id]);
     assert.equal((await jsonRequest(port, 'GET', a.images.front)).status, 404);
     assert.equal((await jsonRequest(port, 'GET', b.images.front)).status, 404);
@@ -646,7 +817,11 @@ test('preview server batch-deletes wardrobe items idempotently', async () => {
     // 重试同一批 id 幂等。
     const retry = await jsonRequest(port, 'POST', '/api/wardrobe/batch-delete', { ids: [a.id, b.id] });
     assert.equal(retry.status, 200);
-    assert.deepEqual(retry.json, { deleted: [], missing: [a.id, b.id] });
+    assert.deepEqual(retry.json, {
+      deleted: [],
+      missing: [a.id, b.id],
+      counts: { permanent: 1, temporary: 0 },
+    });
     assert.deepEqual(new WardrobeStore(dir).list().map((item) => item.id), [c.id]);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -809,6 +984,167 @@ test('preview server filters and paginates wardrobe on the server', async () => 
   }
 });
 
+test('tryon selection reports every missing or expired wardrobe id', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-tryon-missing-'));
+  try {
+    let nowMs = Date.parse('2026-01-01T00:00:00.000Z');
+    const store = new WardrobeStore(dir, undefined, () => new Date(nowMs));
+    const temporary = await store.add({ subcategory: 'tshirt' }, { front: await tinyJpeg() }, 'temporary');
+    nowMs = Date.parse('2026-01-08T00:00:00.000Z');
+    assert.throws(
+      () =>
+        parseTryonSelection(
+          { personId: 'modelFemale', wardrobeIds: [temporary.id, 'wd-missing'] },
+          store,
+        ),
+      (error: unknown) => {
+        assert.ok(error instanceof WebError);
+        assert.equal(error.status, 400);
+        assert.equal(error.details?.code, 'WARDROBE_ITEMS_MISSING');
+        assert.deepEqual(error.details?.missingWardrobeIds, [temporary.id, 'wd-missing']);
+        return true;
+      },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('buildTryonCase snapshots wardrobe images for accepted jobs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-tryon-snapshot-store-'));
+  const uploadsDir = mkdtempSync(join(tmpdir(), 'm0-tryon-snapshot-uploads-'));
+  try {
+    const store = new WardrobeStore(dir);
+    const item = await store.add({ subcategory: 'tshirt' }, { front: await tinyJpeg() });
+    const selection = parseTryonSelection(
+      { personId: 'modelFemale', wardrobeIds: [item.id] },
+      store,
+    );
+    const built = await buildTryonCase(selection, ASSETS, store, undefined, uploadsDir);
+    const garment = built.testCase.garmentImages[0]!;
+    assert.equal(typeof garment.asset, 'string');
+    const asset = built.assets[garment.asset as string]!;
+    assert.ok(asset.file);
+    const snapshot = resolve(ROOT, asset.file);
+    assert.notEqual(snapshot, store.resolveImage(item.id, 'front'));
+    assert.ok(snapshot.startsWith(resolve(uploadsDir)));
+    const snapshotBytes = readFileSync(snapshot);
+
+    store.remove(item.id);
+    assert.equal(existsSync(snapshot), true);
+    assert.deepEqual(readFileSync(snapshot), snapshotBytes);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(uploadsDir, { recursive: true, force: true });
+  }
+});
+
+test('buildTryonCase accepts permanent and temporary wardrobe items together', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-tryon-mixed-store-'));
+  const uploadsDir = mkdtempSync(join(tmpdir(), 'm0-tryon-mixed-uploads-'));
+  try {
+    const store = new WardrobeStore(dir);
+    const permanent = await store.add({ subcategory: 'tshirt' }, { front: await tinyJpeg() });
+    const temporary = await store.add({ subcategory: 'jeans' }, { front: await tinyJpeg() }, 'temporary');
+    const selection = parseTryonSelection(
+      { personId: 'modelFemale', wardrobeIds: [permanent.id, temporary.id] },
+      store,
+    );
+    const built = await buildTryonCase(selection, ASSETS, store, undefined, uploadsDir);
+
+    assert.deepEqual(
+      built.testCase.garmentImages.map((garment) => garment.categories),
+      [['tops'], ['bottoms']],
+    );
+    for (const garment of built.testCase.garmentImages) {
+      assert.equal(typeof garment.asset, 'string');
+      const asset = built.assets[garment.asset as string]!;
+      assert.ok(asset.file && existsSync(resolve(ROOT, asset.file)));
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(uploadsDir, { recursive: true, force: true });
+  }
+});
+
+test('preview server separates temporary wardrobe scope, counts and promotion', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-wardrobe-temporary-'));
+  let nowMs = Date.parse('2026-01-01T00:00:00.000Z');
+  const store = new WardrobeStore(dir, undefined, () => new Date(nowMs));
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    wardrobe: store,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const front = await jpegDataUrl();
+    const add = (brand: string, scope?: string) =>
+      jsonRequest(port, 'POST', '/api/wardrobe', {
+        subcategory: 'tshirt',
+        brand,
+        ...(scope ? { scope } : {}),
+        images: { front },
+      });
+
+    const permanent = await add('Permanent');
+    const temporary = await add('Temporary', 'temporary');
+    assert.equal(permanent.json.item.scope, 'permanent');
+    assert.equal(permanent.json.item.expiresAt, undefined);
+    assert.equal(temporary.json.item.scope, 'temporary');
+    assert.equal(temporary.json.item.expiresAt, '2026-01-08T00:00:00.000Z');
+    assert.deepEqual(temporary.json.counts, { permanent: 1, temporary: 1 });
+
+    const permanentList = await jsonRequest(port, 'GET', '/api/wardrobe');
+    assert.deepEqual(permanentList.json.items.map((item: { id: string }) => item.id), [permanent.json.item.id]);
+    assert.deepEqual(permanentList.json.counts, { permanent: 1, temporary: 1 });
+    const temporaryList = await jsonRequest(port, 'GET', '/api/wardrobe?scope=temporary&q=Temp');
+    assert.deepEqual(temporaryList.json.items.map((item: { id: string }) => item.id), [temporary.json.item.id]);
+    assert.deepEqual(temporaryList.json.counts, { permanent: 1, temporary: 1 });
+    const bootstrap = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.deepEqual(bootstrap.json.wardrobe.counts, { permanent: 1, temporary: 1 });
+    assert.deepEqual(bootstrap.json.wardrobe.items.map((item: { id: string }) => item.id), [permanent.json.item.id]);
+
+    assert.equal((await jsonRequest(port, 'GET', '/api/wardrobe?scope=other')).status, 400);
+    assert.equal((await add('Bad', 'other')).status, 400);
+
+    // 编辑临时单品不延长期限，转长期后保留同一个 id 和图片并把计数迁到长期。
+    const edited = await jsonRequest(port, 'PUT', `/api/wardrobe/${temporary.json.item.id}`, {
+      subcategory: 'tshirt',
+      brand: 'Edited',
+    });
+    assert.equal(edited.json.item.expiresAt, temporary.json.item.expiresAt);
+    const promoted = await jsonRequest(port, 'POST', `/api/wardrobe/${temporary.json.item.id}/promote`);
+    assert.equal(promoted.status, 200);
+    assert.equal(promoted.json.item.id, temporary.json.item.id);
+    assert.equal(promoted.json.item.scope, 'permanent');
+    assert.equal(promoted.json.item.expiresAt, undefined);
+    assert.deepEqual(promoted.json.counts, { permanent: 2, temporary: 0 });
+    assert.equal((await jsonRequest(port, 'GET', temporary.json.item.images.front)).status, 200);
+
+    const expiring = await add('Expiring', 'temporary');
+    nowMs = Date.parse('2026-01-08T00:00:00.000Z');
+    const expiredList = await jsonRequest(port, 'GET', '/api/wardrobe?scope=temporary');
+    assert.deepEqual(expiredList.json.items, []);
+    assert.deepEqual(expiredList.json.counts, { permanent: 2, temporary: 0 });
+    assert.equal((await jsonRequest(port, 'GET', expiring.json.item.images.front)).status, 404);
+    assert.equal(
+      (await jsonRequest(port, 'PUT', `/api/wardrobe/${expiring.json.item.id}`, { subcategory: 'tshirt' })).status,
+      404,
+    );
+    assert.equal((await jsonRequest(port, 'POST', `/api/wardrobe/${expiring.json.item.id}/promote`)).status, 404);
+    assert.equal((await jsonRequest(port, 'DELETE', `/api/wardrobe/${expiring.json.item.id}`)).status, 404);
+    const afterExpiry = await jsonRequest(port, 'GET', '/api/wardrobe');
+    assert.deepEqual(afterExpiry.json.counts, { permanent: 2, temporary: 0 });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('preview server serves bootstrap, media whitelist and tryon', async () => {
   const fakeRecord: RunRecord = {
     kind: 'tryon',
@@ -848,6 +1184,10 @@ test('preview server serves bootstrap, media whitelist and tryon', async () => {
     assert.equal(bootstrap.json.history.length, 1);
     assert.equal(bootstrap.json.history[0].downloadUrl, '/media/run/web-test-run/result?download=1');
     assert.equal(JSON.stringify(bootstrap.json).includes('fake-key'), false);
+
+    const layerPlan = await fetch(`http://${WEB_HOST}:${port}/layer-plan.js`);
+    assert.equal(layerPlan.status, 200);
+    assert.match(await layerPlan.text(), /FittingRoomLayerPlan/);
 
     const person = await jsonRequest(port, 'GET', '/media/fixture/modelFemale');
     assert.equal(person.status, 200);
@@ -1158,7 +1498,7 @@ test('preview server imports models, generates poses and uses the selected pose 
   const dir = mkdtempSync(join(RUNS_DIR, 'test-models-'));
   const models = new ModelStore(dir, ASSETS, null);
   const generateCalls: Array<{ modelId: string; presetId: string; sourceBytes: number }> = [];
-  const tryonCalls: Array<{ personFile?: string; notes?: string }> = [];
+  const tryonCalls: Array<{ personFile?: string; identityFile?: string; notes?: string }> = [];
   const fakeRecord: RunRecord = {
     kind: 'tryon',
     runId: 'web-pose-run',
@@ -1181,7 +1521,9 @@ test('preview server imports models, generates poses and uses the selected pose 
     execute: async (plan, _config, assets) => {
       const ref = plan.testCase.person;
       const file = typeof ref === 'string' ? assets[ref]?.file : undefined;
-      tryonCalls.push({ personFile: file, notes: plan.testCase.notes });
+      const idRef = plan.testCase.identityReference;
+      const identityFile = typeof idRef === 'string' ? assets[idRef]?.file : undefined;
+      tryonCalls.push({ personFile: file, identityFile, notes: plan.testCase.notes });
       return { ...fakeRecord, caseId: plan.testCase.id, notes: plan.testCase.notes };
     },
     generatePose: async ({ modelId, preset, source }) => {
@@ -1278,6 +1620,8 @@ test('preview server imports models, generates poses and uses the selected pose 
     assert.equal(tryonCalls.length, 1);
     assert.match(tryonCalls[0]!.personFile ?? '', new RegExp(`${generated.json.pose.id}\.jpg$`));
     assert.match(tryonCalls[0]!.notes ?? '', /我自己（侧身 45°）/);
+    // 选中的是生成过的姿势：附上模特原始全身照作身份参考，避免在已经漂移过的脸上继续漂。
+    assert.match(tryonCalls[0]!.identityFile ?? '', /source\.jpg$/);
 
     // 不传 poseId 的旧请求回退到原图。
     const legacyTryon = await jsonRequest(port, 'POST', '/api/tryon', {
@@ -1287,6 +1631,8 @@ test('preview server imports models, generates poses and uses the selected pose 
     assert.equal(legacyTryon.status, 200);
     assert.equal(tryonCalls.length, 2);
     assert.match(tryonCalls[1]!.personFile ?? '', /source\.jpg$/);
+    // 选中的就是原图本身时不需要身份参考图。
+    assert.equal(tryonCalls[1]!.identityFile, undefined);
 
     const wrongPose = await jsonRequest(port, 'POST', '/api/tryon', {
       personId: model.id,
@@ -2087,7 +2433,7 @@ test('preview server parses a photo into wardrobe candidates and regenerates a g
   const base = makeConfig();
   const config = { ...base, relay: { ...base.relay, visionModel: 'gemini-2.5-flash' } };
   const seenVisionModels: Array<string | undefined> = [];
-  const seenRegenerate: Array<{ subcategory: string; color?: string }> = [];
+  const seenRegenerate: Array<{ subcategory: string; color?: string; detailCount: number }> = [];
   const server = createPreviewServer({
     config,
     assets: ASSETS,
@@ -2124,7 +2470,11 @@ test('preview server parses a photo into wardrobe candidates and regenerates a g
       };
     },
     generateGarmentImage: async (input) => {
-      seenRegenerate.push({ subcategory: input.subcategory, color: input.color });
+      seenRegenerate.push({
+        subcategory: input.subcategory,
+        color: input.color,
+        detailCount: input.detailImages?.length ?? 0,
+      });
       return {
         record: {
           kind: 'garment',
@@ -2173,7 +2523,32 @@ test('preview server parses a photo into wardrobe candidates and regenerates a g
     });
     assert.equal(regenerated.status, 200);
     assert.match(regenerated.json.image, /^data:image\/jpeg;base64,/);
-    assert.deepEqual(seenRegenerate, [{ subcategory: 'tshirt', color: '白色' }]);
+    assert.deepEqual(seenRegenerate, [{ subcategory: 'tshirt', color: '白色', detailCount: 0 }]);
+
+    const withDetails = await jsonRequest(port, 'POST', '/api/wardrobe/regenerate-garment', {
+      image: await jpegDataUrl(),
+      subcategory: 'tshirt',
+      details: [await jpegDataUrl(), await jpegDataUrl()],
+    });
+    assert.equal(withDetails.status, 200);
+    assert.deepEqual(seenRegenerate[1], { subcategory: 'tshirt', color: undefined, detailCount: 2 });
+
+    const tooManyDetails = await jsonRequest(port, 'POST', '/api/wardrobe/regenerate-garment', {
+      image: await jpegDataUrl(),
+      subcategory: 'tshirt',
+      details: Array.from({ length: 5 }, () => 'data:image/jpeg;base64,AAAA'),
+    });
+    assert.equal(tooManyDetails.status, 400);
+    assert.match(tooManyDetails.json.error, /细节图最多/);
+    assert.equal(
+      (await jsonRequest(port, 'POST', '/api/wardrobe/regenerate-garment', {
+        image: await jpegDataUrl(),
+        subcategory: 'tshirt',
+        details: 'not-an-array',
+      })).status,
+      400,
+    );
+    assert.equal(seenRegenerate.length, 2);
 
     assert.equal(
       (await jsonRequest(port, 'POST', '/api/wardrobe/regenerate-garment', { image: await jpegDataUrl(), subcategory: 'nope' })).status,

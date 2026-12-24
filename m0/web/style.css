@@ -432,7 +432,8 @@ button.ghost:hover {
   color: var(--ink-soft);
 }
 
-#outerwear-wear-list {
+#outerwear-wear-list,
+#upper-layer-list {
   display: grid;
   gap: 8px;
 }
@@ -699,7 +700,8 @@ button.primary:disabled {
 
 .tabs {
   display: flex;
-  gap: 26px;
+  flex-wrap: wrap;
+  column-gap: 26px;
   margin: 16px 0 14px;
   border-bottom: 1px solid var(--line);
 }
@@ -731,6 +733,14 @@ button.primary:disabled {
   display: flex;
   gap: 10px;
   margin-bottom: 10px;
+}
+
+.wardrobe-policy {
+  margin: -2px 0 12px;
+  padding: 8px 10px;
+  border-left: 2px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink);
 }
 
 .history-toolbar {
@@ -852,6 +862,7 @@ button.primary.small {
 
 .card-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   padding: 0 10px 8px;
 }
@@ -860,6 +871,17 @@ button.primary.small {
   flex: 1;
   padding: 5px 8px;
   text-align: center;
+}
+
+.card-actions .promote-btn {
+  flex-basis: 100%;
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.wardrobe-card .wardrobe-expiry {
+  color: var(--accent);
+  font-size: 12px;
 }
 
 .wardrobe-card.batch-selected {
@@ -3053,6 +3075,19 @@ body.auth-locked .layout {
   font-size: 12px;
   color: var(--ink-soft);
   user-select: none;
+}
+
+.garment-layer-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.garment-layer-chips {
+  margin-bottom: 0;
 }
 
 .garment-attr-grid {

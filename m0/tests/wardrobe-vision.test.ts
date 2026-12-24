@@ -211,6 +211,33 @@ test('vision prompt asks for occluded inner layers and real fit attributes', () 
   assert.match(prompt, /Omit any attribute you cannot see; never guess typical proportions/);
   assert.match(prompt, /"occluded":true/);
   assert.match(prompt, /"visibleParts":\["collar","cuff"\]/);
+  // AI 给出当前观察层，以及可编辑的“可穿层次”能力建议（含示例）。
+  assert.match(prompt, /"layer": 0 for an inner\/base layer/);
+  assert.match(prompt, /"layers": an editable suggestion of every layer this garment could plausibly be worn in/);
+  assert.match(prompt, /cardigan, overshirt, shirt-jacket or lightweight jacket \[1, 2\]/);
+  assert.match(prompt, /Only output "layers" for tops and outerwear/);
+  assert.match(prompt, /"layer":2,"layers":\[1,2\]/);
+  assert.match(prompt, /include the observed layer if you gave one/);
+});
+
+test('planVisionCandidates keeps suggested layer capability', () => {
+  const plan = planVisionCandidates(
+    [
+      {
+        subcategory: 'knit',
+        color: '米色',
+        bbox: [100, 100, 900, 700],
+        garmentAttributes: { layer: 2, layers: [2, 1, 2], fit: 'loose' },
+      },
+    ],
+    1000,
+    1000,
+  );
+  assert.deepEqual(plan.candidates[0]!.garmentAttributes, {
+    layer: 2,
+    layers: [1, 2],
+    fit: 'loose',
+  });
 });
 
 test('planVisionCandidates keeps valid attributes and warns about overlapping layers', () => {

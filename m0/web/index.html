@@ -63,7 +63,8 @@
 
       <div class="tabs">
         <button type="button" class="tab active" data-tab="builtin">内置样图</button>
-        <button type="button" class="tab" data-tab="wardrobe">我的衣柜 <span id="wardrobe-count"></span></button>
+        <button type="button" class="tab" data-tab="wardrobe" data-scope="permanent">我的衣柜 <span id="wardrobe-count"></span></button>
+        <button type="button" class="tab" data-tab="wardrobe" data-scope="temporary">临时衣柜 <span id="temporary-wardrobe-count"></span></button>
       </div>
 
       <div id="tab-builtin">
@@ -77,6 +78,7 @@
           <button type="button" id="wardrobe-photo-import" class="ghost small" disabled>从照片导入</button>
           <button type="button" id="wardrobe-import" class="primary small">导入衣服</button>
         </div>
+        <p id="wardrobe-policy" class="hint wardrobe-policy" hidden>加入后保留 7 天，到期自动清理，可提前“存到我的衣柜”。</p>
         <div id="batch-bar" class="batch-bar" hidden>
           <label class="batch-select-all">
             <input type="checkbox" id="batch-select-all" />
@@ -136,6 +138,11 @@
       <h2><span class="step-no">03</span>确认组合</h2>
       <div class="combo" id="combo">
         <span class="muted">选择模特和衣服后显示组合预览</span>
+      </div>
+
+      <div class="outerwear-wear" id="upper-layer" hidden>
+        <span class="outerwear-wear-title">本次穿着层次</span>
+        <div id="upper-layer-list"></div>
       </div>
 
       <div class="outerwear-wear" id="outerwear-wear" hidden>
@@ -310,7 +317,7 @@
           <input type="file" id="edit-replace-input" accept="image/jpeg,image/png,image/webp" hidden />
           <input type="file" id="edit-detail-input" accept="image/jpeg,image/png,image/webp" multiple hidden />
           <p class="hint">正面图不可删除，只能替换；背面和细节图可移除或替换；细节图最多 4 张。图片只存本机 wardrobe/，试衣时只用正面图。</p>
-          <p class="hint">改完上面的“版型与叠穿”后，点“按当前版型重新生成”会按当前品类、颜色和版型重画正面图（原正面图会保留为原图，之后重生成都基于原图）。</p>
+          <p class="hint">改完上面的“版型与叠穿”后，点“按当前版型重新生成”会按当前品类、颜色和版型重画正面图（原正面图会保留为原图，之后重生成都基于原图）；有细节图时会一起作为参考，让重画的正面图保留面料、纽扣等细节。</p>
           <p class="hint is-warn" id="edit-shape-hint" hidden></p>
         </div>
         <div id="import-error" class="error" hidden></div>
@@ -422,6 +429,7 @@
       <div id="detail-body"></div>
       <div id="detail-error" class="error" hidden></div>
       <div class="detail-actions">
+        <button type="button" class="primary" id="detail-promote" hidden>存到我的衣柜</button>
         <button type="button" class="ghost" id="detail-edit">编辑衣服</button>
         <button type="button" class="ghost danger" id="detail-delete">从衣柜删除</button>
       </div>
@@ -591,6 +599,7 @@
     </div>
   </div>
 
+  <script src="/layer-plan.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

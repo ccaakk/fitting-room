@@ -199,6 +199,10 @@ export async function executeCase(
       const loaded = await Promise.all([
         loadAssetBytes(testCase.person, resolver.assets, assetOptions),
         ...testCase.garmentImages.map((garment) => loadAssetBytes(garment.asset, resolver.assets, assetOptions)),
+        // 身份参考图排在最后一张，服装图编号 Image 2.. 不受影响。
+        ...(testCase.identityReference
+          ? [loadAssetBytes(testCase.identityReference, resolver.assets, assetOptions)]
+          : []),
       ]);
       const images: RelayImage[] = loaded.map((asset) => ({
         label: asset.label,

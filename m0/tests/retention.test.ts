@@ -8,6 +8,7 @@ import {
   nextRetentionDelay,
   pruneExpiredRuns,
   retentionCutoff,
+  startDailySchedule,
   startRetentionSchedule,
 } from '../src/retention.ts';
 import { userPaths } from '../src/user-data.ts';
@@ -282,6 +283,25 @@ test('pruneExpiredRuns 数据库不可用时不抛错也不动文件', async () 
   } finally {
     ctx.cleanup({ keepDbOpen: true });
   }
+});
+
+test('startDailySchedule 启动后运行回调并可停止', async () => {
+  let runs = 0;
+  const stop = startDailySchedule({
+    run: () => {
+      runs += 1;
+    },
+    initialDelayMs: 0,
+    now: () => new Date(2026, 11, 23, 3, 0, 0, 0),
+  });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  } finally {
+    stop();
+  }
+  assert.equal(runs, 1);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(runs, 1);
 });
 
 test('startRetentionSchedule 启动后先跑一次并输出一行汇总，可停止后续调度', async () => {

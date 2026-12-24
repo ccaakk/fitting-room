@@ -20,7 +20,7 @@ import {
   describeVisiblePartsEn,
   type GarmentAttributes,
 } from './garment-attributes.ts';
-import { describeGarmentDetail, findSubcategory } from './wardrobe.ts';
+import { describeGarmentDetail, findSubcategory, WARDROBE_MAX_DETAILS } from './wardrobe.ts';
 
 export const GARMENT_ASPECT_RATIO = '1:1';
 export const GARMENT_RESOLUTION = '1K';
@@ -36,8 +36,14 @@ export type GarmentExecutor = (config: AppConfig, body: Record<string, unknown>)
  * 把裁剪图/单品照还原成干净的白底商品图。
  * 带版型属性时以属性为准重塑版型（用户可在衣柜里改属性）；没有版型属性时保留 Image 1 的真实版型。
  * 被遮挡的单品按可见部分补全，绝不抄外层衣服。
+ * detailCount > 0 时说明 Image 2..N 是同一件衣服的细节特写，细节以它们为准。
  */
-export function buildGarmentPrompt(subcategory: string, color?: string, attributes?: GarmentAttributes): string {
+export function buildGarmentPrompt(
+  subcategory: string,
+  color?: string,
+  attributes?: GarmentAttributes,
+  detailCount = 0,
+): string {
   const detail = describeGarmentDetail(subcategory, color);
   const shape = describeGarmentShapeInstructionsEn(attributes);
   const occluded = attributes?.occluded === true;
@@ -58,6 +64,11 @@ export function buildGarmentPrompt(subcategory: string, color?: string, attribut
       : []),
     'Show it flat-laid or naturally standing upright, front view, centered, filling about 80% of the frame.',
     'Keep the exact same color, pattern, print, buttons, zipper, collar, fabric texture and design details as in Image 1. Do not redesign these design details.',
+    ...(detailCount > 0
+      ? [
+          `${detailCount === 1 ? 'Image 2 is a close-up detail photo' : `Images 2-${detailCount + 1} are close-up detail photos`} of the same garment. Use ${detailCount === 1 ? 'it' : 'them'} to reproduce the exact fabric texture, weave or knit, pattern, print, buttons, zipper, trims, stitching and labels ${detailCount === 1 ? 'it shows' : 'they show'}. Where a detail photo and Image 1 show the same detail differently, follow the detail photo. ${detailCount === 1 ? 'It only describes' : 'They only describe'} details: the garment's overall cut, color and shape still come from Image 1 and any fit/shape instructions below. Do not copy the background, hands, hangers or props from the detail ${detailCount === 1 ? 'photo' : 'photos'}.`,
+        ]
+      : []),
     shape.length > 0
       ? [
           "GARMENT FIT AND SHAPE — HIGHEST PRIORITY. This description is authoritative and overrides the cut visible in Image 1: reshape the garment's silhouette, width, length, shoulder seam position, sleeve length, cuff position and hem landing to match it, even where the photo shows a different cut.",
@@ -78,17 +89,34 @@ export function buildGarmentPrompt(subcategory: string, color?: string, attribut
   return lines.join('\n');
 }
 
-/** 按当前中转协议组装请求体：gemini 走 inlineData，media 走 params.images（与姿势生成一致）。 */
+/**
+ * 按当前中转协议组装请求体：gemini 走 inlineData，media 走 params.images（与姿势生成一致）。
+ * 细节图作为附加参考图排在源图之后（Image 2..N），与提示词里的编号对应。
+ */
 export function buildGarmentRequest(
   prompt: string,
   source: GarmentSource,
   config: RelayConfig,
+  detailImages: GarmentSource[] = [],
 ): Record<string, unknown> {
   if (source.bytes.length === 0) throw new Error('[garment] 参考图为空');
+  if (detailImages.length > WARDROBE_MAX_DETAILS) {
+    throw new Error(`[garment] 细节图最多 ${WARDROBE_MAX_DETAILS} 张`);
+  }
+  for (const detail of detailImages) {
+    if (detail.bytes.length === 0) throw new Error('[garment] 细节图为空');
+  }
 
   const model = config.model;
   if (config.protocol === 'gemini') {
-    const images = [{ label: 'source', mime: source.mime, bytes: source.bytes }];
+    const images = [
+      { label: 'source', mime: source.mime, bytes: source.bytes },
+      ...detailImages.map((detail, index) => ({
+        label: `detail ${index + 1}`,
+        mime: detail.mime,
+        bytes: detail.bytes,
+      })),
+    ];
     return buildGeminiImageBody(prompt, images, {
       aspectRatio: GARMENT_ASPECT_RATIO,
       imageSize: GARMENT_RESOLUTION,
@@ -97,7 +125,7 @@ export function buildGarmentRequest(
 
   const isBanana = /banana/i.test(model);
   const params: Record<string, unknown> = {
-    images: [toDataUrl(source.bytes, source.mime)],
+    images: [source, ...detailImages].map((image) => toDataUrl(image.bytes, image.mime)),
     ...(isBanana
       ? { aspectRatio: GARMENT_ASPECT_RATIO, imageSize: GARMENT_RESOLUTION }
       : { aspect_ratio: GARMENT_ASPECT_RATIO, resolution: GARMENT_RESOLUTION, quality: 'auto' }),
@@ -127,6 +155,8 @@ function makeGarmentRunId(): string {
 export interface GarmentGenerationInput {
   /** 参考图：通常是照片里裁出来的单品图。 */
   image: Buffer;
+  /** 同一件衣服的细节特写，作为附加参考图（Image 2..N），最多 4 张。 */
+  detailImages?: Buffer[];
   subcategory: string;
   color?: string;
   garmentAttributes?: GarmentAttributes;
@@ -154,9 +184,22 @@ export async function runGarmentImageGeneration(input: GarmentGenerationInput): 
   const { config, subcategory } = input;
   assertGarmentReady(config);
 
+  const rawDetails = input.detailImages ?? [];
+  if (rawDetails.length > WARDROBE_MAX_DETAILS) {
+    throw new RunBlockedError(`细节图最多 ${WARDROBE_MAX_DETAILS} 张`, 400);
+  }
   let source: Buffer;
+  let details: Buffer[];
   try {
     source = await normalizeUploadImage(input.image);
+    details = [];
+    for (const [index, raw] of rawDetails.entries()) {
+      try {
+        details.push(await normalizeUploadImage(raw));
+      } catch (error) {
+        throw new Error(`细节图 ${index + 1}：${describeError(error)}`);
+      }
+    }
   } catch (error) {
     throw new RunBlockedError(describeError(error), 400);
   }
@@ -190,9 +233,10 @@ export async function runGarmentImageGeneration(input: GarmentGenerationInput): 
 
   try {
     const body = buildGarmentRequest(
-      buildGarmentPrompt(subcategory, color || undefined, input.garmentAttributes),
+      buildGarmentPrompt(subcategory, color || undefined, input.garmentAttributes, details.length),
       { bytes: source, mime: 'image/jpeg' },
       config.relay,
+      details.map((bytes) => ({ bytes, mime: 'image/jpeg' })),
     );
     writeJson(join(runDir, 'request.json'), sanitizeRelayRequest(body));
     const execute = input.execute ?? runRelayRequest;

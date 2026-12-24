@@ -50,12 +50,16 @@ export function planRelay(testCase: TestCase): RelayPlan {
   const images = testCase.garmentImages;
   if (images.length === 0) fail('至少需要 1 张衣服图');
   if (images.length > RELAY_MAX_GARMENTS) fail(`relay 通道最多 ${RELAY_MAX_GARMENTS} 张衣服图（人物图之外）`);
+  if (testCase.identityReference && images.length + 2 > RELAY_MAX_IMAGES) {
+    fail(`带身份参考图时最多 ${RELAY_MAX_GARMENTS - 1} 张衣服图（人物图与身份参考图之外）`);
+  }
   if (testCase.mode === 'single' && images.length !== 1) fail('single 模式只能有 1 张衣服图');
   if (testCase.mode === 'outfit' && images.length > RELAY_MAX_GARMENTS) fail(`outfit 模式最多 ${RELAY_MAX_GARMENTS} 张衣服图`);
 
   const aspectRatio = testCase.options?.relayAspectRatio ?? '2:3';
   const resolution = testCase.options?.relayResolution ?? '1K';
-  return { imageCount: images.length + 1, aspectRatio, resolution };
+  const imageCount = images.length + 1 + (testCase.identityReference ? 1 : 0);
+  return { imageCount, aspectRatio, resolution };
 }
 
 export function estimateRelayCost(config: AppConfig): number {
@@ -225,13 +229,31 @@ function describeGarmentBase(
 /**
  * 锁脸后缀：只要生成图里有真人，就把它放在提示词的最末尾。模型对末尾的指令更敏感，
  * 短而直接的 “保持这些、不要美化” 比前文一长串逐项约束更容易被执行。
+ * imageNo 指向身份参考图：试衣带原始全身照时指向原图，其余情况是 Image 1。
  */
-export const FACE_IDENTITY_SUFFIX =
-  "Keep the person's face, facial structure, freckles, moles, skin texture, age, expression and hairstyle exactly as in Image 1. Do not beautify, smooth, slim, or restyle them; the face must stay unambiguously the same person.";
+export function faceIdentitySuffix(imageNo = 1): string {
+  return `Keep the person's face, facial structure, freckles, moles, skin texture, age, expression and hairstyle exactly as in Image ${imageNo}. Do not beautify, smooth, slim, or restyle them; the face must stay unambiguously the same person.`;
+}
+
+export const FACE_IDENTITY_SUFFIX = faceIdentitySuffix(1);
 
 /** 体型锁定：姿势和衣服可以换，骨架和比例必须来自原图。姿势生成和试衣共用同一份措辞。 */
-export const BODY_LOCK_LINE =
-  'Keep the same real body: same height, shoulder width, waist, hips, leg length and body proportions as in Image 1. Do not slim the body, lengthen the legs, or make the figure more idealized.';
+export function bodyLockLine(imageNo = 1): string {
+  return `Keep the same real body: same height, shoulder width, waist, hips, leg length and body proportions as in Image ${imageNo}. Do not slim the body, lengthen the legs, or make the figure more idealized.`;
+}
+
+export const BODY_LOCK_LINE = bodyLockLine(1);
+
+/**
+ * 试衣是换装不是换脸：先把头和脸划成只读区域，避免模型在重画整身衣服时把脸一起重画。
+ * 姿势生成只有一处身份约束，这里只用于试衣提示词。
+ */
+export const TRYON_EDIT_SCOPE_LINE =
+  "This is a clothing edit, not a face edit: treat the person's head, face and hair as a locked, read-only region. Do not redraw, reshape, beautify or restyle the face while fitting the garments.";
+
+/** 全身照里脸很小，明确要求逐项复制而不是生成一张通用脸。 */
+export const TRYON_SMALL_FACE_LINE =
+  'The face is small in a full-body shot: copy every facial feature faithfully instead of inventing a generic face.';
 
 /** 试衣时衣服按描述上身：带版型属性以属性为准，没有属性时按参考图；身体不为了迁就衣服而改变。 */
 export const TRYON_FIT_LINES = [
@@ -276,10 +298,28 @@ export function buildRelayPrompt(testCase: TestCase): string {
       : [];
 
   const preservePrompt = testCase.options?.preservePrompt?.trim() ?? '';
+  // 选中的姿势不是原图时，最后一张是同一人的原始全身照，只用来锁身份；服装图编号不变。
+  const identityImageNo = testCase.identityReference ? testCase.garmentImages.length + 2 : undefined;
+  const garmentRange =
+    testCase.garmentImages.length === 1
+      ? 'Image 2 is a garment reference photo'
+      : `Images 2-${testCase.garmentImages.length + 1} are garment reference photos`;
+  const introLine = identityImageNo
+    ? `You are editing a fashion photo. Image 1 is the person in the chosen pose; ${garmentRange}; the last image (Image ${identityImageNo}) is the original photo of the same person and is used only as an identity reference.`
+    : 'You are editing a fashion photo. Image 1 is the person; the other images are garment reference photos.';
+  const identityBlock = identityImageNo
+    ? [
+        `Image ${identityImageNo} is the original photo of the same person, supplied as the identity reference. Use it only to copy the person's identity — the face, facial structure, hairline, hairstyle, skin tone and skin texture must match Image ${identityImageNo} exactly. Do not copy its pose, clothing or background.`,
+        `Where the face in Image 1 differs from Image ${identityImageNo}, keep the original identity from Image ${identityImageNo}.`,
+      ]
+    : [];
+  const lockImageNo = identityImageNo ?? 1;
 
   return [
-    'You are editing a fashion photo. Image 1 is the person; the other images are garment reference photos.',
+    introLine,
+    TRYON_EDIT_SCOPE_LINE,
     'Keep the same pose, viewing angle, hands, feet and background as Image 1.',
+    ...identityBlock,
     'Make it look like an unedited real photo straight out of a camera, not AI-generated: natural skin with visible pores, fine texture and small imperfections, slight natural asymmetry, individual hair strands.',
     'No beauty filter, no airbrushed or plastic or waxy skin, no glowing complexion, no over-sharpening, no HDR, no oversaturated colors, no perfectly symmetrical face or exaggeratedly perfect features.',
     'Take every garment\'s color, pattern, print and texture only from that garment\'s own reference image. Keep its true colors as shown in the reference image; do not tint, lighten, darken or recolor the garment to match the original clothing or the background of image 1.',
@@ -296,8 +336,9 @@ export function buildRelayPrompt(testCase: TestCase): string {
           `Additional requirements from the user (they may be in Chinese; follow them strictly together with the constraints above and keep the face unchanged): ${preservePrompt}`,
         ]
       : []),
-    BODY_LOCK_LINE,
-    FACE_IDENTITY_SUFFIX,
+    TRYON_SMALL_FACE_LINE,
+    bodyLockLine(lockImageNo),
+    faceIdentitySuffix(lockImageNo),
   ].join('\n');
 }
 

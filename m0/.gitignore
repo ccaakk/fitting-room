@@ -15,3 +15,5 @@ runs/
 # Docker 部署的密钥文件和备份
 /deploy/fitting.env
 /backups/
+# Capacitor 安卓壳：构建产物、Gradle 缓存、本机签名配置（keystore.properties）和冒烟截图，只留本机
+/app/

@@ -13,7 +13,9 @@ import { reserveRun, settleRun } from '../src/run-store.ts';
 import { readHostedEnv } from '../src/server.ts';
 import type { AssetMap, PoseRunRecord, RunRecord } from '../src/types.ts';
 import { createUserWithPassword, getUserByUsername } from '../src/users.ts';
+import { createUserWardrobeStore } from '../src/user-data.ts';
 import { createPreviewServer, WEB_HOST, type HostedConfig } from '../src/web.ts';
+import { pruneExpiredTemporaryWardrobe, WardrobeStoreRegistry } from '../src/wardrobe-registry.ts';
 
 const ASSETS: AssetMap = {
   modelFemale: { file: 'fixtures/models/female-front.jpg' },
@@ -68,6 +70,8 @@ interface StartHostedOptions {
   seed?: boolean;
   hosted?: Partial<HostedConfig>;
   extraDeps?: Record<string, unknown>;
+  /** 让测试拿到服务端实际使用的衣柜注册表，验证 Web 与清理共用 Store。 */
+  onWardrobeStores?: (registry: WardrobeStoreRegistry) => void;
 }
 
 async function startHosted(options: StartHostedOptions = {}): Promise<HostedCtx> {
@@ -83,10 +87,16 @@ async function startHosted(options: StartHostedOptions = {}): Promise<HostedCtx>
   const bob = seed
     ? await createUserWithPassword(db, { username: 'bob', password: 'bob-password-1' })
     : getUserByUsername(db, 'bob')!;
+  const extraDeps = { ...(options.extraDeps ?? {}) };
+  if (options.onWardrobeStores) {
+    const registry = new WardrobeStoreRegistry((userId) => createUserWardrobeStore(db, dir, userId));
+    options.onWardrobeStores(registry);
+    extraDeps.wardrobeStores = registry;
+  }
   const server: Server = createPreviewServer({
     config: makeConfig(),
     assets: ASSETS,
-    ...(options.extraDeps ?? {}),
+    ...extraDeps,
     hosted: {
       db,
       dataDir: dir,
@@ -921,6 +931,47 @@ test('wardrobe and media are isolated between users', async () => {
     });
     assert.equal(tryon.status, 400);
     assert.match(tryon.json.error, /衣柜里没有/);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('hosted wardrobe cleanup shares the server store snapshot and never resurrects expired rows', async () => {
+  let registry: WardrobeStoreRegistry | undefined;
+  const ctx = await startHosted({ onWardrobeStores: (value) => { registry = value; } });
+  try {
+    assert.ok(registry);
+    // 预置一条到期的临时记录；首次列表请求会把用户衣柜加载进服务端注册表。
+    ctx.db
+      .prepare(
+        `INSERT INTO wardrobe_items (id, user_id, category, subcategory, images_json, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run('wd-expired', ctx.aliceId, 'tops', 'tshirt', '{}', '2026-01-02T00:00:00.000Z', '2026-01-01T00:00:00.000Z');
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const hidden = await call(ctx.port, 'GET', '/api/wardrobe', { cookie: aliceCookie });
+    assert.deepEqual(hidden.json.items, []);
+    assert.deepEqual(hidden.json.counts, { permanent: 0, temporary: 0 });
+    assert.ok(registry!.peek(ctx.aliceId));
+
+    const pruned = pruneExpiredTemporaryWardrobe(ctx.db, registry!, {
+      now: new Date('2026-01-03T00:00:00.000Z'),
+    });
+    assert.deepEqual(pruned, { usersChecked: 1, itemsDeleted: 1, errors: 0 });
+    assert.equal(
+      (ctx.db.prepare('SELECT COUNT(*) AS count FROM wardrobe_items').get() as { count: number }).count,
+      0,
+    );
+    assert.equal((await call(ctx.port, 'GET', '/api/wardrobe?scope=temporary', { cookie: aliceCookie })).json.items.length, 0);
+
+    // 清理后继续通过 Web 写入，整表保存不会把已删除的到期记录写回来。
+    const added = await call(ctx.port, 'POST', '/api/wardrobe', {
+      cookie: aliceCookie,
+      body: { subcategory: 'tshirt', brand: 'Fresh', images: { front: await jpegDataUrl() } },
+    });
+    assert.equal(added.status, 200, JSON.stringify(added.json));
+    const ids = (ctx.db.prepare('SELECT id FROM wardrobe_items').all() as Array<{ id: string }>).map((row) => row.id);
+    assert.deepEqual(ids, [added.json.item.id]);
   } finally {
     await ctx.close();
   }

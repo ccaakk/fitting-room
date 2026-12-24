@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { loadAssets } from './assets.ts';
 import {
@@ -32,11 +32,14 @@ import { assertPoseReady, runPoseGeneration } from './pose-gen.ts';
 import {
   BAG_CARRY_VALUES,
   OUTERWEAR_WEAR_VALUES,
+  isUpperBodyCategory,
   parseGarmentAttributes,
-  upperBodyLayerOrder,
+  resolveLayerProfile,
   type BagCarryStyle,
+  type GarmentLayerProfile,
   type OuterwearWearStyle,
 } from './garment-attributes.ts';
+import { isGarmentLayer, solveUpperLayerPlacement } from './tryon-layers.ts';
 import {
   runGarmentImageGeneration,
   type GarmentGenerationOutcome,
@@ -92,11 +95,13 @@ import {
   type RelaySettingsStoreLike,
 } from './settings.ts';
 import { RUNS_DIR } from './ledger.ts';
+import { startDailySchedule } from './retention.ts';
 import {
   createUserModelStore,
   createUserWardrobeStore,
   userPaths,
 } from './user-data.ts';
+import { WardrobeStoreRegistry } from './wardrobe-registry.ts';
 import {
   authenticate,
   changePassword,
@@ -117,14 +122,18 @@ import {
   GARMENT_TAXONOMY,
   isAccessoryCategory,
   isFrontShapeStale,
+  isWardrobeScope,
   isWardrobeSlot,
   queryWardrobe,
   WARDROBE_MAX_DETAILS,
   WardrobeStore,
   wardrobeDisplayName,
+  wardrobeScopeOf,
+  type WardrobeCounts,
   type WardrobeImageChanges,
   type WardrobeItem,
   type WardrobeQuery,
+  type WardrobeScope,
   type WardrobeSlot,
 } from './wardrobe.ts';
 import type {
@@ -203,24 +212,41 @@ export interface BagCarrySelection {
   style: BagCarryStyle;
 }
 
+export interface LayerAssignment {
+  source: 'builtin' | 'wardrobe' | 'upload';
+  id?: string;
+  layer: 0 | 1 | 2;
+}
+
 export interface TryonSelection {
   personId: string;
   poseId?: string;
   garmentIds: string[];
   wardrobeIds: string[];
   upload?: UploadPayload;
+  layerAssignments?: LayerAssignment[];
   outerwearWear?: OuterwearWearSelection[];
   bagCarry?: BagCarrySelection[];
+}
+
+interface SelectedUpperEntry {
+  source: LayerAssignment['source'];
+  id?: string;
+  key: string;
+  profile: GarmentLayerProfile;
 }
 
 /** 网页请求错误：status 直接映射为 HTTP 状态码。 */
 export class WebError extends Error {
   readonly status: number;
+  /** 附加到 JSON 错误响应的机器可读字段，例如缺失的衣柜 id 列表。 */
+  readonly details?: Record<string, unknown>;
 
-  constructor(message: string, status = 400) {
+  constructor(message: string, status = 400, details?: Record<string, unknown>) {
     super(message);
     this.name = 'WebError';
     this.status = status;
+    this.details = details;
   }
 }
 
@@ -270,10 +296,12 @@ export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, mod
     throw new WebError('wardrobeIds 必须是字符串数组');
   }
   const wardrobeIds = [...new Set(rawWardrobeIds as string[])];
-  for (const id of wardrobeIds) {
-    if (!wardrobe?.get(id)) {
-      throw new WebError(`衣柜里没有这件衣服：${id}`);
-    }
+  const missingWardrobeIds = wardrobeIds.filter((id) => !wardrobe?.get(id));
+  if (missingWardrobeIds.length > 0) {
+    throw new WebError(`衣柜里没有这件衣服：${missingWardrobeIds.join('、')}`, 400, {
+      code: 'WARDROBE_ITEMS_MISSING',
+      missingWardrobeIds,
+    });
   }
 
   let upload: UploadPayload | undefined;
@@ -313,6 +341,101 @@ export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, mod
   const nonAccessoryCount = categories.filter((category) => !isAccessoryCategory(category)).length;
   if (dressCount > 0 && nonAccessoryCount > 1) {
     throw new WebError('连衣裙只能搭配配饰，不能和其他衣服一起选');
+  }
+
+  // 本次上装/外套层次：前端会发送完整分配；旧客户端省略时按可穿层次自动求解。
+  const selectedUpper: SelectedUpperEntry[] = [];
+  for (const id of garmentIds) {
+    const garment = WEB_GARMENTS.find((item) => item.id === id)!;
+    if (!isUpperBodyCategory(garment.category)) continue;
+    const profile = resolveLayerProfile(undefined, garment.category);
+    if (profile) selectedUpper.push({ source: 'builtin', id, key: `builtin:${id}`, profile });
+  }
+  for (const id of wardrobeIds) {
+    const item = wardrobe!.get(id)!;
+    if (!isUpperBodyCategory(item.category)) continue;
+    const profile = resolveLayerProfile(item.garmentAttributes, item.category);
+    if (profile) selectedUpper.push({ source: 'wardrobe', id, key: `wardrobe:${id}`, profile });
+  }
+  if (upload) {
+    const category = categoryOfSubcategory(upload.subcategory);
+    if (isUpperBodyCategory(category)) {
+      const profile = resolveLayerProfile(undefined, category);
+      if (profile) selectedUpper.push({ source: 'upload', key: 'upload', profile });
+    }
+  }
+
+  const layerAssignments: LayerAssignment[] = [];
+  if (root.layerAssignments !== undefined && root.layerAssignments !== null) {
+    if (!Array.isArray(root.layerAssignments)) throw new WebError('layerAssignments 必须是数组');
+    const seenKeys = new Set<string>();
+    const seenLayers = new Set<number>();
+    for (const rawEntry of root.layerAssignments) {
+      const entry = asObject(rawEntry);
+      const source = entry.source;
+      if (source !== 'builtin' && source !== 'wardrobe' && source !== 'upload') {
+        throw new WebError('穿着层次的来源不合法');
+      }
+      if (!isGarmentLayer(entry.layer)) throw new WebError('穿着层次不合法');
+
+      let id: string | undefined;
+      let key: string;
+      let selectedReference = false;
+      if (source === 'upload') {
+        if (!upload) throw new WebError('穿着层次对应的单品不在本次选择中');
+        key = 'upload';
+        selectedReference = true;
+      } else {
+        if (typeof entry.id !== 'string' || !entry.id) {
+          throw new WebError('穿着层次缺少单品 id');
+        }
+        id = entry.id;
+        if (source === 'builtin') {
+          selectedReference = garmentIds.includes(id);
+          if (!selectedReference) throw new WebError('穿着层次对应的单品不在本次选择中');
+        } else {
+          selectedReference = wardrobeIds.includes(id);
+          if (!selectedReference) throw new WebError('穿着层次对应的单品不在本次选择中');
+        }
+        key = `${source}:${id}`;
+      }
+      const upper = selectedUpper.find((item) => item.key === key);
+      if (!upper) {
+        if (selectedReference) throw new WebError('只有上装或外套可以设置穿着层次');
+        throw new WebError('穿着层次对应的单品不在本次选择中');
+      }
+      if (!upper.profile.allowed.includes(entry.layer)) {
+        throw new WebError('这件衣服不能穿在所选层次');
+      }
+      if (seenKeys.has(key)) throw new WebError('同一件上装只能指定一个穿着层次');
+      if (seenLayers.has(entry.layer)) throw new WebError('同一穿着层次只能安排一件上装');
+      seenKeys.add(key);
+      seenLayers.add(entry.layer);
+      layerAssignments.push({
+        source,
+        ...(id !== undefined ? { id } : {}),
+        layer: entry.layer,
+      });
+    }
+    if (layerAssignments.length !== selectedUpper.length) {
+      throw new WebError('所有已选上装/外套都需要指定穿着层次');
+    }
+  } else if (selectedUpper.length > 0) {
+    // 旧客户端没有 layerAssignments：能自动排开就排开，排不开时保留旧行为不额外报错。
+    const placement = solveUpperLayerPlacement(
+      selectedUpper.map((item) => ({
+        key: item.key,
+        allowed: item.profile.allowed,
+        preferred: item.profile.preferred,
+      })),
+    );
+    for (const item of selectedUpper) {
+      layerAssignments.push({
+        source: item.source,
+        ...(item.id !== undefined ? { id: item.id } : {}),
+        layer: placement?.[item.key] ?? item.profile.preferred,
+      });
+    }
   }
 
   const outerwearWear: OuterwearWearSelection[] = [];
@@ -412,7 +535,7 @@ export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, mod
     }
   }
 
-  return { personId, poseId, garmentIds, wardrobeIds, upload, outerwearWear, bagCarry };
+  return { personId, poseId, garmentIds, wardrobeIds, upload, layerAssignments, outerwearWear, bagCarry };
 }
 
 /** 解析 data:image/...;base64,...，只接受常见图片类型和 10MB 以内。 */
@@ -504,12 +627,14 @@ export async function buildTryonCase(
   const caseId = webId;
   const assetCopy: AssetMap = { ...assets };
   const garments: TestCase['garmentImages'] = [];
+  const upperSlots: Array<{ index: number; key: string; profile: GarmentLayerProfile }> = [];
 
   for (const id of selection.garmentIds) {
     const garment = WEB_GARMENTS.find((item) => item.id === id)!;
     const wearStyle = outerwearWearStyleOf(selection, 'builtin', id);
     const carryStyle = bagCarryStyleOf(selection, 'builtin', id);
     const styleLabel = wearStyle ? OUTERWEAR_WEAR_LABELS[wearStyle] : carryStyle ? BAG_CARRY_LABELS[carryStyle] : '';
+    const garmentIndex = garments.length;
     garments.push({
       asset: id,
       categories: [garment.category],
@@ -518,6 +643,8 @@ export async function buildTryonCase(
       ...(wearStyle ? { wearStyle } : {}),
       ...(carryStyle ? { carryStyle } : {}),
     });
+    const profile = resolveLayerProfile(undefined, garment.category);
+    if (profile) upperSlots.push({ index: garmentIndex, key: `builtin:${id}`, profile });
   }
 
   for (const id of selection.wardrobeIds) {
@@ -526,11 +653,16 @@ export async function buildTryonCase(
     const frontPath = wardrobe!.resolveImage(id, 'front');
     if (!frontPath) throw new WebError(`衣柜条目 ${id} 缺少正面图`);
     const assetId = `${webId}-wd-${id}`;
-    assetCopy[assetId] = { file: toRootRelative(frontPath), note: '衣柜正面图' };
+    // 任务被接受后单品可能被删除或到期清理；复制到本次任务的上传目录，后台执行只读快照。
+    mkdirSync(uploadsDir, { recursive: true });
+    const snapshotPath = join(uploadsDir, `${webId}-wd-${safeFilename(id)}.jpg`);
+    copyFileSync(frontPath, snapshotPath);
+    assetCopy[assetId] = { file: toRootRelative(snapshotPath), note: '衣柜正面图快照' };
     const name = wardrobeDisplayName(item);
     const wearStyle = outerwearWearStyleOf(selection, 'wardrobe', id);
     const carryStyle = bagCarryStyleOf(selection, 'wardrobe', id);
     const styleLabel = wearStyle ? OUTERWEAR_WEAR_LABELS[wearStyle] : carryStyle ? BAG_CARRY_LABELS[carryStyle] : '';
+    const garmentIndex = garments.length;
     garments.push({
       asset: assetId,
       categories: [item.category],
@@ -540,6 +672,8 @@ export async function buildTryonCase(
       ...(wearStyle ? { wearStyle } : {}),
       ...(carryStyle ? { carryStyle } : {}),
     });
+    const profile = resolveLayerProfile(item.garmentAttributes, item.category);
+    if (profile) upperSlots.push({ index: garmentIndex, key: `wardrobe:${id}`, profile });
   }
 
   let uploadFile: string | undefined;
@@ -579,6 +713,7 @@ export async function buildTryonCase(
     const wearStyle = outerwearWearStyleOf(selection, 'upload');
     const carryStyle = bagCarryStyleOf(selection, 'upload');
     const styleLabel = wearStyle ? OUTERWEAR_WEAR_LABELS[wearStyle] : carryStyle ? BAG_CARRY_LABELS[carryStyle] : '';
+    const garmentIndex = garments.length;
     garments.push({
       asset: assetId,
       categories: [subcategory.category],
@@ -587,12 +722,15 @@ export async function buildTryonCase(
       ...(wearStyle ? { wearStyle } : {}),
       ...(carryStyle ? { carryStyle } : {}),
     });
+    const profile = resolveLayerProfile(undefined, subcategory.category);
+    if (profile) upperSlots.push({ index: garmentIndex, key: 'upload', profile });
   }
 
   let personRef = selection.personId;
   let personName = WEB_PERSONS.find((item) => item.id === selection.personId)?.name ?? selection.personId;
   let poseLabel = '';
   let preservePrompt = '';
+  let identityRef: string | undefined;
   if (models) {
     const model = models.get(selection.personId);
     if (!model) throw new WebError('请选择一个有效的模特');
@@ -606,10 +744,50 @@ export async function buildTryonCase(
     personName = model.name;
     poseLabel = pose.label;
     preservePrompt = model.preservePrompt?.trim() ?? '';
+    // 选中的是生成过的姿势时，附上模特原始全身照作身份参考，避免试衣在已经漂移过的脸上继续漂。
+    // 衣服图已到上限（1 人物 + 9 衣服 = 10 张）时没有空位，跳过身份图保持原行为。
+    const referencePath = models.resolveReference(selection.personId);
+    if (referencePath && resolve(referencePath) !== resolve(posePath) && garments.length < MAX_TRYON_GARMENTS) {
+      const identityId = `${webId}-identity`;
+      assetCopy[identityId] = {
+        file: toRootRelative(referencePath),
+        note: `模特 ${model.name} · 原始全身照（身份参考）`,
+      };
+      identityRef = identityId;
+    }
   }
 
-  // 上装/外套按穿着顺序从内到外排列，图片编号即叠穿顺序；其他品类位置不变。
-  const orderedGarments = upperBodyLayerOrder(garments);
+  // 上装/外套按本次层次从内到外排列，图片编号即叠穿顺序；只在上装原位置之间重排。
+  const orderedGarments = [...garments];
+  if (upperSlots.length > 1) {
+    const assignedByKey = new Map(
+      (selection.layerAssignments ?? []).map((entry) => [
+        entry.source === 'upload' ? 'upload' : `${entry.source}:${entry.id}`,
+        entry.layer,
+      ]),
+    );
+    const placement =
+      solveUpperLayerPlacement(
+        upperSlots.map((slot) => {
+          const assigned = assignedByKey.get(slot.key);
+          return {
+            key: slot.key,
+            allowed: slot.profile.allowed,
+            preferred: slot.profile.preferred,
+            ...(assigned !== undefined && slot.profile.allowed.includes(assigned) ? { previous: assigned } : {}),
+          };
+        }),
+      ) ?? {};
+    const sortedSlots = upperSlots
+      .map((slot) => ({
+        slot,
+        layer: placement[slot.key] ?? assignedByKey.get(slot.key) ?? slot.profile.preferred,
+      }))
+      .sort((a, b) => a.layer - b.layer || a.slot.index - b.slot.index);
+    upperSlots.forEach((slot, position) => {
+      orderedGarments[slot.index] = garments[sortedSlots[position]!.slot.index]!;
+    });
+  }
   const testCase: TestCase = {
     id: caseId,
     provider: 'relay',
@@ -618,6 +796,7 @@ export async function buildTryonCase(
     // 记下模特 id 与名称，历史结果据此按模特筛选与展示。
     personId: selection.personId,
     personName,
+    ...(identityRef ? { identityReference: identityRef } : {}),
     garmentImages: orderedGarments,
     options: {
       relayAspectRatio: '2:3',
@@ -681,6 +860,8 @@ interface ServerDeps {
   models?: ModelStore;
   /** 衣柜存储；测试时可指向临时目录。 */
   wardrobe?: WardrobeStore;
+  /** 托管模式的每用户衣柜注册表；Web 和每日清理共用，保证拿到同一份内存快照。 */
+  wardrobeStores?: WardrobeStoreRegistry;
   /** 中转设置覆盖：本地模式是 settings.local.json，托管模式是数据库里的共享设置；未注入时相关接口返回 500。 */
   settings?: RelaySettingsStoreLike;
   listRuns?: (query?: ListRunsOptions) => StoredRunRecord[];
@@ -702,6 +883,7 @@ interface ServerDeps {
   /** 测试时注入假单品图生成函数，默认走真实中转生图。 */
   generateGarmentImage?: (input: {
     image: Buffer;
+    detailImages?: Buffer[];
     subcategory: string;
     color?: string;
     config: AppConfig;
@@ -877,6 +1059,8 @@ function wardrobePayload(item: WardrobeItem): Record<string, unknown> {
     garmentAttributes: item.garmentAttributes,
     frontShapeStale: isFrontShapeStale(item),
     name: wardrobeDisplayName(item),
+    scope: wardrobeScopeOf(item),
+    expiresAt: item.expiresAt,
     createdAt: item.createdAt,
     updatedAt: item.updatedAt,
     images: Object.fromEntries(
@@ -885,8 +1069,12 @@ function wardrobePayload(item: WardrobeItem): Record<string, unknown> {
   };
 }
 
-/** 衣柜分页响应：items + 命中总数 + 是否还有下一页 + 全量颜色候选。 */
-function wardrobePagePayload(items: WardrobeItem[], query: WardrobeQuery): Record<string, unknown> {
+/** 衣柜分页响应：items + 命中总数 + 是否还有下一页 + 全量颜色候选 + 两个范围的总数。 */
+function wardrobePagePayload(
+  items: WardrobeItem[],
+  query: WardrobeQuery,
+  counts: WardrobeCounts,
+): Record<string, unknown> {
   const page = queryWardrobe(items, query);
   return {
     items: page.items.map(wardrobePayload),
@@ -894,6 +1082,7 @@ function wardrobePagePayload(items: WardrobeItem[], query: WardrobeQuery): Recor
     total: page.total,
     hasMore: page.hasMore,
     colors: page.colors,
+    counts,
   };
 }
 
@@ -1179,9 +1368,14 @@ function historyPage(
 
 function bootstrap(deps: ServerDeps): Record<string, unknown> {
   const history = historyPage(deps, { limit: HISTORY_PAGE_SIZE });
+  const wardrobe = deps.wardrobe;
   const payload: Record<string, unknown> = {
     catalog: catalogPayload(deps.assets, deps.models),
-    wardrobe: wardrobePagePayload(deps.wardrobe?.list() ?? [], { limit: WARDROBE_PAGE_SIZE }),
+    wardrobe: wardrobePagePayload(
+      wardrobe?.list() ?? [],
+      { limit: WARDROBE_PAGE_SIZE },
+      wardrobe?.counts() ?? { permanent: 0, temporary: 0 },
+    ),
     relay: deps.currentUser && !deps.currentUser.isAdmin ? relayPublicPayload(deps) : relayPayload(deps),
     vision: visionPayload(deps),
     budget: budgetOf(deps),
@@ -1276,8 +1470,21 @@ function wardrobeSlotLabel(slot: WardrobeSlot): string {
   return `细节图 ${slot.slice('detail-'.length)}`;
 }
 
+function parseWardrobeScope(value: unknown): WardrobeScope {
+  if (value === undefined || value === null) return 'permanent';
+  if (typeof value !== 'string') throw new WebError('scope 只允许 permanent 或 temporary');
+  const scope = value.trim();
+  if (!scope) return 'permanent';
+  if (!isWardrobeScope(scope)) throw new WebError('scope 只允许 permanent 或 temporary');
+  return scope;
+}
+
 /** 解析衣柜导入请求：正面图必填，背面图可选，细节最多 4 张；字段与品类走 wardrobe.ts 校验。 */
-function parseWardrobeImport(body: unknown): { input: Record<string, unknown>; files: { front: Buffer; back?: Buffer; details: Buffer[] } } {
+function parseWardrobeImport(body: unknown): {
+  input: Record<string, unknown>;
+  files: { front: Buffer; back?: Buffer; details: Buffer[] };
+  scope: WardrobeScope;
+} {
   const root = asObject(body);
   const images = asObject(root.images);
   const dataUrl = (value: unknown, label: string): Buffer => {
@@ -1303,20 +1510,21 @@ function parseWardrobeImport(body: unknown): { input: Record<string, unknown>; f
   return {
     input: wardrobeFields(root),
     files: { front, back, details },
+    scope: parseWardrobeScope(root.scope),
   };
 }
 
 async function handleWardrobeImport(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
   const wardrobe = requireWardrobe(deps);
   const body = await readBody(req);
-  const { input, files } = parseWardrobeImport(body);
+  const { input, files, scope } = parseWardrobeImport(body);
   let item: WardrobeItem;
   try {
-    item = await wardrobe.add(input, files);
+    item = await wardrobe.add(input, files, scope);
   } catch (error) {
     throw new WebError((error as Error).message);
   }
-  sendJson(res, 200, { item: wardrobePayload(item) });
+  sendJson(res, 200, { item: wardrobePayload(item), counts: wardrobe.counts() });
 }
 
 /** 解析请求体里的单张 data URL 图片；缺省或格式不对抛 400。 */
@@ -1358,7 +1566,7 @@ async function handleWardrobePhotoParse(req: IncomingMessage, res: ServerRespons
   });
 }
 
-/** 用中转生图模型把一件单品还原成干净的白底商品图。 */
+/** 用中转生图模型把一件单品还原成干净的白底商品图；可带细节图作附加参考。 */
 async function handleGarmentRegenerate(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
   const root = asObject(await readBody(req));
   const bytes = parseDataUrlImage(root.image, '单品图');
@@ -1367,9 +1575,16 @@ async function handleGarmentRegenerate(req: IncomingMessage, res: ServerResponse
   const colorRaw = typeof root.color === 'string' ? root.color.trim() : '';
   const color = colorRaw.slice(0, 40);
   const garmentAttributes = parseGarmentAttributes(root.garmentAttributes);
+  const rawDetails = root.details === undefined ? [] : root.details;
+  if (!Array.isArray(rawDetails)) throw new WebError('细节图必须是数组');
+  if (rawDetails.length > WARDROBE_MAX_DETAILS) {
+    throw new WebError(`细节图最多 ${WARDROBE_MAX_DETAILS} 张`);
+  }
+  const detailImages = rawDetails.map((value, index) => parseDataUrlImage(value, `细节图 ${index + 1}`));
   const generate = deps.generateGarmentImage ?? runGarmentImageGeneration;
   const outcome = await generate({
     image: bytes,
+    ...(detailImages.length > 0 ? { detailImages } : {}),
     subcategory,
     color: color || undefined,
     garmentAttributes,
@@ -1431,7 +1646,14 @@ async function handleWardrobeUpdate(
     throw new WebError((error as Error).message);
   }
   if (!item) throw new WebError('衣柜里没有这件衣服', 404);
-  sendJson(res, 200, { item: wardrobePayload(item) });
+  sendJson(res, 200, { item: wardrobePayload(item), counts: wardrobe.counts() });
+}
+
+function handleWardrobePromote(res: ServerResponse, id: string, deps: ServerDeps): void {
+  const wardrobe = requireWardrobe(deps);
+  const item = wardrobe.promote(id);
+  if (!item) throw new WebError('衣柜里没有这件衣服', 404);
+  sendJson(res, 200, { item: wardrobePayload(item), counts: wardrobe.counts() });
 }
 
 const WARDROBE_BATCH_DELETE_MAX = 500;
@@ -1460,7 +1682,7 @@ async function handleWardrobeBatchDelete(
   const wardrobe = requireWardrobe(deps);
   const ids = parseWardrobeBatchDelete(await readBody(req));
   const result = wardrobe.removeMany(ids);
-  sendJson(res, 200, result);
+  sendJson(res, 200, { ...result, counts: wardrobe.counts() });
 }
 
 function handleWardrobeDelete(res: ServerResponse, id: string, deps: ServerDeps): void {
@@ -1468,7 +1690,7 @@ function handleWardrobeDelete(res: ServerResponse, id: string, deps: ServerDeps)
   if (!wardrobe.remove(id)) {
     throw new WebError('衣柜里没有这件衣服', 404);
   }
-  sendJson(res, 200, { ok: true });
+  sendJson(res, 200, { ok: true, counts: wardrobe.counts() });
 }
 
 /** 处理模特图片：只认模特库里登记过的姿势。 */
@@ -2022,7 +2244,9 @@ function userStoresFor(deps: ServerDeps, hosted: HostedConfig, userId: number): 
   if (!stores) {
     stores = {
       models: createUserModelStore(hosted.db, hosted.dataDir, userId, deps.assets),
-      wardrobe: createUserWardrobeStore(hosted.db, hosted.dataDir, userId),
+      wardrobe: deps.wardrobeStores
+        ? deps.wardrobeStores.get(userId)
+        : createUserWardrobeStore(hosted.db, hosted.dataDir, userId),
     };
     byUser.set(userId, stores);
   }
@@ -2435,7 +2659,7 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
     sendFile(res, join(WEB_DIR, 'index.html'), { noStore: true });
     return;
   }
-  if (isHeadOrGet && (path === '/app.js' || path === '/style.css')) {
+  if (isHeadOrGet && (path === '/app.js' || path === '/layer-plan.js' || path === '/style.css')) {
     sendFile(res, join(WEB_DIR, path.slice(1)), { noStore: true });
     return;
   }
@@ -2517,7 +2741,9 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
   }
   if (path === '/api/wardrobe') {
     if (req.method === 'GET') {
-      sendJson(res, 200, wardrobePagePayload(requireWardrobe(deps).list(), parseWardrobeQuery(url)));
+      const wardrobe = requireWardrobe(deps);
+      const scope = parseWardrobeScope(url.searchParams.get('scope'));
+      sendJson(res, 200, wardrobePagePayload(wardrobe.list(scope), parseWardrobeQuery(url), wardrobe.counts()));
       return;
     }
     if (req.method === 'POST') {
@@ -2526,6 +2752,11 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
     }
   }
   if (path.startsWith('/api/wardrobe/')) {
+    const promoteMatch = /^\/api\/wardrobe\/([^/]+)\/promote$/.exec(path);
+    if (promoteMatch && req.method === 'POST') {
+      handleWardrobePromote(res, decodeURIComponent(promoteMatch[1]!), deps);
+      return;
+    }
     const itemMatch = /^\/api\/wardrobe\/([^/]+)$/.exec(path);
     if (itemMatch) {
       const id = decodeURIComponent(itemMatch[1]!);
@@ -2607,7 +2838,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, deps: Se
     sendFile(res, join(WEB_DIR, 'index.html'), { noStore: true });
     return;
   }
-  if (isHeadOrGet && (path === '/app.js' || path === '/style.css')) {
+  if (isHeadOrGet && (path === '/app.js' || path === '/layer-plan.js' || path === '/style.css')) {
     sendFile(res, join(WEB_DIR, path.slice(1)), { noStore: true });
     return;
   }
@@ -2717,7 +2948,8 @@ function sendError(res: ServerResponse, error: unknown): void {
       : 500;
   const message = error instanceof Error ? error.message : String(error);
   if (status >= 500) console.error(`[preview] ${message}`);
-  sendJson(res, status, { error: message });
+  const payload = error instanceof WebError && error.details ? { ...error.details, error: message } : { error: message };
+  sendJson(res, status, payload);
 }
 
 function productImportEnabled(): boolean {
@@ -2741,6 +2973,13 @@ function createDefaultProductImports(deps: ServerDeps): ProductImportServiceLike
 export function createPreviewServer(provided: ServerDeps): Server {
   // 托管模式未显式注入时，用数据库里的全局设置覆盖 .env 默认值（caller 也可提前注入）。
   let deps = provided;
+  if (deps.hosted && !deps.wardrobeStores) {
+    const { db, dataDir } = deps.hosted;
+    deps = {
+      ...deps,
+      wardrobeStores: new WardrobeStoreRegistry((userId) => createUserWardrobeStore(db, dataDir, userId)),
+    };
+  }
   if (deps.hosted && !deps.settings) {
     const settings = new DbRelaySettingsStore(deps.hosted.db, { ...deps.config.relay });
     applyRelaySettings(deps.config, settings);
@@ -2766,11 +3005,12 @@ async function main(): Promise<void> {
     throw new Error('M0_WEB_PORT 必须是 1-65535 的整数');
   }
 
+  const wardrobe = new WardrobeStore();
   const server = createPreviewServer({
     config,
     assets,
     models: new ModelStore(),
-    wardrobe: new WardrobeStore(),
+    wardrobe,
     settings,
   });
   // 端口被占用时给出可操作的中文提示，而不是直接抛 EADDRINUSE。
@@ -2789,6 +3029,16 @@ async function main(): Promise<void> {
     console.log(`中转 Key：${config.relay.apiKey ? '已配置' : '未配置（试衣会被拒绝）'}`);
     console.log(`账本累计预估花费：¥${budget.reservedCny.toFixed(2)}（只记录，不设上限）`);
     console.log('只监听本机 127.0.0.1；按 Ctrl+C 停止。');
+    // 本地模式只有一份衣柜，也按同样的保留规则每日清理到期临时单品。
+    startDailySchedule({
+      log: (line) => console.log(line),
+      run: () => {
+        const result = wardrobe.pruneExpired();
+        if (result.deleted.length > 0) {
+          console.log(`[wardrobe-retention] 清理到期临时单品：items=${result.deleted.length}`);
+        }
+      },
+    });
   });
 }
 

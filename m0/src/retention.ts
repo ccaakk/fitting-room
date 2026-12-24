@@ -245,22 +245,21 @@ export function nextRetentionDelay(now: Date, at: DailyAt = DEFAULT_DAILY_AT): n
   return next.getTime() - now.getTime();
 }
 
-export interface RetentionScheduleOptions {
-  db: Db;
-  dataDir: string;
+export interface DailyScheduleOptions {
+  /** 每次执行的任务；异常会记日志，不打断后续调度。 */
+  run: () => void;
   dailyAt?: DailyAt;
-  /** 服务启动后第一次清理的延迟，默认 30 秒后。 */
+  /** 服务启动后第一次执行的延迟，默认 30 秒后。 */
   initialDelayMs?: number;
   now?: () => Date;
   log?: (line: string) => void;
 }
 
 /**
- * 在服务进程内挂上每日清理：启动后先跑一次，之后每天 dailyAt 跑一次。
+ * 在服务进程内挂上每日任务：启动后先跑一次，之后每天 dailyAt 跑一次。
  * 定时器 unref 掉，不会拖住进程退出；返回 stop() 用于停止调度（测试或优雅退出）。
  */
-export function startRetentionSchedule(options: RetentionScheduleOptions): () => void {
-  const { db, dataDir } = options;
+export function startDailySchedule(options: DailyScheduleOptions): () => void {
   const dailyAt = options.dailyAt ?? DEFAULT_DAILY_AT;
   const initialDelayMs = options.initialDelayMs ?? 30_000;
   const now = options.now ?? (() => new Date());
@@ -270,10 +269,9 @@ export function startRetentionSchedule(options: RetentionScheduleOptions): () =>
 
   const runOnce = (): void => {
     try {
-      pruneExpiredRuns(db, dataDir, { now: now(), log });
+      options.run();
     } catch (error) {
-      // pruneExpiredRuns 自己兜了错；这里再兜一层，防止日志回调等意外把调度打断。
-      log(`[retention] 清理任务异常：${describeError(error)}`);
+      log(`[schedule] 定时任务异常：${describeError(error)}`);
     }
   };
 
@@ -295,4 +293,35 @@ export function startRetentionSchedule(options: RetentionScheduleOptions): () =>
     if (timer) clearTimeout(timer);
     timer = undefined;
   };
+}
+
+export interface RetentionScheduleOptions {
+  db: Db;
+  dataDir: string;
+  dailyAt?: DailyAt;
+  /** 服务启动后第一次清理的延迟，默认 30 秒后。 */
+  initialDelayMs?: number;
+  now?: () => Date;
+  log?: (line: string) => void;
+}
+
+/** 生成记录的每日清理：启动后先跑一次，之后每天 dailyAt 跑一次。 */
+export function startRetentionSchedule(options: RetentionScheduleOptions): () => void {
+  const { db, dataDir } = options;
+  const now = options.now ?? (() => new Date());
+  const log = options.log ?? (() => {});
+  return startDailySchedule({
+    dailyAt: options.dailyAt,
+    initialDelayMs: options.initialDelayMs,
+    now,
+    log,
+    run: () => {
+      try {
+        pruneExpiredRuns(db, dataDir, { now: now(), log });
+      } catch (error) {
+        // pruneExpiredRuns 自己兜了错；这里再兜一层，防止日志回调等意外把调度打断。
+        log(`[retention] 清理任务异常：${describeError(error)}`);
+      }
+    },
+  });
 }

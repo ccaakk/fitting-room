@@ -93,6 +93,25 @@ test('garment prompt preserves real proportions and reconstructs occluded inner 
   assert.doesNotMatch(shaped, /Preserve the real cut and proportions/);
 });
 
+test('garment prompt references detail photos as Images 2..N only when present', () => {
+  const plain = buildGarmentPrompt('shirt', '白色');
+  assert.doesNotMatch(plain, /close-up detail photo/i);
+
+  const one = buildGarmentPrompt('shirt', '白色', undefined, 1);
+  assert.match(one, /Image 2 is a close-up detail photo of the same garment/);
+  assert.match(one, /follow the detail photo/);
+  assert.match(one, /fabric texture, weave or knit, pattern, print, buttons/);
+  assert.match(one, /it only describes details/i);
+  assert.doesNotMatch(one, /Images 2-/);
+
+  const three = buildGarmentPrompt('shirt', '白色', undefined, 3);
+  assert.match(three, /Images 2-4 are close-up detail photos of the same garment/);
+  assert.match(three, /follow the detail photo/);
+  assert.match(three, /they show/);
+  assert.match(three, /do not copy the background, hands, hangers or props from the detail photos/i);
+  assert.match(three, /still come from Image 1/);
+});
+
 test('buildGarmentRequest builds gemini inlineData bodies and media protocol params', () => {
   const source = { bytes: Buffer.from([1, 2, 3]), mime: 'image/jpeg' };
   const gemini = buildGarmentRequest('prompt text', source, {
@@ -121,6 +140,39 @@ test('buildGarmentRequest builds gemini inlineData bodies and media protocol par
     protocol: 'media',
   });
   assert.equal((bananaMedia.params as Record<string, unknown>).aspectRatio, '1:1');
+});
+
+test('buildGarmentRequest appends detail images after the source image in both protocols', () => {
+  const source = { bytes: Buffer.from([1, 2, 3]), mime: 'image/jpeg' };
+  const details = [
+    { bytes: Buffer.from([4, 5]), mime: 'image/jpeg' },
+    { bytes: Buffer.from([6, 7]), mime: 'image/jpeg' },
+  ];
+
+  const gemini = buildGarmentRequest(
+    'prompt text',
+    source,
+    { ...makeConfig().relay, model: 'banana-3', protocol: 'gemini' },
+    details,
+  );
+  const parts = (gemini.contents as Array<{ parts: Array<Record<string, unknown>> }>)[0]!.parts;
+  assert.equal(parts.length, 4);
+  assert.deepEqual(parts[0], { inlineData: { mimeType: 'image/jpeg', data: 'AQID' } });
+  assert.deepEqual(parts[1], { inlineData: { mimeType: 'image/jpeg', data: 'BAU=' } });
+  assert.deepEqual(parts[2], { inlineData: { mimeType: 'image/jpeg', data: 'Bgc=' } });
+  assert.deepEqual(parts[3], { text: 'prompt text' });
+
+  const media = buildGarmentRequest('prompt text', source, makeConfig().relay, details);
+  assert.deepEqual((media.params as Record<string, unknown>).images, [
+    'data:image/jpeg;base64,AQID',
+    'data:image/jpeg;base64,BAU=',
+    'data:image/jpeg;base64,Bgc=',
+  ]);
+
+  assert.throws(
+    () => buildGarmentRequest('prompt text', source, makeConfig().relay, Array.from({ length: 5 }, () => details[0]!)),
+    /细节图最多 4 张/,
+  );
 });
 
 test('garment generation succeeds, normalizes the image, records the run and never writes a result file', async () => {
@@ -161,6 +213,41 @@ test('garment generation succeeds, normalizes the image, records the run and nev
     assert.equal(existsSync(join(runDir, 'result.jpg')), false);
     const request = readFileSync(join(runDir, 'request.json'), 'utf8');
     assert.doesNotMatch(request, /base64,[A-Za-z0-9+/]{40}/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('garment generation sends detail images as extra references and mentions them in the prompt', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-garment-details-'));
+  try {
+    const generated = await tinyJpeg();
+    const bodies: Array<Record<string, unknown>> = [];
+    const outcome = await runGarmentImageGeneration({
+      image: await tinyJpeg(),
+      detailImages: [await tinyJpeg(), await tinyJpeg()],
+      subcategory: 'tshirt',
+      color: '白色',
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (_config, body): Promise<ProviderRunResult> => {
+        bodies.push(body);
+        return {
+          status: 'succeeded',
+          providerTaskId: 'task-g2',
+          resultUrl: `data:image/jpeg;base64,${generated.toString('base64')}`,
+          totalLatencyMs: 10,
+        };
+      },
+    });
+    assert.equal(outcome.record.status, 'succeeded');
+    assert.equal(bodies.length, 1);
+    const prompt = bodies[0]!.prompt as string;
+    assert.match(prompt, /Images 2-3 are close-up detail photos/);
+    const params = bodies[0]!.params as { images: string[] };
+    assert.equal(params.images.length, 3);
+    assert.equal(params.images.every((image) => image.startsWith('data:image/jpeg;base64,')), true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
