@@ -34,7 +34,8 @@ export type GarmentExecutor = (config: AppConfig, body: Record<string, unknown>)
 
 /**
  * 把裁剪图/单品照还原成干净的白底商品图。
- * 始终保留真实版型，不整理成更好看的标准商品图；被遮挡的单品按可见部分补全，绝不抄外层衣服。
+ * 带版型属性时以属性为准重塑版型（用户可在衣柜里改属性）；没有版型属性时保留 Image 1 的真实版型。
+ * 被遮挡的单品按可见部分补全，绝不抄外层衣服。
  */
 export function buildGarmentPrompt(subcategory: string, color?: string, attributes?: GarmentAttributes): string {
   const detail = describeGarmentDetail(subcategory, color);
@@ -50,11 +51,10 @@ export function buildGarmentPrompt(subcategory: string, color?: string, attribut
       ? 'Reconstruct a complete, coherent garment, inferring the hidden portions only from the material, colour, construction and design shown in the visible parts.'
       : 'Keep only this single garment.',
     'Show it flat-laid or naturally standing upright, front view, centered, filling about 80% of the frame.',
-    'Keep the exact same color, pattern, print, buttons, zipper, collar, sleeve length, fabric texture and every design detail as in Image 1. Do not redesign or change the garment.',
-    'Preserve the real cut and proportions seen in Image 1: the same width, length, shoulder seam position, sleeve length, cuff position and hem landing. Do not slim, taper, lengthen, shorten, crop, flare or reshape it into a more standard or flattering product silhouette. A garment that looks loose, boxy, short or asymmetric must stay that way.',
-    ...(shape
-      ? [`Observed fit: ${shape}. The result must match these facts; they describe the garment as it is and never justify reshaping it.`]
-      : []),
+    'Keep the exact same color, pattern, print, buttons, zipper, collar, fabric texture and design details as in Image 1. Do not redesign these design details.',
+    shape
+      ? `The garment's fit and shape must be exactly: ${shape}. This description is authoritative and overrides the cut visible in Image 1: reshape the garment's silhouette, width, length, shoulder seam position, sleeve length, cuff position and hem landing to match it, even where the photo shows a different cut. The resulting shape must be clearly visible in the product photo.`
+      : 'Preserve the real cut and proportions seen in Image 1: the same width, length, shoulder seam position, sleeve length, cuff position and hem landing. Do not slim, taper, lengthen, shorten, crop, flare or reshape it into a more standard or flattering product silhouette. A garment that looks loose, boxy, short or asymmetric must stay that way.',
     ...(occluded
       ? [
           'The garment covering it is NOT part of this garment. Never copy the covering garment\'s colour, knit or fabric texture, collar, cuffs or category; the result must be the inner garment itself, not the covering garment or a hybrid.',

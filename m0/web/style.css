@@ -693,6 +693,53 @@ button.primary:disabled {
   margin-bottom: 10px;
 }
 
+.history-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.history-toolbar input[type='search'] {
+  flex: 1;
+  min-width: 140px;
+  padding: 8px 12px;
+  border-radius: 2px;
+  border: 1px solid var(--line-strong);
+  background: var(--field);
+  color: inherit;
+  font-size: 14px;
+}
+
+.history-date {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.history-date input[type='date'] {
+  padding: 7px 8px;
+  border-radius: 2px;
+  border: 1px solid var(--line-strong);
+  background: var(--field);
+  color: inherit;
+  font-size: 13px;
+}
+
+@media (max-width: 700px) {
+  .history-date {
+    flex: 1;
+  }
+
+  .history-date input[type='date'] {
+    flex: 1;
+    min-width: 0;
+  }
+}
+
 .wardrobe-toolbar input[type='search'] {
   flex: 1;
   min-width: 0;

@@ -53,6 +53,7 @@ import { loadRunRecords, writeReport } from './report.ts';
 import { AssetUrlResolver, executeCase } from './runner.ts';
 import {
   assertQuotaAvailable,
+  countRuns as countRunsFromDb,
   dbRunRecorder,
   getRunById,
   listAdminRuns,
@@ -60,7 +61,9 @@ import {
   monthlySpendCny,
   QuotaExceededError,
   type AdminRunFilter,
+  type CountRunsOptions,
   type KeysetCursor,
+  type ListRunsOptions,
   type RunRecorder,
 } from './run-store.ts';
 import {
@@ -133,9 +136,10 @@ export const UPLOADS_DIR = join(RUNS_DIR, 'uploads');
 const MAX_BODY_BYTES = 30 * 1024 * 1024;
 /** 内置衣服 + 衣柜 + 上传图合计最多 9 件（人物图之外）；中转最多 10 张参考图，人物图占 1 张。 */
 const MAX_TRYON_GARMENTS = 9;
-/** 历史结果分页：默认每页条数与单页上限。 */
+/** 历史结果分页：默认每页条数、单页上限与模特关键词长度上限。 */
 const HISTORY_PAGE_SIZE = 20;
 const HISTORY_MAX_LIMIT = 100;
+const HISTORY_QUERY_MAX_LENGTH = 100;
 /** 衣柜分页：默认每页条数、单页上限与关键词长度上限。 */
 const WARDROBE_PAGE_SIZE = 20;
 const WARDROBE_MAX_LIMIT = 100;
@@ -435,6 +439,9 @@ export async function buildTryonCase(
     provider: 'relay',
     mode: orderedGarments.length === 1 ? 'single' : 'outfit',
     person: personRef,
+    // 记下模特 id 与名称，历史结果据此按模特筛选与展示。
+    personId: selection.personId,
+    personName,
     garmentImages: orderedGarments,
     options: { relayAspectRatio: '2:3', relayResolution: '2K' },
     notes: `网页预览：${personName}${poseLabel ? `（${poseLabel}）` : ''} + ${orderedGarments.map((garment) => garment.label).join(' + ')}`,
@@ -496,7 +503,9 @@ interface ServerDeps {
   wardrobe?: WardrobeStore;
   /** 中转设置覆盖：本地模式是 settings.local.json，托管模式是数据库里的共享设置；未注入时相关接口返回 500。 */
   settings?: RelaySettingsStoreLike;
-  listRuns?: (query?: { limit?: number; before?: KeysetCursor }) => StoredRunRecord[];
+  listRuns?: (query?: ListRunsOptions) => StoredRunRecord[];
+  /** 历史结果总数统计（不受状态筛选影响）；未注入时按 listRuns/本地记录统计。 */
+  countRuns?: (query?: CountRunsOptions) => { total: number; succeeded: number; failed: number };
   /** 按 runId 直查一条记录（取结果图用，不受列表分页限制）；托管模式按用户隔离。 */
   getRun?: (runId: string) => StoredRunRecord | undefined;
   /** 测试时注入假执行函数，默认走真实中转调用。 */
@@ -852,6 +861,8 @@ function historyItem(record: StoredRunRecord): Record<string, unknown> {
   return {
     runId: record.runId,
     caseId: record.caseId,
+    personId: record.personId,
+    personName: record.personName,
     provider: record.provider,
     mode: record.mode,
     status: record.status,
@@ -888,29 +899,101 @@ function catalogPayload(assets: AssetMap, models?: ModelStore): Record<string, u
   };
 }
 
-/** 按 startedAt desc, runId desc 排序，再应用 before 游标、截取一页，得到历史结果分页。 */
+/** 历史结果列表的查询条件：模特关键词、时间范围与状态筛选。 */
+interface HistoryQuery {
+  limit: number;
+  before?: KeysetCursor;
+  /** 模特关键词，模糊匹配记录里的 personName / personId。 */
+  person?: string;
+  /** started_at 的 ISO 下限/上限（含）。 */
+  from?: string;
+  to?: string;
+  /** 只看成功或失败；总数统计不受它影响。 */
+  status?: 'succeeded' | 'failed';
+}
+
+/** 历史结果总数：全部 / 成功 / 失败。 */
+interface HistoryCounts {
+  all: number;
+  ok: number;
+  fail: number;
+}
+
+/** 模特关键词是否命中；本地模式读文件没有 SQL LIKE，这里做同样的模糊匹配。 */
+function historyPersonMatches(record: StoredRunRecord, keyword: string): boolean {
+  const needle = keyword.trim().toLowerCase();
+  if (!needle) return true;
+  const haystack = [record.personName, record.personId].filter(Boolean).join(' ').toLowerCase();
+  return haystack.includes(needle);
+}
+
+/** 一条记录是否符合当前筛选（不含分页游标）；本地模式与注入的查询器都用它兜底。 */
+function historyMatches(record: StoredRunRecord, query: HistoryQuery): boolean {
+  // 后台试衣进行中会先落一条 reserved 行，不算历史结果，避免刷新时显示成一条「失败」。
+  if (record.kind && record.kind !== 'tryon') return false;
+  if (record.status === 'reserved') return false;
+  if (query.status === 'succeeded' && record.status !== 'succeeded') return false;
+  if (query.status === 'failed' && record.status === 'succeeded') return false;
+  if (query.person && !historyPersonMatches(record, query.person)) return false;
+  if (query.from && record.startedAt < query.from) return false;
+  if (query.to && record.startedAt > query.to) return false;
+  return true;
+}
+
+/**
+ * 历史结果总数：只按模特与时间范围统计，不受状态筛选与分页影响。
+ * 托管模式走数据库 COUNT；本地模式读全部记录后统计。
+ */
+function historyCounts(deps: ServerDeps, query: HistoryQuery): HistoryCounts {
+  if (deps.countRuns) {
+    const counts = deps.countRuns({ person: query.person, from: query.from, to: query.to });
+    return { all: counts.total, ok: counts.succeeded, fail: counts.failed };
+  }
+  const listRuns = deps.listRuns ?? (() => loadRunRecords());
+  const rows = listRuns({ person: query.person, from: query.from, to: query.to });
+  const range: HistoryQuery = { limit: 0, person: query.person, from: query.from, to: query.to };
+  let all = 0;
+  let ok = 0;
+  for (const record of rows) {
+    if (!historyMatches(record, range)) continue;
+    all += 1;
+    if (record.status === 'succeeded') ok += 1;
+  }
+  return { all, ok, fail: all - ok };
+}
+
+/** 按 startedAt desc, runId desc 排序，应用筛选与 before 游标后截取一页，并附上全量总数。 */
 function historyPage(
   deps: ServerDeps,
-  query: { limit: number; before?: KeysetCursor },
-): { items: Record<string, unknown>[]; hasMore: boolean } {
+  query: HistoryQuery,
+): { items: Record<string, unknown>[]; hasMore: boolean; counts: HistoryCounts } {
   const listRuns = deps.listRuns ?? (() => loadRunRecords());
-  const rows = listRuns({ limit: query.limit + 1, before: query.before });
-  const sorted = rows
-    // 后台试衣进行中会先落一条 reserved 行，不算历史结果，避免刷新时显示成一条「失败」。
-    .filter((record) => record.kind === 'tryon' && record.status !== 'reserved')
-    .sort(
-      (a, b) =>
-        b.startedAt.localeCompare(a.startedAt) || b.runId.localeCompare(a.runId),
-    );
+  const rows = listRuns({
+    limit: query.limit + 1,
+    before: query.before,
+    person: query.person,
+    from: query.from,
+    to: query.to,
+    status: query.status,
+    excludeReserved: true,
+  });
+  const matched = rows.filter((record) => historyMatches(record, query)).sort(
+    (a, b) => b.startedAt.localeCompare(a.startedAt) || b.runId.localeCompare(a.runId),
+  );
+  // 游标再兜一次底：本地模式一次读全量，托管模式的 SQL 已经按游标过滤。
   const after = query.before
-    ? sorted.filter(
+    ? matched.filter(
         (record) =>
           record.startedAt < query.before!.startedAt ||
           (record.startedAt === query.before!.startedAt && record.runId < query.before!.runId),
       )
-    : sorted;
+    : matched;
   const page = after.slice(0, query.limit + 1);
-  return { items: page.slice(0, query.limit).map(historyItem), hasMore: page.length > query.limit };
+  return {
+    items: page.slice(0, query.limit).map(historyItem),
+    hasMore: page.length > query.limit,
+    counts: historyCounts(deps, query),
+  };
 }
 
 function bootstrap(deps: ServerDeps): Record<string, unknown> {
@@ -923,6 +1006,7 @@ function bootstrap(deps: ServerDeps): Record<string, unknown> {
     budget: budgetOf(deps),
     history: history.items,
     historyHasMore: history.hasMore,
+    historyCounts: history.counts,
     poseJobs: jobsOf(deps).list(ownerKeyOf(deps)),
     tryonJobs: tryonJobsOf(deps).list(ownerKeyOf(deps)),
   };
@@ -1007,6 +1091,7 @@ function wardrobeFields(root: Record<string, unknown>): Record<string, unknown> 
 function wardrobeSlotLabel(slot: WardrobeSlot): string {
   if (slot === 'front') return '正面图';
   if (slot === 'back') return '背面图';
+  if (slot === 'source') return '原图';
   return `细节图 ${slot.slice('detail-'.length)}`;
 }
 
@@ -1803,7 +1888,23 @@ function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
     budget: () => ({ reservedCny: round4(monthlySpendCny(hosted.db, user.id)) }),
     me: () => userPayload(hosted, user),
     listRuns: (query) =>
-      listRunsFromDb(hosted.db, user.id, { kind: 'tryon', limit: query?.limit, before: query?.before }),
+      listRunsFromDb(hosted.db, user.id, {
+        kind: 'tryon',
+        limit: query?.limit,
+        before: query?.before,
+        person: query?.person,
+        from: query?.from,
+        to: query?.to,
+        status: query?.status,
+        excludeReserved: query?.excludeReserved,
+      }),
+    countRuns: (query) =>
+      countRunsFromDb(hosted.db, user.id, {
+        kind: 'tryon',
+        person: query?.person,
+        from: query?.from,
+        to: query?.to,
+      }),
     getRun: (runId) => getRunById(hosted.db, user.id, runId),
     refreshReport: () => undefined,
     relayUserView: user.isAdmin
@@ -2037,9 +2138,44 @@ function parseAdminRunsFilter(url: URL): AdminRunFilter {
   return filter;
 }
 
+/** 解析 ISO 时间范围参数：只接受能被 Date 解析的值，非法值抛 WebError(400)。 */
+function parseIsoParam(raw: string, name: string): string | undefined {
+  const value = raw.trim();
+  if (!value) return undefined;
+  const time = Date.parse(value);
+  if (Number.isNaN(time)) throw new WebError(`${name} 必须是 ISO 时间`);
+  return new Date(time).toISOString();
+}
+
 /** 解析普通用户历史结果的查询参数；非法值抛 WebError(400)。 */
-function parseHistoryQuery(url: URL): { limit: number; before?: KeysetCursor } {
-  return parseKeysetQuery(url, { defaultLimit: HISTORY_PAGE_SIZE, maxLimit: HISTORY_MAX_LIMIT });
+function parseHistoryQuery(url: URL): HistoryQuery {
+  const { limit, before } = parseKeysetQuery(url, {
+    defaultLimit: HISTORY_PAGE_SIZE,
+    maxLimit: HISTORY_MAX_LIMIT,
+  });
+  const params = url.searchParams;
+  const query: HistoryQuery = { limit };
+  if (before) query.before = before;
+
+  const person = (params.get('person') ?? '').trim();
+  if (person.length > HISTORY_QUERY_MAX_LENGTH) {
+    throw new WebError(`模特关键词不能超过 ${HISTORY_QUERY_MAX_LENGTH} 个字符`);
+  }
+  if (person) query.person = person;
+
+  const from = parseIsoParam(params.get('from') ?? '', 'from');
+  const to = parseIsoParam(params.get('to') ?? '', 'to');
+  if (from && to && from > to) throw new WebError('开始时间不能晚于结束时间');
+  if (from) query.from = from;
+  if (to) query.to = to;
+
+  const statusRaw = (params.get('status') ?? '').trim();
+  if (statusRaw && statusRaw !== 'succeeded' && statusRaw !== 'failed') {
+    throw new WebError('status 只允许 succeeded 或 failed');
+  }
+  if (statusRaw === 'succeeded' || statusRaw === 'failed') query.status = statusRaw;
+
+  return query;
 }
 
 /** 解析衣柜的筛选与分页参数；非法值抛 WebError(400)。 */
@@ -2234,7 +2370,7 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
   }
   if (req.method === 'GET' && path === '/api/history') {
     const page = historyPage(deps, parseHistoryQuery(url));
-    sendJson(res, 200, { items: page.items, hasMore: page.hasMore });
+    sendJson(res, 200, { items: page.items, hasMore: page.hasMore, counts: page.counts });
     return;
   }
   if (req.method === 'GET' && path === '/api/bootstrap') {

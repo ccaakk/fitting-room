@@ -221,17 +221,60 @@ function mapRunRow(row: RunRow): StoredRunRecord {
 const RUN_COLUMNS = `run_id, kind, provider, model, version, status, estimated_cost_cny, actual_cost_cny,
   started_at, finished_at, duration_ms, result_file, error, summary_json`;
 
-/** 某用户的运行记录，按开始时间倒序；可选按 kind 过滤与 keyset 游标分页。 */
-export function listRuns(
-  db: Db,
-  userId: number,
-  options: { kind?: RunKind; limit?: number; before?: KeysetCursor } = {},
-): StoredRunRecord[] {
+/**
+ * 模特关键词条件：summary_json 里的 personName/personId 做 LIKE 模糊匹配。
+ * JSON 坏掉或没有模特字段的旧记录不会命中；匹配到的 ? 参数追加进 params。
+ */
+function personWhere(keyword: string, params: Array<string | number>): string[] {
+  const pattern = `%${escapeLikePattern(keyword)}%`;
+  params.push(pattern, pattern);
+  return [
+    `(summary_json IS NOT NULL AND json_valid(summary_json) AND (`
+      + `CAST(json_extract(summary_json, '$.personName') AS TEXT) LIKE ? ESCAPE '\\'`
+      + ` OR CAST(json_extract(summary_json, '$.personId') AS TEXT) LIKE ? ESCAPE '\\'))`,
+  ];
+}
+
+/** 运行记录的查询条件；历史结果与通用列表共用。 */
+export interface ListRunsOptions {
+  kind?: RunKind;
+  limit?: number;
+  before?: KeysetCursor;
+  /** 模特关键词：在 summary_json 的 personName/personId 上做模糊匹配。 */
+  person?: string;
+  /** started_at 的 ISO 下限/上限（含）。 */
+  from?: string;
+  to?: string;
+  /** 只看成功或失败（失败含 interrupted 等非 succeeded/reserved）。 */
+  status?: 'succeeded' | 'failed';
+  /** 历史结果不展示 reserved（进行中）记录。 */
+  excludeReserved?: boolean;
+}
+
+/** 某用户的运行记录，按开始时间倒序；可选按 kind/模特/时间/状态过滤与 keyset 游标分页。 */
+export function listRuns(db: Db, userId: number, options: ListRunsOptions = {}): StoredRunRecord[] {
   const where = ['user_id = ?'];
   const params: Array<string | number> = [userId];
   if (options.kind) {
     where.push('kind = ?');
     params.push(options.kind);
+  }
+  if (options.excludeReserved) {
+    where.push("status != 'reserved'");
+  }
+  if (options.status === 'succeeded') {
+    where.push("status = 'succeeded'");
+  } else if (options.status === 'failed') {
+    where.push("status NOT IN ('succeeded', 'reserved')");
+  }
+  if (options.person) where.push(...personWhere(options.person, params));
+  if (options.from) {
+    where.push('started_at >= ?');
+    params.push(options.from);
+  }
+  if (options.to) {
+    where.push('started_at <= ?');
+    params.push(options.to);
   }
   if (options.before) {
     where.push('(started_at < ? OR (started_at = ? AND run_id < ?))');
@@ -245,6 +288,50 @@ export function listRuns(
     .all(...params, limit) as unknown as RunRow[];
 
   return rows.map(mapRunRow);
+}
+
+/** 历史结果总数统计条件：模特与时间范围，不含状态（成功/失败分别计数）。 */
+export interface CountRunsOptions {
+  kind?: RunKind;
+  person?: string;
+  from?: string;
+  to?: string;
+}
+
+/**
+ * 历史结果的总数统计：排除进行中的 reserved，按 succeeded 细分成功/失败。
+ * 独立于分页与状态筛选，供「全部/成功/失败」计数使用。
+ */
+export function countRuns(
+  db: Db,
+  userId: number,
+  options: CountRunsOptions = {},
+): { total: number; succeeded: number; failed: number } {
+  const where = ['user_id = ?', "status != 'reserved'"];
+  const params: Array<string | number> = [userId];
+  if (options.kind) {
+    where.push('kind = ?');
+    params.push(options.kind);
+  }
+  if (options.person) where.push(...personWhere(options.person, params));
+  if (options.from) {
+    where.push('started_at >= ?');
+    params.push(options.from);
+  }
+  if (options.to) {
+    where.push('started_at <= ?');
+    params.push(options.to);
+  }
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS total,
+         COALESCE(SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END), 0) AS succeeded
+       FROM runs WHERE ${where.join(' AND ')}`,
+    )
+    .get(...params) as { total: number; succeeded: number };
+  const total = Number(row.total) || 0;
+  const succeeded = Number(row.succeeded) || 0;
+  return { total, succeeded, failed: Math.max(0, total - succeeded) };
 }
 
 /** 按 runId 直查某用户的一条记录；用于取结果图，避免受列表分页限制。 */

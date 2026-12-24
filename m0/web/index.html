@@ -162,6 +162,18 @@
 
       <h2>历史结果</h2>
       <p class="hint">最近的结果记录，点击图片可放大查看，点「下载原图」保存完整分辨率图片。生成记录只保留最近 3 个月，到期会自动清理，请及时下载原图保存。</p>
+      <div class="history-toolbar">
+        <input type="search" id="history-search" placeholder="搜索模特名" autocomplete="off" />
+        <label class="history-date">
+          <span>从</span>
+          <input type="date" id="history-from" />
+        </label>
+        <label class="history-date">
+          <span>到</span>
+          <input type="date" id="history-to" />
+        </label>
+        <button type="button" id="history-reset" class="ghost small" hidden>清除筛选</button>
+      </div>
       <div class="chips" id="history-filters" role="group" aria-label="按状态筛选历史"></div>
       <div class="history" id="history"></div>
       <div class="history-foot">
@@ -268,7 +280,10 @@
         </div>
         <div id="edit-images" class="edit-images" hidden>
           <div class="edit-image-section">
-            <div class="edit-image-head"><span>正面图（必填，可替换）</span></div>
+            <div class="edit-image-head">
+              <span>正面图（必填，可替换）</span>
+              <button type="button" class="ghost small" id="edit-regenerate-front">按当前版型重新生成</button>
+            </div>
             <div class="edit-image-row" id="edit-front-row"></div>
           </div>
           <div class="edit-image-section">
@@ -285,6 +300,7 @@
           <input type="file" id="edit-replace-input" accept="image/jpeg,image/png,image/webp" hidden />
           <input type="file" id="edit-detail-input" accept="image/jpeg,image/png,image/webp" multiple hidden />
           <p class="hint">正面图不可删除，只能替换；背面和细节图可移除或替换；细节图最多 4 张。图片只存本机 wardrobe/，试衣时只用正面图。</p>
+          <p class="hint">改完上面的“版型与叠穿”后，点“按当前版型重新生成”会按当前品类、颜色和版型重画正面图（原正面图会保留为原图，之后重生成都基于原图）。</p>
         </div>
         <div id="import-error" class="error" hidden></div>
         <button type="submit" class="primary" id="import-submit">保存到衣柜</button>

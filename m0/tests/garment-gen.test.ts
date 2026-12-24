@@ -70,8 +70,9 @@ test('garment prompt preserves real proportions and reconstructs occluded inner 
   assert.match(occluded, /Never copy the covering garment/);
 
   const shaped = buildGarmentPrompt('knit', 'beige', { fit: 'loose', hemLandmark: 'hip' });
-  assert.match(shaped, /Observed fit: loose fit, hem ends at the hip/);
-  assert.match(shaped, /never justify reshaping it/);
+  assert.match(shaped, /fit and shape must be exactly: loose fit, hem ends at the hip/);
+  assert.match(shaped, /authoritative and overrides the cut visible in Image 1/);
+  assert.doesNotMatch(shaped, /Preserve the real cut and proportions/);
 });
 
 test('buildGarmentRequest builds gemini inlineData bodies and media protocol params', () => {

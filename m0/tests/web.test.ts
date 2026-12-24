@@ -712,31 +712,48 @@ test('preview server serves bootstrap, media whitelist and tryon', async () => {
 });
 
 test('preview server paginates history with keyset cursor and validates params', async () => {
-  const record = (runId: string, startedAt: string): RunRecord => ({
+  const record = (
+    runId: string,
+    startedAt: string,
+    personName?: string,
+    status: 'succeeded' | 'failed' = 'succeeded',
+  ): RunRecord => ({
     kind: 'tryon',
     runId,
     caseId: 'web-test',
+    personId: personName ? `person-${personName}` : undefined,
+    personName,
     provider: 'relay',
     mode: 'single',
     startedAt,
     finishedAt: startedAt,
     durationMs: 30_000,
-    status: 'succeeded',
+    status,
     estimatedCostCny: 0.05,
     resultFile: `runs/${runId}/result.png`,
     estimatedSummary: '中转 single · 测试用例',
   });
   const records = [
-    record('hist-a', '2026-12-21T00:00:00.000Z'),
-    record('hist-b', '2026-12-22T00:00:00.000Z'),
-    record('hist-c', '2026-12-23T00:00:00.000Z'),
+    record('hist-a', '2026-12-21T00:00:00.000Z', '林一'),
+    record('hist-b', '2026-12-22T00:00:00.000Z', '林一'),
+    record('hist-c', '2026-12-23T00:00:00.000Z', '苏禾', 'failed'),
   ];
   const server = createPreviewServer({
     config: makeConfig(),
     assets: ASSETS,
     listRuns: (query) => {
-      // 模拟列表查询：按 startedAt desc 排序并应用 limit/before，验证页函数与查询器配合。
-      let rows = [...records].sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+      // 模拟列表查询：按 startedAt desc 排序并应用模特/时间/状态/游标，验证页函数与查询器配合。
+      let rows = [...records].sort(
+        (a, b) => b.startedAt.localeCompare(a.startedAt) || b.runId.localeCompare(a.runId),
+      );
+      if (query?.person) {
+        rows = rows.filter((item) =>
+          `${item.personName ?? ''} ${item.personId ?? ''}`.includes(query.person ?? ''),
+        );
+      }
+      if (query?.from) rows = rows.filter((item) => item.startedAt >= query.from!);
+      if (query?.to) rows = rows.filter((item) => item.startedAt <= query.to!);
+      if (query?.status) rows = rows.filter((item) => item.status === query.status);
       if (query?.before) {
         rows = rows.filter(
           (item) =>
@@ -755,6 +772,8 @@ test('preview server paginates history with keyset cursor and validates params',
     assert.equal(page1.status, 200);
     assert.deepEqual(page1.json.items.map((item: { runId: string }) => item.runId), ['hist-c', 'hist-b']);
     assert.equal(page1.json.hasMore, true);
+    // 总数是全量统计，不受分页 limit 影响。
+    assert.deepEqual(page1.json.counts, { all: 3, ok: 2, fail: 1 });
 
     const last = page1.json.items[1];
     const page2 = await jsonRequest(
@@ -764,8 +783,41 @@ test('preview server paginates history with keyset cursor and validates params',
     );
     assert.deepEqual(page2.json.items.map((item: { runId: string }) => item.runId), ['hist-a']);
     assert.equal(page2.json.hasMore, false);
+    assert.deepEqual(page2.json.counts, { all: 3, ok: 2, fail: 1 });
 
-    for (const query of ['limit=0', 'limit=101', 'limit=abc', 'beforeStartedAt=x', 'beforeRunId=y']) {
+    // 按模特模糊搜索：只命中该模特的记录，计数随之变化。
+    const byPerson = await jsonRequest(port, 'GET', `/api/history?person=${encodeURIComponent('林一')}`);
+    assert.deepEqual(byPerson.json.items.map((item: { runId: string }) => item.runId), ['hist-b', 'hist-a']);
+    assert.deepEqual(byPerson.json.counts, { all: 2, ok: 2, fail: 0 });
+    // 按模特 id 也能匹配到（模特被删掉后历史仍可查）。
+    const byPersonId = await jsonRequest(port, 'GET', '/api/history?person=person-%E8%8B%8F%E7%A6%BE');
+    assert.deepEqual(byPersonId.json.items.map((item: { runId: string }) => item.runId), ['hist-c']);
+
+    // 按时间范围过滤（含边界）。
+    const ranged = await jsonRequest(
+      port,
+      'GET',
+      `/api/history?from=${encodeURIComponent('2026-12-22T00:00:00.000Z')}&to=${encodeURIComponent('2026-12-22T00:00:00.000Z')}`,
+    );
+    assert.deepEqual(ranged.json.items.map((item: { runId: string }) => item.runId), ['hist-b']);
+    assert.deepEqual(ranged.json.counts, { all: 1, ok: 1, fail: 0 });
+
+    // 状态筛选只影响列表，不影响总数。
+    const failed = await jsonRequest(port, 'GET', '/api/history?status=failed');
+    assert.deepEqual(failed.json.items.map((item: { runId: string }) => item.runId), ['hist-c']);
+    assert.deepEqual(failed.json.counts, { all: 3, ok: 2, fail: 1 });
+
+    for (const query of [
+      'limit=0',
+      'limit=101',
+      'limit=abc',
+      'beforeStartedAt=x',
+      'beforeRunId=y',
+      'from=not-a-date',
+      `from=${encodeURIComponent('2026-12-23T00:00:00.000Z')}&to=${encodeURIComponent('2026-12-22T00:00:00.000Z')}`,
+      'status=unknown',
+      `person=${'x'.repeat(101)}`,
+    ]) {
       const bad = await jsonRequest(port, 'GET', `/api/history?${query}`);
       assert.equal(bad.status, 400, query);
     }
@@ -773,6 +825,7 @@ test('preview server paginates history with keyset cursor and validates params',
     const bootstrap = await jsonRequest(port, 'GET', '/api/bootstrap');
     assert.equal(bootstrap.json.history.length, 3);
     assert.equal(bootstrap.json.historyHasMore, false);
+    assert.deepEqual(bootstrap.json.historyCounts, { all: 3, ok: 2, fail: 1 });
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

@@ -269,6 +269,8 @@ export async function executeCase(
     kind: 'tryon',
     runId,
     caseId: testCase.id,
+    personId: testCase.personId,
+    personName: testCase.personName,
     provider: testCase.provider,
     mode: testCase.mode,
     startedAt,

@@ -37,6 +37,8 @@
     editingWardrobeId: undefined,
     editDraft: undefined,
     editReplaceTarget: undefined,
+    /** 编辑弹窗里正在按版型重新生成正面图。 */
+    editRegenerating: false,
     /**
      * 临时上传位（单选）：手动文件 { kind: 'file', dataUrl, filename, subcategory }
      * 或链接导入 { kind: 'import', assetId, previewUrl, filename, subcategory }。
@@ -58,6 +60,12 @@
     history: [],
     historyFilter: 'all',
     historyHasMore: false,
+    /** 服务端统计的全部/成功/失败总数（不受分页与状态筛选影响）。 */
+    historyCounts: { all: 0, ok: 0, fail: 0 },
+    /** 历史筛选条件：模特关键词与日期范围（YYYY-MM-DD，本地日期）。 */
+    historyPerson: '',
+    historyFrom: '',
+    historyTo: '',
     busy: false,
     /** 试衣后台任务（来自 bootstrap / 轮询）：每个用户最新一个。 */
     tryonJobs: [],
@@ -1917,6 +1925,7 @@
     clearEditDraft();
     state.importMode = 'create';
     state.editingWardrobeId = undefined;
+    state.editRegenerating = false;
     $('edit-replace-input').value = '';
     $('edit-detail-input').value = '';
     $('import-modal-title').textContent = '导入衣服到衣柜';
@@ -1958,6 +1967,8 @@
       front: { kind: 'existing', url: item.images.front },
       back: item.images.back ? { kind: 'existing', url: item.images.back } : null,
       details: detailSlotsOf(item).map((slot) => ({ kind: 'existing', slot, url: item.images[slot] })),
+      /** 第一次按版型重生成时，把当时的正面图备份为原图，保存时落到 source 槽位。 */
+      sourceBackup: undefined,
     };
   }
 
@@ -1969,6 +1980,7 @@
     state.editingWardrobeId = item.id;
     state.editDraft = buildEditDraft(item);
     state.editReplaceTarget = undefined;
+    state.editRegenerating = false;
     $('import-form').reset();
     importPreviews.textContent = '';
     fillImportGroups();
@@ -2101,6 +2113,11 @@
     const addDetail = $('edit-add-detail');
     addDetail.disabled = locked || count >= 4;
     addDetail.textContent = count >= 4 ? '细节图已满（4/4）' : `+ 添加细节图（${count}/4）`;
+    const regenBtn = $('edit-regenerate-front');
+    if (regenBtn) {
+      regenBtn.disabled = locked || Boolean(state.editRegenerating);
+      regenBtn.textContent = state.editRegenerating ? '生成中…' : '按当前版型重新生成';
+    }
   }
 
   /**
@@ -2232,6 +2249,83 @@
     });
   }
 
+  /** data URL → File，供编辑草稿里的“新图”条目使用（保存时和普通上传一样走 readImageForUpload）。 */
+  function dataUrlToFile(dataUrl, filename = 'image.jpg') {
+    const match = /^data:([^;,]+)?;base64,(.*)$/i.exec(dataUrl);
+    if (!match) throw new Error('图片数据格式不正确');
+    const binary = atob(match[2]);
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+    return new File([bytes], filename, { type: match[1] || 'image/jpeg' });
+  }
+
+  /** 把同源图片地址读成 File；格式不对时抛出中文错误。 */
+  async function fetchUrlAsFile(url, filename = 'image.jpg') {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`读取图片失败 HTTP ${response.status}`);
+    const blob = await response.blob();
+    return new File([blob], filename, { type: blob.type || 'image/jpeg' });
+  }
+
+  /** 重生成正面图时的源图：优先用已经保存的原图，其次本次编辑的备份，最后才是当前正面图。 */
+  async function editRegenerateSourceFile(item) {
+    if (item.images.source) return fetchUrlAsFile(item.images.source, 'source.jpg');
+    const draft = state.editDraft;
+    if (draft.sourceBackup) return draft.sourceBackup;
+    if (draft.front.kind === 'new') return draft.front.file;
+    return fetchUrlAsFile(draft.front.url, 'source.jpg');
+  }
+
+  /** 按当前表单里的品类、颜色、版型重新生成正面图，结果先放进编辑草稿，保存时才落盘。 */
+  async function regenerateEditFront() {
+    const id = state.editingWardrobeId;
+    const draft = state.editDraft;
+    const item = wardrobeItemById(id);
+    if (!id || !draft || !item || wardrobeLocked() || state.editRegenerating) return;
+    const subcategory = importSubcategory.value;
+    if (!subcategoryOf(subcategory)) {
+      showImportError('请先选择细分品类，再重新生成单品图');
+      return;
+    }
+    clearImportError();
+    state.editRegenerating = true;
+    renderEditImages();
+    try {
+      const sourceFile = await editRegenerateSourceFile(item);
+      // 没有原图时，第一次重生成前的正面图就是原图；记下来，保存时落到 source 槽位。
+      if (!item.images.source && !draft.sourceBackup) draft.sourceBackup = sourceFile;
+      const image = await readImageForUpload(sourceFile);
+      const attributes = importAttributesPayload();
+      const response = await apiFetch('/api/wardrobe/regenerate-garment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          image,
+          subcategory,
+          color: $('import-color').value,
+          ...(attributes && typeof attributes === 'object' ? { garmentAttributes: attributes } : {}),
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `生成单品图失败 HTTP ${response.status}`);
+      if (state.editDraft !== draft || state.editingWardrobeId !== id) return;
+      if (typeof data.image !== 'string') throw new Error('生成单品图失败：响应中没有图片');
+      const next = newEditEntry(dataUrlToFile(data.image, 'front.jpg'));
+      revokeEditEntry(draft.front);
+      draft.front = next;
+      renderEditImages();
+    } catch (error) {
+      if (state.editDraft === draft) {
+        showImportError(error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      if (state.editDraft === draft) {
+        state.editRegenerating = false;
+        renderEditImages();
+      }
+    }
+  }
+
   function renderImportPreviews(files) {
     importPreviews.textContent = '';
     for (const [label, file] of files) {
@@ -2260,6 +2354,10 @@
       const images = {};
       for (const [slot, value] of Object.entries(changes)) {
         images[slot] = value === null ? null : await readImageForUpload(value);
+      }
+      // 按版型重生成过正面图时，把重生成前的原正面图落到 source 槽位，之后重生成都基于它。
+      if (draft.sourceBackup && !item.images.source) {
+        images.source = await readImageForUpload(draft.sourceBackup);
       }
       const body = {
         subcategory: importSubcategory.value,
@@ -2427,6 +2525,10 @@
     }
     clearImportError();
     renderEditImages();
+  });
+
+  $('edit-regenerate-front').addEventListener('click', () => {
+    void regenerateEditFront();
   });
 
   $('edit-add-detail').addEventListener('click', () => {
@@ -3531,7 +3633,7 @@
 
     const gallery = el('div', 'detail-gallery');
     for (const [slot, url] of Object.entries(item.images)) {
-      const label = slot === 'front' ? '正面' : slot === 'back' ? '背面' : `细节 ${slot.replace('detail-', '')}`;
+      const label = slot === 'front' ? '正面' : slot === 'back' ? '背面' : slot === 'source' ? '原图' : `细节 ${slot.replace('detail-', '')}`;
       const box = el('div', 'preview-box');
       const img = el('img');
       img.src = url;
@@ -3829,8 +3931,8 @@
 
   function renderHistoryFilters() {
     if (!historyFiltersEl) return;
-    const counts = { all: state.history.length, ok: 0, fail: 0 };
-    for (const item of state.history) counts[historyStatusOf(item)] += 1;
+    // 总数来自服务端（当前模特/时间筛选下），不再用已加载的一页来统计。
+    const counts = state.historyCounts ?? { all: 0, ok: 0, fail: 0 };
     historyFiltersEl.textContent = '';
     const defs = [
       ['all', `全部 ${counts.all}`],
@@ -3842,8 +3944,12 @@
       chip.type = 'button';
       chip.setAttribute('aria-pressed', String(state.historyFilter === key));
       chip.addEventListener('click', () => {
+        if (state.historyFilter === key) return;
         state.historyFilter = key;
-        renderHistory();
+        // 状态筛选在服务端生效，切换后重新拉第一页，避免只过滤已加载的那页。
+        renderHistoryFilters();
+        syncHistoryToolbar();
+        void loadHistory();
       });
       historyFiltersEl.append(chip);
     }
@@ -3855,7 +3961,13 @@
     if (more) more.hidden = !state.historyHasMore;
     historyEl.textContent = '';
     if (state.history.length === 0) {
-      historyEl.append(el('p', 'history-empty', '还没有记录。跑一次试衣后会出现在这里。'));
+      historyEl.append(
+        el(
+          'p',
+          'history-empty',
+          hasHistoryFilter() ? '没有符合筛选条件的记录。' : '还没有记录。跑一次试衣后会出现在这里。',
+        ),
+      );
       return;
     }
     const items = state.history.filter((item) => state.historyFilter === 'all' || historyStatusOf(item) === state.historyFilter);
@@ -3886,6 +3998,7 @@
       const succeeded = item.status === 'succeeded';
       const status = el('span', succeeded ? 'ok' : 'fail', succeeded ? '成功' : '失败');
       meta.append(el('div', null, item.caseId), status);
+      if (item.personName) meta.append(el('div', 'history-person muted', item.personName));
       const when = formatDateTime(item.startedAt);
       if (when && when !== '—') meta.append(el('div', 'history-time muted', when));
       const provider = item.provider ? ` · ${item.provider}` : '';
@@ -3910,12 +4023,49 @@
 
   const HISTORY_PAGE_SIZE = 20;
   let historySeq = 0;
+  let historySearchTimer;
+
+  /** 日期输入（YYYY-MM-DD，本地日期）→ ISO；end 为 true 时取当天 23:59:59.999。 */
+  function historyDateToIso(value, end) {
+    if (!value) return '';
+    const time = end ? `${value}T23:59:59.999` : `${value}T00:00:00.000`;
+    const date = new Date(time);
+    return Number.isNaN(date.getTime()) ? '' : date.toISOString();
+  }
+
+  /** 筛选条件是否生效（用于显示「清除筛选」）。 */
+  function hasHistoryFilter() {
+    return Boolean(state.historyPerson || state.historyFrom || state.historyTo || state.historyFilter !== 'all');
+  }
+
+  function syncHistoryToolbar() {
+    const reset = $('history-reset');
+    if (reset) reset.hidden = !hasHistoryFilter();
+  }
+
+  /** 服务端返回的 { all, ok, fail }；缺失或异常时归零。 */
+  function normalizeHistoryCounts(raw) {
+    const counts = raw && typeof raw === 'object' ? raw : {};
+    return {
+      all: Number(counts.all) || 0,
+      ok: Number(counts.ok) || 0,
+      fail: Number(counts.fail) || 0,
+    };
+  }
 
   /** 分页加载历史：append=false 重新拉第一页，否则用末条 (startedAt, runId) 作游标。 */
   async function loadHistory(append = false) {
     const seq = ++historySeq;
     const params = new URLSearchParams();
     params.set('limit', String(HISTORY_PAGE_SIZE));
+    // 模特与时间范围交给服务端过滤，保证总数与分页都基于全部记录。
+    if (state.historyPerson) params.set('person', state.historyPerson);
+    const from = historyDateToIso(state.historyFrom, false);
+    const to = historyDateToIso(state.historyTo, true);
+    if (from) params.set('from', from);
+    if (to) params.set('to', to);
+    if (state.historyFilter === 'ok') params.set('status', 'succeeded');
+    else if (state.historyFilter === 'fail') params.set('status', 'failed');
     if (append) {
       const last = state.history[state.history.length - 1];
       if (last) {
@@ -3940,6 +4090,7 @@
       }
       state.history = merged;
       state.historyHasMore = Boolean(data.hasMore);
+      state.historyCounts = normalizeHistoryCounts(data.counts);
       renderHistory();
     } catch (error) {
       if (seq !== historySeq) return;
@@ -3964,9 +4115,15 @@
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = await response.json();
       state.budget = data.budget;
+      renderHeader();
+      if (hasHistoryFilter()) {
+        // bootstrap 给的是未筛选的第一页；有筛选条件时按当前条件重新拉取。
+        void loadHistory();
+        return;
+      }
       state.history = Array.isArray(data.history) ? data.history : [];
       state.historyHasMore = Boolean(data.historyHasMore);
-      renderHeader();
+      state.historyCounts = normalizeHistoryCounts(data.historyCounts);
       renderHistory();
     } catch {
       // 刷新失败不再静默：在历史区给出可点击重试的一行提示。
@@ -3987,6 +4144,54 @@
   if (historyMoreBtn) {
     historyMoreBtn.addEventListener('click', () => {
       void loadHistory(true);
+    });
+  }
+
+  // 模特关键词输入：防抖后重新拉第一页（服务端过滤，总数也随筛选变化）。
+  const historySearchEl = $('history-search');
+  if (historySearchEl) {
+    historySearchEl.addEventListener('input', (event) => {
+      state.historyPerson = event.target.value.trim();
+      syncHistoryToolbar();
+      clearTimeout(historySearchTimer);
+      historySearchTimer = setTimeout(() => {
+        void loadHistory();
+      }, 250);
+    });
+  }
+
+  // 时间范围：选择即生效；开始晚于结束时提示并清空开始日期。
+  for (const [id, key] of [['history-from', 'historyFrom'], ['history-to', 'historyTo']]) {
+    const input = $(id);
+    if (!input) continue;
+    input.addEventListener('change', () => {
+      state[key] = input.value;
+      if (state.historyFrom && state.historyTo && state.historyFrom > state.historyTo) {
+        showError('开始日期不能晚于结束日期');
+        state.historyFrom = '';
+        const fromEl = $('history-from');
+        if (fromEl) fromEl.value = '';
+        syncHistoryToolbar();
+        return;
+      }
+      syncHistoryToolbar();
+      void loadHistory();
+    });
+  }
+
+  const historyResetBtn = $('history-reset');
+  if (historyResetBtn) {
+    historyResetBtn.addEventListener('click', () => {
+      state.historyPerson = '';
+      state.historyFrom = '';
+      state.historyTo = '';
+      state.historyFilter = 'all';
+      for (const id of ['history-search', 'history-from', 'history-to']) {
+        const input = $(id);
+        if (input) input.value = '';
+      }
+      syncHistoryToolbar();
+      void loadHistory();
     });
   }
 
@@ -5063,7 +5268,9 @@
       renderCombo();
       state.history = Array.isArray(data.history) ? data.history : [];
       state.historyHasMore = Boolean(data.historyHasMore);
+      state.historyCounts = normalizeHistoryCounts(data.historyCounts);
       renderHistory();
+      syncHistoryToolbar();
       updateStart();
       ensurePosePolling();
       // 后台试衣任务：进行中的恢复进度并继续轮询，刚完成的直接显示结果。

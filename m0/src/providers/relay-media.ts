@@ -1,6 +1,7 @@
 import type { AppConfig } from '../config.ts';
 import { relayEstimateCostCny, relayVersionParam, type RelayConfig } from '../config.ts';
 import {
+  describeGarmentAttributesEn,
   describeVisiblePartsEn,
   type GarmentVisiblePart,
 } from '../garment-attributes.ts';
@@ -87,7 +88,7 @@ function layeredGarmentLine(
   return undefined;
 }
 
-function describeGarment(
+function describeGarmentBase(
   garment: TestCase['garmentImages'][number],
   index: number,
   layer?: UpperLayerContext,
@@ -143,6 +144,18 @@ function describeGarment(
   return `Image ${imageNo}: ${detail ?? 'an item to wear'}. Put this item on the person, matching its color, pattern and details. Keep the person's other clothing unchanged.`;
 }
 
+/** 带版型属性的单品追加一句权威说明：属性描述覆盖参考图里看到的剪裁和长短。 */
+function describeGarment(
+  garment: TestCase['garmentImages'][number],
+  index: number,
+  layer?: UpperLayerContext,
+): string {
+  const line = describeGarmentBase(garment, index, layer);
+  const shape = describeGarmentAttributesEn(garment.garmentAttributes);
+  if (!shape) return line;
+  return `${line} This garment's fit and shape must be exactly: ${shape}; this description is authoritative and overrides the reference photo where they differ.`;
+}
+
 /**
  * 锁脸后缀：只要生成图里有真人，就把它放在提示词的最末尾。模型对末尾的指令更敏感，
  * 短而直接的 “保持这些、不要美化” 比前文一长串逐项约束更容易被执行。
@@ -154,11 +167,11 @@ export const FACE_IDENTITY_SUFFIX =
 export const BODY_LOCK_LINE =
   'Keep the same real body: same height, shoulder width, waist, hips, leg length and body proportions as in Image 1. Do not slim the body, lengthen the legs, or make the figure more idealized.';
 
-/** 试衣时衣服按真实版型上身，身体不为了迁就衣服而改变。 */
+/** 试衣时衣服按描述上身：带版型属性以属性为准，没有属性时按参考图；身体不为了迁就衣服而改变。 */
 export const TRYON_FIT_LINES = [
-  'Fit every garment exactly as it really is: its real width, length, cut, sleeve length, and where the hem and cuffs sit on the body. Do not slim, shorten, lengthen, crop, tuck in, blouse, flare or restyle a garment to make it look more flattering or to make it fit better.',
-  'Keep shoulder seams at the natural shoulder. A loose or oversized garment must keep visible excess fabric and natural folds; a slim garment stays slim without altering the person. Preserve natural wrinkles and imperfect drape, and use each reference garment\'s own proportions rather than a generic ideal silhouette.',
-  'Clothing conforms to this unchanged body; never change the body to make a garment look better or to make it fit. If the real garment fits loosely or tightly, show that on the body as it is.',
+  'Fit every garment as its description states it: its width, length, cut, sleeve length, and where the hem and cuffs sit on the body. Where a garment line below gives a fit or shape description, that description is authoritative and overrides the reference photo; otherwise match the reference photo exactly. Do not slim, shorten, lengthen, crop, tuck in, blouse, flare or restyle a garment beyond its described shape to make it look more flattering or to make it fit better.',
+  'Keep shoulder seams at the natural shoulder. A loose or oversized garment must keep visible excess fabric and natural folds; a slim garment stays slim without altering the person. Preserve natural wrinkles and imperfect drape, and use each garment\'s described shape, or the reference photo\'s own proportions when none is given, rather than a generic ideal silhouette.',
+  'Clothing conforms to this unchanged body; never change the body to make a garment look better or to make it fit. If the described garment fits loosely or tightly, show that on the body as it is.',
 ];
 
 export function buildRelayPrompt(testCase: TestCase): string {

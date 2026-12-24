@@ -64,6 +64,9 @@ export interface TestCase {
   provider: ProviderName;
   mode: 'single' | 'outfit';
   person: AssetRef;
+  /** 网页试衣选中的模特 id 与名称；CLI 用例没有，历史结果只对带模特信息的记录支持按模特筛选。 */
+  personId?: string;
+  personName?: string;
   garmentImages: GarmentImageSpec[];
   options?: CaseOptions;
   notes?: string;
@@ -99,6 +102,9 @@ export interface RunRecord {
   kind?: 'tryon';
   runId: string;
   caseId: string;
+  /** 网页试衣选中的模特 id 与名称；写进 summary_json，供历史结果按模特筛选与展示。 */
+  personId?: string;
+  personName?: string;
   provider: ProviderName;
   mode: 'single' | 'outfit';
   startedAt: string;

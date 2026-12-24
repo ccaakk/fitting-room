@@ -13,8 +13,8 @@ export const WARDROBE_DIR = join(ROOT, 'wardrobe');
 export const WARDROBE_ITEMS_FILE = join(WARDROBE_DIR, 'items.json');
 export const WARDROBE_IMAGES_DIR = join(WARDROBE_DIR, 'images');
 
-/** 衣柜图片的槽位：正面、背面、若干细节。 */
-export type WardrobeSlot = 'front' | 'back' | `detail-${number}`;
+/** 衣柜图片的槽位：正面、背面、原图（重生成前的照片，用于反复重生成不劣化）和若干细节。 */
+export type WardrobeSlot = 'front' | 'back' | 'source' | `detail-${number}`;
 export const WARDROBE_MAX_DETAILS = 4;
 /** 单张原图上限，和试衣内联限制一致。 */
 export const WARDROBE_IMAGE_MAX_BYTES = UPLOAD_MAX_BYTES;
@@ -404,7 +404,7 @@ export function validateWardrobeImageChanges(changes: WardrobeImageChanges): voi
 
 /** 只允许记录里登记过的槽位；用于媒体路由白名单。 */
 export function isWardrobeSlot(value: string): value is WardrobeSlot {
-  if (value === 'front' || value === 'back') return true;
+  if (value === 'front' || value === 'back' || value === 'source') return true;
   const match = /^detail-(\d+)$/.exec(value);
   if (!match) return false;
   const index = Number(match[1]);

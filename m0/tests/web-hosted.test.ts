@@ -1330,7 +1330,12 @@ test('history paginates per user and old result images stay reachable past the f
       oldestFile,
       await sharp({ create: { width: 8, height: 8, channels: 3, background: '#abcdef' } }).jpeg().toBuffer(),
     );
-    const insert = (runId: string, userId: number, startedAt: string, resultFile?: string) => {
+    const insert = (
+      runId: string,
+      userId: number,
+      startedAt: string,
+      extra: { resultFile?: string; personId?: string; personName?: string; status?: 'succeeded' | 'failed' } = {},
+    ) => {
       reserveRun(ctx.db, {
         runId,
         userId,
@@ -1345,21 +1350,29 @@ test('history paginates per user and old result images stay reachable past the f
         kind: 'tryon',
         runId,
         caseId: runId,
+        personId: extra.personId,
+        personName: extra.personName,
         provider: 'relay',
         mode: 'single',
         startedAt,
         finishedAt: startedAt,
         durationMs: 10,
-        status: 'succeeded',
+        status: extra.status ?? 'succeeded',
         estimatedCostCny: 0.05,
         estimatedSummary: runId,
-        ...(resultFile ? { resultFile } : {}),
+        ...(extra.resultFile ? { resultFile: extra.resultFile } : {}),
       });
     };
-    insert(oldestRunId, ctx.aliceId, oldestAt, relative(ROOT, oldestFile).replaceAll('\\', '/'));
+    insert(oldestRunId, ctx.aliceId, oldestAt, {
+      resultFile: relative(ROOT, oldestFile).replaceAll('\\', '/'),
+      personId: 'modelFemale',
+      personName: '林一',
+      status: 'failed',
+    });
     for (let i = 0; i < 64; i += 1) {
       const at = new Date(Date.UTC(2026, 5, 1) + i * 60_000).toISOString();
-      insert(`run-page-${i}`, ctx.aliceId, at);
+      // 偶数条给「苏禾」，用来验证按模特模糊搜索；其余不带模特，模拟旧记录。
+      insert(`run-page-${i}`, ctx.aliceId, at, i % 2 === 0 ? { personId: 'modelMale', personName: '苏禾' } : {});
     }
     // bob 的记录不应出现在 alice 的历史里。
     insert('run-bob-1', ctx.bobId, '2026-01-01T00:00:00.000Z');
@@ -1367,16 +1380,18 @@ test('history paginates per user and old result images stay reachable past the f
     const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
     const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
 
-    // bootstrap 只返回首页 20 条 + historyHasMore。
+    // bootstrap 只返回首页 20 条 + historyHasMore，总数是全量统计（含未加载的页）。
     const boot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
     assert.equal(boot.json.history.length, 20);
     assert.equal(boot.json.historyHasMore, true);
     assert.equal(boot.json.history.some((item: any) => item.runId === 'run-bob-1'), false);
+    assert.deepEqual(boot.json.historyCounts, { all: 65, ok: 64, fail: 1 });
 
     // 用末条游标翻到第 3 页，拼起来 65 条不重不漏。
     const page1 = await call(ctx.port, 'GET', '/api/history?limit=30', { cookie: aliceCookie });
     assert.equal(page1.json.items.length, 30);
     assert.equal(page1.json.hasMore, true);
+    assert.deepEqual(page1.json.counts, { all: 65, ok: 64, fail: 1 });
     const last1 = page1.json.items[page1.json.items.length - 1];
     const page2 = await call(
       ctx.port,
@@ -1399,8 +1414,46 @@ test('history paginates per user and old result images stay reachable past the f
     assert.equal(ids.includes(oldestRunId), true);
     assert.equal(new Set(ids).size, 65);
 
-    // 非法分页参数 400。
-    for (const query of ['limit=0', 'limit=101', 'limit=abc', 'beforeStartedAt=x']) {
+    // 按模特模糊搜索：只在 summary_json 的 personName/personId 上过滤，总数随之变化。
+    const byPerson = await call(ctx.port, 'GET', `/api/history?person=${encodeURIComponent('苏禾')}`, { cookie: aliceCookie });
+    assert.equal(byPerson.json.items.length, 20);
+    assert.equal(byPerson.json.hasMore, true);
+    assert.deepEqual(byPerson.json.counts, { all: 32, ok: 32, fail: 0 });
+    assert.equal(byPerson.json.items.every((item: any) => item.personName === '苏禾'), true);
+
+    // 按模特 id 也能命中（模特被删掉后历史仍可查）。
+    const byPersonId = await call(ctx.port, 'GET', '/api/history?person=modelFemale', { cookie: aliceCookie });
+    assert.deepEqual(byPersonId.json.items.map((item: any) => item.runId), [oldestRunId]);
+    assert.deepEqual(byPersonId.json.counts, { all: 1, ok: 0, fail: 1 });
+
+    // 时间范围（含边界）。
+    const ranged = await call(
+      ctx.port,
+      'GET',
+      `/api/history?from=${encodeURIComponent('2026-01-01T00:00:00.000Z')}&to=${encodeURIComponent(oldestAt)}`,
+      { cookie: aliceCookie },
+    );
+    assert.deepEqual(ranged.json.items.map((item: any) => item.runId), [oldestRunId]);
+    assert.deepEqual(ranged.json.counts, { all: 1, ok: 0, fail: 1 });
+
+    // 状态筛选只影响列表，不影响总数。
+    const failed = await call(ctx.port, 'GET', '/api/history?status=failed', { cookie: aliceCookie });
+    assert.deepEqual(failed.json.items.map((item: any) => item.runId), [oldestRunId]);
+    assert.deepEqual(failed.json.counts, { all: 65, ok: 64, fail: 1 });
+    const succeeded = await call(ctx.port, 'GET', '/api/history?status=succeeded&limit=5', { cookie: aliceCookie });
+    assert.equal(succeeded.json.items.every((item: any) => item.status === 'succeeded'), true);
+
+    // 非法分页/筛选参数 400。
+    for (const query of [
+      'limit=0',
+      'limit=101',
+      'limit=abc',
+      'beforeStartedAt=x',
+      'from=not-a-date',
+      `from=${encodeURIComponent('2026-06-02T00:00:00.000Z')}&to=${encodeURIComponent('2026-06-01T00:00:00.000Z')}`,
+      'status=unknown',
+      `person=${'x'.repeat(101)}`,
+    ]) {
       assert.equal((await call(ctx.port, 'GET', `/api/history?${query}`, { cookie: aliceCookie })).status, 400, query);
     }
 

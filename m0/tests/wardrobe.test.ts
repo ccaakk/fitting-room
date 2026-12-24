@@ -146,6 +146,7 @@ test('wardrobe image validation requires front, back is optional', async () => {
 test('wardrobe slots are whitelisted', () => {
   assert.equal(isWardrobeSlot('front'), true);
   assert.equal(isWardrobeSlot('back'), true);
+  assert.equal(isWardrobeSlot('source'), true);
   assert.equal(isWardrobeSlot('detail-1'), true);
   assert.equal(isWardrobeSlot('detail-4'), true);
   assert.equal(isWardrobeSlot('detail-5'), false);

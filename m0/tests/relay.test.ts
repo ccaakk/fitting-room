@@ -115,6 +115,24 @@ test('relay prompt locks body proportions and keeps the real garment fit', () =>
   assert.match(prompt, /keep visible excess fabric and natural folds/);
 });
 
+test('relay prompt treats garment fit attributes as authoritative over the reference photo', () => {
+  const prompt = buildRelayPrompt(makeCase({
+    garmentImages: [
+      {
+        asset: { url: 'https://example.com/top.jpg' },
+        categories: ['tops'],
+        detail: 'a white shirt, oversized fit, boxy cut, hem ends at the hip',
+        garmentAttributes: { fit: 'oversized', silhouette: 'boxy', hemLandmark: 'hip' },
+      },
+    ],
+  }));
+  assert.match(
+    prompt,
+    /This garment's fit and shape must be exactly: oversized fit, boxy cut, hem ends at the hip; this description is authoritative and overrides the reference photo/,
+  );
+  assert.match(prompt, /or the reference photo's own proportions when none is given/);
+});
+
 test('relay prompt layers an outer top over an inner top instead of replacing it', () => {
   const prompt = buildRelayPrompt(makeCase({
     mode: 'outfit',
