@@ -295,15 +295,21 @@ test('garment prompt with a blueprint puts shape on Image 1 and design on Image 
   const prompt = buildGarmentPrompt(
     'knit',
     'beige',
-    { fit: 'loose', hemLandmark: 'hip', sleeveLength: 'long' },
+    { fit: 'loose', hemLandmark: 'hip', sleeveLength: 'long', drape: 'fluid' },
     2,
     { blueprint: true },
   );
   assert.match(prompt, /silhouette blueprint in Image 1/);
   assert.match(prompt, /Image 1 is a geometry guide only/);
-  assert.match(prompt, /do not reproduce the body diagram, guide lines, labels or any text/i);
+  assert.match(prompt, /flat, outline-only line diagram/);
+  assert.match(prompt, /do not render the garment as a flat or vector-like shape/i);
+  assert.match(prompt, /do not reproduce the body diagram, guide lines, labels, caption or any text/i);
   assert.match(prompt, /Image 2 is the reference photo of the actual garment/);
-  assert.match(prompt, /Take colour, pattern, print, buttons, zipper, collar, fabric texture and every design detail from Image 2/);
+  assert.match(prompt, /Take colour, pattern, print, buttons, zipper, collar, fabric texture, weave or knit, thickness, natural folds and every design detail from Image 2/);
+  assert.match(prompt, /Render the garment as real cloth with natural folds and drape/);
+  // 蓝图模式也保留垂坠感文字指令，避免只照平面轮廓画。
+  assert.match(prompt, /GARMENT SHAPE AND DRAPE/);
+  assert.match(prompt, /The fabric is fluid and drapes softly, following gravity\./);
   assert.match(prompt, /Images 3-4 are close-up detail photos/);
   assert.match(prompt, /overall cut comes from Image 1/);
   assert.doesNotMatch(prompt, /GARMENT FIT AND SHAPE — HIGHEST PRIORITY/);
@@ -367,6 +373,9 @@ test('garment generation with shape attributes sends the generated blueprint as 
     assert.equal(images.length, 2);
     assert.equal(images[0]!.startsWith('data:image/png;base64,'), true);
     assert.ok(existsSync(join(dir, outcome.record.runId, 'shape-blueprint.png')));
+    // 默认（未显式开 RELAY_SHAPE_CHECK / 未配视觉模型）只出图一次，不做生成后核对。
+    assert.equal(bodies.length, 1);
+    assert.equal(outcome.record.shapeCheck, undefined);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -223,7 +223,8 @@ export function loadConfig(): AppConfig {
   }
   const visionModel = optionalEnv('RELAY_VISION_MODEL');
   const shapeCheckRaw = optionalEnv('RELAY_SHAPE_CHECK');
-  const shapeCheck = shapeCheckRaw === undefined ? true : !/^(0|false|off|no)$/i.test(shapeCheckRaw.trim());
+  // 默认关闭：试衣固定只调用一次出图；需要生成后逐件核对/自动修补时显式设 true。
+  const shapeCheck = shapeCheckRaw === undefined ? false : !/^(0|false|off|no)$/i.test(shapeCheckRaw.trim());
   const visionUnitCostRaw = optionalEnv('RELAY_VISION_UNIT_COST_CNY');
   let visionUnitCostCny = VISION_UNIT_COST_DEFAULT_CNY;
   if (visionUnitCostRaw !== undefined) {

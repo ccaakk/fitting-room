@@ -6,6 +6,7 @@ import type { Category } from './types.ts';
 /**
  * 版型蓝图：把 GarmentAttributes 画成一张确定性的示意图（人体地标 + 目标衣服轮廓）。
  * 图像模型照参考图像素走，文字"覆盖参考图"几乎无效；蓝图给模型一个能直接看到的形状目标。
+ * 只画红色虚线轮廓，不填色、不画褶皱线：蓝图是几何标注，不是衣服长什么样，避免被照抄成平面布料。
  * 纯本地计算，不调用模型；同一组属性签名相同，可缓存复用。
  */
 
@@ -15,6 +16,9 @@ export const BLUEPRINT_WIDTH = 720;
 export const BLUEPRINT_HEIGHT = 960;
 
 const CX = BLUEPRINT_WIDTH / 2;
+/** 目标轮廓用红色虚线：明确是标注，不能被当成布面或缝线。 */
+const OUTLINE_COLOR = '#b91c1c';
+const OUTLINE_DASH = '16 10';
 const BODY = {
   shoulderY: 140,
   bustY: 235,
@@ -77,7 +81,6 @@ export interface ShapeGeometry {
   /** 袖子终点；没有袖长/袖口属性时为 undefined（蓝图不替用户决定袖子）。 */
   sleeveEndY?: number;
   silhouette?: string;
-  drape?: string;
   wrap: boolean;
   /** 原始适用字段，供签名和调试。 */
   fields: Partial<GarmentAttributes>;
@@ -100,7 +103,7 @@ function applicableFields(family: ShapeFamily, attributes?: GarmentAttributes): 
     if (attributes.sleeveLength) fields.sleeveLength = attributes.sleeveLength;
     if (attributes.cuffLandmark) fields.cuffLandmark = attributes.cuffLandmark;
   }
-  if (attributes.drape) fields.drape = attributes.drape;
+  // 垂坠感是面料行为，不改变轮廓；蓝图只画轮廓，drape 留在文字指令里。
   return Object.keys(fields).length > 0 ? fields : undefined;
 }
 
@@ -117,7 +120,6 @@ export function shapeSignature(categories: Category[], attributes?: GarmentAttri
     fields.hemLandmark ?? '',
     fields.sleeveLength ?? '',
     fields.cuffLandmark ?? '',
-    fields.drape ?? '',
   ];
   return createHash('sha256').update(tuple.join('|')).digest('hex').slice(0, 16);
 }
@@ -224,7 +226,6 @@ export function shapeGeometryFor(
     hemY,
     ...(sleeveEndY !== undefined ? { sleeveEndY } : {}),
     ...(silhouette ? { silhouette } : {}),
-    ...(fields.drape ? { drape: fields.drape } : {}),
     wrap: silhouette === 'wrap',
     fields,
   };
@@ -250,21 +251,11 @@ function sleevePath(side: -1 | 1, geometry: ShapeGeometry): string {
   );
 }
 
-function folds(geometry: ShapeGeometry): string {
-  const lines: string[] = [];
-  const count = geometry.drape === 'structured' ? 1 : geometry.drape === 'fluid' ? 4 : 2;
-  const top = BODY.bustY + 30;
-  const bottom = Math.min(geometry.hemY - 20, top + 260);
-  if (bottom <= top + 20) return '';
-  for (let i = 0; i < count; i += 1) {
-    const x = CX - geometry.bustHalf * 0.55 + (i + 0.5) * ((geometry.bustHalf * 1.1) / count);
-    const sway = geometry.drape === 'fluid' ? 14 : geometry.drape === 'structured' ? 2 : 7;
-    lines.push(
-      `<path d="M ${n(x)} ${n(top)} Q ${n(x + sway)} ${n((top + bottom) / 2)} ${n(x - sway / 2)} ${n(bottom)}" ` +
-        `fill="none" stroke="#4b5563" stroke-width="3" stroke-linecap="round" opacity="0.55"/>`,
-    );
-  }
-  return lines.join('\n');
+function captionSvg(): string {
+  return (
+    `<text x="${CX}" y="944" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" ` +
+    `font-size="24" font-weight="700" letter-spacing="2" fill="${OUTLINE_COLOR}">OUTLINE GUIDE - NOT FABRIC</text>`
+  );
 }
 
 function bodySvg(): string {
@@ -342,24 +333,32 @@ function bottomsPath(geometry: ShapeGeometry): string {
 
 function wrapLines(geometry: ShapeGeometry): string {
   if (!geometry.wrap) return '';
+  const stroke = `fill="none" stroke="${OUTLINE_COLOR}" stroke-width="4" stroke-dasharray="10 7" stroke-linecap="round"`;
   return [
-    `<path d="M ${n(CX - BODY.neckHalf)} ${BODY.shoulderY} L ${n(CX + geometry.waistHalf * 0.7)} ${BODY.waistY}" fill="none" stroke="#111827" stroke-width="4"/>`,
-    `<path d="M ${n(CX + BODY.neckHalf)} ${BODY.shoulderY} L ${n(CX - geometry.waistHalf * 0.7)} ${BODY.waistY}" fill="none" stroke="#111827" stroke-width="4"/>`,
+    `<path d="M ${n(CX - BODY.neckHalf)} ${BODY.shoulderY} L ${n(CX + geometry.waistHalf * 0.7)} ${BODY.waistY}" ${stroke}/>`,
+    `<path d="M ${n(CX + BODY.neckHalf)} ${BODY.shoulderY} L ${n(CX - geometry.waistHalf * 0.7)} ${BODY.waistY}" ${stroke}/>`,
   ].join('\n');
 }
 
 function garmentSvg(geometry: ShapeGeometry): string {
   const outline = geometry.family === 'bottoms' ? bottomsPath(geometry) : topPath(geometry);
+  const stroke =
+    `fill="none" stroke="${OUTLINE_COLOR}" stroke-width="6" stroke-dasharray="${OUTLINE_DASH}" ` +
+    'stroke-linejoin="round" stroke-linecap="round"';
   const sleeves =
     geometry.family === 'bottoms'
-      ? ''
-      : `<path d="${sleevePath(-1, geometry)}" fill="#d9dde4" fill-opacity="0.72" stroke="#111827" stroke-width="6" stroke-linejoin="round"/>` +
-        `<path d="${sleevePath(1, geometry)}" fill="#d9dde4" fill-opacity="0.72" stroke="#111827" stroke-width="6" stroke-linejoin="round"/>`;
+      ? []
+      : ([-1, 1] as const)
+          .map((side) => {
+            const d = sleevePath(side, geometry);
+            return d ? `<path d="${d}" ${stroke}/>` : '';
+          })
+          .filter(Boolean);
   return [
-    sleeves,
-    `<path d="${outline}" fill="#dfe3ea" fill-opacity="0.78" stroke="#111827" stroke-width="7" stroke-linejoin="round"/>`,
+    ...sleeves,
+    `<path d="${outline}" ${stroke}/>`,
     wrapLines(geometry),
-    folds(geometry),
+    captionSvg(),
   ].join('\n');
 }
 

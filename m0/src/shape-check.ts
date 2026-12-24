@@ -108,6 +108,11 @@ export type ShapeVisionExecutor = (
   body: Record<string, unknown>,
 ) => Promise<ChatCompletionResult>;
 
+export interface ShapeCheckItem {
+  garmentLabel?: string;
+  targets: ShapeTarget[];
+}
+
 export interface CheckGeneratedShapeInput {
   /** 生成结果图，而不是旧单品照。 */
   image: Buffer;
@@ -119,6 +124,15 @@ export interface CheckGeneratedShapeInput {
   execute?: ShapeVisionExecutor;
 }
 
+export interface CheckGeneratedShapesInput {
+  /** 生成结果图，而不是旧单品照。 */
+  image: Buffer;
+  mime?: string;
+  checks: ShapeCheckItem[];
+  config: AppConfig;
+  execute?: ShapeVisionExecutor;
+}
+
 function buildCheckPrompt(targets: ShapeTarget[], garmentLabel?: string): string {
   const lines = [
     `You are inspecting one generated fashion image to report the silhouette of ${garmentLabel ? `the ${garmentLabel}` : 'the target garment'}.`,
@@ -127,6 +141,25 @@ function buildCheckPrompt(targets: ShapeTarget[], garmentLabel?: string): string
     ...targets.map((target) => `- ${target.field}: one of ${FIELD_VALUES[target.field].join(' | ')}`),
     'Return strict JSON only, with this shape: {"fields":{"<field>":{"visible":true,"value":"<allowed value>"}}}.',
     'Do not judge whether the garment is correct; only report what you observe.',
+  ];
+  return lines.join('\n');
+}
+
+/** 多件试衣的核对合并在一次视觉请求里，每件一个 G1..Gn 键。 */
+function buildCheckBatchPrompt(entries: Array<{ key: string; garmentLabel?: string; targets: ShapeTarget[] }>): string {
+  const lines = [
+    'You are inspecting one generated fashion image to report the silhouette of several garments at once.',
+    'The garments to inspect, each with its own key:',
+    ...entries.map((entry) => {
+      const fields = entry.targets
+        .map((target) => `${target.field}: one of ${FIELD_VALUES[target.field].join(' | ')}`)
+        .join('; ');
+      return `- ${entry.key}${entry.garmentLabel ? ` (${entry.garmentLabel})` : ''}: ${fields}`;
+    }),
+    'Report only what is clearly visible on each garment in the image. If a garment or that detail is hidden, cropped, too small, or you would have to guess, report visible=false for that field.',
+    'For each field, choose exactly one allowed value from that garment\'s list.',
+    'Return strict JSON only, with this shape: {"garments":{"<key>":{"fields":{"<field>":{"visible":true,"value":"<allowed value>"}}}}}.',
+    'Include every listed key in the response. Do not judge whether a garment is correct; only report what you observe.',
   ];
   return lines.join('\n');
 }
@@ -167,6 +200,55 @@ function unverifiable(reason: string, costCny?: number): ShapeCheckResult {
   };
 }
 
+function compareFields(
+  fields: Record<string, unknown>,
+  targets: ShapeTarget[],
+  garmentLabel?: string,
+): { checkedFields: ShapeField[]; unverifiableFields: ShapeField[]; mismatches: ShapeMismatch[] } {
+  const checkedFields: ShapeField[] = [];
+  const unverifiableFields: ShapeField[] = [];
+  const mismatches: ShapeMismatch[] = [];
+  for (const target of targets) {
+    const entry = asRecord(fields[target.field]);
+    if (!entry || entry.visible !== true || typeof entry.value !== 'string') {
+      unverifiableFields.push(target.field);
+      continue;
+    }
+    const observed = normalizeObserved(target.field, entry.value);
+    if (!observed) {
+      unverifiableFields.push(target.field);
+      continue;
+    }
+    checkedFields.push(target.field);
+    if (observed !== target.value) {
+      mismatches.push({
+        field: target.field,
+        expected: target.value,
+        observed,
+        ...(garmentLabel ? { label: garmentLabel } : {}),
+      });
+    }
+  }
+  return { checkedFields, unverifiableFields, mismatches };
+}
+
+function summarizeCheck(
+  checkedFields: ShapeField[],
+  unverifiableFields: ShapeField[],
+  mismatches: ShapeMismatch[],
+  costCny?: number,
+): ShapeCheckResult {
+  const status = mismatches.length > 0 ? 'mismatch' : checkedFields.length > 0 ? 'pass' : 'unverifiable';
+  return {
+    status,
+    checkedFields,
+    unverifiableFields,
+    mismatches,
+    ...(status === 'unverifiable' ? { reason: 'no-visible-fields' } : {}),
+    ...(costCny !== undefined ? { costCny } : {}),
+  };
+}
+
 export async function checkGeneratedShape(input: CheckGeneratedShapeInput): Promise<ShapeCheckResult> {
   const { targets, config } = input;
   if (targets.length === 0) return unverifiable('no-shape-targets');
@@ -197,39 +279,66 @@ export async function checkGeneratedShape(input: CheckGeneratedShapeInput): Prom
   const fields = asRecord(parsed?.fields);
   if (!fields) return unverifiable('vision request failed: invalid JSON', costCny);
 
+  const { checkedFields, unverifiableFields, mismatches } = compareFields(fields, targets, input.garmentLabel);
+  return summarizeCheck(checkedFields, unverifiableFields, mismatches, costCny);
+}
+
+/**
+ * 多件衣服合并核对：只发一次视觉请求，返回合并后的结果。
+ * 某件缺失或字段看不清记为 unverifiable，不影响其它件。
+ */
+export async function checkGeneratedShapes(input: CheckGeneratedShapesInput): Promise<ShapeCheckResult> {
+  const { config } = input;
+  const checks = input.checks.filter((item) => item.targets.length > 0);
+  if (checks.length === 0) return unverifiable('no-shape-targets');
+  if (config.relay.shapeCheck === false) return unverifiable('shape-check-disabled');
+  const model = config.relay.visionModel?.trim();
+  if (!model) return unverifiable('vision-not-configured');
+
+  const entries = checks.map((item, index) => ({
+    key: `G${index + 1}`,
+    ...(item.garmentLabel ? { garmentLabel: item.garmentLabel } : {}),
+    targets: item.targets,
+  }));
+  const body = buildVisionChatBody({
+    model,
+    prompt: buildCheckBatchPrompt(entries),
+    imageDataUrl: toDataUrl(input.image, input.mime ?? 'image/jpeg'),
+  });
+  let result: ChatCompletionResult;
+  try {
+    result = input.execute
+      ? await input.execute(config, body)
+      : await runChatCompletion(config, body);
+  } catch (error) {
+    return unverifiable(`vision request failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const costCny = actualRelayCost(result.usage);
+  if (result.status !== 'succeeded') {
+    return unverifiable(`vision request failed: ${result.error ?? 'unknown'}`, costCny);
+  }
+  const content = result.content ?? extractChatContent(result.rawFinal);
+  if (!content) return unverifiable('vision request failed: empty response', costCny);
+  const parsed = parseJsonObject(content);
+  const garments = asRecord(parsed?.garments);
+  if (!garments) return unverifiable('vision request failed: invalid JSON', costCny);
+
   const checkedFields: ShapeField[] = [];
   const unverifiableFields: ShapeField[] = [];
   const mismatches: ShapeMismatch[] = [];
-  for (const target of targets) {
-    const entry = asRecord(fields[target.field]);
-    if (!entry || entry.visible !== true || typeof entry.value !== 'string') {
-      unverifiableFields.push(target.field);
-      continue;
+  for (const entry of entries) {
+    const garment = asRecord(garments[entry.key]);
+    const fields = asRecord(garment?.fields) ?? {};
+    const compared = compareFields(fields, entry.targets, entry.garmentLabel);
+    for (const field of compared.checkedFields) {
+      if (!checkedFields.includes(field)) checkedFields.push(field);
     }
-    const observed = normalizeObserved(target.field, entry.value);
-    if (!observed) {
-      unverifiableFields.push(target.field);
-      continue;
+    for (const field of compared.unverifiableFields) {
+      if (!unverifiableFields.includes(field)) unverifiableFields.push(field);
     }
-    checkedFields.push(target.field);
-    if (observed !== target.value) {
-      mismatches.push({
-        field: target.field,
-        expected: target.value,
-        observed,
-        ...(input.garmentLabel ? { label: input.garmentLabel } : {}),
-      });
-    }
+    mismatches.push(...compared.mismatches);
   }
-  const status = mismatches.length > 0 ? 'mismatch' : checkedFields.length > 0 ? 'pass' : 'unverifiable';
-  return {
-    status,
-    checkedFields,
-    unverifiableFields,
-    mismatches,
-    ...(status === 'unverifiable' ? { reason: 'no-visible-fields' } : {}),
-    ...(costCny !== undefined ? { costCny } : {}),
-  };
+  return summarizeCheck(checkedFields, unverifiableFields, mismatches, costCny);
 }
 
 function shapePhrase(field: ShapeField, value: string): string {
@@ -245,7 +354,7 @@ export function buildShapeRepairPrompt(input: {
   blueprintImageNo?: number;
 }): string {
   const lines = [
-    'Repair only the garment silhouette mismatches listed below in Image 1. Keep everything else in Image 1 exactly the same: the person\'s face, body, pose, hands, camera angle, framing, background, lighting, other clothing and accessories.',
+    'Repair only the garment silhouette mismatches listed below in Image 1. Keep everything else in Image 1 exactly the same: the person\'s face, body, pose, hands, camera angle, framing, background, lighting, other clothing and accessories, and each garment\'s fabric, surface texture, weave or knit, natural wrinkles and folds.',
     ...input.mismatches.map((mismatch) => {
       const subject = mismatch.label ? `${mismatch.label}, ` : '';
       const instruction = fieldInstruction(mismatch.field, mismatch.expected);
@@ -253,7 +362,7 @@ export function buildShapeRepairPrompt(input: {
     }),
     ...(input.blueprintImageNo !== undefined
       ? [
-          `Image ${input.blueprintImageNo} is the shape blueprint sheet. Use it only as a geometry guide for the corrected shape; never copy the body diagram, guide lines, panel letters or any text from it into the output.`,
+          `Image ${input.blueprintImageNo} is the shape blueprint sheet: a flat, outline-only line diagram with no fabric, texture, shading or folds. Use it only as a geometry reference for the corrected silhouette; never copy its flat outline-only look, the body diagram, guide lines, panel letters or any text from it into the output. The garment\'s fabric, texture and natural folds stay exactly as in Image 1.`,
         ]
       : []),
     'Output one photorealistic photo that matches Image 1 except for the corrected garment shape. No text, no logo, no watermark.',
@@ -306,8 +415,8 @@ export interface ShapeReviewInput {
   /** 结果图（试衣结果是人物图，单品图是白底商品图）。 */
   image: Buffer;
   mime?: string;
-  /** 需要核对的每件衣服（多件试衣时逐件核对后合并差异）。 */
-  checks: Array<{ garmentLabel: string; targets: ShapeTarget[] }>;
+  /** 需要核对的每件衣服（多件试衣时合并成一次视觉请求）。 */
+  checks: ShapeCheckItem[];
   config: AppConfig;
   /** 修补时附在结果图后面的蓝图（试衣是一张合并面板表，单品图是单品蓝图）。 */
   blueprint?: ShapeImage;
@@ -328,51 +437,45 @@ export interface ShapeReviewOutcome {
 
 const SKIP_REASONS = new Set(['vision-not-configured', 'shape-check-disabled', 'no-shape-targets']);
 
+/** 核对被跳过（开关关闭/没配视觉模型/没有可查字段）时不算失败，也不该写记录。 */
+export function isShapeCheckSkipReason(reason: string | undefined): boolean {
+  return reason !== undefined && SKIP_REASONS.has(reason);
+}
+
 /**
- * 一次完整的生成后核对：逐件检查 → 合并差异 → 最多修补一次（只发结果图 + 蓝图）。
+ * 一次完整的生成后核对：多件衣服合并成一次视觉请求 → 合并差异 → 最多修补一次（只发结果图 + 蓝图）。
  * 没配视觉模型/关闭开关时不产生记录，也不影响正常结果。
  */
 export async function reviewShape(input: ShapeReviewInput): Promise<ShapeReviewOutcome> {
-  const checkedFields: string[] = [];
-  const unverifiableFields: string[] = [];
-  const mismatches: ShapeMismatch[] = [];
-  let checkCost = 0;
-  let sawCheck = false;
-  for (const item of input.checks) {
-    if (item.targets.length === 0) continue;
-    const result = await checkGeneratedShape({
-      image: input.image,
-      mime: input.mime ?? 'image/jpeg',
-      targets: item.targets,
-      config: input.config,
-      garmentLabel: item.garmentLabel,
-      ...(input.visionExecute ? { execute: input.visionExecute } : {}),
-    });
-    if (result.reason && SKIP_REASONS.has(result.reason)) continue;
-    sawCheck = true;
-    if (result.costCny) checkCost += result.costCny;
-    for (const field of result.checkedFields) {
-      if (!checkedFields.includes(field)) checkedFields.push(field);
-    }
-    for (const field of result.unverifiableFields) {
-      if (!unverifiableFields.includes(field)) unverifiableFields.push(field);
-    }
-    mismatches.push(...result.mismatches);
-  }
-  if (!sawCheck) return { repaired: false };
+  const checks = input.checks.filter((item) => item.targets.length > 0);
+  if (checks.length === 0) return { repaired: false };
+  const common = {
+    image: input.image,
+    mime: input.mime ?? 'image/jpeg',
+    config: input.config,
+    ...(input.visionExecute ? { execute: input.visionExecute } : {}),
+  };
+  const result = checks.length === 1
+    ? await checkGeneratedShape({
+        ...common,
+        targets: checks[0]!.targets,
+        ...(checks[0]!.garmentLabel ? { garmentLabel: checks[0]!.garmentLabel } : {}),
+      })
+    : await checkGeneratedShapes({ ...common, checks });
+  if (isShapeCheckSkipReason(result.reason)) return { repaired: false };
 
-  const status: ShapeCheckSummary['status'] =
-    mismatches.length > 0 ? 'mismatch' : checkedFields.length > 0 ? 'pass' : 'unverifiable';
+  const status: ShapeCheckSummary['status'] = result.status;
   const check: ShapeCheckSummary = {
     status,
-    checkedFields,
-    ...(unverifiableFields.length > 0 ? { unverifiableFields } : {}),
-    mismatches: mismatches.map((mismatch) => ({ ...mismatch })),
-    ...(checkCost > 0 ? { costCny: checkCost } : {}),
+    checkedFields: [...result.checkedFields],
+    ...(result.unverifiableFields.length > 0 ? { unverifiableFields: [...result.unverifiableFields] } : {}),
+    mismatches: result.mismatches.map((mismatch) => ({ ...mismatch })),
+    ...(result.costCny ? { costCny: result.costCny } : {}),
   };
 
   if (status !== 'mismatch' || !input.blueprint) return { check, repaired: false };
 
+  const mismatches = result.mismatches;
   const fields = [...new Set(mismatches.map((mismatch) => mismatch.field))];
   try {
     const prompt = buildShapeRepairPrompt({ mismatches, blueprintImageNo: 2 });

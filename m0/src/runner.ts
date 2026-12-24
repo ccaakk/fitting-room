@@ -208,7 +208,12 @@ export async function executeCase(
         const prepared = await prepareRelayShape(testCase);
         relayShape = prepared.context;
         blueprintSkipped = prepared.skipped;
-        if (relayShape) writeFileSync(join(runDir, 'shape-blueprint-sheet.png'), relayShape.sheet.png);
+        if (relayShape) {
+          writeFileSync(join(runDir, 'shape-blueprint-sheet.png'), relayShape.sheet.png);
+          for (const panel of relayShape.panels) {
+            writeFileSync(join(runDir, `shape-blueprint-${panel.garmentIndex + 1}.png`), panel.png);
+          }
+        }
       } catch {
         relayShape = undefined;
       }
@@ -226,7 +231,13 @@ export async function executeCase(
         { label: personAsset.label, mime: personAsset.mime, bytes: personAsset.bytes },
         ...garmentAssets.map((asset) => ({ label: asset.label, mime: asset.mime, bytes: asset.bytes })),
         ...(shape
-          ? [{ label: 'shape-blueprint-sheet', mime: 'image/png', bytes: shape.sheet.png }]
+          ? [...shape.panels]
+              .sort((a, b) => a.imageNo - b.imageNo)
+              .map((panel) => ({
+                label: `shape-blueprint-${panel.garmentIndex + 1}`,
+                mime: 'image/png',
+                bytes: panel.png,
+              }))
           : []),
         ...(identityAsset
           ? [{ label: identityAsset.label, mime: identityAsset.mime, bytes: identityAsset.bytes }]

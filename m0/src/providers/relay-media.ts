@@ -17,10 +17,10 @@ export const RELAY_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export const RELAY_MAX_TOTAL_BASE64_BYTES = 30 * 1024 * 1024;
 export const RELAY_MAX_BODY_BYTES = 50 * 1024 * 1024;
 /**
- * 中转参考图总上限：1 姿势人物图 + 9 张单品照 + 1 张版型蓝图 + 1 张身份原图。
- * 单品照上限单独固定为 9，不因姿势图 / 蓝图 / 原图占位而减少。
+ * 中转参考图总上限：1 姿势人物图 + 最多 9 张单品照 + 每件衣服/裤子一张版型蓝图 + 1 张身份原图。
+ * 单品照上限单独固定为 9，不因姿势图 / 蓝图 / 原图占位而减少；蓝图名额再按 16 张上限滚动计算。
  */
-export const RELAY_MAX_IMAGES = 12;
+export const RELAY_MAX_IMAGES = 16;
 export const RELAY_MAX_GARMENTS = 9;
 
 export interface RelayImage {
@@ -37,42 +37,59 @@ export interface RelayPlan {
 
 export interface RelayImageLayout {
   garmentImageNos: number[];
-  sheetImageNo?: number;
+  /** 每件单品的蓝图图片编号，与 garmentImageNos 同序；没有蓝图的单品为 undefined。 */
+  blueprintImageNos: Array<number | undefined>;
   identityImageNo?: number;
   imageCount: number;
 }
 
 /**
- * 试衣请求的图片顺序：人物 → 各单品照 → 合并版型蓝图（可选）→ 身份参考（可选）。
+ * 试衣请求的图片顺序：人物 → 各单品照 → 各单品蓝图（可选，每件衣服/裤子一张）→ 身份参考（可选）。
  * 所有编号（提示词、请求校验、runner 加载）都从这里取，避免各处 index + 2 漂移。
  */
-export function buildRelayImageLayout(testCase: TestCase, includeSheet: boolean): RelayImageLayout {
+export function buildRelayImageLayout(
+  testCase: TestCase,
+  blueprintGarmentIndexes: number[] = [],
+): RelayImageLayout {
   const garmentCount = testCase.garmentImages.length;
   const garmentImageNos = testCase.garmentImages.map((_, index) => index + 2);
-  const imageCount = 1 + garmentCount + (includeSheet ? 1 : 0) + (testCase.identityReference ? 1 : 0);
+  const blueprintSet = new Set<number>();
+  for (const index of blueprintGarmentIndexes) {
+    if (!Number.isInteger(index) || index < 0 || index >= garmentCount) {
+      fail(`版型蓝图的单品序号 ${index} 超出范围`);
+    }
+    blueprintSet.add(index);
+  }
+  const blueprintImageNos: Array<number | undefined> = new Array(garmentCount).fill(undefined);
+  let nextImageNo = garmentCount + 2;
+  for (let index = 0; index < garmentCount; index += 1) {
+    if (blueprintSet.has(index)) blueprintImageNos[index] = nextImageNo++;
+  }
+  const imageCount = 1 + garmentCount + blueprintSet.size + (testCase.identityReference ? 1 : 0);
   if (imageCount > RELAY_MAX_IMAGES) {
     fail(`姿势人物图、单品照、版型蓝图和身份原图共需要 ${imageCount} 张图，超过 ${RELAY_MAX_IMAGES} 张上限`);
   }
-  const sheetImageNo = includeSheet ? garmentCount + 2 : undefined;
-  const identityImageNo = testCase.identityReference
-    ? garmentCount + 2 + (includeSheet ? 1 : 0)
-    : undefined;
+  const identityImageNo = testCase.identityReference ? imageCount : undefined;
   return {
     garmentImageNos,
-    ...(sheetImageNo !== undefined ? { sheetImageNo } : {}),
+    blueprintImageNos,
     ...(identityImageNo !== undefined ? { identityImageNo } : {}),
     imageCount,
   };
 }
 
 export interface RelayShapePanel {
-  key: string;
-  garmentIndex: number;
+  /** 这张蓝图在请求里的图片编号。 */
   imageNo: number;
+  /** 对应单品照在请求里的图片编号。 */
+  garmentImageNo: number;
+  garmentIndex: number;
   signature: string;
+  png: Buffer;
 }
 
 export interface RelayShapeContext {
+  /** 仅用于开启核对时的修补请求，不再随主出图请求发送。 */
   sheet: { png: Buffer; signature: string };
   panels: RelayShapePanel[];
 }
@@ -82,41 +99,43 @@ export interface RelayShapePreparation {
   skipped?: 'no-capacity';
 }
 
-const BLUEPRINT_PANEL_KEYS = 'ABCDEFGHIJ';
-
-/** 给带版型属性的单品生成蓝图并合成一张面板表；没属性/放不下时返回空。 */
+/** 按单品顺序给最多 `slots` 件衣服/裤子生成蓝图；配饰/袜子不会产生蓝图。 */
 export async function prepareRelayShape(testCase: TestCase): Promise<RelayShapePreparation> {
-  const candidates: Array<RelayShapePanel & { png: Buffer }> = [];
+  const candidates: Array<{ garmentIndex: number; signature: string; png: Buffer }> = [];
   for (const [index, garment] of testCase.garmentImages.entries()) {
     const blueprint = await buildShapeBlueprint({
       categories: garment.categories,
       attributes: garment.garmentAttributes,
     });
     if (!blueprint) continue;
-    candidates.push({
-      key: BLUEPRINT_PANEL_KEYS[candidates.length] ?? `P${candidates.length + 1}`,
-      garmentIndex: index,
-      imageNo: index + 2,
-      signature: blueprint.signature,
-      png: blueprint.png,
-    });
+    candidates.push({ garmentIndex: index, signature: blueprint.signature, png: blueprint.png });
   }
   if (candidates.length === 0) return {};
+  // 1 张人物 + 各单品照 + 可选身份原图之外，剩下的名额给蓝图。
+  const slots =
+    RELAY_MAX_IMAGES - (1 + testCase.garmentImages.length + (testCase.identityReference ? 1 : 0));
+  if (slots <= 0) return { skipped: 'no-capacity' };
+  const kept = candidates.slice(0, slots);
+  let layout: RelayImageLayout;
   try {
-    buildRelayImageLayout(testCase, true);
+    layout = buildRelayImageLayout(testCase, kept.map((candidate) => candidate.garmentIndex));
   } catch {
     return { skipped: 'no-capacity' };
   }
-  const png = await buildShapeBlueprintSheet(candidates.map(({ key, png }) => ({ key, png })));
+  const panels: RelayShapePanel[] = kept.map((candidate, panelIndex) => ({
+    imageNo: layout.blueprintImageNos[candidate.garmentIndex]!,
+    garmentImageNo: candidate.garmentIndex + 2,
+    garmentIndex: candidate.garmentIndex,
+    signature: candidate.signature,
+    png: candidate.png,
+  }));
+  const png = await buildShapeBlueprintSheet(
+    panels.map((panel, index) => ({ key: String.fromCharCode(65 + index), png: panel.png })),
+  );
   return {
     context: {
-      sheet: { png, signature: candidates.map((panel) => panel.signature).join('+') },
-      panels: candidates.map(({ key, garmentIndex, imageNo, signature }) => ({
-        key,
-        garmentIndex,
-        imageNo,
-        signature,
-      })),
+      sheet: { png, signature: panels.map((panel) => panel.signature).join('+') },
+      panels,
     },
   };
 }
@@ -138,7 +157,7 @@ function fail(message: string): never {
   throw new Error(`[relay] ${message}`);
 }
 
-export function planRelay(testCase: TestCase, includeSheet = false): RelayPlan {
+export function planRelay(testCase: TestCase, blueprintGarmentIndexes: number[] = []): RelayPlan {
   const images = testCase.garmentImages;
   if (images.length === 0) fail('至少需要 1 张衣服图');
   if (images.length > RELAY_MAX_GARMENTS) {
@@ -151,7 +170,7 @@ export function planRelay(testCase: TestCase, includeSheet = false): RelayPlan {
 
   const aspectRatio = testCase.options?.relayAspectRatio ?? '2:3';
   const resolution = testCase.options?.relayResolution ?? '1K';
-  const imageCount = buildRelayImageLayout(testCase, includeSheet).imageCount;
+  const imageCount = buildRelayImageLayout(testCase, blueprintGarmentIndexes).imageCount;
   return { imageCount, aspectRatio, resolution };
 }
 
@@ -391,14 +410,18 @@ export const TRYON_FIT_LINES = [
   'Clothing conforms to this unchanged body; never change the body to make a garment look better or to make it fit. If the described garment fits loosely or tightly, show that on the body as it is.',
 ];
 
-/** 有版型蓝图时的合身约束：形状来自蓝图面板，不再用"覆盖参考图"的冗长措辞。 */
+/**
+ * 有版型蓝图时的合身约束：形状来自蓝图面板轮廓；布面的自然褶皱、堆积和垂坠
+ * 不算改剪裁，必须保留（否则模型会把蓝图当目标把衣服画平）。
+ */
 export const TRYON_BLUEPRINT_FIT_LINES = [
-  'Fit each garment to the silhouette in its blueprint panel: the same width, length, shoulder seam position, sleeve length, and hem and cuff landing shown there. Do not slim, shorten, lengthen, crop, tuck in, blouse, flare or restyle it beyond that shape to make it look more flattering.',
-  'Preserve natural wrinkles and imperfect drape. A loose or oversized garment keeps visible excess fabric and folds; a slim garment stays slim. Clothing conforms to this unchanged body; never change the body to make a garment fit better.',
+  'Fit each garment to the silhouette in its blueprint image: the same width, length, shoulder seam position, sleeve length, and hem and cuff landing shown there. Do not shorten, lengthen, crop, flare or change that overall cut to make it look more flattering. Natural gathering, folds, wrinkles and the weight of the cloth are not a change of cut: keep them.',
+  'Keep shoulder seams at the natural shoulder unless a garment is explicitly described as oversized or dropped-shoulder. A loose or oversized garment must keep visible excess fabric and natural folds; a slim garment stays slim without altering the person. Preserve natural wrinkles and imperfect drape, and use each garment\'s described shape rather than a generic ideal silhouette.',
+  'Clothing conforms to this unchanged body; never change the body to make a garment look better or to make it fit. If the described garment fits loosely or tightly, show that on the body as it is.',
 ];
 
 export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext): string {
-  const layout = buildRelayImageLayout(testCase, Boolean(shape?.sheet));
+  const layout = buildRelayImageLayout(testCase, shape ? shape.panels.map((panel) => panel.garmentIndex) : []);
   const carryExceptions = collectCarryExceptions(testCase.garmentImages);
   const carryBlock = renderCarryExceptions(carryExceptions);
   const poseAuthorityNote = carryExceptions.length > 0
@@ -426,23 +449,29 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
   const garments = testCase.garmentImages.map((garment, index) =>
     describeGarmentBase(garment, index, layerByIndex.get(index)),
   );
-  // 有蓝图时：形状目标来自蓝图面板（图），颜色/细节仍来自单品照。
-  // 没有蓝图时保留旧的纯文字版型区块，行为不变。
-  const blueprintBlock =
-    shape?.sheet && layout.sheetImageNo !== undefined
-      ? [
-          `SHAPE BLUEPRINT (Image ${layout.sheetImageNo}) — GEOMETRY SOURCE.`,
-          `Image ${layout.sheetImageNo} is a sheet of target-silhouette diagrams, one labelled panel per garment listed below. Each panel shows a simple body with the garment's target outline: its width, length, shoulder seam position, sleeve length and where the hem and cuffs land. The sheet is only a geometry guide: never copy the body diagram, guide lines, panel letters or any text from it into the final image.`,
-          'For every panel below, draw its garment with the outline shown in that panel. Use the garment\'s own photo only for colour, pattern, fabric and design details; its cut comes from the panel, not from what the photo appears to show.',
+  // 有蓝图时：形状目标来自每件蓝图图的红色虚线轮廓（纯标注，不含布料外观），
+  // 颜色、面料、纹理和自然褶皱仍来自单品照 + 属性文字。没有蓝图时保留旧的纯文字版型区块。
+  const blueprintBlock = shape && shape.panels.length > 0
+    ? (() => {
+        const blueprintNos = shape.panels.map((panel) => panel.imageNo);
+        const listText = blueprintNos.length === 1
+          ? `Image ${blueprintNos[0]} is a target-silhouette line diagram`
+          : `Images ${blueprintNos.join(', ')} are target-silhouette line diagrams`;
+        return [
+          'SHAPE BLUEPRINTS — GEOMETRY SOURCE, OUTLINE ONLY.',
+          `${listText}, one per garment listed below. Each one is a flat annotation drawing: light-grey body landmarks plus a red dashed outline marking that garment's target width, length, shoulder seam position, sleeve length and where the hem and cuffs land. Each has no fabric, no texture, no shading, no folds and no colour; it shows a shape target, not how the garment looks.`,
+          'Treat each blueprint image only as a geometry reference: take the outline proportions (width, length, shoulder seam, sleeve length, hem and cuff landing) from that garment\'s blueprint, and nothing else. Never copy or imitate its flat outline-only look, its white background, the body diagram, guide lines or any text. Render each garment as real three-dimensional cloth: its fabric, weave or knit, thickness, surface texture, natural wrinkles and folds come from that garment\'s own photo and its drape and fit description, not from the blueprint.',
+          'For each pair below, draw the garment from its garment photo with the outline shown in its blueprint image. Use the garment\'s own photo for colour, pattern, surface texture, fabric, natural folds and design details; its overall cut follows its blueprint, not what the photo appears to show.',
           ...shape.panels.flatMap((panel) => {
             const garment = testCase.garmentImages[panel.garmentIndex];
             if (!garment) return [];
             const detail = garment.detail?.trim() || 'this garment';
             const summary = describeGarmentAttributesEn(garment.garmentAttributes);
-            return [`- Panel ${panel.key} → Image ${panel.imageNo} (${detail})${summary ? `: ${summary}` : ''}.`];
+            return [`- Image ${panel.imageNo} is the outline guide for Image ${panel.garmentImageNo} (${detail})${summary ? `: ${summary}` : ''}.`];
           }),
-        ]
-      : [];
+        ];
+      })()
+    : [];
   const shapeLines = testCase.garmentImages.flatMap((garment, index) => {
     const instructions = describeGarmentShapeInstructionsEn(garment.garmentAttributes);
     if (instructions.length === 0) return [];
@@ -451,7 +480,15 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
   });
   const shapeBlock =
     blueprintBlock.length > 0
-      ? blueprintBlock
+      ? [
+          ...blueprintBlock,
+          ...(shapeLines.length > 0
+            ? [
+                'GARMENT SHAPE AND DRAPE — the same attributes drawn in the blueprint, spelled out (fabric behaviour and natural folds included):',
+                ...shapeLines,
+              ]
+            : []),
+        ]
       : shapeLines.length > 0
         ? [
             'GARMENT FIT AND SHAPE — HIGHEST PRIORITY. These requirements override the width, cut and length visible in the garment reference photos:',
@@ -489,12 +526,15 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
     testCase.garmentImages.length === 1
       ? 'Image 2 is a garment reference photo'
       : `Images 2-${testCase.garmentImages.length + 1} are garment reference photos`;
-  const sheetSentence = layout.sheetImageNo !== undefined
-    ? `Image ${layout.sheetImageNo} is a shape blueprint sheet, not a garment.`
-    : '';
+  const blueprintImageNos = shape ? shape.panels.map((panel) => panel.imageNo) : [];
+  const blueprintSentence = blueprintImageNos.length === 0
+    ? ''
+    : blueprintImageNos.length === 1
+      ? `Image ${blueprintImageNos[0]} is a shape blueprint, not a garment.`
+      : `Images ${blueprintImageNos.join(', ')} are shape blueprints, not garments.`;
   const introLine = identityImageNo
-    ? `You are editing a fashion photo. Image 1 is the person in the chosen pose and the only source for the scene, background, lighting, camera angle, framing and pose${poseAuthorityNote}; ${garmentRange};${sheetSentence ? ` ${sheetSentence}` : ''} ${sheetSentence ? 'The last image' : 'the last image'} (Image ${identityImageNo}) is the original photo of the same person and is used only as an identity reference, not as a second scene, pose or outfit.`
-    : `You are editing a fashion photo. Image 1 is the person and the only source for the scene, background, lighting, camera angle, framing and pose${poseAuthorityNote}; ${sheetSentence ? `${garmentRange}; ${sheetSentence}` : 'the other images are garment reference photos.'}`;
+    ? `You are editing a fashion photo. Image 1 is the person in the chosen pose and the only source for the scene, background, lighting, camera angle, framing and pose${poseAuthorityNote}; ${garmentRange};${blueprintSentence ? ` ${blueprintSentence}` : ''} ${blueprintSentence ? 'The last image' : 'the last image'} (Image ${identityImageNo}) is the original photo of the same person and is used only as an identity reference, not as a second scene, pose or outfit.`
+    : `You are editing a fashion photo. Image 1 is the person and the only source for the scene, background, lighting, camera angle, framing and pose${poseAuthorityNote}; ${blueprintSentence ? `${garmentRange}; ${blueprintSentence}` : 'the other images are garment reference photos.'}`;
   const identityBlock = identityImageNo
     ? [
         `Image ${identityImageNo} is the original photo of the same person, supplied as the identity reference. Use it only to copy the person's identity — the face, facial structure, hairline, hairstyle, skin tone and skin texture must match Image ${identityImageNo} exactly. Do not copy its pose, clothing or background, and do not take its setting, framing, camera angle or lighting.`,
@@ -524,7 +564,7 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
     ...identityBlock,
     'Make it look like an unedited real photo straight out of a camera, not AI-generated: natural skin with visible pores, fine texture and small imperfections, slight natural asymmetry, individual hair strands.',
     'No beauty filter, no airbrushed or plastic or waxy skin, no glowing complexion, no over-sharpening, no HDR, no oversaturated colors, no perfectly symmetrical face or exaggeratedly perfect features.',
-    'Take every garment\'s color, pattern, print and texture only from that garment\'s own reference image. Keep its true colors as shown in the reference image; do not tint, lighten, darken or recolor the garment to match the original clothing or the background of image 1.',
+    'Take every garment\'s color, pattern, print, surface texture (weave, knit, fibre, thickness, sheen), natural folds and design details only from that garment\'s own reference image. Keep its true colors as shown in the reference image; do not tint, lighten, darken or recolor the garment to match the original clothing or the background of image 1.',
     'Where a garment replaces what the person is wearing in image 1, remove the original clothing completely, including collar, sleeves, cuffs and hem; do not let the original color, pattern or logo show through or blend into the new garment.',
     'Apply each garment image independently; never copy or swap colors, patterns or logos between different garment images.',
     ...(blueprintBlock.length > 0 ? TRYON_BLUEPRINT_FIT_LINES : TRYON_FIT_LINES),
@@ -593,7 +633,7 @@ export function buildRelayRequest(
   images: RelayImage[],
   shape?: RelayShapeContext,
 ): Record<string, unknown> {
-  const plan = planRelay(testCase, Boolean(shape?.sheet));
+  const plan = planRelay(testCase, shape ? shape.panels.map((panel) => panel.garmentIndex) : []);
   if (images.length !== plan.imageCount) {
     fail(`期望 ${plan.imageCount} 张图，实际 ${images.length} 张`);
   }

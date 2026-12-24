@@ -16,6 +16,8 @@ test('shape blueprint is only produced for shape-bearing garment categories with
   assert.equal(shapeGeometryFor(['tops'], undefined), undefined);
   // 下装不画袖子：只有袖长字段时不构成可画的版型。
   assert.equal(shapeGeometryFor(['bottoms'], { sleeveLength: 'short' }), undefined);
+  // 垂坠感只留文字指令，不再单独出蓝图。
+  assert.equal(shapeGeometryFor(['tops'], { drape: 'fluid' }), undefined);
   assert.ok(shapeGeometryFor(['tops'], { fit: 'regular' }));
   assert.ok(shapeGeometryFor(['dresses'], { hemLandmark: 'knee' }));
   assert.ok(shapeGeometryFor(['bottoms'], { hemLandmark: 'ankle' }));
@@ -58,6 +60,12 @@ test('signature depends on applicable fields only and ignores object key order',
   // 下装忽略袖长，签名与不带袖长一致。
   const bottoms = shapeSignature(['bottoms'], { hemLandmark: 'ankle', sleeveLength: 'long' });
   assert.equal(bottoms, shapeSignature(['bottoms'], { hemLandmark: 'ankle' }));
+
+  // 蓝图只画轮廓：垂坠感不改变签名/图片。
+  assert.equal(
+    shapeSignature(['tops'], { fit: 'loose', drape: 'fluid' }),
+    shapeSignature(['tops'], { fit: 'loose' }),
+  );
 });
 
 test('buildShapeBlueprint renders a valid PNG and caches by signature', async () => {
@@ -69,6 +77,12 @@ test('buildShapeBlueprint renders a valid PNG and caches by signature', async ()
   assert.ok(first.png.length > 1000);
   assert.equal(first.png, second!.png, 'same signature should reuse cached bytes');
   assert.match(first.svg, /<svg/);
+  // 只画红色虚线轮廓：没有会被当成布面的灰底填充，也没有手绘褶皱线。
+  assert.doesNotMatch(first.svg, /fill="#dfe3ea"/);
+  assert.doesNotMatch(first.svg, /fill="#d9dde4"/);
+  assert.doesNotMatch(first.svg, /opacity="0\.55"/);
+  assert.match(first.svg, /stroke="#b91c1c"[^>]*stroke-dasharray/);
+  assert.match(first.svg, /OUTLINE GUIDE - NOT FABRIC/);
 
   const svgOnly = buildShapeBlueprintSvg(input);
   assert.equal(svgOnly?.signature, first.signature);

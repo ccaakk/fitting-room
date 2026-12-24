@@ -5,6 +5,7 @@ import {
   buildShapeEditRequest,
   buildShapeRepairPrompt,
   checkGeneratedShape,
+  checkGeneratedShapes,
   targetShapeFields,
   type ShapeTarget,
 } from '../src/shape-check.ts';
@@ -178,10 +179,12 @@ test('repair prompt names only the mismatched fields with concrete target geomet
   });
   assert.match(prompt, /Repair only the garment silhouette mismatches listed below in Image 1/);
   assert.match(prompt, /Keep everything else in Image 1 exactly the same/);
+  assert.match(prompt, /natural wrinkles and folds/);
   assert.match(prompt, /beige knitwear, Sleeve length: currently elbow-length sleeves; it must be long sleeves/);
   assert.match(prompt, /It has long sleeves reaching down the arm/);
   assert.match(prompt, /Image 2 is the shape blueprint/);
-  assert.match(prompt, /never copy the body diagram, guide lines, panel letters or any text/);
+  assert.match(prompt, /outline-only line diagram/);
+  assert.match(prompt, /never copy its flat outline-only look, the body diagram, guide lines, panel letters or any text/);
 });
 
 test('repair request sends the result image first and the blueprint second, never an old garment photo', () => {
@@ -219,14 +222,16 @@ test('reviewShape aggregates per-garment checks and repairs once with result + b
     visionExecute: async (_config, body) => {
       visionCalls += 1;
       const prompt = JSON.stringify(body);
-      const isSkirt = prompt.includes('navy skirt');
+      assert.match(prompt, /G1 \(beige top\)/);
+      assert.match(prompt, /G2 \(navy skirt\)/);
       return {
         status: 'succeeded',
         totalLatencyMs: 1,
         content: JSON.stringify({
-          fields: isSkirt
-            ? { hemLandmark: { visible: true, value: 'ankle' } }
-            : { sleeveLength: { visible: true, value: 'elbow' } },
+          garments: {
+            G1: { fields: { sleeveLength: { visible: true, value: 'elbow' } } },
+            G2: { fields: { hemLandmark: { visible: true, value: 'ankle' } } },
+          },
         }),
       };
     },
@@ -241,7 +246,7 @@ test('reviewShape aggregates per-garment checks and repairs once with result + b
     },
   });
 
-  assert.equal(visionCalls, 2);
+  assert.equal(visionCalls, 1);
   assert.equal(outcome.repaired, true);
   assert.equal(outcome.check?.status, 'mismatch');
   assert.deepEqual(outcome.check?.mismatches.map((m) => [m.label, m.field]), [['beige top', 'sleeveLength']]);
@@ -253,6 +258,106 @@ test('reviewShape aggregates per-garment checks and repairs once with result + b
   assert.equal(parts.length, 3, 'result image + one blueprint sheet + text prompt');
   assert.deepEqual(parts[1], { inlineData: { mimeType: 'image/png', data: 'CQk=' } });
   assert.match(parts[2]!.text as string, /beige top, Sleeve length: currently elbow-length sleeves; it must be long sleeves/);
+});
+
+test('batch shape check sends one vision request for all garments', async () => {
+  let calls = 0;
+  const result = await checkGeneratedShapes({
+    image: Buffer.from([1, 2, 3]),
+    mime: 'image/jpeg',
+    checks: [
+      { garmentLabel: 'beige top', targets: [{ field: 'sleeveLength', value: 'long' }] },
+      { garmentLabel: 'navy skirt', targets: [{ field: 'hemLandmark', value: 'ankle' }] },
+      { garmentLabel: 'grey blazer', targets: [{ field: 'fit', value: 'loose' }] },
+    ],
+    config: makeConfig('vision-1'),
+    execute: async (_config, body) => {
+      calls += 1;
+      const text = JSON.stringify(body);
+      assert.match(text, /G1 \(beige top\): sleeveLength: one of/);
+      assert.match(text, /G2 \(navy skirt\): hemLandmark: one of/);
+      assert.match(text, /G3 \(grey blazer\): fit: one of/);
+      assert.match(text, /Include every listed key in the response/);
+      return {
+        status: 'succeeded',
+        totalLatencyMs: 1,
+        content: JSON.stringify({
+          garments: {
+            G1: { fields: { sleeveLength: { visible: true, value: 'long' } } },
+            G2: { fields: { hemLandmark: { visible: true, value: 'ankle' } } },
+            // G3 缺失：只把它的字段记为看不清，不影响其它件。
+          },
+        }),
+      };
+    },
+  });
+  assert.equal(calls, 1);
+  assert.equal(result.status, 'pass');
+  assert.deepEqual(result.checkedFields, ['sleeveLength', 'hemLandmark']);
+  assert.deepEqual(result.unverifiableFields, ['fit']);
+  assert.deepEqual(result.mismatches, []);
+});
+
+test('batch shape check reports mismatches with garment labels and fails closed on invalid JSON', async () => {
+  const mismatch = await checkGeneratedShapes({
+    image: Buffer.from([1, 2, 3]),
+    checks: [
+      { garmentLabel: 'beige top', targets: [{ field: 'fit', value: 'loose' }] },
+      { garmentLabel: 'navy skirt', targets: [{ field: 'hemLandmark', value: 'ankle' }] },
+    ],
+    config: makeConfig('vision-1'),
+    execute: async () => ({
+      status: 'succeeded',
+      totalLatencyMs: 1,
+      content: JSON.stringify({
+        garments: {
+          G1: { fields: { fit: { visible: true, value: 'slim' } } },
+          G2: { fields: { hemLandmark: { visible: true, value: 'knee' } } },
+        },
+      }),
+    }),
+  });
+  assert.equal(mismatch.status, 'mismatch');
+  assert.deepEqual(
+    mismatch.mismatches.map((item) => [item.label, item.field, item.expected, item.observed]),
+    [
+      ['beige top', 'fit', 'loose', 'slim'],
+      ['navy skirt', 'hemLandmark', 'ankle', 'knee'],
+    ],
+  );
+
+  const invalid = await checkGeneratedShapes({
+    image: Buffer.from([1, 2, 3]),
+    checks: [{ garmentLabel: 'beige top', targets: [{ field: 'fit', value: 'loose' }] }],
+    config: makeConfig('vision-1'),
+    execute: async () => ({ status: 'succeeded', totalLatencyMs: 1, content: 'not json' }),
+  });
+  assert.equal(invalid.status, 'unverifiable');
+  assert.match(invalid.reason ?? '', /invalid JSON/);
+});
+
+test('reviewShape does not repair when the merged vision check fails', async () => {
+  const { reviewShape } = await import('../src/shape-check.ts');
+  let repairs = 0;
+  const outcome = await reviewShape({
+    image: Buffer.from([1, 2, 3]),
+    checks: [
+      { garmentLabel: 'beige top', targets: [{ field: 'fit', value: 'loose' }] },
+      { garmentLabel: 'navy skirt', targets: [{ field: 'hemLandmark', value: 'ankle' }] },
+    ],
+    config: makeConfig('vision-1'),
+    blueprint: { bytes: Buffer.from([9, 9]), mime: 'image/png' },
+    aspectRatio: '2:3',
+    resolution: '2K',
+    visionExecute: async () => ({ status: 'succeeded', totalLatencyMs: 1, content: 'not json' }),
+    repairExecute: async () => {
+      repairs += 1;
+      return { status: 'failed', totalLatencyMs: 1 };
+    },
+  });
+  assert.equal(repairs, 0);
+  assert.equal(outcome.repaired, false);
+  assert.equal(outcome.check?.status, 'unverifiable');
 });
 
 test('reviewShape records nothing when no vision model is configured', async () => {

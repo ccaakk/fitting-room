@@ -437,7 +437,7 @@ test('relay plan enforces image counts per mode', () => {
   );
 });
 
-test('relay plan keeps the identity reference and blueprint sheet outside the nine-garment cap', () => {
+test('relay plan keeps the identity reference and per-garment blueprints outside the nine-garment cap', () => {
   assert.equal(
     planRelay(makeCase({ identityReference: { url: 'https://example.com/identity.jpg' } })).imageCount,
     3,
@@ -454,8 +454,13 @@ test('relay plan keeps the identity reference and blueprint sheet outside the ni
   });
   // 姿势人物 1 + 单品 9 + 身份原图 1 = 11 张。
   assert.equal(planRelay(crowded).imageCount, 11);
-  // 再加版型蓝图共 12 张，不挤占 9 件单品名额。
-  assert.equal(planRelay(crowded, true).imageCount, 12);
+  // 3 件衣服各一张蓝图：1 + 9 + 3 + 1 = 14 张，不挤占 9 件单品名额。
+  assert.equal(planRelay(crowded, [0, 1, 2]).imageCount, 14);
+  // 9 件全带蓝图：1 + 9 + 9 + 1 = 20，超过 16 张上限。
+  assert.throws(
+    () => planRelay(crowded, [0, 1, 2, 3, 4, 5, 6, 7, 8]),
+    /超过 16 张上限/,
+  );
   // 单品上限仍为 9：第 10 件单品仍拒绝。
   assert.throws(
     () => planRelay(makeCase({ mode: 'outfit', garmentImages: accessories(10) })),
@@ -824,54 +829,59 @@ test('runRelayRequest dispatches gemini protocol to v1beta generateContent with 
 
 
 function makeShapeContext(garmentIndexes: number[]) {
+  const garmentCount = Math.max(...garmentIndexes) + 1;
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
   return {
-    sheet: { png: Buffer.from([0x89, 0x50, 0x4e, 0x47]), signature: 'sheet' },
+    sheet: { png, signature: 'sheet' },
     panels: garmentIndexes.map((garmentIndex, panelIndex) => ({
-      key: String.fromCharCode(65 + panelIndex),
       garmentIndex,
-      imageNo: garmentIndex + 2,
+      garmentImageNo: garmentIndex + 2,
+      imageNo: garmentCount + 2 + panelIndex,
       signature: `sig-${garmentIndex}`,
+      png,
     })),
   };
 }
 
-test('relay image layout inserts one blueprint sheet after garments and before identity', () => {
-  const plain = buildRelayImageLayout(makeCase(), false);
-  assert.deepEqual(plain, { garmentImageNos: [2], imageCount: 2 });
+test('relay image layout inserts one blueprint image per garment after garments and before identity', () => {
+  const plain = buildRelayImageLayout(makeCase());
+  assert.deepEqual(plain, { garmentImageNos: [2], blueprintImageNos: [undefined], imageCount: 2 });
 
-  const withSheet = buildRelayImageLayout(makeCase(), true);
-  assert.deepEqual(withSheet, { garmentImageNos: [2], sheetImageNo: 3, imageCount: 3 });
+  const withBlueprint = buildRelayImageLayout(makeCase(), [0]);
+  assert.deepEqual(withBlueprint, { garmentImageNos: [2], blueprintImageNos: [3], imageCount: 3 });
 
   const withIdentity = buildRelayImageLayout(
     makeCase({ garmentImages: [
       { asset: { url: 'https://example.com/top.jpg' }, categories: ['tops'] },
       { asset: { url: 'https://example.com/bottom.jpg' }, categories: ['bottoms'] },
     ], identityReference: { url: 'https://example.com/identity.jpg' } }),
-    true,
+    [0, 1],
   );
   assert.deepEqual(withIdentity, {
     garmentImageNos: [2, 3],
-    sheetImageNo: 4,
-    identityImageNo: 5,
-    imageCount: 5,
+    blueprintImageNos: [4, 5],
+    identityImageNo: 6,
+    imageCount: 6,
   });
 
-  // 9 件单品之外仍放得下蓝图和身份原图：姿势 1 + 单品 9 + 蓝图 1 + 身份原图 1 = 12 张。
+  // 9 件单品：姿势 1 + 单品 9 = 10 张，最多再放 6 张蓝图到 16 张上限。
   const crowded = makeCase({
     mode: 'outfit',
-    garmentImages: Array.from({ length: 9 }, () => ({ asset: { url: 'https://example.com/a.jpg' }, categories: ['tops'] as const })),
+    garmentImages: Array.from({ length: 9 }, () => ({ asset: { url: 'https://example.com/a.jpg' }, categories: ['tops' as const] })),
   });
-  assert.equal(buildRelayImageLayout(crowded, false).imageCount, 10);
-  const crowdedWithSheet = buildRelayImageLayout(crowded, true);
-  assert.equal(crowdedWithSheet.imageCount, 11);
-  assert.equal(crowdedWithSheet.sheetImageNo, 11);
+  assert.equal(buildRelayImageLayout(crowded).imageCount, 10);
+  const crowdedBlueprints = buildRelayImageLayout(crowded, [0, 1, 2, 3, 4, 5]);
+  assert.equal(crowdedBlueprints.imageCount, 16);
+  assert.deepEqual(crowdedBlueprints.blueprintImageNos, [11, 12, 13, 14, 15, 16, undefined, undefined, undefined]);
+  assert.throws(() => buildRelayImageLayout(crowded, [0, 1, 2, 3, 4, 5, 6]), /超过 16 张上限/);
+  // 再加身份原图只剩 5 个蓝图名额：姿势 1 + 单品 9 + 蓝图 5 + 身份 1 = 16。
   const crowdedAll = buildRelayImageLayout({
     ...crowded,
     identityReference: { url: 'https://example.com/identity.jpg' },
-  }, true);
-  assert.equal(crowdedAll.imageCount, 12);
-  assert.equal(crowdedAll.sheetImageNo, 11);
-  assert.equal(crowdedAll.identityImageNo, 12);
+  }, [0, 1, 2, 3, 4]);
+  assert.equal(crowdedAll.imageCount, 16);
+  assert.equal(crowdedAll.identityImageNo, 16);
+  assert.equal(crowdedAll.blueprintImageNos[4], 15);
 });
 
 test('relay prompt replaces prose overrides with a blueprint sheet block', () => {
@@ -880,15 +890,22 @@ test('relay prompt replaces prose overrides with a blueprint sheet block', () =>
       asset: { url: 'https://example.com/top.jpg' },
       categories: ['tops'],
       detail: 'a beige knitwear',
-      garmentAttributes: { fit: 'loose', hemLandmark: 'hip', sleeveLength: 'long' },
+      garmentAttributes: { fit: 'loose', hemLandmark: 'hip', sleeveLength: 'long', drape: 'fluid' },
     }],
   });
   const prompt = buildRelayPrompt(testCase, makeShapeContext([0]));
-  assert.match(prompt, /SHAPE BLUEPRINT \(Image 3\)/);
-  assert.match(prompt, /Image 3 is a sheet of target-silhouette diagrams/);
-  assert.match(prompt, /never copy the body diagram, guide lines, panel letters or any text/i);
-  assert.match(prompt, /Panel A → Image 2 \(a beige knitwear\)/);
-  assert.match(prompt, /fit each garment to the silhouette in its blueprint panel/i);
+  assert.match(prompt, /SHAPE BLUEPRINTS — GEOMETRY SOURCE, OUTLINE ONLY\./);
+  assert.match(prompt, /Image 3 is a target-silhouette line diagram/);
+  assert.match(prompt, /Each has no fabric, no texture, no shading, no folds and no colour/);
+  assert.match(prompt, /Never copy or imitate its flat outline-only look/);
+  assert.match(prompt, /the body diagram, guide lines or any text/);
+  assert.match(prompt, /Image 3 is the outline guide for Image 2 \(a beige knitwear\)/);
+  assert.match(prompt, /Image 3 is a shape blueprint, not a garment\./);
+  assert.match(prompt, /fit each garment to the silhouette in its blueprint image/i);
+  assert.match(prompt, /Natural gathering, folds, wrinkles/);
+  // 蓝图模式下仍保留逐字段的版型/垂坠文字，不只剩属性短语。
+  assert.match(prompt, /GARMENT SHAPE AND DRAPE/);
+  assert.match(prompt, /The fabric is fluid and drapes softly, following gravity\./);
   assert.doesNotMatch(prompt, /overrides the reference photo/);
   assert.doesNotMatch(prompt, /GARMENT FIT AND SHAPE — HIGHEST PRIORITY/);
   // 没有蓝图时维持旧提示词和旧编号。
@@ -898,7 +915,7 @@ test('relay prompt replaces prose overrides with a blueprint sheet block', () =>
 });
 
 
-test('prepareRelayShape builds one panel per shape-bearing garment, even with nine garments', async () => {
+test('prepareRelayShape builds one blueprint per clothing garment and skips accessories', async () => {
   const ready = await prepareRelayShape(makeCase({
     garmentImages: [
       { asset: { url: 'https://example.com/top.jpg' }, categories: ['tops'], garmentAttributes: { fit: 'loose', hemLandmark: 'hip' } },
@@ -908,13 +925,27 @@ test('prepareRelayShape builds one panel per shape-bearing garment, even with ni
   assert.ok(ready.context);
   assert.equal(ready.context.panels.length, 1);
   assert.deepEqual(
-    ready.context.panels.map((panel) => [panel.key, panel.garmentIndex, panel.imageNo]),
-    [['A', 0, 2]],
+    ready.context.panels.map((panel) => [panel.garmentIndex, panel.garmentImageNo, panel.imageNo]),
+    [[0, 2, 4]],
   );
+
+  const accessories = await prepareRelayShape(makeCase({
+    mode: 'outfit',
+    garmentImages: [
+      { asset: { url: 'https://example.com/socks.jpg' }, categories: ['socks'], garmentAttributes: { fit: 'loose' } },
+      { asset: { url: 'https://example.com/shoes.jpg' }, categories: ['shoes'], garmentAttributes: { fit: 'loose' } },
+      { asset: { url: 'https://example.com/earrings.jpg' }, categories: ['earrings'], garmentAttributes: { fit: 'loose' } },
+      { asset: { url: 'https://example.com/hat.jpg' }, categories: ['hats'], garmentAttributes: { fit: 'loose' } },
+      { asset: { url: 'https://example.com/scarf.jpg' }, categories: ['scarves'], garmentAttributes: { fit: 'loose' } },
+      { asset: { url: 'https://example.com/bag.jpg' }, categories: ['bags'], garmentAttributes: { fit: 'loose' } },
+    ],
+  }));
+  assert.equal(accessories.context, undefined);
 
   const plain = await prepareRelayShape(makeCase());
   assert.equal(plain.context, undefined);
 
+  // 9 件衣服：姿势 1 + 单品 9 = 10 张，最多放 6 张蓝图到 16 张上限。
   const crowded = await prepareRelayShape(makeCase({
     mode: 'outfit',
     garmentImages: Array.from({ length: 9 }, () => ({
@@ -924,10 +955,14 @@ test('prepareRelayShape builds one panel per shape-bearing garment, even with ni
     })),
   }));
   assert.equal(crowded.skipped, undefined);
-  assert.equal(crowded.context?.panels.length, 9);
+  assert.equal(crowded.context?.panels.length, 6);
+  assert.deepEqual(
+    crowded.context?.panels.map((panel) => panel.imageNo),
+    [11, 12, 13, 14, 15, 16],
+  );
 });
 
-test('buildRelayRequest includes the blueprint sheet image at the layout position', () => {
+test('buildRelayRequest includes the per-garment blueprint image at the layout position', () => {
   const testCase = makeCase({
     garmentImages: [{
       asset: { url: 'https://example.com/top.jpg' },
@@ -940,13 +975,13 @@ test('buildRelayRequest includes the blueprint sheet image at the layout positio
   const images = [
     { label: 'person', mime: 'image/jpeg', bytes: Buffer.from('person-bytes') },
     { label: 'top', mime: 'image/jpeg', bytes: Buffer.from('top-bytes') },
-    { label: 'shape-blueprint-sheet', mime: 'image/png', bytes: Buffer.from([0x89, 0x50, 0x4e, 0x47]) },
+    { label: 'shape-blueprint-1', mime: 'image/png', bytes: Buffer.from([0x89, 0x50, 0x4e, 0x47]) },
   ];
   const body = buildRelayRequest(testCase, { ...RELAY, protocol: 'gemini' }, images, shape) as Record<string, unknown>;
   const parts = (body.contents as Array<{ parts: Array<Record<string, unknown>> }>)[0]!.parts;
   assert.equal(parts.length, 4);
   assert.equal((parts[2]!.inlineData as { mimeType: string }).mimeType, 'image/png');
-  assert.match(parts[3]!.text as string, /SHAPE BLUEPRINT \(Image 3\)/);
+  assert.match(parts[3]!.text as string, /SHAPE BLUEPRINTS/);
   assert.throws(
     () => buildRelayRequest(testCase, { ...RELAY, protocol: 'gemini' }, images.slice(0, 2), shape),
     /期望 3 张图/,

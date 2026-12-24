@@ -26,6 +26,7 @@ import {
   buildShapeEditRequest,
   buildShapeRepairPrompt,
   checkGeneratedShape,
+  isShapeCheckSkipReason,
   targetShapeFields,
   type ShapeVisionExecutor,
 } from './shape-check.ts';
@@ -60,6 +61,7 @@ function buildBlueprintGarmentPrompt(
   const occluded = attributes?.occluded === true;
   const visibleParts = describeVisiblePartsEn(attributes?.visibleParts);
   const hint = occluded ? attributes?.reconstructionHint?.replace(/\s+/g, ' ').trim() : '';
+  const shapeInstructions = describeGarmentShapeInstructionsEn(attributes);
   const detailBlock = detailCount === 0
     ? []
     : [
@@ -67,7 +69,7 @@ function buildBlueprintGarmentPrompt(
       ];
   return [
     `Draw ${detail} as a clean standalone white-background product photo, using the silhouette blueprint in Image 1 as its exact shape.`,
-    'Image 1 is a geometry guide only: it shows the target width, length, shoulder seam position, sleeve length and where the hem and cuffs land on a simple body diagram. It is not the garment and has no colour, fabric or design. Do not reproduce the body diagram, guide lines, labels or any text from Image 1 in the output.',
+    'Image 1 is a geometry guide only: a flat, outline-only line diagram that shows the target width, length, shoulder seam position, sleeve length and where the hem and cuffs land on a simple body diagram. It has no colour, fabric, texture, shading or folds and is not the garment. Copy only its outer silhouette proportions from Image 1; do not reproduce the body diagram, guide lines, labels, caption or any text from Image 1 in the output, and do not render the garment as a flat or vector-like shape.',
     occluded
       ? `Image 2 shows only the visible parts of this garment${visibleParts ? ` (${visibleParts})` : ''}, with other clothing or the wearer covering the rest.`
       : 'Image 2 shows the garment itself; if a person is wearing or holding it, remove the person, hands, body, other clothing and the background completely.',
@@ -79,9 +81,15 @@ function buildBlueprintGarmentPrompt(
           `USER NOTES FOR THE HIDDEN PARTS — the user knows this garment and may be adding their own judgment: "${hint}". Apply these notes to the portions covered in Image 2 and treat them as authoritative over guesses from the visible parts. They do not override clear evidence in Image 2: keep every visible colour and design detail exactly as shown, and do not add features the notes do not ask for.`,
         ]
       : []),
-    'Image 2 is the reference photo of the actual garment. Take colour, pattern, print, buttons, zipper, collar, fabric texture and every design detail from Image 2; do not redesign them. The overall cut comes from Image 1, not from Image 2.',
+    'Image 2 is the reference photo of the actual garment. Take colour, pattern, print, buttons, zipper, collar, fabric texture, weave or knit, thickness, natural folds and every design detail from Image 2; do not redesign them. The overall cut comes from Image 1, not from Image 2. Render the garment as real cloth with natural folds and drape, never flat like the diagram.',
+    ...(shapeInstructions.length > 0
+      ? [
+          'GARMENT SHAPE AND DRAPE — apply these together with the Image 1 silhouette:',
+          ...shapeInstructions.map((line) => `- ${line}`),
+        ]
+      : []),
     ...detailBlock,
-    'Show it flat-laid or naturally standing upright, front view, centered, filling about 80% of the frame.',
+    'Show it flat-laid or naturally standing upright, front view, centered, filling about 80% of the frame, with realistic fabric weight and natural folds.',
     ...(occluded
       ? [
           'The garment covering it is NOT part of this garment. Never copy the covering garment\'s colour, knit or fabric texture, collar, cuffs or category; the result must be the inner garment itself, not the covering garment or a hybrid.',
@@ -368,57 +376,60 @@ export async function runGarmentImageGeneration(input: GarmentGenerationInput): 
         garmentLabel: label,
         ...(input.shapeVisionExecute ? { execute: input.shapeVisionExecute } : {}),
       });
-      shapeCheck = {
-        status: checked.status,
-        checkedFields: checked.checkedFields,
-        ...(checked.unverifiableFields.length > 0 ? { unverifiableFields: checked.unverifiableFields } : {}),
-        mismatches: checked.mismatches,
-        ...(checked.reason ? { reason: checked.reason } : {}),
-        ...(checked.costCny !== undefined ? { costCny: checked.costCny } : {}),
-      };
-      if (checked.status === 'mismatch' && checked.mismatches.length > 0) {
-        const fields = [...new Set(checked.mismatches.map((mismatch) => mismatch.field))];
-        try {
-          const prompt = buildShapeRepairPrompt({ mismatches: checked.mismatches, blueprintImageNo: 2 });
-          const repairBody = buildShapeEditRequest(
-            prompt,
-            [
-              { bytes: image, mime: 'image/jpeg' },
-              { bytes: blueprint.png, mime: 'image/png' },
-            ],
-            config.relay,
-            { aspectRatio: GARMENT_ASPECT_RATIO, resolution: GARMENT_RESOLUTION },
-          );
-          writeJson(join(runDir, 'shape-repair-request.json'), sanitizeRelayRequest(repairBody));
-          const repairExecute = input.shapeRepairExecute ?? runRelayRequest;
-          const repairResult = await repairExecute(config, repairBody);
-          writeJson(join(runDir, 'shape-repair-response.json'), redactUrlsDeep({
-            providerTaskId: repairResult.providerTaskId,
-            status: repairResult.status,
-            usage: repairResult.usage,
-            error: repairResult.error,
-          }));
-          if (repairResult.status === 'succeeded' && repairResult.resultUrl) {
-            const repairedBytes = await normalizeUploadImage(await downloadGenerated(repairResult.resultUrl));
-            image = repairedBytes;
-            shapeRepair = {
-              attempted: true,
-              status: 'succeeded',
-              fields,
-              ...(actualRelayCost(repairResult.usage) !== undefined
-                ? { costCny: actualRelayCost(repairResult.usage) }
-                : {}),
-            };
-          } else {
-            shapeRepair = {
-              attempted: true,
-              status: 'failed',
-              fields,
-              ...(repairResult.error ? { error: redactUrlsInText(repairResult.error) } : {}),
-            };
+      // 核对默认关闭（或没配视觉模型）：直接跳过，不写无意义的 unverifiable 记录。
+      if (!isShapeCheckSkipReason(checked.reason)) {
+        shapeCheck = {
+          status: checked.status,
+          checkedFields: checked.checkedFields,
+          ...(checked.unverifiableFields.length > 0 ? { unverifiableFields: checked.unverifiableFields } : {}),
+          mismatches: checked.mismatches,
+          ...(checked.reason ? { reason: checked.reason } : {}),
+          ...(checked.costCny !== undefined ? { costCny: checked.costCny } : {}),
+        };
+        if (checked.status === 'mismatch' && checked.mismatches.length > 0) {
+          const fields = [...new Set(checked.mismatches.map((mismatch) => mismatch.field))];
+          try {
+            const prompt = buildShapeRepairPrompt({ mismatches: checked.mismatches, blueprintImageNo: 2 });
+            const repairBody = buildShapeEditRequest(
+              prompt,
+              [
+                { bytes: image, mime: 'image/jpeg' },
+                { bytes: blueprint.png, mime: 'image/png' },
+              ],
+              config.relay,
+              { aspectRatio: GARMENT_ASPECT_RATIO, resolution: GARMENT_RESOLUTION },
+            );
+            writeJson(join(runDir, 'shape-repair-request.json'), sanitizeRelayRequest(repairBody));
+            const repairExecute = input.shapeRepairExecute ?? runRelayRequest;
+            const repairResult = await repairExecute(config, repairBody);
+            writeJson(join(runDir, 'shape-repair-response.json'), redactUrlsDeep({
+              providerTaskId: repairResult.providerTaskId,
+              status: repairResult.status,
+              usage: repairResult.usage,
+              error: repairResult.error,
+            }));
+            if (repairResult.status === 'succeeded' && repairResult.resultUrl) {
+              const repairedBytes = await normalizeUploadImage(await downloadGenerated(repairResult.resultUrl));
+              image = repairedBytes;
+              shapeRepair = {
+                attempted: true,
+                status: 'succeeded',
+                fields,
+                ...(actualRelayCost(repairResult.usage) !== undefined
+                  ? { costCny: actualRelayCost(repairResult.usage) }
+                  : {}),
+              };
+            } else {
+              shapeRepair = {
+                attempted: true,
+                status: 'failed',
+                fields,
+                ...(repairResult.error ? { error: redactUrlsInText(repairResult.error) } : {}),
+              };
+            }
+          } catch (repairError) {
+            shapeRepair = { attempted: true, status: 'failed', fields, error: describeError(repairError) };
           }
-        } catch (repairError) {
-          shapeRepair = { attempted: true, status: 'failed', fields, error: describeError(repairError) };
         }
       }
     }
