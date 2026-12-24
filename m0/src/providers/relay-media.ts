@@ -3,6 +3,7 @@ import { relayEstimateCostCny, relayVersionParam, type RelayConfig } from '../co
 import {
   describeGarmentAttributesEn,
   describeGarmentShapeInstructionsEn,
+  describeSilhouetteOverrideEn,
   describeVisiblePartsEn,
   type GarmentVisiblePart,
   type BagCarryStyle,
@@ -415,7 +416,7 @@ export const TRYON_FIT_LINES = [
  * 不算改剪裁，必须保留（否则模型会把蓝图当目标把衣服画平）。
  */
 export const TRYON_BLUEPRINT_FIT_LINES = [
-  'Fit each garment to the silhouette in its blueprint image: the same width, length, shoulder seam position, sleeve length, and hem and cuff landing shown there. Do not shorten, lengthen, crop, flare or change that overall cut to make it look more flattering. Natural gathering, folds, wrinkles and the weight of the cloth are not a change of cut: keep them.',
+  'Fit each garment to the silhouette in its blueprint image: the same width, length, shoulder seam position, sleeve length, and hem and cuff landing shown there. Do not shorten, lengthen, crop, flare or change that overall cut to make it look more flattering. Natural gathering, folds, wrinkles and the weight of the cloth are not a change of cut: keep them. The blueprint outline, not the garment photo and not the usual length for this garment type, decides how long each garment is: if the outline is unusually long for the garment (for example a hoodie whose hem reaches mid-calf), draw it that full length and never shorten it to a standard hip-length or knee-length version.',
   'Keep shoulder seams at the natural shoulder unless a garment is explicitly described as oversized or dropped-shoulder. A loose or oversized garment must keep visible excess fabric and natural folds; a slim garment stays slim without altering the person. Preserve natural wrinkles and imperfect drape, and use each garment\'s described shape rather than a generic ideal silhouette.',
   'Clothing conforms to this unchanged body; never change the body to make a garment look better or to make it fit. If the described garment fits loosely or tightly, show that on the body as it is.',
 ];
@@ -459,9 +460,10 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
           : `Images ${blueprintNos.join(', ')} are target-silhouette line diagrams`;
         return [
           'SHAPE BLUEPRINTS — GEOMETRY SOURCE, OUTLINE ONLY.',
+          'LENGTH AND SILHOUETTE OVERRIDE — HIGHEST PRIORITY FOR SHAPE. The blueprint outline is authoritative even when it is longer, shorter or wider than the garment photo or than a normal garment of that type. A deliberately long shape — for example a hoodie with its hem at mid-calf — must be drawn at exactly that length; never revert to the photo\'s proportions or to the typical category length.',
           `${listText}, one per garment listed below. Each one is a flat annotation drawing: light-grey body landmarks plus a red dashed outline marking that garment's target width, length, shoulder seam position, sleeve length and where the hem and cuffs land. Each has no fabric, no texture, no shading, no folds and no colour; it shows a shape target, not how the garment looks.`,
           'Treat each blueprint image only as a geometry reference: take the outline proportions (width, length, shoulder seam, sleeve length, hem and cuff landing) from that garment\'s blueprint, and nothing else. Never copy or imitate its flat outline-only look, its white background, the body diagram, guide lines or any text. Render each garment as real three-dimensional cloth: its fabric, weave or knit, thickness, surface texture, natural wrinkles and folds come from that garment\'s own photo and its drape and fit description, not from the blueprint.',
-          'For each pair below, draw the garment from its garment photo with the outline shown in its blueprint image. Use the garment\'s own photo for colour, pattern, surface texture, fabric, natural folds and design details; its overall cut follows its blueprint, not what the photo appears to show.',
+          'For each pair below, draw the garment from its garment photo with the outline shown in its blueprint image. Use the garment\'s own photo for colour, pattern, surface texture, fabric, natural folds and design details; its overall cut, and above all its length, follows its blueprint, not what the photo appears to show and not the usual length for this type of garment.',
           ...shape.panels.flatMap((panel) => {
             const garment = testCase.garmentImages[panel.garmentIndex];
             if (!garment) return [];
@@ -476,7 +478,8 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
     const instructions = describeGarmentShapeInstructionsEn(garment.garmentAttributes);
     if (instructions.length === 0) return [];
     const detail = garment.detail?.trim() || 'this garment';
-    return [`- Image ${index + 2} (${detail}): ${instructions.join(' ')}`];
+    const override = describeSilhouetteOverrideEn(garment.garmentAttributes);
+    return [`- Image ${index + 2} (${detail}): ${[...instructions, ...(override ? [override] : [])].join(' ')}`];
   });
   const shapeBlock =
     blueprintBlock.length > 0

@@ -40,6 +40,10 @@ test('hem and sleeve landmarks map to lower and longer geometry', () => {
   const hip = shapeGeometryFor(['tops'], { hemLandmark: 'hip' })!;
   const knee = shapeGeometryFor(['tops'], { hemLandmark: 'knee' })!;
   assert.ok(knee.hemY > hip.hemY);
+  const midCalf = shapeGeometryFor(['tops'], { hemLandmark: 'mid-calf' })!;
+  const ankle = shapeGeometryFor(['tops'], { hemLandmark: 'ankle' })!;
+  assert.equal(midCalf.hemY, 760);
+  assert.ok(midCalf.hemY > knee.hemY && midCalf.hemY < ankle.hemY);
 
   const short = shapeGeometryFor(['tops'], { sleeveLength: 'short' })!;
   const long = shapeGeometryFor(['tops'], { sleeveLength: 'long' })!;
@@ -87,6 +91,16 @@ test('buildShapeBlueprint renders a valid PNG and caches by signature', async ()
   const svgOnly = buildShapeBlueprintSvg(input);
   assert.equal(svgOnly?.signature, first.signature);
   assert.equal(await buildShapeBlueprint({ categories: ['shoes'], attributes: { fit: 'loose' } }), undefined);
+
+  // 小腿蓝图：下摆落在新增的小腿参考线上（浅灰虚线，无填充、无文字标签）。
+  const midCalf = await buildShapeBlueprint({
+    categories: ['tops'],
+    attributes: { fit: 'loose', hemLandmark: 'mid-calf' },
+  });
+  assert.ok(midCalf);
+  assert.match(midCalf.svg, /<line x1="24" y1="760"[^>]*stroke="#dbe3ee"[^>]*stroke-dasharray="10 8"/);
+  assert.doesNotMatch(midCalf.svg, /fill="#dfe3ea"/);
+  assert.match(midCalf.svg, /OUTLINE GUIDE - NOT FABRIC/);
 });
 
 test('blueprint sheet lays panels out side by side with keys', async () => {

@@ -9,6 +9,7 @@ import {
   GARMENT_SLEEVE_LENGTH_VALUES,
   describeGarmentAttributesEn,
   describeGarmentShapeInstructionsEn,
+  describeSilhouetteOverrideEn,
   type GarmentAttributes,
 } from './garment-attributes.ts';
 import { shapeFamilyOf } from './garment-shape-spec.ts';
@@ -358,7 +359,8 @@ export function buildShapeRepairPrompt(input: {
     ...input.mismatches.map((mismatch) => {
       const subject = mismatch.label ? `${mismatch.label}, ` : '';
       const instruction = fieldInstruction(mismatch.field, mismatch.expected);
-      return `- ${subject}${FIELD_LABELS[mismatch.field]}: currently ${shapePhrase(mismatch.field, mismatch.observed)}; it must be ${shapePhrase(mismatch.field, mismatch.expected)}.${instruction ? ` ${instruction}` : ''}`;
+      const override = describeSilhouetteOverrideEn({ [mismatch.field]: mismatch.expected } as GarmentAttributes);
+      return `- ${subject}${FIELD_LABELS[mismatch.field]}: currently ${shapePhrase(mismatch.field, mismatch.observed)}; it must be ${shapePhrase(mismatch.field, mismatch.expected)}.${instruction ? ` ${instruction}` : ''}${override ? ` ${override}` : ''}`;
     }),
     ...(input.blueprintImageNo !== undefined
       ? [

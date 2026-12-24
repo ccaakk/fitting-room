@@ -355,7 +355,7 @@ const HEM_INSTRUCTIONS: Record<GarmentHemLandmark, string> = {
   hip: 'The hem must end exactly at the hip bone, not shorter and not longer.',
   'upper-thigh': 'The hem must end exactly at the upper thigh, not shorter and not longer.',
   knee: 'The hem must end exactly at the knee, not shorter and not longer.',
-  'mid-calf': 'The hem must end exactly at mid-calf, not shorter and not longer.',
+  'mid-calf': 'The hem must end exactly at mid-calf, halfway between the knee and the ankle — not at the knee, not at the ankle, and not shortened to hip length.',
   ankle: 'The hem must end exactly at the ankle, not shorter and not longer.',
   floor: 'The hem must reach the floor.',
 };
@@ -397,6 +397,17 @@ export function describeGarmentShapeInstructionsEn(attrs: GarmentAttributes | un
   if (attrs.cuffLandmark) lines.push(CUFF_INSTRUCTIONS[attrs.cuffLandmark]);
   if (attrs.drape) lines.push(DRAPE_INSTRUCTIONS[attrs.drape]);
   return lines;
+}
+
+const LONG_HEM_LANDMARKS: ReadonlySet<GarmentHemLandmark> = new Set(['knee', 'mid-calf', 'ankle', 'floor']);
+
+/**
+ * 长下摆（膝以下）的刻意长度声明：图像模型对“卫衣/上装”有常规长度的类别先验，
+ * 不明确说“这是刻意为之，不要退回常规长度”，模型会照单品照把衣服缩短。
+ */
+export function describeSilhouetteOverrideEn(attrs: GarmentAttributes | undefined): string {
+  if (!attrs?.hemLandmark || !LONG_HEM_LANDMARKS.has(attrs.hemLandmark)) return '';
+  return 'This length is deliberate and must be drawn exactly: do not shorten the garment or fall back to the usual length for this garment type (for example a normal hip-length version), even if its photo or a typical example looks shorter.';
 }
 
 /** 试衣提示词里内搭露出部位的说法，例如 "collar and cuffs"。 */

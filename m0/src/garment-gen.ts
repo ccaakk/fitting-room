@@ -17,6 +17,7 @@ import type { RunRecorder } from './run-store.ts';
 import type { ProviderRunResult, WardrobeRunRecord } from './types.ts';
 import {
   describeGarmentShapeInstructionsEn,
+  describeSilhouetteOverrideEn,
   describeVisiblePartsEn,
   type GarmentAttributes,
 } from './garment-attributes.ts';
@@ -62,6 +63,7 @@ function buildBlueprintGarmentPrompt(
   const visibleParts = describeVisiblePartsEn(attributes?.visibleParts);
   const hint = occluded ? attributes?.reconstructionHint?.replace(/\s+/g, ' ').trim() : '';
   const shapeInstructions = describeGarmentShapeInstructionsEn(attributes);
+  const shapeOverride = describeSilhouetteOverrideEn(attributes);
   const detailBlock = detailCount === 0
     ? []
     : [
@@ -82,10 +84,12 @@ function buildBlueprintGarmentPrompt(
         ]
       : []),
     'Image 2 is the reference photo of the actual garment. Take colour, pattern, print, buttons, zipper, collar, fabric texture, weave or knit, thickness, natural folds and every design detail from Image 2; do not redesign them. The overall cut comes from Image 1, not from Image 2. Render the garment as real cloth with natural folds and drape, never flat like the diagram.',
+    'LENGTH AND SILHOUETTE OVERRIDE — Image 1\'s outline is deliberate even when it is unusually long for the garment type (for example a hoodie with its hem at mid-calf). Reproduce its full length exactly: do not shorten it to the usual length for this garment type, and do not let the cut or length of the garment in Image 2 pull it back to a standard hip-length or knee-length version.',
     ...(shapeInstructions.length > 0
       ? [
           'GARMENT SHAPE AND DRAPE — apply these together with the Image 1 silhouette:',
           ...shapeInstructions.map((line) => `- ${line}`),
+          ...(shapeOverride ? [`- ${shapeOverride}`] : []),
         ]
       : []),
     ...detailBlock,

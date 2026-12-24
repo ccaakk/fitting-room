@@ -914,6 +914,32 @@ test('relay prompt replaces prose overrides with a blueprint sheet block', () =>
   assert.match(legacy, /Image 2 \(a beige knitwear\)/);
 });
 
+test('relay prompt forces an unusually long blueprint hem (mid-calf hoodie) over the photo and category prior', () => {
+  const testCase = makeCase({
+    garmentImages: [{
+      asset: { url: 'https://example.com/hoodie.jpg' },
+      categories: ['tops'],
+      detail: 'a grey hoodie',
+      garmentAttributes: { fit: 'loose', silhouette: 'boxy', hemLandmark: 'mid-calf', sleeveLength: 'long' },
+    }],
+  });
+  const prompt = buildRelayPrompt(testCase, makeShapeContext([0]));
+  assert.match(prompt, /SHAPE BLUEPRINTS — GEOMETRY SOURCE, OUTLINE ONLY\./);
+  assert.match(prompt, /LENGTH AND SILHOUETTE OVERRIDE — HIGHEST PRIORITY FOR SHAPE\./);
+  assert.match(prompt, /for example a hoodie with its hem at mid-calf/);
+  assert.match(prompt, /never revert to the photo's proportions or to the typical category length/);
+  assert.match(prompt, /never shorten it to a standard hip-length or knee-length version/);
+  assert.match(prompt, /above all its length, follows its blueprint, not what the photo appears to show/);
+  assert.match(prompt, /halfway between the knee and the ankle/);
+  assert.match(prompt, /do not shorten the garment or fall back to the usual length for this garment type/);
+  // 覆盖句在单品列表之前（提前到 fit lines），而非只埋在末尾。
+  const fitIndex = prompt.indexOf('never shorten it to a standard hip-length or knee-length version');
+  const garmentListIndex = prompt.indexOf('- Image 2: a grey hoodie');
+  assert.ok(fitIndex > 0 && garmentListIndex > fitIndex);
+  assert.doesNotMatch(prompt, /overrides the reference photo/);
+  assert.doesNotMatch(prompt, /GARMENT FIT AND SHAPE — HIGHEST PRIORITY/);
+});
+
 
 test('prepareRelayShape builds one blueprint per clothing garment and skips accessories', async () => {
   const ready = await prepareRelayShape(makeCase({

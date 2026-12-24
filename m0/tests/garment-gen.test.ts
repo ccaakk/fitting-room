@@ -316,6 +316,22 @@ test('garment prompt with a blueprint puts shape on Image 1 and design on Image 
   assert.doesNotMatch(prompt, /overrides the cut visible in Image 1/);
 });
 
+test('garment blueprint prompt forces an unusually long outline (mid-calf hoodie) over the reference photo', () => {
+  const prompt = buildGarmentPrompt(
+    'hoodie',
+    'grey',
+    { fit: 'loose', silhouette: 'boxy', hemLandmark: 'mid-calf', sleeveLength: 'long' },
+    0,
+    { blueprint: true },
+  );
+  assert.match(prompt, /LENGTH AND SILHOUETTE OVERRIDE — Image 1's outline is deliberate/);
+  assert.match(prompt, /for example a hoodie with its hem at mid-calf/);
+  assert.match(prompt, /do not let the cut or length of the garment in Image 2 pull it back to a standard hip-length or knee-length version/);
+  assert.match(prompt, /halfway between the knee and the ankle/);
+  assert.match(prompt, /do not shorten the garment or fall back to the usual length for this garment type/);
+  assert.doesNotMatch(prompt, /overrides the cut visible in Image 1/);
+});
+
 test('buildGarmentRequest puts the blueprint first, then the source photo, then detail photos', () => {
   const blueprint = { bytes: Buffer.from([9, 9, 9]), mime: 'image/png' };
   const source = { bytes: Buffer.from([1, 2, 3]), mime: 'image/jpeg' };

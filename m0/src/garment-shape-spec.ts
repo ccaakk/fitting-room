@@ -25,6 +25,7 @@ const BODY = {
   waistY: 320,
   hipY: 415,
   kneeY: 660,
+  midCalfY: 760,
   ankleY: 860,
   floorY: 900,
   shoulderHalf: 92,
@@ -43,7 +44,7 @@ const HEM_Y: Record<string, number> = {
   hip: BODY.hipY + 8,
   'upper-thigh': 510,
   knee: BODY.kneeY,
-  'mid-calf': 760,
+  'mid-calf': BODY.midCalfY,
   ankle: BODY.ankleY,
   floor: BODY.floorY,
 };
@@ -273,7 +274,7 @@ function bodySvg(): string {
       return `<path d="M ${n(sx)} ${n(BODY.shoulderY + 10)} L ${n(ex)} ${n(BODY.wristY)}" fill="none" stroke="#c7ccd4" stroke-width="22" stroke-linecap="round"/>`;
     })
     .join('\n');
-  const guides = [BODY.shoulderY, BODY.bustY, BODY.waistY, BODY.hipY, BODY.kneeY, BODY.ankleY]
+  const guides = [BODY.shoulderY, BODY.bustY, BODY.waistY, BODY.hipY, BODY.kneeY, BODY.midCalfY, BODY.ankleY]
     .map(
       (y) =>
         `<line x1="24" y1="${y}" x2="${BLUEPRINT_WIDTH - 24}" y2="${y}" stroke="#dbe3ee" stroke-width="2" stroke-dasharray="10 8"/>`,
