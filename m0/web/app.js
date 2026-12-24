@@ -2627,6 +2627,7 @@
         button.addEventListener('click', () => {
           if (value === 'open') state.outerwearWear.delete(key);
           else state.outerwearWear.set(key, value);
+          persistSelectionSnapshot();
           renderOuterwearWear();
         });
         options.append(button);
@@ -2693,6 +2694,7 @@
       select.addEventListener('change', () => {
         if (select.value) state.bagCarry.set(key, select.value);
         else state.bagCarry.delete(key);
+        persistSelectionSnapshot();
       });
       row.append(select);
       list.append(row);
@@ -2764,6 +2766,7 @@
     renderOuterwearWear();
     renderBagCarry();
     syncComboOptions();
+    persistSelectionSnapshot();
     comboEl.textContent = '';
     const model = currentModel();
     const pose = selectedPose(model);
@@ -6648,6 +6651,173 @@
     window.visualViewport.addEventListener('scroll', reposition);
   }
 
+  const SELECTION_STORAGE_PREFIX = 'fr.tryon.selection.v1:';
+
+  function selectionStorageKey() {
+    return `${SELECTION_STORAGE_PREFIX}${state.me?.id ?? 'local'}`;
+  }
+
+  /** 把当前组合写入本地快照，刷新后恢复；无痕模式或配额不足时静默忽略。 */
+  function persistSelectionSnapshot() {
+    try {
+      const selectionOrder = selectionEntries()
+        .filter((entry) => entry.kind === 'builtin' || entry.kind === 'wardrobe')
+        .map((entry) => ({ kind: entry.kind, id: entry.id }));
+      const snapshot = {
+        version: 1,
+        personId: state.personId ?? null,
+        poseByModel: state.poseByModel,
+        selectionOrder,
+        wardrobeVariantChoice: Object.fromEntries(state.wardrobeVariantChoice),
+        layerOverrides: Object.fromEntries(state.layerOverrides),
+        outerwearWear: Object.fromEntries(state.outerwearWear),
+        bagCarry: Object.fromEntries(state.bagCarry),
+        resolvedLayers: Object.fromEntries(state.resolvedLayers),
+      };
+      window.localStorage.setItem(selectionStorageKey(), JSON.stringify(snapshot));
+    } catch {
+      // 本地存储不可用不影响当前操作。
+    }
+  }
+
+  function readSelectionSnapshot() {
+    try {
+      const raw = window.localStorage.getItem(selectionStorageKey());
+      if (!raw) return undefined;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || parsed.version !== 1) return undefined;
+      return parsed;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 已选单品可能不在 bootstrap 第一页；按 id 补拉，404/失败返回 undefined。 */
+  async function fetchWardrobeItem(id) {
+    try {
+      const response = await apiFetch(`/api/wardrobe/${encodeURIComponent(id)}`);
+      if (!response.ok) return undefined;
+      const data = await response.json().catch(() => ({}));
+      return data.item && data.item.id === id ? data.item : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function isPlainRecord(value) {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  /**
+   * 启动时恢复上次已选组合：模特/姿势、内置与衣柜单品、配色、层次和穿法。
+   * 失效或缺失的条目静默跳过，按现有槽位/层次规则重新校验，不弹确认框。
+   */
+  async function restoreSelection() {
+    try {
+      const saved = readSelectionSnapshot();
+      if (!saved) return;
+
+      // 模特与各模特选中的姿势：只恢复仍存在的模特和有效姿势。
+      const savedPoses = isPlainRecord(saved.poseByModel) ? saved.poseByModel : {};
+      for (const [modelId, poseId] of Object.entries(savedPoses)) {
+        if (typeof poseId !== 'string') continue;
+        const model = state.models.find((item) => item.id === modelId);
+        if (model && model.poses.some((pose) => pose.id === poseId)) {
+          state.poseByModel[modelId] = poseId;
+        }
+      }
+      if (typeof saved.personId === 'string' && state.models.some((model) => model.id === saved.personId)) {
+        state.personId = saved.personId;
+      }
+
+      const savedOrder = Array.isArray(saved.selectionOrder) ? saved.selectionOrder : [];
+      const order = savedOrder
+        .filter((entry) => entry && (entry.kind === 'builtin' || entry.kind === 'wardrobe') && typeof entry.id === 'string');
+
+      // 衣柜单品不在 bootstrap 第一页时按 id 补拉进索引。
+      const missingWardrobeIds = [
+        ...new Set(
+          order
+            .filter((entry) => entry.kind === 'wardrobe' && !state.wardrobeIndex.has(entry.id))
+            .map((entry) => entry.id),
+        ),
+      ];
+      if (missingWardrobeIds.length > 0) {
+        await Promise.all(
+          missingWardrobeIds.map(async (id) => {
+            const item = await fetchWardrobeItem(id);
+            if (item) state.wardrobeIndex.set(id, item);
+          }),
+        );
+      }
+
+      const savedOverrides = isPlainRecord(saved.layerOverrides) ? saved.layerOverrides : {};
+      const savedResolved = isPlainRecord(saved.resolvedLayers) ? saved.resolvedLayers : {};
+      // 按原选择顺序重放，复用槽位冲突与上装层次编排；冲突或超限时保留先恢复的。
+      for (const entry of order) {
+        let category;
+        let attributes;
+        let key;
+        if (entry.kind === 'builtin') {
+          const garment = state.garments.find((item) => item.id === entry.id);
+          if (!garment || state.garmentIds.has(entry.id)) continue;
+          category = garment.category;
+          attributes = garment.garmentAttributes;
+          key = `builtin:${entry.id}`;
+        } else {
+          const item = state.wardrobeIndex.get(entry.id);
+          if (!item || state.wardrobeIds.has(entry.id)) continue;
+          category = categoryOfWardrobeItem(item);
+          attributes = item.garmentAttributes;
+          key = `wardrobe:${entry.id}`;
+        }
+        const savedFixed = savedOverrides[key];
+        const savedPrev = savedResolved[key];
+        const plan = planSelectionAddition(category, attributes, key, {
+          ...(savedPrev === 0 || savedPrev === 1 || savedPrev === 2 ? { previous: savedPrev } : {}),
+          ...(savedFixed === 0 || savedFixed === 1 || savedFixed === 2 ? { fixed: savedFixed } : {}),
+        });
+        if (!plan || plan.victims.length > 0) continue;
+        if (totalGarments() >= state.maxGarments) continue;
+        if (entry.kind === 'builtin') state.garmentIds.add(entry.id);
+        else state.wardrobeIds.add(entry.id);
+        if (plan.placement) applyLayerPlacement(plan.placement);
+        if (savedFixed === 0 || savedFixed === 1 || savedFixed === 2) state.layerOverrides.set(key, savedFixed);
+        if (savedPrev === 0 || savedPrev === 1 || savedPrev === 2) state.resolvedLayers.set(key, savedPrev);
+      }
+
+      // 配色选择：仅已选衣柜条目且配色仍存在。
+      const savedVariants = isPlainRecord(saved.wardrobeVariantChoice) ? saved.wardrobeVariantChoice : {};
+      for (const [itemId, variantId] of Object.entries(savedVariants)) {
+        if (!state.wardrobeIds.has(itemId) || typeof variantId !== 'string') continue;
+        const item = wardrobeItemById(itemId);
+        if (item && variantsOfItem(item).some((variant) => variant.id === variantId)) {
+          state.wardrobeVariantChoice.set(itemId, variantId);
+        }
+      }
+
+      // 本次搭配选项：先写入，随后 cleanupLayerState 和 render* 会清掉失效项。
+      const allowedWear = new Set(OUTERWEAR_WEAR_OPTIONS.map(([value]) => value));
+      const savedWear = isPlainRecord(saved.outerwearWear) ? saved.outerwearWear : {};
+      for (const [key, style] of Object.entries(savedWear)) {
+        if (typeof style === 'string' && allowedWear.has(style)) state.outerwearWear.set(key, style);
+      }
+      const allowedCarry = new Set(BAG_CARRY_OPTIONS.map(([value]) => value).filter(Boolean));
+      const savedCarry = isPlainRecord(saved.bagCarry) ? saved.bagCarry : {};
+      for (const [key, style] of Object.entries(savedCarry)) {
+        if (typeof style === 'string' && allowedCarry.has(style)) state.bagCarry.set(key, style);
+      }
+
+      cleanupLayerState();
+      const upper = selectedUpperEntries();
+      if (upper.length > 0) {
+        applyLayerPlacement(layerPlanner.solve(buildUpperPlannerItems(upper)) ?? {});
+      }
+    } catch {
+      // 快照损坏或恢复失败时按空选择启动。
+    }
+  }
+
   async function boot() {
     try {
       const response = await apiFetch('/api/bootstrap');
@@ -6690,6 +6860,7 @@
       if (data.me) state.me = data.me;
       applyHostedVisibility();
       hideAuthGate();
+      await restoreSelection();
 
       syncColorOptions();
       fillSubcategorySelect($('upload-subcategory'), { placeholder: '请选择衣服品类' });

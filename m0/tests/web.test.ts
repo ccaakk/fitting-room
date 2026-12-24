@@ -680,6 +680,13 @@ test('preview server edits wardrobe items with cache-busted images', async () =>
     assert.equal(traversal.status, 404);
     const extraPath = await jsonRequest(port, 'PUT', `/api/wardrobe/${id}/extra`, { subcategory: 'tshirt' });
     assert.equal(extraPath.status, 404);
+    // 刷新恢复选择时按 id 补拉第一页之外的衣柜条目。
+    const fetched = await jsonRequest(port, 'GET', `/api/wardrobe/${id}`);
+    assert.equal(fetched.status, 200);
+    assert.equal(fetched.json.item.id, id);
+    assert.equal(fetched.json.item.subcategory, 'tshirt');
+    assert.equal((await jsonRequest(port, 'GET', '/api/wardrobe/wd-missing')).status, 404);
+    assert.equal((await jsonRequest(port, 'GET', '/api/wardrobe/..%2Fitems.json')).status, 404);
 
     const badBody = await jsonRequest(port, 'PUT', `/api/wardrobe/${id}`, {
       subcategory: 'tshirt',

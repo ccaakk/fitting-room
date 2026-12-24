@@ -2970,6 +2970,13 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
     const itemMatch = /^\/api\/wardrobe\/([^/]+)$/.exec(path);
     if (itemMatch) {
       const id = decodeURIComponent(itemMatch[1]!);
+      if (req.method === 'GET') {
+        const wardrobe = requireWardrobe(deps);
+        const item = wardrobe.get(id);
+        if (!item) throw new WebError('衣柜里没有这件衣服', 404);
+        sendJson(res, 200, { item: wardrobePayload(item) });
+        return;
+      }
       if (req.method === 'PUT') {
         await handleWardrobeUpdate(req, res, id, deps);
         return;
