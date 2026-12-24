@@ -440,6 +440,20 @@
           <button type="button" class="primary small" id="pose-custom-generate">生成自定义动作</button>
         </div>
       </div>
+      <section class="import-pose" aria-labelledby="pose-import-title">
+        <h3 class="import-pose-title" id="pose-import-title">或者：从手机导入照片</h3>
+        <p class="hint">拍照或从相册选一张。照片会直接成为这个模特的一个新姿势，可用来试衣、可删除；不调用 AI，不产生费用，也不会修改模特的原始全身照。请确认是同一位模特本人。</p>
+        <p class="hint" id="pose-import-studio-note" hidden>棚拍模特的导入照片不会变成白底，也不会替换已有的白底默认姿势，只作为额外姿势并列显示。</p>
+        <label class="import-pose-picker">选择或拍摄照片
+          <input type="file" id="pose-import-file" accept="image/*" />
+        </label>
+        <div class="import-pose-preview" id="pose-import-preview" hidden></div>
+        <div class="import-pose-actions">
+          <span class="hint" id="pose-import-note" role="status" hidden></span>
+          <button type="button" class="primary small" id="pose-import-submit" disabled>导入为新姿势</button>
+        </div>
+        <p class="error" id="pose-import-error" hidden></p>
+      </section>
       <div id="pose-error" class="error" hidden></div>
       <div class="pose-modal-foot">
         <span id="pose-cost" class="muted"></span>

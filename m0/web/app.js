@@ -1046,7 +1046,10 @@
         remove.title = '删除这个姿势';
         remove.setAttribute('aria-label', `删除姿势 ${pose.label}`);
         remove.addEventListener('click', async () => {
-          if (!window.confirm(`删除姿势“${pose.label}”？之后可以重新生成一版。`)) return;
+          const confirmText = pose.presetId === IMPORTED_POSE_PRESET_ID
+            ? `删除导入的姿势“${pose.label}”？删除后需要重新导入才能恢复，不影响模特原图。`
+            : `删除姿势“${pose.label}”？之后可以重新生成一版。`;
+          if (!window.confirm(confirmText)) return;
           try {
             const response = await apiFetch(`/api/models/${encodeURIComponent(model.id)}/poses/${encodeURIComponent(pose.id)}`, {
               method: 'DELETE',
@@ -4587,7 +4590,17 @@
   const poseCustomCount = $('pose-custom-count');
   const poseCustomGenerate = $('pose-custom-generate');
   const poseCustomSource = $('pose-custom-source');
+  const poseImportFile = $('pose-import-file');
+  const poseImportPreview = $('pose-import-preview');
+  const poseImportSubmit = $('pose-import-submit');
+  const poseImportNote = $('pose-import-note');
+  const poseImportError = $('pose-import-error');
+  const poseImportStudioNote = $('pose-import-studio-note');
   const POSE_CUSTOM_MAX = 200;
+  /** 与后端 IMPORTED_POSE_PRESET_ID 保持一致：手机导入照片的 presetId。 */
+  const IMPORTED_POSE_PRESET_ID = 'imported';
+  /** 导入照片的状态：busy 时（压缩/上传在途）禁用控件，避免连选覆盖。 */
+  const poseImport = { dataUrl: '', fileName: '', busy: false };
 
   /** 当前模特（或指定模特）的最近一次姿势后台任务。 */
   function poseJobFor(modelId) {
@@ -4718,6 +4731,158 @@
     }
   }
 
+  function setPoseImportError(message) {
+    if (!poseImportError) return;
+    poseImportError.textContent = message || '';
+    poseImportError.hidden = !message;
+  }
+
+  /** 清空导入区；上传在途时不要调用。keepNote 保留成功提示。 */
+  function resetPoseImport({ keepNote = false } = {}) {
+    poseImport.dataUrl = '';
+    poseImport.fileName = '';
+    if (poseImportFile) {
+      poseImportFile.value = '';
+      poseImportFile.disabled = false;
+    }
+    if (poseImportPreview) {
+      poseImportPreview.textContent = '';
+      poseImportPreview.hidden = true;
+    }
+    if (poseImportSubmit) {
+      poseImportSubmit.disabled = true;
+      poseImportSubmit.textContent = '导入为新姿势';
+    }
+    if (!keepNote && poseImportNote) {
+      poseImportNote.textContent = '';
+      poseImportNote.hidden = true;
+    }
+    setPoseImportError('');
+  }
+
+  function renderPoseImportPreview() {
+    if (!poseImportPreview) return;
+    poseImportPreview.textContent = '';
+    if (!poseImport.dataUrl) {
+      poseImportPreview.hidden = true;
+      return;
+    }
+    const img = document.createElement('img');
+    img.src = poseImport.dataUrl;
+    img.alt = poseImport.fileName || '待导入照片';
+    poseImportPreview.append(img, el('span', 'import-pose-filename', poseImport.fileName || '照片'));
+    poseImportPreview.hidden = false;
+  }
+
+  /** 选中照片后就地压缩成 JPEG data URL（与提交的是同一份），预览确认后再点导入。 */
+  async function handlePoseImportFile() {
+    const model = currentModel();
+    if (!model || model.builtin || poseImport.busy) return;
+    const file = poseImportFile?.files?.[0];
+    if (!file) return;
+    setPoseImportError('');
+    if (poseImportNote) {
+      poseImportNote.textContent = '';
+      poseImportNote.hidden = true;
+    }
+    // 部分手机文件选择器给出的 type 为空，不在这里拒绝，交给后面的解码器判断。
+    if (file.type && !file.type.startsWith('image/')) {
+      setPoseImportError('请选择一张图片');
+      if (poseImportFile) poseImportFile.value = '';
+      return;
+    }
+
+    poseImport.busy = true;
+    poseImport.dataUrl = '';
+    poseImport.fileName = file.name || '照片';
+    if (poseImportFile) poseImportFile.disabled = true;
+    if (poseImportSubmit) poseImportSubmit.disabled = true;
+    if (poseImportNote) {
+      poseImportNote.textContent = '正在处理照片…';
+      poseImportNote.hidden = false;
+    }
+    try {
+      const dataUrl = await readImageForUpload(file, 2048);
+      poseImport.dataUrl = dataUrl;
+      poseImport.busy = false;
+      renderPoseImportPreview();
+      if (poseImportSubmit) poseImportSubmit.disabled = false;
+      if (poseImportNote) poseImportNote.textContent = '选好了，点右边按钮导入。';
+    } catch (error) {
+      poseImport.busy = false;
+      poseImport.dataUrl = '';
+      poseImport.fileName = '';
+      if (poseImportFile) poseImportFile.value = '';
+      if (poseImportPreview) {
+        poseImportPreview.textContent = '';
+        poseImportPreview.hidden = true;
+      }
+      if (poseImportNote) {
+        poseImportNote.textContent = '';
+        poseImportNote.hidden = true;
+      }
+      const reason = error instanceof Error ? error.message : '';
+      setPoseImportError(`这张照片无法读取${reason ? `（${reason}）` : ''}，请换成 JPEG / PNG，或截图后再试`);
+    } finally {
+      if (poseImportFile) poseImportFile.disabled = false;
+    }
+  }
+
+  /** 把已选照片直接登记为姿势：不调用 AI、不产生费用，也不进后台任务表。 */
+  async function importPosePhoto() {
+    const model = currentModel();
+    if (!model || model.builtin || poseImport.busy || !poseImport.dataUrl) return;
+    const modelId = model.id;
+
+    poseImport.busy = true;
+    setPoseImportError('');
+    if (poseImportSubmit) {
+      poseImportSubmit.disabled = true;
+      poseImportSubmit.textContent = '导入中…';
+    }
+    if (poseImportFile) poseImportFile.disabled = true;
+    if (poseImportNote) {
+      poseImportNote.textContent = '';
+      poseImportNote.hidden = true;
+    }
+
+    try {
+      const response = await apiFetch(`/api/models/${encodeURIComponent(modelId)}/poses/import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dataUrl: poseImport.dataUrl }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `导入失败 HTTP ${response.status}`);
+
+      const target = state.models.find((item) => item.id === modelId);
+      if (target && data.pose) {
+        target.poses = target.poses.filter((pose) => pose.id !== data.pose.id);
+        target.poses.push(data.pose);
+        if (typeof data.sourcePoseId === 'string' && data.sourcePoseId) target.sourcePoseId = data.sourcePoseId;
+        state.poseByModel[modelId] = data.pose.id;
+        renderModels();
+        renderPoses();
+        renderCombo();
+        updateStart();
+      }
+      poseImport.busy = false;
+      resetPoseImport({ keepNote: true });
+      if (poseImportNote && target && data.pose && currentModel()?.id === modelId) {
+        poseImportNote.textContent = `已导入为「${data.pose.label || '新姿势'}」，并设为当前姿势。不产生费用。`;
+        poseImportNote.hidden = false;
+      }
+    } catch (error) {
+      poseImport.busy = false;
+      if (poseImportSubmit) {
+        poseImportSubmit.disabled = false;
+        poseImportSubmit.textContent = '导入为新姿势';
+      }
+      if (poseImportFile) poseImportFile.disabled = false;
+      setPoseImportError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
   function presetGenerated(model, presetId) {
     return model.poses.some((pose) => pose.presetId === presetId);
   }
@@ -4835,8 +5000,10 @@
     }
     poseError.hidden = true;
     poseError.textContent = '';
-    const freshStudio = model.style === 'studio' && model.poses.length === 0;
+    const freshStudio = model.style === 'studio' && !model.poses.some((pose) => pose.presetId !== IMPORTED_POSE_PRESET_ID);
     $('pose-modal-title').textContent = `${model.name} · ${freshStudio ? '生成棚拍套图' : '生成新姿势'}`;
+    if (!poseImport.busy) resetPoseImport();
+    if (poseImportStudioNote) poseImportStudioNote.hidden = model.style !== 'studio';
     const baseHint = model.style === 'studio'
       ? '每张都从上传原图单独生成：保持脸、发型、肤色和体型，换成纯白棚拍背景、纯白圆领 T 恤、深色直筒长裤和白鞋，再切换站姿；原图只作参考，不会出现在姿势里。通用编辑模型不能保证完全像本人，生成后请先看效果再使用；点开始后会转到后台生成，可以关掉弹窗做别的，回来再看结果。'
       : '每张都从原始全身照单独生成，保持脸、体型、衣服和背景不变，只改站姿。通用编辑模型不能保证完全像本人，生成后请先看效果再使用；点开始后会转到后台生成，可以关掉弹窗做别的，回来再看结果。';
@@ -4961,6 +5128,16 @@
   if (poseCustomGenerate) {
     poseCustomGenerate.addEventListener('click', () => {
       void generateCustomPose();
+    });
+  }
+  if (poseImportFile) {
+    poseImportFile.addEventListener('change', () => {
+      void handlePoseImportFile();
+    });
+  }
+  if (poseImportSubmit) {
+    poseImportSubmit.addEventListener('click', () => {
+      void importPosePhoto();
     });
   }
 

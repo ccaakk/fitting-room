@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
-import { ModelStore, ModelError, normalizeModelName } from '../src/models.ts';
-import { makeCustomPosePreset } from '../src/model-presets.ts';
+import { ModelStore, ModelError, MAX_IMPORTED_POSES_PER_MODEL, normalizeModelName } from '../src/models.ts';
+import { findPosePreset, IMPORTED_POSE_PRESET_ID, makeCustomPosePreset, POSE_PRESETS } from '../src/model-presets.ts';
 import type { AssetMap } from '../src/types.ts';
 
 const ASSETS: AssetMap = {
@@ -264,4 +264,100 @@ test('builtin pose manifest only accepts existing files inside fixtures/models',
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('imported poses are stored as plain photos without touching the source', async () => {
+  const { dir, store } = tempStore();
+  try {
+    const model = await store.add({ name: '导入测试' }, await tinyJpeg());
+    const sourceBefore = readFileSync(store.resolveReference(model.id)!);
+
+    const first = await store.addImportedPose(model.id, await tinyJpeg());
+    assert.equal(first.presetId, 'imported');
+    assert.equal(first.label, '导入照片 1');
+    assert.equal(first.source, false);
+    assert.equal(first.generated, false);
+    assert.equal(first.customPrompt, undefined);
+    assert.ok(store.resolveImage(model.id, first.id));
+    assert.equal(store.get(model.id)?.sourcePoseId, model.sourcePoseId);
+    assert.deepEqual(readFileSync(store.resolveReference(model.id)!), sourceBefore);
+    assert.equal(store.hasPreset(model.id, 'side-45'), false);
+
+    const second = await store.addImportedPose(model.id, await tinyJpeg());
+    assert.notEqual(second.id, first.id);
+    assert.equal(second.label, '导入照片 2');
+
+    // 导入不占用预设：之后照常生成预设。
+    const side = store.addGeneratedPose(model.id, 'side-45', await tinyJpeg());
+    assert.equal(side.presetId, 'side-45');
+
+    // 删掉中间的导入图，再导入仍是最大编号 + 1，不重名。
+    assert.equal(store.removePose(model.id, first.id), true);
+    assert.equal(store.resolveImage(model.id, first.id), undefined);
+    assert.ok(store.resolveImage(model.id, model.sourcePoseId));
+    const third = await store.addImportedPose(model.id, await tinyJpeg());
+    assert.equal(third.label, '导入照片 3');
+
+    const reloaded = new ModelStore(dir, ASSETS, null);
+    const poses = reloaded.get(model.id)?.poses ?? [];
+    assert.equal(poses.filter((pose) => pose.presetId === 'imported').length, 2);
+    assert.ok(poses.some((pose) => pose.id === third.id && pose.generated === false && pose.source === false));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('imported poses reject bad input, builtin models and enforce the quota', async () => {
+  const { dir, store } = tempStore();
+  try {
+    const model = await store.add({ name: '配额测试' }, await tinyJpeg());
+    await assert.rejects(
+      () => store.addImportedPose('md-missing', Buffer.from([1])),
+      (error: unknown) => error instanceof ModelError && error.status === 404,
+    );
+    await assert.rejects(
+      () => store.addImportedPose('modelFemale', Buffer.from([1])),
+      (error: unknown) => error instanceof ModelError && error.status === 409,
+    );
+    await assert.rejects(() => store.addImportedPose(model.id, Buffer.alloc(0)), /照片/);
+    await assert.rejects(() => store.addImportedPose(model.id, Buffer.from('not an image')), /不是可识别的图片/);
+    assert.equal(store.get(model.id)?.poses.length, 1);
+
+    for (let index = 0; index < MAX_IMPORTED_POSES_PER_MODEL; index += 1) {
+      await store.addImportedPose(model.id, await tinyJpeg());
+    }
+    const overflow = await tinyJpeg();
+    await assert.rejects(
+      () => store.addImportedPose(model.id, overflow),
+      (error: unknown) => error instanceof ModelError && error.status === 409 && /20/.test(error.message),
+    );
+    const first = store.get(model.id)!.poses.find((pose) => pose.presetId === 'imported')!;
+    assert.equal(store.removePose(model.id, first.id), true);
+    await store.addImportedPose(model.id, await tinyJpeg());
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('imported poses only fill an empty default pose and never replace studio front', async () => {
+  const { dir, store } = tempStore();
+  try {
+    const studio = await store.add({ name: '棚拍导入' }, await tinyJpeg(), { style: 'studio' });
+    assert.equal(studio.sourcePoseId, '');
+    const imported = await store.addImportedPose(studio.id, await tinyJpeg());
+    assert.equal(store.get(studio.id)?.sourcePoseId, imported.id);
+    const front = store.addGeneratedPose(studio.id, 'studio-front', await tinyJpeg());
+    assert.equal(store.get(studio.id)?.sourcePoseId, front.id);
+    await store.addImportedPose(studio.id, await tinyJpeg());
+    assert.equal(store.get(studio.id)?.sourcePoseId, front.id);
+    assert.ok(store.resolveReference(studio.id));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('imported pose id is reserved and not an AI-generatable preset', () => {
+  assert.equal(IMPORTED_POSE_PRESET_ID, 'imported');
+  assert.equal(findPosePreset(IMPORTED_POSE_PRESET_ID), undefined);
+  assert.equal(POSE_PRESETS.some((preset) => preset.id === IMPORTED_POSE_PRESET_ID), false);
 });

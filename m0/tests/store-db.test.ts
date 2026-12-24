@@ -77,6 +77,33 @@ test('models persist to the database per user and isolate users', async () => {
   }
 });
 
+test('imported poses round-trip through the database per user', async () => {
+  const ctx = await setup();
+  try {
+    const aliceModels = createUserModelStore(ctx.db, ctx.dir, ctx.alice, {});
+    const model = await aliceModels.add({ name: '导入模特' }, await tinyJpeg(), { style: 'original' });
+    const imported = await aliceModels.addImportedPose(model.id, await tinyJpeg('#00ff00'));
+
+    const reloaded = createUserModelStore(ctx.db, ctx.dir, ctx.alice, {});
+    const stored = reloaded.get(model.id)?.poses.find((pose) => pose.id === imported.id);
+    assert.ok(stored);
+    assert.equal(stored.presetId, 'imported');
+    assert.equal(stored.label, '导入照片 1');
+    assert.equal(stored.generated, false);
+    assert.equal(stored.source, false);
+    assert.ok(reloaded.resolveImage(model.id, imported.id));
+
+    const bobModels = createUserModelStore(ctx.db, ctx.dir, ctx.bob, {});
+    assert.equal(bobModels.get(model.id), undefined);
+
+    assert.equal(reloaded.removePose(model.id, imported.id), true);
+    const afterDelete = createUserModelStore(ctx.db, ctx.dir, ctx.alice, {});
+    assert.equal(afterDelete.get(model.id)?.poses.some((pose) => pose.id === imported.id), false);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
 test('wardrobe persists to the database per user and isolates users', async () => {
   const ctx = await setup();
   try {

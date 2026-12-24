@@ -2834,3 +2834,198 @@ test('preview server manages wardrobe variants through item-scoped routes', asyn
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('preview server imports a photo as a pose without calling AI or recording budget', async () => {
+  mkdirSync(RUNS_DIR, { recursive: true });
+  const dir = mkdtempSync(join(RUNS_DIR, 'test-pose-import-'));
+  const models = new ModelStore(dir, ASSETS, null);
+  const generateCalls: string[] = [];
+  const tryonCalls: Array<{ personFile?: string }> = [];
+  const fakeRecord: RunRecord = {
+    kind: 'tryon',
+    runId: 'web-import-run',
+    caseId: 'web-import',
+    provider: 'relay',
+    mode: 'single',
+    startedAt: '2026-12-21T00:00:00.000Z',
+    finishedAt: '2026-12-21T00:00:30.000Z',
+    durationMs: 30_000,
+    status: 'succeeded',
+    estimatedCostCny: 0.05,
+    estimatedSummary: '中转 single · 导入姿势测试',
+  };
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    execute: async (plan, _config, assets) => {
+      const ref = plan.testCase.person;
+      const file = typeof ref === 'string' ? assets[ref]?.file : undefined;
+      tryonCalls.push({ personFile: file });
+      return { ...fakeRecord, caseId: plan.testCase.id };
+    },
+    generatePose: async ({ modelId, preset, style }) => {
+      generateCalls.push(preset.id);
+      const record: PoseRunRecord = {
+        kind: 'pose',
+        runId: `pose-test-${preset.id}`,
+        modelId,
+        presetId: preset.id,
+        style,
+        provider: 'relay',
+        startedAt: '2026-12-21T00:00:00.000Z',
+        finishedAt: '2026-12-21T00:00:10.000Z',
+        durationMs: 10_000,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        estimatedSummary: '导入测试姿势',
+      };
+      return { record, image: await tinyJpeg('#00ff00') };
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const created = await jsonRequest(port, 'POST', '/api/models', {
+      name: '导入姿势的我',
+      dataUrl: await jpegDataUrl('#336699'),
+    });
+    assert.equal(created.status, 200);
+    const model = created.json.model;
+    const jobsBefore = await jsonRequest(port, 'GET', '/api/pose-jobs');
+
+    const imported = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses/import`, {
+      dataUrl: await jpegDataUrl('#00ff00'),
+    });
+    assert.equal(imported.status, 200);
+    const pose = imported.json.pose;
+    assert.equal(pose.presetId, 'imported');
+    assert.equal(pose.generated, false);
+    assert.equal(pose.source, false);
+    assert.equal(pose.label, '导入照片 1');
+    assert.equal(imported.json.sourcePoseId, 'source');
+    assert.equal(generateCalls.length, 0);
+    assert.equal((await jsonRequest(port, 'GET', pose.mediaUrl)).status, 200);
+
+    const jobsAfter = await jsonRequest(port, 'GET', '/api/pose-jobs');
+    assert.deepEqual(jobsAfter.json.jobs, jobsBefore.json.jobs);
+    assert.deepEqual(jobsAfter.json.budget, jobsBefore.json.budget);
+
+    const again = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses/import`, {
+      dataUrl: await jpegDataUrl('#0000ff'),
+    });
+    assert.equal(again.status, 200);
+    assert.equal(again.json.pose.label, '导入照片 2');
+    assert.notEqual(again.json.pose.id, pose.id);
+
+    // 导入的 presetId 不是 AI 预设，生成接口不接受；正常预设照常生成。
+    const importedAsAi = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { presetId: 'imported' });
+    assert.equal(importedAsAi.status, 400);
+    const generated = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { presetId: 'side-45' });
+    assert.equal(generated.status, 200);
+    assert.deepEqual(generateCalls, ['side-45']);
+
+    const tryon = await jsonRequest(port, 'POST', '/api/tryon', {
+      personId: model.id,
+      poseId: pose.id,
+      garmentIds: ['topTee'],
+    });
+    assert.equal(tryon.status, 200);
+    assert.match(tryonCalls[0]!.personFile ?? '', /-person\.jpg$/);
+
+    const deleted = await jsonRequest(port, 'DELETE', `/api/models/${model.id}/poses/${pose.id}`);
+    assert.equal(deleted.status, 200);
+    assert.equal(deleted.json.sourcePoseId, 'source');
+    assert.equal((await jsonRequest(port, 'GET', pose.mediaUrl)).status, 404);
+
+    assert.equal((await jsonRequest(port, 'POST', '/api/models/modelFemale/poses/import', {
+      dataUrl: await jpegDataUrl('#00ff00'),
+    })).status, 409);
+    assert.equal((await jsonRequest(port, 'POST', '/api/models/md-missing/poses/import', {
+      dataUrl: await jpegDataUrl('#00ff00'),
+    })).status, 404);
+    assert.equal((await jsonRequest(port, 'POST', `/api/models/${model.id}/poses/import`, {})).status, 400);
+    assert.equal((await jsonRequest(port, 'POST', `/api/models/${model.id}/poses/import`, {
+      dataUrl: 'data:text/plain;base64,aGVsbG8=',
+    })).status, 400);
+    const badBytes = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses/import`, {
+      dataUrl: `data:image/jpeg;base64,${Buffer.from('not an image').toString('base64')}`,
+    });
+    assert.equal(badBytes.status, 400);
+    assert.equal(models.get(model.id)?.poses.filter((item) => item.presetId === 'imported').length, 1);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pose import still works while an AI pose job is running for the same model', async () => {
+  mkdirSync(RUNS_DIR, { recursive: true });
+  const dir = mkdtempSync(join(RUNS_DIR, 'test-pose-import-job-'));
+  const models = new ModelStore(dir, ASSETS, null);
+  let release: (() => void) | undefined;
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    execute: async () => {
+      throw new Error('不应该调用试衣');
+    },
+    generatePose: async ({ modelId, preset, style }) => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const record: PoseRunRecord = {
+        kind: 'pose',
+        runId: `pose-job-${preset.id}`,
+        modelId,
+        presetId: preset.id,
+        style,
+        provider: 'relay',
+        startedAt: '2026-12-21T00:00:00.000Z',
+        finishedAt: '2026-12-21T00:00:10.000Z',
+        durationMs: 10_000,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        estimatedSummary: '后台任务姿势',
+      };
+      return { record, image: await tinyJpeg('#ff00ff') };
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const created = await jsonRequest(port, 'POST', '/api/models', {
+      name: '并行导入的我',
+      dataUrl: await jpegDataUrl('#336699'),
+    });
+    const model = created.json.model;
+
+    const started = await jsonRequest(port, 'POST', `/api/models/${model.id}/pose-jobs`, { presetIds: ['walking'] });
+    assert.equal(started.status, 200);
+    assert.equal(started.json.job.active, true);
+
+    const imported = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses/import`, {
+      dataUrl: await jpegDataUrl('#00ff00'),
+    });
+    assert.equal(imported.status, 200);
+    assert.equal(imported.json.pose.presetId, 'imported');
+
+    release?.();
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      const presetIds = models.get(model.id)?.poses.map((pose) => pose.presetId) ?? [];
+      if (presetIds.includes('walking')) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const poses = models.get(model.id)?.poses.map((pose) => pose.presetId) ?? [];
+    assert.ok(poses.includes('imported'));
+    assert.ok(poses.includes('walking'));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

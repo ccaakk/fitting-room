@@ -65,6 +65,12 @@ export const MAX_CUSTOM_POSE_PROMPT_LENGTH = 200;
 /** 自定义动作在存储里的统一 presetId。 */
 export const CUSTOM_POSE_PRESET_ID = 'custom';
 
+/**
+ * 用户直接从手机导入的照片姿势在存储里的 presetId。
+ * 故意不放进 POSE_PRESETS：findPosePreset 查不到它，AI 生成/任务接口不会接受它，也不占用预设去重。
+ */
+export const IMPORTED_POSE_PRESET_ID = 'imported';
+
 /** 外部传入的自定义动作标签最大长度（如照片识别出的中文动作名）。 */
 export const MAX_CUSTOM_POSE_LABEL_LENGTH = 20;
 

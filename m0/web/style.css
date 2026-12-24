@@ -2325,6 +2325,82 @@ button.ghost:disabled {
   font-size: 12px;
 }
 
+/* 从手机导入照片作为姿势 */
+.import-pose {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--line);
+}
+
+.import-pose-title {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.import-pose-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 4px;
+  background: var(--paper);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.import-pose-picker input {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  font-size: 12px;
+}
+
+.import-pose-preview {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.import-pose-preview img {
+  width: 80px;
+  max-height: 120px;
+  object-fit: contain;
+  border-radius: 2px;
+  border: 1px solid var(--line);
+  background: var(--well);
+}
+
+.import-pose-filename {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+.import-pose-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.import-pose-actions .hint {
+  font-size: 12px;
+}
+
+#pose-import-error {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  font-size: 12px;
+}
+
 .pose-modal-foot {
   display: flex;
   align-items: center;

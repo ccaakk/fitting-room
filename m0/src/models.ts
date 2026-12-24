@@ -3,7 +3,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { loadAssets } from './assets.ts';
 import { ROOT } from './config.ts';
 import { normalizeUploadImage } from './image-prep.ts';
-import { findPosePreset, type PosePreset } from './model-presets.ts';
+import { findPosePreset, IMPORTED_POSE_PRESET_ID, type PosePreset } from './model-presets.ts';
 import type { AssetMap } from './types.ts';
 
 export const MODELS_DIR = join(ROOT, 'models');
@@ -19,7 +19,7 @@ export const BUILTIN_MODEL_DEFS = [
 
 export interface ModelPose {
   id: string;
-  /** 生成时使用的姿势预设；内置正面图和导入原图是 `front` / `source`，自定义动作为 `custom`。 */
+  /** 生成时使用的姿势预设；内置正面图和导入原图是 `front` / `source`，自定义动作为 `custom`，手机导入照片为 `imported`。 */
   presetId: string;
   label: string;
   /** 相对 m0 的路径；测试临时目录可能落在 m0 外，所以用绝对路径。 */
@@ -27,11 +27,14 @@ export interface ModelPose {
   createdAt?: string;
   /** 导入的原始全身照，不可删除。 */
   source: boolean;
-  /** 由姿势生成流程产出（区别于随项目提供的内置图）。 */
+  /** 由姿势生成流程产出（区别于随项目提供的内置图和手机导入的照片）。 */
   generated: boolean;
   /** 自定义动作的完整文字描述；仅 presetId === 'custom' 时存在。 */
   customPrompt?: string;
 }
+
+/** 每个模特最多导入多少张照片姿势。 */
+export const MAX_IMPORTED_POSES_PER_MODEL = 20;
 
 /** original：保留原照片背景和服装；studio：白底棚拍、统一基础装，只展示生成图。 */
 export type ModelStyle = 'original' | 'studio';
@@ -115,6 +118,25 @@ export function normalizePreservePrompt(raw: unknown): string {
     throw new ModelError(`保真补充关键词不能超过 ${MAX_PRESERVE_PROMPT_LENGTH} 个字符`);
   }
   return text;
+}
+
+/** 导入照片数量上限；AI 生成的自定义姿势不受此限制。 */
+function assertImportedQuota(model: ModelProfile): void {
+  const count = model.poses.filter((pose) => pose.presetId === IMPORTED_POSE_PRESET_ID).length;
+  if (count >= MAX_IMPORTED_POSES_PER_MODEL) {
+    throw new ModelError(`每个模特最多导入 ${MAX_IMPORTED_POSES_PER_MODEL} 张照片，可先删除不用的导入姿势`, 409);
+  }
+}
+
+/** 导入照片的展示标签：取现有最大编号 +1，删掉中间的也不会重名。 */
+function nextImportedPoseLabel(model: ModelProfile): string {
+  let max = 0;
+  for (const pose of model.poses) {
+    if (pose.presetId !== IMPORTED_POSE_PRESET_ID) continue;
+    const match = /^导入照片 (\d+)$/.exec(pose.label);
+    if (match) max = Math.max(max, Number(match[1]));
+  }
+  return `导入照片 ${max + 1}`;
 }
 
 function loadBuiltinManifest(file: string): BuiltinPoseManifest {
@@ -375,21 +397,66 @@ export class ModelStore {
     return this.addPose(model, preset, bytes, customPrompt);
   }
 
-  /** addGeneratedPose / addCustomPose 共用：写文件、登记姿势、维护默认姿势。 */
-  private addPose(model: ModelProfile, preset: PosePreset, bytes: Buffer, customPrompt?: string): ModelPose {
-    if (!bytes || bytes.length === 0) throw new ModelError('生成的图片为空', 502);
+  /**
+   * 把用户从手机导入的照片直接登记为一个姿势（不调用 AI）。
+   * 图片规范化是异步的，完成后重新取一次模特，避免期间被删后在已删除目录里写文件。
+   */
+  async addImportedPose(modelId: string, bytes: Buffer): Promise<ModelPose> {
+    const before = this.get(modelId);
+    if (!before) throw new ModelError('找不到这个模特', 404);
+    if (before.builtin) throw new ModelError('内置模特不能在本机修改，请用命令行生成候选后登记', 409);
+    if (!bytes || bytes.length === 0) throw new ModelError('请选择一张照片');
+    assertImportedQuota(before);
 
+    let normalized: Buffer;
+    try {
+      normalized = await normalizeUploadImage(bytes);
+    } catch (error) {
+      throw new ModelError((error as Error).message);
+    }
+
+    const model = this.get(modelId);
+    if (!model) throw new ModelError('这个模特已被删除', 404);
+    if (model.builtin) throw new ModelError('内置模特不能在本机修改，请用命令行生成候选后登记', 409);
+    assertImportedQuota(model);
+
+    const { poseId, file } = this.writePoseFile(model, normalized);
+    const pose: ModelPose = {
+      id: poseId,
+      presetId: IMPORTED_POSE_PRESET_ID,
+      label: nextImportedPoseLabel(model),
+      file,
+      createdAt: new Date().toISOString(),
+      source: false,
+      generated: false,
+    };
+    model.poses.push(pose);
+    // 只补空：原图模特始终有 source，已有白底正面的棚拍模特也不变。
+    if (!model.sourcePoseId) model.sourcePoseId = pose.id;
+    this.saveCustom();
+    return pose;
+  }
+
+  /** 写一张姿势图到模特目录，返回姿势 id 与相对路径；AI 姿势和导入照片共用。 */
+  private writePoseFile(model: ModelProfile, bytes: Buffer): { poseId: string; file: string } {
     const poseId = `pose-${Math.random().toString(36).slice(2, 10)}`;
     const modelDir = join(this.imagesDir, model.id);
     mkdirSync(modelDir, { recursive: true });
     const absolute = join(modelDir, `${poseId}.jpg`);
     writeFileSync(absolute, bytes);
+    return { poseId, file: toRootRelative(absolute) };
+  }
 
+  /** addGeneratedPose / addCustomPose 共用：写文件、登记姿势、维护默认姿势。 */
+  private addPose(model: ModelProfile, preset: PosePreset, bytes: Buffer, customPrompt?: string): ModelPose {
+    if (!bytes || bytes.length === 0) throw new ModelError('生成的图片为空', 502);
+
+    const { poseId, file } = this.writePoseFile(model, bytes);
     const pose: ModelPose = {
       id: poseId,
       presetId: preset.id,
       label: preset.name,
-      file: toRootRelative(absolute),
+      file,
       createdAt: new Date().toISOString(),
       source: false,
       generated: true,

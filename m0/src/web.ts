@@ -2058,6 +2058,31 @@ async function handlePoseGenerate(
 }
 
 /**
+ * 直接导入一张用户照片作为姿势：不调用 AI、不记账、不进入后台任务表，
+ * AI 任务进行中或额度不足时也能用。
+ */
+async function handlePoseImport(
+  req: IncomingMessage,
+  res: ServerResponse,
+  modelId: string,
+  deps: ServerDeps,
+): Promise<void> {
+  const models = requireModels(deps);
+  const model = models.get(modelId);
+  if (!model) throw new WebError('模特库里没有这个模特', 404);
+  if (model.builtin) throw new WebError('内置模特的姿势不能在本机修改', 409);
+
+  const root = asObject(await readBody(req));
+  if (typeof root.dataUrl !== 'string' || !root.dataUrl) throw new WebError('请选择一张照片');
+  const bytes = decodeUploadDataUrl(root.dataUrl);
+  const pose = await models.addImportedPose(modelId, bytes);
+  sendJson(res, 200, {
+    pose: posePayload(modelId, pose),
+    sourcePoseId: models.get(modelId)?.sourcePoseId ?? '',
+  });
+}
+
+/**
  * 启动后台姿势生成任务：校验后立即返回，服务端按顺序逐张生成并写进模特库。
  * 同一模特已有进行中的任务时返回 409。
  */
@@ -2895,6 +2920,11 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
   }
   if (req.method === 'POST' && path.startsWith('/api/models/')) {
     const rest = path.slice('/api/models/'.length);
+    const importMatch = /^([^/]+)\/poses\/import$/.exec(rest);
+    if (importMatch) {
+      await handlePoseImport(req, res, decodeURIComponent(importMatch[1]!), deps);
+      return;
+    }
     const poseMatch = /^([^/]+)\/poses$/.exec(rest);
     if (poseMatch) {
       await handlePoseGenerate(req, res, decodeURIComponent(poseMatch[1]!), deps);
