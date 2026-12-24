@@ -39,7 +39,7 @@
   </header>
 
   <main class="layout">
-    <section class="panel">
+    <section class="panel panel-compose">
       <div class="section-head">
         <h2><span class="step-no">01</span>选择模特</h2>
         <button type="button" id="model-import-open" class="ghost small">+ 导入模特</button>
@@ -135,33 +135,47 @@
         </div>
       </div>
 
-      <h2><span class="step-no">03</span>确认组合</h2>
-      <div class="combo" id="combo">
-        <span class="muted">选择模特和衣服后显示组合预览</span>
-      </div>
+      <div class="combo-dock" id="combo-dock">
+        <div class="combo-dock-head">
+          <h2 class="combo-dock-title"><span class="step-no">03</span>确认组合</h2>
+          <button
+            type="button"
+            class="ghost small combo-options-toggle"
+            id="combo-options-toggle"
+            aria-expanded="false"
+            aria-controls="combo-options"
+            hidden
+          >搭配选项</button>
+        </div>
+        <div class="combo" id="combo">
+          <span class="muted combo-empty">选择模特和衣服后显示组合预览</span>
+        </div>
+        <div class="combo-options" id="combo-options" aria-label="本次搭配选项" hidden>
+          <div class="outerwear-wear" id="combo-variants" hidden>
+            <span class="outerwear-wear-title">本次配色 / 图案</span>
+            <div id="combo-variants-list"></div>
+          </div>
 
-      <div class="outerwear-wear" id="combo-variants" hidden>
-        <span class="outerwear-wear-title">本次配色 / 图案</span>
-        <div id="combo-variants-list"></div>
-      </div>
+          <div class="outerwear-wear" id="upper-layer" hidden>
+            <span class="outerwear-wear-title">本次穿着层次</span>
+            <div id="upper-layer-list"></div>
+          </div>
 
-      <div class="outerwear-wear" id="upper-layer" hidden>
-        <span class="outerwear-wear-title">本次穿着层次</span>
-        <div id="upper-layer-list"></div>
-      </div>
+          <div class="outerwear-wear" id="outerwear-wear" hidden>
+            <span class="outerwear-wear-title">外套穿着方式</span>
+            <div id="outerwear-wear-list"></div>
+          </div>
 
-      <div class="outerwear-wear" id="outerwear-wear" hidden>
-        <span class="outerwear-wear-title">外套穿着方式</span>
-        <div id="outerwear-wear-list"></div>
+          <div class="outerwear-wear" id="bag-carry" hidden>
+            <span class="outerwear-wear-title">包包携带方式</span>
+            <div id="bag-carry-list"></div>
+          </div>
+        </div>
+        <div class="combo-dock-foot">
+          <p class="hint" id="cost-hint"></p>
+          <button id="start" class="primary" disabled>开始试衣</button>
+        </div>
       </div>
-
-      <div class="outerwear-wear" id="bag-carry" hidden>
-        <span class="outerwear-wear-title">包包携带方式</span>
-        <div id="bag-carry-list"></div>
-      </div>
-
-      <button id="start" class="primary" disabled>开始试衣</button>
-      <p class="hint" id="cost-hint"></p>
     </section>
 
     <section class="panel">

@@ -812,8 +812,12 @@ export async function buildTryonCase(
     if (!pose) throw new WebError('这个姿势不属于所选模特');
     const posePath = models.resolveImage(selection.personId, pose.id);
     if (!posePath) throw new WebError('所选姿势的图片不存在，请重新选择或生成');
+    // 任务被接受后模特或姿势可能被删除；复制到本次任务的上传目录，后台执行只读快照。
+    mkdirSync(uploadsDir, { recursive: true });
+    const poseSnapshot = join(uploadsDir, `${webId}-person${extname(posePath) || '.jpg'}`);
+    copyFileSync(posePath, poseSnapshot);
     const assetId = `${webId}-person`;
-    assetCopy[assetId] = { file: toRootRelative(posePath), note: `模特 ${model.name} · ${pose.label}` };
+    assetCopy[assetId] = { file: toRootRelative(poseSnapshot), note: `模特 ${model.name} · ${pose.label}` };
     personRef = assetId;
     personName = model.name;
     poseLabel = pose.label;
@@ -823,8 +827,10 @@ export async function buildTryonCase(
     const referencePath = models.resolveReference(selection.personId);
     if (referencePath && resolve(referencePath) !== resolve(posePath)) {
       const identityId = `${webId}-identity`;
+      const identitySnapshot = join(uploadsDir, `${webId}-identity${extname(referencePath) || '.jpg'}`);
+      copyFileSync(referencePath, identitySnapshot);
       assetCopy[identityId] = {
-        file: toRootRelative(referencePath),
+        file: toRootRelative(identitySnapshot),
         note: `模特 ${model.name} · 原始全身照（身份参考）`,
       };
       identityRef = identityId;

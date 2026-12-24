@@ -127,6 +127,8 @@
   const wardrobeFilters = $('wardrobe-filters');
   const historyFiltersEl = $('history-filters');
   const comboEl = $('combo');
+  const comboOptionsPanel = $('combo-options');
+  const comboOptionsToggle = $('combo-options-toggle');
   const startBtn = $('start');
   const costHint = $('cost-hint');
   const progressEl = $('progress');
@@ -884,8 +886,9 @@
     return state.models.find((item) => item.id === state.personId);
   }
 
+  /** 写操作互斥：仅在提交试衣请求或衣柜写入中锁定；后台试衣任务在跑不锁其他动作。 */
   function wardrobeLocked() {
-    return Boolean(state.busy || state.wardrobeMutating || activeTryonJob());
+    return Boolean(state.busy || state.wardrobeMutating);
   }
 
   /** 正在生成中的后台试衣任务（没有则返回 undefined）。 */
@@ -1631,6 +1634,8 @@
       applyWardrobeCounts(data.counts);
       clearWardrobeError();
       syncColorOptions();
+      // 搜索/筛选/切换范围后回到列表顶部；加载更多保留当前滚动位置。
+      if (reset) wardrobeGrid.scrollTop = 0;
       renderWardrobe();
     } catch (error) {
       if (seq !== wardrobeSeq) return;
@@ -2436,6 +2441,7 @@
     img.alt = alt;
     wrap.append(img);
     if (onRemove) {
+      wrap.classList.add('combo-item-removable');
       const remove = el('button', 'combo-remove', '×');
       remove.type = 'button';
       remove.title = `移除 ${alt}`;
@@ -2723,25 +2729,56 @@
     }
   }
 
+  /** 底栏「搭配选项」里的四组本次设置；只在有内容时显示，不占固定高度。 */
+  const COMBO_OPTION_GROUPS = ['combo-variants', 'upper-layer', 'outerwear-wear', 'bag-carry'];
+  let comboOptionsOpen = false;
+  let comboOptionsHadGroups = false;
+
+  /** 按四组选项的显隐更新底栏按钮与面板：首次出现自动展开，全部消失自动收起。 */
+  function syncComboOptions() {
+    const count = COMBO_OPTION_GROUPS
+      .map((id) => $(id))
+      .filter((node) => node && !node.hidden).length;
+    if (count > 0 && !comboOptionsHadGroups) comboOptionsOpen = true;
+    if (count === 0) comboOptionsOpen = false;
+    comboOptionsHadGroups = count > 0;
+    if (comboOptionsToggle) {
+      comboOptionsToggle.hidden = count === 0;
+      comboOptionsToggle.textContent = count > 0 ? `搭配选项（${count}）` : '搭配选项';
+      comboOptionsToggle.classList.toggle('active', comboOptionsOpen);
+      comboOptionsToggle.setAttribute('aria-expanded', String(comboOptionsOpen));
+    }
+    if (comboOptionsPanel) comboOptionsPanel.hidden = !(comboOptionsOpen && count > 0);
+  }
+
+  if (comboOptionsToggle && comboOptionsPanel) {
+    comboOptionsToggle.addEventListener('click', () => {
+      comboOptionsOpen = !comboOptionsOpen;
+      syncComboOptions();
+    });
+  }
+
   function renderCombo() {
     renderComboVariants();
     renderUpperLayers();
     renderOuterwearWear();
     renderBagCarry();
+    syncComboOptions();
     comboEl.textContent = '';
     const model = currentModel();
     const pose = selectedPose(model);
     if (!model || !pose) {
-      comboEl.append(el('span', 'muted', '选择模特和衣服后显示组合预览'));
+      comboEl.append(el('span', 'muted combo-empty', '选择模特和衣服后显示组合预览'));
       return;
     }
-    comboEl.append(comboThumb(pose.mediaUrl, `${model.name} · ${pose.label}`));
+    const strip = el('div', 'combo-strip');
+    strip.append(comboThumb(pose.mediaUrl, `${model.name} · ${pose.label}`));
 
     const names = [];
     for (const id of state.garmentIds) {
       const garment = state.garments.find((item) => item.id === id);
       if (!garment) continue;
-      comboEl.append(comboThumb(garment.mediaUrl, garment.name, () => removeSelection('builtin', id)));
+      strip.append(comboThumb(garment.mediaUrl, garment.name, () => removeSelection('builtin', id)));
       names.push(garment.name);
     }
     for (const id of state.wardrobeIds) {
@@ -2750,19 +2787,21 @@
       const variants = variantsOfItem(item);
       const variant = chosenVariantOf(item);
       const label = variantLabelOf(variant, variants.indexOf(variant));
-      comboEl.append(comboThumb(thumbUrl(variant.images.front), `${item.name} · ${label}`, () => removeSelection('wardrobe', id)));
+      strip.append(comboThumb(thumbUrl(variant.images.front), `${item.name} · ${label}`, () => removeSelection('wardrobe', id)));
       names.push(`${item.name}（${label}）`);
     }
     if (state.upload) {
-      comboEl.append(comboThumb(
+      strip.append(comboThumb(
         state.upload.previewUrl || state.upload.dataUrl,
         '上传图',
         () => removeSelection('upload'),
       ));
       names.push(`上传图（${subcategoryOf(state.upload.subcategory)?.name ?? ''}）`);
     }
-    const caption = el('span', 'muted');
+    comboEl.append(strip);
+    const caption = el('span', 'muted combo-caption');
     caption.textContent = `${model.name}（${pose.label}）${names.length > 0 ? ` + ${names.join(' + ')}` : ' · 还没选衣服'}`;
+    caption.title = caption.textContent;
     comboEl.append(caption);
     const staleNames = [...state.wardrobeIds]
       .map((id) => {
@@ -5114,8 +5153,8 @@
       stopProgress();
       resultEl.classList.remove('is-stale');
     }
+    // 运行态不再锁衣柜等交互，轮询时只刷新开始按钮，避免重建衣柜 DOM 打断操作。
     updateStart();
-    renderWardrobe();
   }
 
   /** 任务结束（成功或失败）只处理一次：显示结果/错误并刷新历史。 */

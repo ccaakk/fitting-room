@@ -1073,6 +1073,43 @@ test('buildTryonCase snapshots wardrobe images for accepted jobs', async () => {
   }
 });
 
+test('buildTryonCase snapshots model pose and identity reference for accepted jobs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-tryon-model-snapshot-'));
+  const uploadsDir = mkdtempSync(join(tmpdir(), 'm0-tryon-model-snapshot-uploads-'));
+  try {
+    const models = new ModelStore(dir, ASSETS, null);
+    const model = await models.add({ name: '快照模特' }, await tinyJpeg());
+    const pose = models.addGeneratedPose(model.id, 'side-45', await tinyJpeg('#00ff00'));
+    const selection = parseTryonSelection(
+      { personId: model.id, poseId: pose.id, garmentIds: ['topTee'] },
+      undefined,
+      models,
+    );
+    const built = await buildTryonCase(selection, ASSETS, undefined, models, uploadsDir);
+    const personAsset = built.assets[String(built.testCase.person)]!;
+    const identityAsset = built.assets[String(built.testCase.identityReference)]!;
+    assert.ok(personAsset.file);
+    assert.ok(identityAsset.file);
+    const personSnapshot = resolve(ROOT, personAsset.file);
+    const identitySnapshot = resolve(ROOT, identityAsset.file);
+    assert.notEqual(personSnapshot, models.resolveImage(model.id, pose.id));
+    assert.notEqual(identitySnapshot, models.resolveReference(model.id));
+    assert.ok(personSnapshot.startsWith(resolve(uploadsDir)));
+    assert.ok(identitySnapshot.startsWith(resolve(uploadsDir)));
+    const personBytes = readFileSync(personSnapshot);
+    const identityBytes = readFileSync(identitySnapshot);
+
+    models.remove(model.id);
+    assert.equal(existsSync(personSnapshot), true);
+    assert.deepEqual(readFileSync(personSnapshot), personBytes);
+    assert.equal(existsSync(identitySnapshot), true);
+    assert.deepEqual(readFileSync(identitySnapshot), identityBytes);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(uploadsDir, { recursive: true, force: true });
+  }
+});
+
 test('buildTryonCase accepts permanent and temporary wardrobe items together', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'm0-tryon-mixed-store-'));
   const uploadsDir = mkdtempSync(join(tmpdir(), 'm0-tryon-mixed-uploads-'));
@@ -1652,10 +1689,10 @@ test('preview server imports models, generates poses and uses the selected pose 
     });
     assert.equal(poseTryon.status, 200);
     assert.equal(tryonCalls.length, 1);
-    assert.match(tryonCalls[0]!.personFile ?? '', new RegExp(`${generated.json.pose.id}\.jpg$`));
+    assert.match(tryonCalls[0]!.personFile ?? '', /-person\.jpg$/);
     assert.match(tryonCalls[0]!.notes ?? '', /我自己（侧身 45°）/);
     // 选中的是生成过的姿势：附上模特原始全身照作身份参考，避免在已经漂移过的脸上继续漂。
-    assert.match(tryonCalls[0]!.identityFile ?? '', /source\.jpg$/);
+    assert.match(tryonCalls[0]!.identityFile ?? '', /-identity\.jpg$/);
 
     // 不传 poseId 的旧请求回退到原图。
     const legacyTryon = await jsonRequest(port, 'POST', '/api/tryon', {
@@ -1664,7 +1701,7 @@ test('preview server imports models, generates poses and uses the selected pose 
     });
     assert.equal(legacyTryon.status, 200);
     assert.equal(tryonCalls.length, 2);
-    assert.match(tryonCalls[1]!.personFile ?? '', /source\.jpg$/);
+    assert.match(tryonCalls[1]!.personFile ?? '', /-person\.jpg$/);
     // 选中的就是原图本身时不需要身份参考图。
     assert.equal(tryonCalls[1]!.identityFile, undefined);
 
@@ -1838,13 +1875,13 @@ test('preview server imports studio models and generates six white-background po
       garmentIds: ['topTee'],
     });
     assert.equal(tryonSide.status, 200);
-    assert.match(tryonCalls[0]!.personFile ?? '', new RegExp(`${sidePose.id}\\.jpg$`));
+    assert.match(tryonCalls[0]!.personFile ?? '', /-person\.jpg$/);
     const tryonDefault = await jsonRequest(port, 'POST', '/api/tryon', {
       personId: studioModel.id,
       garmentIds: ['topTee'],
     });
     assert.equal(tryonDefault.status, 200);
-    assert.match(tryonCalls[1]!.personFile ?? '', new RegExp(`${frontPose.id}\\.jpg$`));
+    assert.match(tryonCalls[1]!.personFile ?? '', /-person\.jpg$/);
 
     const deletedFront = await jsonRequest(port, 'DELETE', `/api/models/${studioModel.id}/poses/${frontPose.id}`);
     assert.equal(deletedFront.status, 200);

@@ -244,6 +244,25 @@ a:focus-visible,
   }
 }
 
+/* 衣服列表限高内滚：页面不随衣服数量变长，筛选和「加载更多」始终在手边 */
+#garments,
+#wardrobe-grid {
+  max-height: 42vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  align-content: start;
+  padding: 4px 6px 8px 4px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+@media (max-width: 900px) {
+  #garments,
+  #wardrobe-grid {
+    max-height: 50vh;
+  }
+}
+
 .card {
   border: 1px solid var(--line);
   border-radius: 4px;
@@ -362,18 +381,33 @@ button.ghost:hover {
 
 .combo {
   display: flex;
-  gap: 10px;
-  flex-wrap: wrap;
-  align-items: center;
-  min-height: 92px;
-  padding: 10px;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px 10px;
   border: 1px dashed var(--line-strong);
   border-radius: 4px;
   background: var(--paper);
 }
 
+.combo-empty {
+  font-size: 13px;
+}
+
+.combo-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 8px 8px 4px 4px;
+  counter-reset: combo-garment;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+
 .combo img {
-  height: 84px;
+  height: 62px;
+  width: auto;
   border-radius: 2px;
   border: 1px solid var(--line);
   object-fit: cover;
@@ -382,6 +416,47 @@ button.ghost:hover {
 .combo-item {
   position: relative;
   display: inline-flex;
+  flex: none;
+}
+
+/* 已选单品的序号，方便和层次 / 外套 / 包包选项里的名称对应 */
+.combo-item-removable {
+  counter-increment: combo-garment;
+}
+
+.combo-item-removable::before {
+  content: counter(combo-garment);
+  position: absolute;
+  top: -4px;
+  left: -4px;
+  z-index: 1;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--paper);
+  font-family: var(--latin);
+  font-size: 10px;
+  line-height: 1;
+  pointer-events: none;
+}
+
+.combo-caption {
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.combo .hint.is-warn {
+  margin: 0;
+  font-size: 12px;
 }
 
 .combo-remove {
@@ -452,6 +527,94 @@ button.ghost:hover {
 
 .outerwear-wear .chips {
   margin-bottom: 0;
+}
+
+/* ---------- 底部固定「确认组合」操作栏 ---------- */
+
+.panel-compose {
+  display: flex;
+  flex-direction: column;
+  /* 左栏只按自身内容高度伸展，不被右侧很长的历史记录拉出一大块空白 */
+  align-self: start;
+}
+
+.combo-dock {
+  position: sticky;
+  bottom: 0;
+  z-index: 20;
+  display: grid;
+  gap: 8px;
+  /* 内容较短时 margin-top:auto 把它推到底部；吸底时贴住视口底边 */
+  margin: auto -24px -24px;
+  padding: 12px 24px calc(14px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--line-strong);
+  border-radius: 0 0 4px 4px;
+  background: rgba(255, 253, 248, 0.96);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 -10px 26px rgba(20, 19, 16, 0.1);
+}
+
+.combo-dock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.combo-dock-title {
+  margin: 0;
+  font-size: 15px;
+  letter-spacing: 0.08em;
+}
+
+.combo-options-toggle.active {
+  border-color: var(--ink);
+  color: var(--ink);
+  background: var(--paper-deep);
+}
+
+.combo-options {
+  display: grid;
+  gap: 8px;
+  max-height: min(40vh, 320px);
+  overflow-y: auto;
+  padding-right: 4px;
+  scrollbar-width: thin;
+}
+
+.combo-options .outerwear-wear {
+  margin-top: 0;
+}
+
+.combo-dock-foot {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+}
+
+.combo-dock-foot #cost-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.combo-dock-foot #start {
+  width: auto;
+  min-width: 148px;
+  margin: 0;
+  padding: 11px 20px;
+}
+
+@media (max-width: 520px) {
+  .combo-dock-foot {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .combo-dock-foot #start {
+    width: 100%;
+  }
 }
 
 button.primary {
@@ -2789,6 +2952,15 @@ body.auth-locked .layout {
 
   .panel {
     padding: 16px;
+  }
+
+  .combo-dock {
+    margin: auto -16px -16px;
+    padding: 10px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .combo img {
+    height: 52px;
   }
 
   .product-link-row {
