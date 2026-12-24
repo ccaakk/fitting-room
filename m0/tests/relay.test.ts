@@ -5,6 +5,8 @@ import { relayVersionParam, resolveRelayBaseUrl, resolveRelayVersion } from '../
 import {
   actualRelayCost,
   bodyLockLine,
+  buildRelayImageLayout,
+  prepareRelayShape,
   buildGeminiImageBody,
   buildGeminiUrl,
   buildRelayPrompt,
@@ -25,6 +27,8 @@ import {
 } from '../src/providers/relay-media.ts';
 import type { TestCase } from '../src/types.ts';
 import type { AppConfig, RelayConfig } from '../src/config.ts';
+import { BAG_CARRY_VALUES, type BagCarryStyle } from '../src/garment-attributes.ts';
+import { BAG_CARRY_RULES, CARRY_EXCEPTIONS_MARKER } from '../src/providers/carry-exceptions.ts';
 
 const RELAY: RelayConfig = {
   apiKey: 'fake-key',
@@ -109,11 +113,13 @@ test('relay prompt demands exact garment colors and removal of original clothing
   assert.match(prompt, /never copy or swap colors, patterns or logos between different garment images/);
 });
 
-test('relay prompt appends the model preserve prompt before the face lock', () => {
+test('relay prompt appends the model preserve prompt before locking face and scene', () => {
   const prompt = buildRelayPrompt(makeCase({ options: { preservePrompt: '  右眼角有痣，脸型偏圆  ' } }));
   assert.match(prompt, /Additional requirements from the user .*右眼角有痣，脸型偏圆/);
   assert.ok(prompt.indexOf('右眼角有痣，脸型偏圆') < prompt.indexOf(FACE_IDENTITY_SUFFIX));
-  assert.ok(prompt.endsWith(FACE_IDENTITY_SUFFIX));
+  assert.ok(prompt.indexOf('右眼角有痣，脸型偏圆') < prompt.indexOf('SCENE AND POSE LOCK'));
+  assert.match(prompt, /they cannot change the background, scene, pose or camera angle from Image 1/);
+  assert.match(prompt, /SCENE AND POSE LOCK — HIGHEST PRIORITY\. Image 1 is the only source/);
   assert.doesNotMatch(buildRelayPrompt(makeCase()), /Additional requirements from the user/);
 });
 
@@ -170,12 +176,48 @@ test('relay prompt layers an outer top over an inner top instead of replacing it
       },
     ],
   }));
-  // 只有最内层说替换上衣；外层必须叠在内层之上并保留内层。
+  // 只有最内层说替换上衣；外层用绝对位置叠在内层之上并保留内层。
   assert.equal(prompt.match(/Replace the person's top/g)?.length, 1);
   assert.match(prompt, /Image 2: a white shirt, regular fit\. Replace the person's top/);
-  assert.match(prompt, /Image 3: a beige knitwear, loose fit\. Layer this garment over the garment in Image 2/);
-  assert.match(prompt, /Keep the inner garment's collar, cuff visible/);
+  assert.match(prompt, /Image 3: a beige knitwear, loose fit\. This is the outer of 2 upper-body layers: wear it over Image 2\./);
+  assert.match(prompt, /Keep the inner garment in Image 2 on the person underneath/);
+  assert.match(prompt, /Let its collar, cuff remain recognizable only where this garment naturally leaves them exposed/);
+  assert.match(prompt, /UPPER-BODY LAYERING LOCK — HIGHEST PRIORITY\. Wear all 2 upper-body layers together, from innermost to outermost: Image 2 \(inner\) → Image 3 \(outer\)/);
   assert.doesNotMatch(prompt, /Image 3: .*Replace the person's top/);
+});
+
+test('relay prompt states absolute roles and a global lock for three upper layers', () => {
+  const prompt = buildRelayPrompt(makeCase({
+    mode: 'outfit',
+    garmentImages: [
+      { asset: { url: 'https://example.com/tee.jpg' }, categories: ['tops'], detail: 'a white tee' },
+      { asset: { url: 'https://example.com/cardigan.jpg' }, categories: ['tops'], detail: 'a grey cardigan' },
+      { asset: { url: 'https://example.com/coat.jpg' }, categories: ['outwear'], detail: 'a black coat', wearStyle: 'open' },
+    ],
+  }));
+  assert.match(prompt, /Image 3: a grey cardigan\. This is the middle of 3 upper-body layers: wear it over Image 2 and under Image 4\./);
+  assert.match(prompt, /Image 4: a black coat\. This is the outermost of 3 upper-body layers: wear it over Images 2 and 3\./);
+  assert.match(prompt, /Keep the inner layers in Images 2 and 3 on the person underneath; do not replace, remove, swap or merge them/);
+  assert.match(prompt, /Never draw an inner layer over this garment/);
+  assert.match(prompt, /from innermost to outermost: Image 2 \(innermost\) → Image 3 \(middle\) → Image 4 \(outermost\)/);
+  assert.match(prompt, /Every one of these upper-body garments must appear on the person\. Do not omit, replace, swap, merge or flatten any layer\. Image 4 must be worn over the inner layers/);
+  assert.match(prompt, /no inner layer may be drawn outside it/);
+  assert.match(prompt, /If an outer layer is closed, inner layers may be hidden except where they naturally peek out/);
+  assert.doesNotMatch(prompt, /Image 4: .*the inner layer(?!s)/);
+  assert.doesNotMatch(buildRelayPrompt(makeCase()), /UPPER-BODY LAYERING LOCK/);
+
+  const closed = buildRelayPrompt(makeCase({
+    mode: 'outfit',
+    garmentImages: [
+      { asset: { url: 'https://example.com/tee.jpg' }, categories: ['tops'], detail: 'a white tee' },
+      { asset: { url: 'https://example.com/cardigan.jpg' }, categories: ['tops'], detail: 'a grey cardigan' },
+      { asset: { url: 'https://example.com/coat.jpg' }, categories: ['outwear'], detail: 'a black coat', wearStyle: 'closed' },
+    ],
+  }));
+  assert.match(closed, /Image 4: a black coat\. This is the outermost of 3 upper-body layers: wear it over Images 2 and 3\./);
+  assert.match(closed, /Keep the inner layers in Images 2 and 3 on but mostly covered by this closed layer/);
+  assert.match(closed, /Do not open the garment or expose the inner layers just to prove they exist/);
+  assert.match(closed, /Image 4 must be worn over the inner layers/);
 });
 
 test('relay prompt follows the selected outerwear wear style', () => {
@@ -198,18 +240,20 @@ test('relay prompt follows the selected outerwear wear style', () => {
   }));
 
   const open = makeLayered();
-  assert.match(open, /Put this jacket or coat on over the garment in Image 2 \(the inner layer\)/);
-  assert.match(open, /Keep the inner garment's collar, cuff visible/);
+  assert.match(open, /Put this jacket or coat on over the inner garment in Image 2/);
+  assert.match(open, /Let its collar, cuff remain recognizable only where this garment naturally leaves them exposed/);
   assert.equal(makeLayered('open'), open);
 
   const closed = makeLayered('closed');
   assert.match(closed, /wear it fully closed: fasten its buttons or zip it up/);
-  assert.match(closed, /mostly covered/);
+  assert.match(closed, /Keep the inner garment in Image 2 on but mostly covered by this closed layer/);
+  assert.match(closed, /Do not open the garment or expose the inner layers just to prove they exist/);
   assert.doesNotMatch(closed, /Keep the inner garment's collar, cuff visible/);
 
   const halfOpen = makeLayered('half-open');
   assert.match(halfOpen, /wear it half-open: fasten or zip only part of the front/);
-  assert.match(halfOpen, /shows the inner garment underneath/);
+  assert.match(halfOpen, /shows the inner garment in Image 2 underneath/);
+  assert.match(halfOpen, /visible only through the actual opening/);
 
   const draped = makeLayered('draped');
   assert.match(draped, /Drape this jacket or coat over the person's shoulders without putting the arms through the sleeves/);
@@ -228,8 +272,8 @@ test('relay prompt follows the selected outerwear wear style', () => {
   assert.doesNotMatch(singleClosed, /keeping the top underneath visible/);
 });
 
-test('relay prompt follows the selected bag carry style', () => {
-  const bagCase = (carryStyle?: 'shoulder' | 'crossbody' | 'handheld' | 'backpack' | 'forearm' | 'clutch' | 'wrist' | 'front') =>
+test('relay prompt defines an authorised carry exception for every bag carry style', () => {
+  const bagCase = (carryStyle?: BagCarryStyle) =>
     buildRelayPrompt(makeCase({
       garmentImages: [{
         asset: { url: 'https://example.com/bag.jpg' },
@@ -242,31 +286,82 @@ test('relay prompt follows the selected bag carry style', () => {
   const natural = bagCase();
   assert.match(natural, /carry this bag naturally/);
   assert.doesNotMatch(natural, /carry this bag crossbody/);
+  assert.doesNotMatch(natural, new RegExp(CARRY_EXCEPTIONS_MARKER));
+  assert.match(natural, /Keep the same pose, viewing angle, hands, feet and background as Image 1\./);
 
-  const expected: Array<[
-    'shoulder' | 'crossbody' | 'handheld' | 'backpack' | 'forearm' | 'clutch' | 'wrist' | 'front',
-    RegExp,
-  ]> = [
-    ['shoulder', /Wear this bag on one shoulder/],
-    ['crossbody', /Wear this bag crossbody/],
-    ['handheld', /hold this bag by its top handle/],
-    ['backpack', /wear this bag on their back with both shoulder straps/],
-    ['forearm', /hooked over the forearm at the crook of the elbow/],
-    ['clutch', /hold this bag in one hand or tuck it under the arm/],
-    ['wrist', /Hang this bag from the person's wrist/],
-    ['front', /bag positioned in front of the chest/],
-  ];
-  for (const [style, pattern] of expected) {
+  for (const style of BAG_CARRY_VALUES) {
+    const rule = BAG_CARRY_RULES[style];
     const prompt = bagCase(style);
-    assert.match(prompt, pattern, style);
+    const start = prompt.indexOf(CARRY_EXCEPTIONS_MARKER);
+    assert.ok(start >= 0, `${style} should produce a carry exceptions block`);
+    const block = prompt.slice(start, prompt.indexOf('Common limits for every carry exception:'));
+    assert.match(prompt, new RegExp(`Apply the ${rule.title} instruction for Image 2 in CARRY EXCEPTIONS`), style);
+    assert.match(block, new RegExp(`Image 2 \\(a black handbag\\) — ${rule.title}:`), style);
+    assert.ok(block.includes(`Allowed change: ${rule.allowedChange}`), style);
+    assert.ok(block.includes(`Placement and contact: ${rule.placement}`), style);
+    assert.ok(block.includes(`Hand position: ${rule.handPosition}`), style);
+    assert.ok(block.includes(`Not acceptable: ${rule.notAcceptable}`), style);
     assert.doesNotMatch(prompt, /carry this bag naturally/, style);
-    assert.match(prompt, /Keep the bag's color, shape and details exact/);
+    assert.doesNotMatch(prompt, /Adjust only the arm or shoulder position/, style);
+    assert.match(prompt, /Keep the bag's color, shape and details exact/, style);
   }
 });
 
-test('relay prompt keeps the face locked at the end and asks for a real, non-AI-looking photo', () => {
+test('wrist carry overrides every pose lock and spells out the wrist anatomy', () => {
+  const prompt = buildRelayPrompt(makeCase({
+    options: { preservePrompt: '手里拿着包' },
+    garmentImages: [{
+      asset: { url: 'https://example.com/bag.jpg' },
+      categories: ['bags'],
+      detail: 'a black handbag',
+      carryStyle: 'wrist',
+    }],
+  }));
+
+  // 手腕挂包必须说清受力点、手的状态和不能退回手提。
+  assert.match(prompt, /closed loop around that wrist at the wrist joint, just above the base of the hand/);
+  assert.match(prompt, /bag hangs below the wrist under its own weight/);
+  assert.match(prompt, /hand is relaxed and open, with fingers loosely curved/);
+  assert.match(prompt, /does not grip, pinch, lift or support the handle/);
+  assert.match(prompt, /switching to hand-held carry is not acceptable/);
+  assert.match(prompt, /Do not use a hand-held fallback to satisfy the pose lock/);
+
+  // 所有姿势锁都必须给同一个窄例外让路。
+  assert.match(prompt, /framing and pose, except for the specific adjustment explicitly authorised in CARRY EXCEPTIONS;/);
+  assert.match(prompt, /Keep the same pose, viewing angle, hands, feet and background as Image 1, except for the specific adjustment explicitly authorised in CARRY EXCEPTIONS\./);
+  assert.match(prompt, /keeping the pose and viewing angle from image 1, except for the specific adjustment explicitly authorised in CARRY EXCEPTIONS, photorealistic/);
+  assert.match(prompt, /keep all of them exactly as in Image 1, except for the specific adjustment explicitly authorised in CARRY EXCEPTIONS\./);
+  assert.match(prompt, /Image 1 wins for the scene, pose, framing and lighting, except for the specific adjustment explicitly authorised in CARRY EXCEPTIONS\. No other instruction, preference or reference may extend or replace that adjustment\.$/);
+  assert.match(prompt, /cannot cancel or contradict a carry instruction or widen its adjustment, and where they conflict, the carry instruction wins/);
+
+  // 例外区块位于 preservePrompt 之后、最终锁脸和场景锁之前，且不自称最高优先级。
+  const markerIndex = prompt.indexOf(CARRY_EXCEPTIONS_MARKER);
+  assert.ok(prompt.indexOf('手里拿着包') < markerIndex);
+  assert.ok(markerIndex < prompt.indexOf(FACE_IDENTITY_SUFFIX));
+  assert.ok(markerIndex < prompt.indexOf('SCENE AND POSE LOCK — HIGHEST PRIORITY'));
+  const block = prompt.slice(markerIndex, prompt.indexOf(FACE_IDENTITY_SUFFIX));
+  assert.doesNotMatch(block, /HIGHEST PRIORITY/);
+});
+
+test('carry exceptions stay scoped to their own bag and image number', () => {
+  const prompt = buildRelayPrompt(makeCase({
+    garmentImages: [
+      { asset: { url: 'https://example.com/top.jpg' }, categories: ['tops'], detail: 'a black top' },
+      { asset: { url: 'https://example.com/bag-a.jpg' }, categories: ['bags'], detail: 'a small tote', carryStyle: 'wrist' },
+      { asset: { url: 'https://example.com/bag-b.jpg' }, categories: ['bags'], detail: 'a leather shoulder bag', carryStyle: 'shoulder' },
+    ],
+  }));
+  const start = prompt.indexOf(CARRY_EXCEPTIONS_MARKER);
+  const block = prompt.slice(start, prompt.indexOf('Common limits for every carry exception:'));
+  assert.match(block, /- Image 3 \(a small tote\) — WRIST CARRY:/);
+  assert.match(block, /- Image 4 \(a leather shoulder bag\) — SHOULDER CARRY:/);
+  assert.match(prompt, /Apply the WRIST CARRY instruction for Image 3 in CARRY EXCEPTIONS/);
+  assert.match(prompt, /Apply the SHOULDER CARRY instruction for Image 4 in CARRY EXCEPTIONS/);
+  assert.equal(prompt.split(CARRY_EXCEPTIONS_MARKER).length - 1, 1);
+});
+
+test('relay prompt keeps the face locked near the end and locks the scene last', () => {
   const prompt = buildRelayPrompt(makeCase());
-  assert.ok(prompt.endsWith(FACE_IDENTITY_SUFFIX), '锁脸后缀应压在最后一行');
   assert.match(prompt, /facial structure/i);
   assert.match(prompt, /Do not beautify, smooth, slim, or restyle them/i);
   assert.equal(prompt.split("Keep the person's face").length - 1, 1);
@@ -275,6 +370,8 @@ test('relay prompt keeps the face locked at the end and asks for a real, non-AI-
   assert.match(prompt, /plastic or waxy skin/i);
   assert.match(prompt, /no HDR/i);
   assert.match(prompt, /unretouched like a real photograph/i);
+  assert.ok(prompt.indexOf(FACE_IDENTITY_SUFFIX) < prompt.indexOf('SCENE AND POSE LOCK — HIGHEST PRIORITY'));
+  assert.ok(prompt.endsWith('Image 1 wins for the scene, pose, framing and lighting.'));
 });
 
 test('relay prompt describes accessories and coexists with a dress', () => {
@@ -323,11 +420,11 @@ test('relay plan enforces image counts per mode', () => {
       asset: { url: `https://example.com/accessory-${index}.jpg` },
       categories: ['hats' as const],
     }));
-  // 中转最多 10 张参考图：人物 1 张 + 衣服/配饰 9 张。
+  // 单品图上限仍是 9 张（不包含姿势人物图、版型蓝图、身份原图）。
   assert.equal(planRelay(makeCase({ mode: 'outfit', garmentImages: accessories(9) })).imageCount, 10);
   assert.throws(
     () => planRelay(makeCase({ mode: 'outfit', garmentImages: accessories(10) })),
-    /最多 9 张衣服图/,
+    /最多 9 张单品图/,
   );
   assert.throws(
     () => planRelay(makeCase({
@@ -340,7 +437,7 @@ test('relay plan enforces image counts per mode', () => {
   );
 });
 
-test('relay plan counts the identity reference image and enforces the total cap', () => {
+test('relay plan keeps the identity reference and blueprint sheet outside the nine-garment cap', () => {
   assert.equal(
     planRelay(makeCase({ identityReference: { url: 'https://example.com/identity.jpg' } })).imageCount,
     3,
@@ -350,38 +447,42 @@ test('relay plan counts the identity reference image and enforces the total cap'
       asset: { url: `https://example.com/accessory-${index}.jpg` },
       categories: ['hats' as const],
     }));
-  // 人物 1 + 衣服 8 + 身份参考 1 = 10 张。
-  assert.equal(planRelay(makeCase({
+  const crowded = makeCase({
     mode: 'outfit',
-    garmentImages: accessories(8),
+    garmentImages: accessories(9),
     identityReference: { url: 'https://example.com/identity.jpg' },
-  })).imageCount, 10);
+  });
+  // 姿势人物 1 + 单品 9 + 身份原图 1 = 11 张。
+  assert.equal(planRelay(crowded).imageCount, 11);
+  // 再加版型蓝图共 12 张，不挤占 9 件单品名额。
+  assert.equal(planRelay(crowded, true).imageCount, 12);
+  // 单品上限仍为 9：第 10 件单品仍拒绝。
   assert.throws(
-    () => planRelay(makeCase({
-      mode: 'outfit',
-      garmentImages: accessories(9),
-      identityReference: { url: 'https://example.com/identity.jpg' },
-    })),
-    /身份参考图/,
+    () => planRelay(makeCase({ mode: 'outfit', garmentImages: accessories(10) })),
+    /最多 9 张单品图/,
   );
 });
 
-test('relay prompt with an identity reference points the face lock at the original photo', () => {
+test('relay prompt with an identity reference locks identity to the original but keeps the scene on Image 1', () => {
   const prompt = buildRelayPrompt(makeCase({
     identityReference: { url: 'https://example.com/identity.jpg' },
   }));
   // 人物 1 + 衣服 1 + 身份参考 = Image 3。
-  assert.match(prompt, /Image 1 is the person in the chosen pose/);
+  assert.match(prompt, /Image 1 is the person in the chosen pose and the only source for the scene, background, lighting, camera angle, framing and pose/);
   assert.match(prompt, /Image 2 is a garment reference photo/);
   assert.match(prompt, /last image \(Image 3\) is the original photo of the same person/);
   assert.match(prompt, /Use it only to copy the person's identity/);
-  assert.match(prompt, /Do not copy its pose, clothing or background/);
+  assert.match(prompt, /Do not copy its pose, clothing or background, and do not take its setting, framing, camera angle or lighting/);
   assert.match(prompt, /Where the face in Image 1 differs from Image 3, keep the original identity from Image 3/);
-  // 衣服编号不变；锁脸和体型都指向身份参考图，并压在最后。
+  // 衣服编号不变；锁脸和体型都指向身份参考图，但都明确排除原图场景。
   assert.match(prompt, /Image 2: .*Replace the person's top/);
-  assert.ok(prompt.endsWith(faceIdentitySuffix(3)));
+  assert.match(prompt, /Use Image 3 only for body proportions; never take its pose, background, framing or lighting/);
+  assert.match(prompt, /Use Image 3 only for facial identity; never take its pose, background, framing or lighting/);
   assert.ok(prompt.indexOf(bodyLockLine(3)) < prompt.indexOf(faceIdentitySuffix(3)));
-  assert.ok(!prompt.includes(FACE_IDENTITY_SUFFIX), '带身份图时锁脸不能再指向 Image 1');
+  assert.ok(prompt.indexOf(faceIdentitySuffix(3)) < prompt.indexOf('SCENE AND POSE LOCK — HIGHEST PRIORITY'));
+  assert.match(prompt, /Image 3 supplies only facial identity and body proportions; never copy, blend, extend or infer its background, setting, pose, framing or lighting/);
+  assert.ok(prompt.endsWith('Image 1 wins for the scene, pose, framing and lighting.'));
+  assert.ok(!prompt.includes(FACE_IDENTITY_SUFFIX), '带身份图时锁脸不能指向 Image 1');
 });
 
 test('relay prompt hardens the head as a read-only region for try-on', () => {
@@ -394,9 +495,10 @@ test('relay prompt hardens the head as a read-only region for try-on', () => {
     assert.match(prompt, /The face is small in a full-body shot/);
   }
   const plain = buildRelayPrompt(makeCase());
-  assert.match(plain, /Image 1 is the person; the other images are garment reference photos/);
+  assert.match(plain, /Image 1 is the person and the only source for the scene, background, lighting, camera angle, framing and pose/);
+  assert.match(plain, /the other images are garment reference photos/);
   assert.doesNotMatch(plain, /identity reference/);
-  assert.ok(plain.endsWith(FACE_IDENTITY_SUFFIX));
+  assert.ok(plain.endsWith('Image 1 wins for the scene, pose, framing and lighting.'));
 });
 
 test('data URLs are stable and carry the mime type', () => {
@@ -718,4 +820,135 @@ test('runRelayRequest dispatches gemini protocol to v1beta generateContent with 
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+
+function makeShapeContext(garmentIndexes: number[]) {
+  return {
+    sheet: { png: Buffer.from([0x89, 0x50, 0x4e, 0x47]), signature: 'sheet' },
+    panels: garmentIndexes.map((garmentIndex, panelIndex) => ({
+      key: String.fromCharCode(65 + panelIndex),
+      garmentIndex,
+      imageNo: garmentIndex + 2,
+      signature: `sig-${garmentIndex}`,
+    })),
+  };
+}
+
+test('relay image layout inserts one blueprint sheet after garments and before identity', () => {
+  const plain = buildRelayImageLayout(makeCase(), false);
+  assert.deepEqual(plain, { garmentImageNos: [2], imageCount: 2 });
+
+  const withSheet = buildRelayImageLayout(makeCase(), true);
+  assert.deepEqual(withSheet, { garmentImageNos: [2], sheetImageNo: 3, imageCount: 3 });
+
+  const withIdentity = buildRelayImageLayout(
+    makeCase({ garmentImages: [
+      { asset: { url: 'https://example.com/top.jpg' }, categories: ['tops'] },
+      { asset: { url: 'https://example.com/bottom.jpg' }, categories: ['bottoms'] },
+    ], identityReference: { url: 'https://example.com/identity.jpg' } }),
+    true,
+  );
+  assert.deepEqual(withIdentity, {
+    garmentImageNos: [2, 3],
+    sheetImageNo: 4,
+    identityImageNo: 5,
+    imageCount: 5,
+  });
+
+  // 9 件单品之外仍放得下蓝图和身份原图：姿势 1 + 单品 9 + 蓝图 1 + 身份原图 1 = 12 张。
+  const crowded = makeCase({
+    mode: 'outfit',
+    garmentImages: Array.from({ length: 9 }, () => ({ asset: { url: 'https://example.com/a.jpg' }, categories: ['tops'] as const })),
+  });
+  assert.equal(buildRelayImageLayout(crowded, false).imageCount, 10);
+  const crowdedWithSheet = buildRelayImageLayout(crowded, true);
+  assert.equal(crowdedWithSheet.imageCount, 11);
+  assert.equal(crowdedWithSheet.sheetImageNo, 11);
+  const crowdedAll = buildRelayImageLayout({
+    ...crowded,
+    identityReference: { url: 'https://example.com/identity.jpg' },
+  }, true);
+  assert.equal(crowdedAll.imageCount, 12);
+  assert.equal(crowdedAll.sheetImageNo, 11);
+  assert.equal(crowdedAll.identityImageNo, 12);
+});
+
+test('relay prompt replaces prose overrides with a blueprint sheet block', () => {
+  const testCase = makeCase({
+    garmentImages: [{
+      asset: { url: 'https://example.com/top.jpg' },
+      categories: ['tops'],
+      detail: 'a beige knitwear',
+      garmentAttributes: { fit: 'loose', hemLandmark: 'hip', sleeveLength: 'long' },
+    }],
+  });
+  const prompt = buildRelayPrompt(testCase, makeShapeContext([0]));
+  assert.match(prompt, /SHAPE BLUEPRINT \(Image 3\)/);
+  assert.match(prompt, /Image 3 is a sheet of target-silhouette diagrams/);
+  assert.match(prompt, /never copy the body diagram, guide lines, panel letters or any text/i);
+  assert.match(prompt, /Panel A → Image 2 \(a beige knitwear\)/);
+  assert.match(prompt, /fit each garment to the silhouette in its blueprint panel/i);
+  assert.doesNotMatch(prompt, /overrides the reference photo/);
+  assert.doesNotMatch(prompt, /GARMENT FIT AND SHAPE — HIGHEST PRIORITY/);
+  // 没有蓝图时维持旧提示词和旧编号。
+  const legacy = buildRelayPrompt(testCase);
+  assert.match(legacy, /GARMENT FIT AND SHAPE — HIGHEST PRIORITY/);
+  assert.match(legacy, /Image 2 \(a beige knitwear\)/);
+});
+
+
+test('prepareRelayShape builds one panel per shape-bearing garment, even with nine garments', async () => {
+  const ready = await prepareRelayShape(makeCase({
+    garmentImages: [
+      { asset: { url: 'https://example.com/top.jpg' }, categories: ['tops'], garmentAttributes: { fit: 'loose', hemLandmark: 'hip' } },
+      { asset: { url: 'https://example.com/shoes.jpg' }, categories: ['shoes'], garmentAttributes: { fit: 'loose' } },
+    ],
+  }));
+  assert.ok(ready.context);
+  assert.equal(ready.context.panels.length, 1);
+  assert.deepEqual(
+    ready.context.panels.map((panel) => [panel.key, panel.garmentIndex, panel.imageNo]),
+    [['A', 0, 2]],
+  );
+
+  const plain = await prepareRelayShape(makeCase());
+  assert.equal(plain.context, undefined);
+
+  const crowded = await prepareRelayShape(makeCase({
+    mode: 'outfit',
+    garmentImages: Array.from({ length: 9 }, () => ({
+      asset: { url: 'https://example.com/top.jpg' },
+      categories: ['tops' as const],
+      garmentAttributes: { fit: 'loose' as const, hemLandmark: 'hip' as const },
+    })),
+  }));
+  assert.equal(crowded.skipped, undefined);
+  assert.equal(crowded.context?.panels.length, 9);
+});
+
+test('buildRelayRequest includes the blueprint sheet image at the layout position', () => {
+  const testCase = makeCase({
+    garmentImages: [{
+      asset: { url: 'https://example.com/top.jpg' },
+      categories: ['tops'],
+      detail: 'a beige knitwear',
+      garmentAttributes: { fit: 'loose', hemLandmark: 'hip' },
+    }],
+  });
+  const shape = makeShapeContext([0]);
+  const images = [
+    { label: 'person', mime: 'image/jpeg', bytes: Buffer.from('person-bytes') },
+    { label: 'top', mime: 'image/jpeg', bytes: Buffer.from('top-bytes') },
+    { label: 'shape-blueprint-sheet', mime: 'image/png', bytes: Buffer.from([0x89, 0x50, 0x4e, 0x47]) },
+  ];
+  const body = buildRelayRequest(testCase, { ...RELAY, protocol: 'gemini' }, images, shape) as Record<string, unknown>;
+  const parts = (body.contents as Array<{ parts: Array<Record<string, unknown>> }>)[0]!.parts;
+  assert.equal(parts.length, 4);
+  assert.equal((parts[2]!.inlineData as { mimeType: string }).mimeType, 'image/png');
+  assert.match(parts[3]!.text as string, /SHAPE BLUEPRINT \(Image 3\)/);
+  assert.throws(
+    () => buildRelayRequest(testCase, { ...RELAY, protocol: 'gemini' }, images.slice(0, 2), shape),
+    /期望 3 张图/,
+  );
 });

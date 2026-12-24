@@ -58,7 +58,7 @@
 
       <div class="section-head">
         <h2><span class="step-no">02</span>选择衣服</h2>
-        <span class="hint" id="limit-hint">最多 9 件；连衣裙只能搭配配饰</span>
+        <span class="hint" id="limit-hint">单品照最多 9 件；连衣裙只能搭配配饰</span>
       </div>
 
       <div class="tabs">
@@ -138,6 +138,11 @@
       <h2><span class="step-no">03</span>确认组合</h2>
       <div class="combo" id="combo">
         <span class="muted">选择模特和衣服后显示组合预览</span>
+      </div>
+
+      <div class="outerwear-wear" id="combo-variants" hidden>
+        <span class="outerwear-wear-title">本次配色 / 图案</span>
+        <div id="combo-variants-list"></div>
       </div>
 
       <div class="outerwear-wear" id="upper-layer" hidden>
@@ -263,6 +268,12 @@
           <label>型号
             <input id="import-model" maxlength="80" placeholder="例如 455359" />
           </label>
+          <div id="variant-bar" class="full variant-bar" hidden>
+            <span class="variant-bar-title">配色 / 图案</span>
+            <div id="variant-tabs" class="variant-tabs"></div>
+            <button type="button" class="ghost small" id="variant-add">+ 添加配色 / 图案</button>
+            <button type="button" class="ghost small danger" id="variant-delete" hidden>删除当前配色</button>
+          </div>
           <div class="color-field">
             <label for="import-color">颜色</label>
             <div class="color-combo" id="color-combo">
@@ -271,6 +282,9 @@
                 aria-haspopup="listbox" aria-expanded="false" aria-controls="color-picker-list">选择</button>
             </div>
           </div>
+          <label>图案
+            <input id="import-pattern" maxlength="60" placeholder="可选，例如 小碎花 / 条纹" autocomplete="off" />
+          </label>
           <label>购买链接
             <input id="import-link" maxlength="500" placeholder="https://…（只保存，不抓取）" />
           </label>
@@ -317,7 +331,8 @@
           <input type="file" id="edit-replace-input" accept="image/jpeg,image/png,image/webp" hidden />
           <input type="file" id="edit-detail-input" accept="image/jpeg,image/png,image/webp" multiple hidden />
           <p class="hint">正面图不可删除，只能替换；背面和细节图可移除或替换；细节图最多 4 张。图片只存本机 wardrobe/，试衣时只用正面图。</p>
-          <p class="hint">改完上面的“版型与叠穿”后，点“按当前版型重新生成”会按当前品类、颜色和版型重画正面图（原正面图会保留为原图，之后重生成都基于原图）；有细节图时会一起作为参考，让重画的正面图保留面料、纽扣等细节。</p>
+          <p class="hint">颜色、图案和图片只属于当前配色；品类、品牌、链接、备注和版型由同一款的所有配色共用。新增配色只接受上传真实单品图，不会从主配色借用图片。</p>
+          <p class="hint">改完上面的“版型与叠穿”后，点“按当前版型重新生成”会按当前品类、颜色和版型重画当前配色的正面图（原正面图会保留为原图，之后重生成都基于原图）；有细节图时会一起作为参考，让重画的正面图保留面料、纽扣等细节。</p>
           <p class="hint is-warn" id="edit-shape-hint" hidden></p>
         </div>
         <div id="import-error" class="error" hidden></div>

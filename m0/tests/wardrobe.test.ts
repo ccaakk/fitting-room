@@ -22,6 +22,7 @@ import {
   isWardrobeSlot,
   normalizeWardrobeInput,
   queryWardrobe,
+  restoreWardrobeItem,
   validateWardrobeImageChanges,
   validateWardrobeImages,
   WardrobeStore,
@@ -464,18 +465,27 @@ test('queryWardrobe filters, sorts newest-first, paginates and collects colors',
   const make = (
     id: string,
     overrides: Partial<WardrobeItem> = {},
-  ): WardrobeItem => ({
-    id,
-    category: 'tops',
-    subcategory: 'tshirt',
-    brand: 'UNIQLO',
-    model: '455359',
-    color: '黑色',
-    notes: '纯棉',
-    images: { front: `users/1/wardrobe/images/${id}/front.jpg` },
-    createdAt: '2026-01-01T00:00:00.000Z',
-    ...overrides,
-  });
+  ): WardrobeItem => {
+    const base: WardrobeItem = {
+      id,
+      category: 'tops',
+      subcategory: 'tshirt',
+      brand: 'UNIQLO',
+      model: '455359',
+      color: '黑色',
+      notes: '纯棉',
+      images: { front: `users/1/wardrobe/images/${id}/front.jpg` },
+      createdAt: '2026-01-01T00:00:00.000Z',
+      variants: [],
+    };
+    const merged = { ...base, ...overrides };
+    return {
+      ...merged,
+      variants: overrides.variants ?? [
+        { id: 'main', ...(merged.color ? { color: merged.color } : {}), images: merged.images },
+      ],
+    };
+  };
 
   const items: WardrobeItem[] = [
     make('wd-a', { createdAt: '2026-01-01T00:00:00.000Z' }),
@@ -641,6 +651,7 @@ test('queryWardrobe filters accessories by taxonomy group', () => {
     category,
     subcategory,
     images: { front: `users/1/wardrobe/images/${id}/front.jpg` },
+    variants: [{ id: 'main', images: { front: `users/1/wardrobe/images/${id}/front.jpg` } }],
     createdAt: '2026-01-01T00:00:00.000Z',
   });
   const items: WardrobeItem[] = [
@@ -661,4 +672,66 @@ test('queryWardrobe filters accessories by taxonomy group', () => {
   assert.deepEqual(ids('jewelry'), ['wd-earrings', 'wd-necklace']);
   assert.deepEqual(ids('hats'), ['wd-cap', 'wd-legacy']);
   assert.deepEqual(ids('socks'), ['wd-socks']);
+});
+
+test('wardrobe variants share style metadata and keep images independent', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-wardrobe-variants-'));
+  try {
+    const store = new WardrobeStore(dir);
+    const created = await store.add(
+      { subcategory: 'tshirt', brand: 'UNIQLO', color: '黑色', pattern: '纯色', garmentAttributes: { fit: 'loose' } },
+      { front: await jpeg('#111111') },
+    );
+    assert.equal(created.variants.length, 1);
+    assert.equal(created.variants[0]!.id, 'main');
+    const primaryFront = store.resolveImage(created.id, 'front')!;
+
+    const withFloarl = await store.addVariant(
+      created.id,
+      { color: '白色', pattern: '碎花' },
+      { front: await jpeg('#eeeeee'), details: [await jpeg('#ff00ff')] },
+    );
+    assert.ok(withFloarl);
+    assert.equal(withFloarl.variants.length, 2);
+    assert.equal(withFloarl.color, '黑色');
+    assert.equal(withFloarl.variants[1]!.color, '白色');
+    assert.match(withFloarl.variants[1]!.images.front ?? '', /[\\/]variants[\\/]wv-[a-z0-9]+[\\/]front\.jpg$/i);
+    const variantId = withFloarl.variants[1]!.id;
+    assert.notEqual(store.resolveImage(created.id, 'front', variantId), primaryFront);
+
+    // 搜索和颜色候选覆盖全部变体，但条目本身仍只算一件。
+    const hit = queryWardrobe([withFloarl], { q: '碎花' });
+    assert.equal(hit.matched, 1);
+    assert.deepEqual(hit.colors.sort(), ['白色', '黑色'].sort());
+
+    const renamed = await store.updateVariant(created.id, variantId, { color: '米白', pattern: '小碎花' });
+    assert.equal(renamed?.variants[1]!.color, '米白');
+    assert.equal(renamed?.variants[1]!.pattern, '小碎花');
+    assert.equal(renamed?.variants[1]!.frontShapeText, 'loose fit');
+
+    // 删主配色后由剩下第一个接替主变体投影，不能留下空的顶层图片。
+    const promoted = store.removeVariant(created.id, 'main');
+    assert.ok(promoted);
+    assert.equal(promoted.variants.length, 1);
+    assert.equal(promoted.variants[0]!.id, variantId);
+    assert.equal(promoted.color, '米白');
+    assert.ok(store.resolveImage(created.id, 'front'));
+    assert.equal(existsSync(primaryFront), false);
+    assert.throws(() => store.removeVariant(created.id, variantId), /至少保留一个配色/);
+
+    // 旧数据没有 variants 字段时合成唯一的 main 变体，并由顶层字段投影。
+    const legacy = restoreWardrobeItem({
+      id: 'wd-old',
+      category: 'tops',
+      subcategory: 'tshirt',
+      color: '蓝色',
+      images: { front: 'wardrobe/images/wd-old/front.jpg' },
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+    assert.equal(legacy.variants[0]!.id, 'main');
+    assert.equal(legacy.variants[0]!.color, '蓝色');
+    assert.equal(legacy.images.front, 'wardrobe/images/wd-old/front.jpg');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

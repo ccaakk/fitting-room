@@ -44,9 +44,19 @@ function compareScore(a: number[], b: number[]): number {
   return 0;
 }
 
-function scoreChoice(items: UpperLayerItem[], layers: GarmentLayer[]): number[] {
+export interface UpperLayerSolveOptions {
+  /** 真正新增的单品：优先满足它的首选层，再考虑保持已有自动层次。 */
+  prioritizeKey?: string;
+}
+
+function scoreChoice(
+  items: UpperLayerItem[],
+  layers: GarmentLayer[],
+  prioritizeKey?: string,
+): number[] {
   let movedExisting = 0;
   let movement = 0;
+  let prioritizedOffPreferred = 0;
   let newcomerOffPreferred = 0;
   let preferenceDistance = 0;
 
@@ -60,21 +70,27 @@ function scoreChoice(items: UpperLayerItem[], layers: GarmentLayer[]): number[] 
       }
     }
     if (item.fixed === undefined) {
-      if (item.previous === undefined && layer !== item.preferred) newcomerOffPreferred += 1;
+      if (item.previous === undefined && layer !== item.preferred) {
+        newcomerOffPreferred += 1;
+        if (item.key === prioritizeKey) prioritizedOffPreferred += 1;
+      }
       preferenceDistance += Math.abs(layer - item.preferred);
     }
   }
 
-  // 先保持已有自动层次，再让新单品尽量拿到优先层，再减少移动/偏离；
-  // 最后逐件按层次升序打破平局，保证同样输入得到同样结果。
-  return [movedExisting, newcomerOffPreferred, movement, preferenceDistance, ...layers];
+  // 新增单品先拿到首选层（否则新外套会被已有可多穿开衫压到中间层），
+  // 再保持已有自动层次、减少移动/偏离；最后逐件按层次升序打破平局。
+  return [prioritizedOffPreferred, movedExisting, newcomerOffPreferred, movement, preferenceDistance, ...layers];
 }
 
 /**
  * 在最多 3 件上装里找最优层次分配：每件落在可穿层次内、每层最多一件、
  * 手动指定层必须满足。无解或输入异常时返回 undefined。
  */
-export function solveUpperLayerPlacement(items: UpperLayerItem[]): UpperLayerPlacement | undefined {
+export function solveUpperLayerPlacement(
+  items: UpperLayerItem[],
+  options: UpperLayerSolveOptions = {},
+): UpperLayerPlacement | undefined {
   if (items.length > LAYER_VALUES.length) return undefined;
   const keys = new Set<string>();
   for (const item of items) {
@@ -98,7 +114,7 @@ export function solveUpperLayerPlacement(items: UpperLayerItem[]): UpperLayerPla
 
   const visit = (index: number): void => {
     if (index === items.length) {
-      const score = scoreChoice(items, current);
+      const score = scoreChoice(items, current, options.prioritizeKey);
       if (!best || compareScore(score, best.score) < 0) {
         best = { layers: [...current], score };
       }
@@ -132,7 +148,9 @@ export function planUpperLayerAdd(
 ): UpperLayerPlan | undefined {
   if (incoming.allowed.length === 0) return undefined;
   const all = [...existing, incoming];
-  const direct = solveUpperLayerPlacement(all);
+  const options: UpperLayerSolveOptions =
+    incoming.previous === undefined && incoming.fixed === undefined ? { prioritizeKey: incoming.key } : {};
+  const direct = solveUpperLayerPlacement(all, options);
   if (direct) return { placement: direct, dropped: [] };
 
   const preferred = incoming.preferred;
@@ -145,14 +163,14 @@ export function planUpperLayerAdd(
       : [...existing.keys()];
   for (const removeIndex of order) {
     const remaining = existing.filter((_, index) => index !== removeIndex);
-    const placement = solveUpperLayerPlacement([...remaining, incoming]);
+    const placement = solveUpperLayerPlacement([...remaining, incoming], options);
     if (placement) {
       return { placement, dropped: [existing[removeIndex]!.key] };
     }
   }
 
   // 异常输入兜底：逐件移除仍无解时，至少给新单品找到合法位置。
-  const onlyIncoming = solveUpperLayerPlacement([incoming]);
+  const onlyIncoming = solveUpperLayerPlacement([incoming], options);
   if (!onlyIncoming) return undefined;
   return { placement: onlyIncoming, dropped: existing.map((item) => item.key) };
 }

@@ -202,7 +202,7 @@ test('parseTryonSelection accepts exactly one upload source and enforces existin
     () => parseTryonSelection({ personId: 'modelFemale', garmentIds: ['topTee'], upload: { subcategory: 'tshirt' } }),
     /dataUrl/,
   );
-  // 上限是中转 10 张参考图（人物 1 + 衣服/配饰 9），3 件内置 + 1 张上传仍允许。
+  // 单品上限是 9 件（不包含姿势人物图、版型蓝图和身份原图），3 件内置 + 1 张上传仍允许。
   const four = parseTryonSelection({
     personId: 'modelFemale',
     garmentIds: ['topTee', 'bottomJeans', 'outfitTopBottomShoes'],

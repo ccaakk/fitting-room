@@ -36,9 +36,10 @@
     return 0;
   }
 
-  function scoreChoice(items, layers) {
+  function scoreChoice(items, layers, prioritizeKey) {
     var movedExisting = 0;
     var movement = 0;
+    var prioritizedOffPreferred = 0;
     var newcomerOffPreferred = 0;
     var preferenceDistance = 0;
     for (var i = 0; i < items.length; i += 1) {
@@ -51,14 +52,18 @@
         }
       }
       if (item.fixed === undefined) {
-        if (item.previous === undefined && layer !== item.preferred) newcomerOffPreferred += 1;
+        if (item.previous === undefined && layer !== item.preferred) {
+          newcomerOffPreferred += 1;
+          if (item.key === prioritizeKey) prioritizedOffPreferred += 1;
+        }
         preferenceDistance += Math.abs(layer - item.preferred);
       }
     }
-    return [movedExisting, newcomerOffPreferred, movement, preferenceDistance].concat(layers);
+    return [prioritizedOffPreferred, movedExisting, newcomerOffPreferred, movement, preferenceDistance].concat(layers);
   }
 
-  function solve(items) {
+  function solve(items, options) {
+    var prioritizeKey = options && options.prioritizeKey;
     if (!Array.isArray(items) || items.length > LAYER_VALUES.length) return undefined;
     var keys = {};
     var choicesByItem = [];
@@ -80,7 +85,7 @@
     var current = new Array(items.length);
     function visit(index) {
       if (index === items.length) {
-        var score = scoreChoice(items, current);
+        var score = scoreChoice(items, current, prioritizeKey);
         if (!best || compareScore(score, best.score) < 0) {
           best = { layers: current.slice(), score: score };
         }
@@ -109,7 +114,11 @@
   function planAdd(existing, incoming) {
     if (!incoming || uniqAllowed(incoming).length === 0) return undefined;
     var all = existing.concat([incoming]);
-    var direct = solve(all);
+    var options =
+      incoming.previous === undefined && incoming.fixed === undefined
+        ? { prioritizeKey: incoming.key }
+        : undefined;
+    var direct = solve(all, options);
     if (direct) return { placement: direct, dropped: [] };
 
     var victimIndex = -1;
@@ -128,11 +137,11 @@
     for (var k = 0; k < order.length; k += 1) {
       var removeIndex = order[k];
       var remaining = existing.filter(function (_, index) { return index !== removeIndex; });
-      var placement = solve(remaining.concat([incoming]));
+      var placement = solve(remaining.concat([incoming]), options);
       if (placement) return { placement: placement, dropped: [existing[removeIndex].key] };
     }
 
-    var onlyIncoming = solve([incoming]);
+    var onlyIncoming = solve([incoming], options);
     if (!onlyIncoming) return undefined;
     return { placement: onlyIncoming, dropped: existing.map(function (item) { return item.key; }) };
   }

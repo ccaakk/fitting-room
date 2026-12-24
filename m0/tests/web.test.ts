@@ -538,6 +538,40 @@ test('tryon selection caps at nine garments including uploads', () => {
   assert.equal(ok.upload?.subcategory, 'tshirt');
 });
 
+test('nine garments still include the identity reference for a generated pose', async () => {
+  mkdirSync(RUNS_DIR, { recursive: true });
+  const dir = mkdtempSync(join(RUNS_DIR, 'test-nine-identity-'));
+  const uploadsDir = mkdtempSync(join(tmpdir(), 'm0-nine-identity-uploads-'));
+  try {
+    writeFileSync(join(dir, 'front.jpg'), await tinyJpeg());
+    const wardrobeItems = Array.from({ length: 6 }, (_, index) => ({
+      id: `wd-nine-${index + 1}`,
+      category: 'tops',
+      subcategory: 'tshirt',
+      images: { front: join(dir, 'front.jpg') },
+      createdAt: `2026-01-0${index + 1}T00:00:00.000Z`,
+    }));
+    writeFileSync(join(dir, 'items.json'), JSON.stringify(wardrobeItems), 'utf8');
+    const store = new WardrobeStore(dir);
+    const models = new ModelStore();
+    const selection = parseTryonSelection({
+      personId: 'modelFemale',
+      poseId: 'side-45',
+      garmentIds: ['topTee', 'bottomJeans', 'outfitTopBottomShoes'],
+      wardrobeIds: wardrobeItems.map((item) => item.id),
+    }, store, models);
+    const built = await buildTryonCase(selection, ASSETS, store, models, uploadsDir);
+    assert.equal(built.testCase.garmentImages.length, 9);
+    // 身份原图不占 9 件单品名额：选满 9 件仍附上原始全身照。
+    assert.ok(built.testCase.identityReference);
+    const identity = built.assets[String(built.testCase.identityReference)];
+    assert.match(identity?.note ?? '', /原始全身照/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(uploadsDir, { recursive: true, force: true });
+  }
+});
+
 test('upload data URLs accept images and reject anything else', () => {
   const good = decodeUploadDataUrl('data:image/png;base64,iVBORw0KGgo=');
   assert.ok(good.length > 0);
@@ -2647,6 +2681,112 @@ test('buildTryonCase carries the model preserve prompt into tryon options', asyn
     const plain = await buildTryonCase({ personId: 'modelFemale', garmentIds: ['topTee'], wardrobeIds: [], poseId: 'front' }, ASSETS, undefined, models);
     assert.equal(plain.testCase.options?.preservePrompt, undefined);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('tryon selection uses the requested wardrobe variant image and label', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-tryon-variants-'));
+  const uploadsDir = mkdtempSync(join(tmpdir(), 'm0-tryon-variants-uploads-'));
+  try {
+    const store = new WardrobeStore(dir);
+    const item = await store.add(
+      { subcategory: 'tshirt', brand: 'UNIQLO', color: '黑色', garmentAttributes: { fit: 'loose' } },
+      { front: await tinyJpeg('#111111') },
+    );
+    const withVariant = await store.addVariant(
+      item.id,
+      { color: '白色', pattern: '碎花' },
+      { front: await tinyJpeg('#ffffff') },
+    );
+    const variantId = withVariant!.variants[1]!.id;
+    const selection = parseTryonSelection({
+      personId: 'modelFemale',
+      wardrobeSelections: [{ itemId: item.id, variantId }],
+    }, store);
+    assert.deepEqual(selection.wardrobeVariants, { [item.id]: variantId });
+
+    const built = await buildTryonCase(selection, ASSETS, store, undefined, uploadsDir);
+    const garment = built.testCase.garmentImages[0]!;
+    assert.match(String(garment.asset), new RegExp(`-wd-${item.id}-${variantId}$`));
+    assert.match(garment.label!, /白色 · 碎花/);
+    assert.match(garment.detail!, /"白色".*"碎花"/);
+
+    assert.throws(
+      () => parseTryonSelection({
+        personId: 'modelFemale',
+        wardrobeSelections: [{ itemId: item.id, variantId: 'wv-missing' }],
+      }, store),
+      (error: unknown) => (error as WebError).details?.code === 'WARDROBE_VARIANTS_MISSING',
+    );
+    assert.throws(
+      () => parseTryonSelection({
+        personId: 'modelFemale',
+        wardrobeIds: [item.id],
+        wardrobeSelections: [{ itemId: item.id, variantId }],
+      }, store),
+      /只能提供一种/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(uploadsDir, { recursive: true, force: true });
+  }
+});
+
+test('preview server manages wardrobe variants through item-scoped routes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-web-variants-'));
+  const store = new WardrobeStore(dir);
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    wardrobe: store,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const created = await jsonRequest(port, 'POST', '/api/wardrobe', {
+      subcategory: 'tshirt',
+      color: '黑色',
+      pattern: '纯色',
+      images: { front: await jpegDataUrl('#111111') },
+    });
+    const item = created.json.item;
+    assert.equal(item.variants.length, 1);
+    assert.equal(item.variants[0].id, 'main');
+
+    const added = await jsonRequest(port, 'POST', `/api/wardrobe/${item.id}/variants`, {
+      color: '白色',
+      pattern: '条纹',
+      images: { front: await jpegDataUrl('#ffffff'), details: [await jpegDataUrl('#0000ff')] },
+    });
+    assert.equal(added.status, 200);
+    const variant = added.json.item.variants[1];
+    assert.equal(variant.label, '白色 · 条纹');
+    assert.match(variant.images.front, /variant=wv-/);
+    const imageRes = await jsonRequest(port, 'GET', variant.images.front);
+    assert.equal(imageRes.status, 200);
+    assert.equal(added.json.item.color, '黑色');
+
+    const updated = await jsonRequest(port, 'PUT', `/api/wardrobe/${item.id}/variants/${variant.id}`, {
+      color: '米白',
+      pattern: '小碎花',
+      images: { front: await jpegDataUrl('#eeeeee') },
+    });
+    assert.equal(updated.status, 200);
+    assert.equal(updated.json.item.variants[1].label, '米白 · 小碎花');
+    assert.equal(updated.json.item.variants[1].color, '米白');
+
+    const removed = await jsonRequest(port, 'DELETE', `/api/wardrobe/${item.id}/variants/main`);
+    assert.equal(removed.status, 200);
+    assert.equal(removed.json.item.variants.length, 1);
+    assert.equal(removed.json.item.color, '米白');
+    const last = await jsonRequest(port, 'DELETE', `/api/wardrobe/${item.id}/variants/${variant.id}`);
+    assert.equal(last.status, 400);
+    assert.match(last.json.error, /至少保留一个配色/);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
   }
 });

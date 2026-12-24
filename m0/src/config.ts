@@ -46,6 +46,8 @@ export interface RelayConfig {
   visionModel?: string;
   /** 视觉解析单次预估费用（元），未设置时用默认值。 */
   visionUnitCostCny?: number;
+  /** 生成后用视觉模型核对版型、必要时修补一次；默认开启，设为 false 关闭。 */
+  shapeCheck?: boolean;
 }
 
 /** 视觉解析单次预估费用默认值。 */
@@ -220,6 +222,8 @@ export function loadConfig(): AppConfig {
     }
   }
   const visionModel = optionalEnv('RELAY_VISION_MODEL');
+  const shapeCheckRaw = optionalEnv('RELAY_SHAPE_CHECK');
+  const shapeCheck = shapeCheckRaw === undefined ? true : !/^(0|false|off|no)$/i.test(shapeCheckRaw.trim());
   const visionUnitCostRaw = optionalEnv('RELAY_VISION_UNIT_COST_CNY');
   let visionUnitCostCny = VISION_UNIT_COST_DEFAULT_CNY;
   if (visionUnitCostRaw !== undefined) {
@@ -243,6 +247,7 @@ export function loadConfig(): AppConfig {
       unitCostCny: relayUnitCostCny,
       visionModel,
       visionUnitCostCny,
+      shapeCheck,
     },
     dashscopeApiKey: optionalEnv('DASHSCOPE_API_KEY'),
     dashscopeBaseUrl: (optionalEnv('DASHSCOPE_BASE_URL') ?? 'https://dashscope.aliyuncs.com/api/v1').replace(/\/+$/, ''),

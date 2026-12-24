@@ -92,6 +92,54 @@ test('adding an upper item shifts existing flexible items before replacing', () 
     ),
     shifted,
   );
+
+  // 新外层外套首选外层时，已有可多穿开衫让到中间层，不能反过来把新外套压到中间。
+  const flexibleOuter: UpperLayerItem[] = [
+    { key: 'top', allowed: [0], preferred: 0, previous: 0 },
+    { key: 'cardigan', allowed: [1, 2], preferred: 2, previous: 2 },
+  ];
+  const incomingOuter: UpperLayerItem = { key: 'coat', allowed: [1, 2], preferred: 2 };
+  const outerPlan = planUpperLayerAdd(flexibleOuter, incomingOuter);
+  assert.deepEqual(outerPlan, {
+    placement: { top: 0, cardigan: 1, coat: 2 },
+    dropped: [],
+  });
+  assert.deepEqual(webPlanner.planAdd(flexibleOuter, incomingOuter), outerPlan);
+
+  // 编辑已选单品等带 previous 的重新编排不触发新单品优先，仍保持当前层次。
+  const rebalanced = planUpperLayerAdd(
+    [
+      { key: 'top', allowed: [0], preferred: 0, previous: 0 },
+      { key: 'cardigan', allowed: [1, 2], preferred: 2, previous: 2 },
+    ],
+    { key: 'vest', allowed: [1, 2], preferred: 2, previous: 1 },
+  );
+  assert.deepEqual(rebalanced, {
+    placement: { top: 0, cardigan: 2, vest: 1 },
+    dropped: [],
+  });
+  assert.deepEqual(
+    webPlanner.planAdd(
+      [
+        { key: 'top', allowed: [0], preferred: 0, previous: 0 },
+        { key: 'cardigan', allowed: [1, 2], preferred: 2, previous: 2 },
+      ],
+      { key: 'vest', allowed: [1, 2], preferred: 2, previous: 1 },
+    ),
+    rebalanced,
+  );
+
+  // 手动固定的旧单品不会被新单品挤走；新单品只能去其它合法层。
+  const fixedOuter: UpperLayerItem[] = [
+    { key: 'top', allowed: [0], preferred: 0, previous: 0 },
+    { key: 'coat', allowed: [2], preferred: 2, fixed: 2 },
+  ];
+  const fixedPlan = planUpperLayerAdd(fixedOuter, { key: 'cardigan', allowed: [1, 2], preferred: 2 });
+  assert.deepEqual(fixedPlan, {
+    placement: { top: 0, coat: 2, cardigan: 1 },
+    dropped: [],
+  });
+  assert.deepEqual(webPlanner.planAdd(fixedOuter, { key: 'cardigan', allowed: [1, 2], preferred: 2 }), fixedPlan);
 });
 
 test('adding an upper item replaces the occupant of its preferred layer when full', () => {

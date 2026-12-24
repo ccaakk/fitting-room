@@ -146,3 +146,28 @@ test('ModelStore and WardrobeStore without persistence keep the JSON files (loca
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('wardrobe variants persist round-trip through the database', async () => {
+  const ctx = await setup();
+  try {
+    const wardrobe = createUserWardrobeStore(ctx.db, ctx.dir, ctx.alice);
+    const created = await wardrobe.add(
+      { subcategory: 'tshirt', brand: 'Uniqlo', color: 'black' },
+      { front: await tinyJpeg() },
+    );
+    const added = await wardrobe.addVariant(
+      created.id,
+      { color: 'white', pattern: 'striped' },
+      { front: await tinyJpeg('#ffffff'), details: [await tinyJpeg('#0000ff')] },
+    );
+    assert.equal(added?.variants.length, 2);
+
+    const reloaded = createUserWardrobeStore(ctx.db, ctx.dir, ctx.alice).get(created.id);
+    assert.deepEqual(reloaded?.variants.map((variant) => variant.color), ['black', 'white']);
+    assert.equal(reloaded?.variants[1]?.pattern, 'striped');
+    const variantId = reloaded!.variants[1]!.id;
+    assert.ok(createUserWardrobeStore(ctx.db, ctx.dir, ctx.alice).resolveImage(created.id, 'front', variantId));
+  } finally {
+    ctx.cleanup();
+  }
+});

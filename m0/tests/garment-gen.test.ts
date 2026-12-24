@@ -290,3 +290,150 @@ test('garment generation refuses without a relay key and settles failures', asyn
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('garment prompt with a blueprint puts shape on Image 1 and design on Image 2', () => {
+  const prompt = buildGarmentPrompt(
+    'knit',
+    'beige',
+    { fit: 'loose', hemLandmark: 'hip', sleeveLength: 'long' },
+    2,
+    { blueprint: true },
+  );
+  assert.match(prompt, /silhouette blueprint in Image 1/);
+  assert.match(prompt, /Image 1 is a geometry guide only/);
+  assert.match(prompt, /do not reproduce the body diagram, guide lines, labels or any text/i);
+  assert.match(prompt, /Image 2 is the reference photo of the actual garment/);
+  assert.match(prompt, /Take colour, pattern, print, buttons, zipper, collar, fabric texture and every design detail from Image 2/);
+  assert.match(prompt, /Images 3-4 are close-up detail photos/);
+  assert.match(prompt, /overall cut comes from Image 1/);
+  assert.doesNotMatch(prompt, /GARMENT FIT AND SHAPE — HIGHEST PRIORITY/);
+  assert.doesNotMatch(prompt, /overrides the cut visible in Image 1/);
+});
+
+test('buildGarmentRequest puts the blueprint first, then the source photo, then detail photos', () => {
+  const blueprint = { bytes: Buffer.from([9, 9, 9]), mime: 'image/png' };
+  const source = { bytes: Buffer.from([1, 2, 3]), mime: 'image/jpeg' };
+  const detail = { bytes: Buffer.from([4, 5]), mime: 'image/jpeg' };
+
+  const gemini = buildGarmentRequest(
+    'prompt text',
+    source,
+    { ...makeConfig().relay, model: 'banana-3', protocol: 'gemini' },
+    [detail],
+    blueprint,
+  );
+  const parts = (gemini.contents as Array<{ parts: Array<Record<string, unknown>> }>)[0]!.parts;
+  assert.deepEqual(parts[0], { inlineData: { mimeType: 'image/png', data: 'CQkJ' } });
+  assert.deepEqual(parts[1], { inlineData: { mimeType: 'image/jpeg', data: 'AQID' } });
+  assert.deepEqual(parts[2], { inlineData: { mimeType: 'image/jpeg', data: 'BAU=' } });
+
+  const media = buildGarmentRequest('prompt text', source, makeConfig().relay, [detail], blueprint);
+  assert.deepEqual((media.params as Record<string, unknown>).images, [
+    'data:image/png;base64,CQkJ',
+    'data:image/jpeg;base64,AQID',
+    'data:image/jpeg;base64,BAU=',
+  ]);
+});
+
+test('garment generation with shape attributes sends the generated blueprint as Image 1', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-garment-blueprint-'));
+  try {
+    const generated = await tinyJpeg();
+    const bodies: Array<Record<string, unknown>> = [];
+    const outcome = await runGarmentImageGeneration({
+      image: await tinyJpeg(),
+      subcategory: 'knit',
+      color: 'beige',
+      garmentAttributes: { fit: 'loose', hemLandmark: 'hip', sleeveLength: 'long' },
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (_config, body): Promise<ProviderRunResult> => {
+        bodies.push(body);
+        return {
+          status: 'succeeded',
+          providerTaskId: 'task-g3',
+          resultUrl: `data:image/jpeg;base64,${generated.toString('base64')}`,
+          totalLatencyMs: 10,
+        };
+      },
+    });
+    assert.equal(outcome.record.status, 'succeeded');
+    const body = bodies[0]!;
+    const prompt = body.prompt as string;
+    assert.match(prompt, /silhouette blueprint in Image 1/);
+    assert.doesNotMatch(prompt, /overrides the cut visible in Image 1/);
+    const images = (body.params as { images: string[] }).images;
+    assert.equal(images.length, 2);
+    assert.equal(images[0]!.startsWith('data:image/png;base64,'), true);
+    assert.ok(existsSync(join(dir, outcome.record.runId, 'shape-blueprint.png')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('garment generation checks the result shape and repairs mismatches once without the old photo', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-garment-shapecheck-'));
+  try {
+    const generated = await tinyJpeg();
+    const repaired = await sharp({ create: { width: 24, height: 36, channels: 3, background: '#aa3333' } }).jpeg().toBuffer();
+    const generationBodies: Array<Record<string, unknown>> = [];
+    const repairBodies: Array<Record<string, unknown>> = [];
+    const outcome = await runGarmentImageGeneration({
+      image: await tinyJpeg(),
+      subcategory: 'knit',
+      color: 'beige',
+      garmentAttributes: { fit: 'loose', hemLandmark: 'hip', sleeveLength: 'long' },
+      config: {
+        ...makeConfig(),
+        relay: { ...makeConfig().relay, visionModel: 'vision-1', shapeCheck: true },
+      },
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (_config, body) => {
+        generationBodies.push(body);
+        return {
+          status: 'succeeded',
+          providerTaskId: 'task-g4',
+          resultUrl: `data:image/jpeg;base64,${generated.toString('base64')}`,
+          totalLatencyMs: 10,
+        };
+      },
+      shapeVisionExecute: async () => ({
+        status: 'succeeded',
+        totalLatencyMs: 10,
+        content: JSON.stringify({
+          fields: {
+            fit: { visible: true, value: 'loose' },
+            hemLandmark: { visible: true, value: 'knee' },
+            sleeveLength: { visible: true, value: 'long' },
+          },
+        }),
+      }),
+      shapeRepairExecute: async (_config, body) => {
+        repairBodies.push(body);
+        return {
+          status: 'succeeded',
+          providerTaskId: 'task-g4-repair',
+          resultUrl: `data:image/jpeg;base64,${repaired.toString('base64')}`,
+          totalLatencyMs: 10,
+        };
+      },
+    });
+
+    assert.equal(outcome.record.status, 'succeeded');
+    assert.equal(outcome.record.blueprintUsed, true);
+    assert.equal(outcome.record.shapeCheck?.status, 'mismatch');
+    assert.deepEqual(outcome.record.shapeCheck?.mismatches.map((m) => m.field), ['hemLandmark']);
+    assert.equal(outcome.record.shapeRepair?.status, 'succeeded');
+    assert.deepEqual(outcome.record.shapeRepair?.fields, ['hemLandmark']);
+    assert.equal(repairBodies.length, 1);
+    const images = (repairBodies[0]!.params as { images: string[] }).images;
+    assert.equal(images.length, 2, 'repair sends only result + blueprint, never the old garment photo');
+    assert.equal(images[1]!.startsWith('data:image/png;base64,'), true);
+    assert.match(repairBodies[0]!.prompt as string, /Hem length: currently hem ends at the knee; it must be hem ends at the hip/);
+    assert.ok(outcome.image && outcome.image.length > 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -127,6 +127,31 @@ export interface RunRecord {
   error?: string;
   estimatedSummary: string;
   notes?: string;
+  /** 本次是否把版型蓝图作为参考图发给模型。 */
+  blueprintUsed?: boolean;
+  /** 蓝图因图片数量上限没放进去时的原因。 */
+  blueprintSkipped?: string;
+  /** 生成后用视觉模型核对版型的结果；未启用/无法判断时可能没有。 */
+  shapeCheck?: ShapeCheckSummary;
+  /** 按校验差异做的一次定向修补；没触发时没有。 */
+  shapeRepair?: ShapeRepairSummary;
+}
+
+export interface ShapeCheckSummary {
+  status: 'pass' | 'mismatch' | 'unverifiable';
+  checkedFields: string[];
+  unverifiableFields?: string[];
+  mismatches: Array<{ field: string; expected: string; observed: string; label?: string }>;
+  reason?: string;
+  costCny?: number;
+}
+
+export interface ShapeRepairSummary {
+  attempted: boolean;
+  status: 'succeeded' | 'failed' | 'skipped';
+  fields: string[];
+  error?: string;
+  costCny?: number;
 }
 
 /** 姿势生成一次尝试的记录；和试衣记录共用账本。 */
@@ -172,4 +197,7 @@ export interface WardrobeRunRecord {
   /** 单品图重生成的品类和颜色。 */
   subcategory?: string;
   color?: string;
+  blueprintUsed?: boolean;
+  shapeCheck?: ShapeCheckSummary;
+  shapeRepair?: ShapeRepairSummary;
 }

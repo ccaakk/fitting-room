@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  buildShapeBlueprint,
+  buildShapeBlueprintSvg,
+  buildShapeBlueprintSheet,
+  shapeGeometryFor,
+  shapeSignature,
+} from '../src/garment-shape-spec.ts';
+
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+
+test('shape blueprint is only produced for shape-bearing garment categories with attributes', () => {
+  assert.equal(shapeGeometryFor(['shoes'], { fit: 'slim', hemLandmark: 'ankle' }), undefined);
+  assert.equal(shapeGeometryFor(['bags'], { fit: 'loose' }), undefined);
+  assert.equal(shapeGeometryFor(['tops'], undefined), undefined);
+  // 下装不画袖子：只有袖长字段时不构成可画的版型。
+  assert.equal(shapeGeometryFor(['bottoms'], { sleeveLength: 'short' }), undefined);
+  assert.ok(shapeGeometryFor(['tops'], { fit: 'regular' }));
+  assert.ok(shapeGeometryFor(['dresses'], { hemLandmark: 'knee' }));
+  assert.ok(shapeGeometryFor(['bottoms'], { hemLandmark: 'ankle' }));
+});
+
+test('fit and silhouette change the target widths predictably', () => {
+  const slim = shapeGeometryFor(['tops'], { fit: 'slim' })!;
+  const oversized = shapeGeometryFor(['tops'], { fit: 'oversized' })!;
+  assert.ok(oversized.bustHalf > slim.bustHalf);
+  assert.ok(oversized.shoulderHalf > slim.shoulderHalf);
+
+  const aLine = shapeGeometryFor(['dresses'], { silhouette: 'a-line', hemLandmark: 'knee' })!;
+  assert.ok(aLine.hemHalf > aLine.waistHalf);
+
+  const tapered = shapeGeometryFor(['dresses'], { silhouette: 'tapered', hemLandmark: 'knee' })!;
+  assert.ok(tapered.hemHalf < tapered.waistHalf);
+});
+
+test('hem and sleeve landmarks map to lower and longer geometry', () => {
+  const hip = shapeGeometryFor(['tops'], { hemLandmark: 'hip' })!;
+  const knee = shapeGeometryFor(['tops'], { hemLandmark: 'knee' })!;
+  assert.ok(knee.hemY > hip.hemY);
+
+  const short = shapeGeometryFor(['tops'], { sleeveLength: 'short' })!;
+  const long = shapeGeometryFor(['tops'], { sleeveLength: 'long' })!;
+  assert.ok(long.sleeveEndY! > short.sleeveEndY!);
+  const sleeveless = shapeGeometryFor(['tops'], { sleeveLength: 'sleeveless' })!;
+  assert.equal(sleeveless.sleeveEndY, undefined);
+});
+
+test('signature depends on applicable fields only and ignores object key order', () => {
+  const a = shapeSignature(['tops'], { fit: 'loose', hemLandmark: 'hip', drape: 'fluid' });
+  const b = shapeSignature(['tops'], { drape: 'fluid', hemLandmark: 'hip', fit: 'loose' });
+  assert.ok(a);
+  assert.equal(a, b);
+
+  const withSleeve = shapeSignature(['tops'], { fit: 'loose', hemLandmark: 'hip', drape: 'fluid', sleeveLength: 'long' });
+  assert.notEqual(withSleeve, a);
+
+  // 下装忽略袖长，签名与不带袖长一致。
+  const bottoms = shapeSignature(['bottoms'], { hemLandmark: 'ankle', sleeveLength: 'long' });
+  assert.equal(bottoms, shapeSignature(['bottoms'], { hemLandmark: 'ankle' }));
+});
+
+test('buildShapeBlueprint renders a valid PNG and caches by signature', async () => {
+  const input = { categories: ['tops' as const], attributes: { silhouette: 'boxy' as const, hemLandmark: 'hip' as const } };
+  const first = await buildShapeBlueprint(input);
+  const second = await buildShapeBlueprint(input);
+  assert.ok(first);
+  assert.ok(first.png.subarray(0, 4).equals(PNG_MAGIC));
+  assert.ok(first.png.length > 1000);
+  assert.equal(first.png, second!.png, 'same signature should reuse cached bytes');
+  assert.match(first.svg, /<svg/);
+
+  const svgOnly = buildShapeBlueprintSvg(input);
+  assert.equal(svgOnly?.signature, first.signature);
+  assert.equal(await buildShapeBlueprint({ categories: ['shoes'], attributes: { fit: 'loose' } }), undefined);
+});
+
+test('blueprint sheet lays panels out side by side with keys', async () => {
+  const one = (await buildShapeBlueprint({ categories: ['tops'], attributes: { fit: 'slim', hemLandmark: 'hip' } }))!;
+  const two = (await buildShapeBlueprint({ categories: ['dresses'], attributes: { hemLandmark: 'knee' } }))!;
+  const png = await buildShapeBlueprintSheet([
+    { key: 'A', png: one.png },
+    { key: 'B', png: two.png },
+  ]);
+  assert.ok(png.subarray(0, 4).equals(PNG_MAGIC));
+  assert.ok(png.length > one.png.length);
+});

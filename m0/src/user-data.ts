@@ -12,6 +12,7 @@ import {
 } from './models.ts';
 import type { AssetMap, Category } from './types.ts';
 import {
+  restoreWardrobeItem,
   WardrobeStore,
   type WardrobeItem,
   type WardrobePersistence,
@@ -159,6 +160,7 @@ interface WardrobeRow {
   link: string | null;
   notes: string | null;
   images_json: string;
+  variants_json: string | null;
   garment_attributes_json: string | null;
   front_shape_text: string | null;
   expires_at: string | null;
@@ -181,36 +183,43 @@ export function dbWardrobePersistence(db: Db, userId: number): WardrobePersisten
     load(): WardrobeItem[] {
       const rows = db
         .prepare(
-          `SELECT id, category, subcategory, brand, model, color, link, notes, images_json, garment_attributes_json, front_shape_text, expires_at, created_at, updated_at
+          `SELECT id, category, subcategory, brand, model, color, link, notes, images_json, variants_json, garment_attributes_json, front_shape_text, expires_at, created_at, updated_at
            FROM wardrobe_items WHERE user_id = ? ORDER BY created_at, id`,
         )
         .all(userId) as unknown as WardrobeRow[];
-      return rows.map((row) => ({
-        id: row.id,
-        category: row.category as Category,
-        subcategory: row.subcategory,
-        brand: row.brand ?? undefined,
-        model: row.model ?? undefined,
-        color: row.color ?? undefined,
-        link: row.link ?? undefined,
-        notes: row.notes ?? undefined,
-        garmentAttributes: parseStoredGarmentAttributes(row.garment_attributes_json),
-        frontShapeText: row.front_shape_text ?? undefined,
-        images: JSON.parse(row.images_json) as Partial<Record<WardrobeSlot, string>>,
-        ...(row.expires_at ? { expiresAt: row.expires_at } : {}),
-        createdAt: row.created_at,
-        updatedAt: row.updated_at ?? undefined,
-      }));
+      return rows.map((row) => {
+        const legacy = {
+          id: row.id,
+          category: row.category as Category,
+          subcategory: row.subcategory,
+          brand: row.brand ?? undefined,
+          model: row.model ?? undefined,
+          color: row.color ?? undefined,
+          link: row.link ?? undefined,
+          notes: row.notes ?? undefined,
+          garmentAttributes: parseStoredGarmentAttributes(row.garment_attributes_json),
+          frontShapeText: row.front_shape_text ?? undefined,
+          images: JSON.parse(row.images_json) as Partial<Record<WardrobeSlot, string>>,
+          ...(row.expires_at ? { expiresAt: row.expires_at } : {}),
+          createdAt: row.created_at,
+          updatedAt: row.updated_at ?? undefined,
+        };
+        return restoreWardrobeItem(
+          row.variants_json === null ? legacy : { ...legacy, variants: JSON.parse(row.variants_json) as unknown },
+        );
+      });
     },
 
     save(items: WardrobeItem[]): void {
       transaction(db, () => {
         db.prepare('DELETE FROM wardrobe_items WHERE user_id = ?').run(userId);
         const insert = db.prepare(
-          `INSERT INTO wardrobe_items (id, user_id, category, subcategory, brand, model, color, link, notes, images_json, garment_attributes_json, front_shape_text, expires_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO wardrobe_items (id, user_id, category, subcategory, brand, model, color, link, notes, images_json, variants_json, garment_attributes_json, front_shape_text, expires_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
-        for (const item of items) {
+        for (const rawItem of items) {
+          // 旧导入脚本可能直接构造旧格式条目；落库前统一补出唯一的 main 变体。
+          const item = restoreWardrobeItem(rawItem);
           insert.run(
             item.id,
             userId,
@@ -222,6 +231,7 @@ export function dbWardrobePersistence(db: Db, userId: number): WardrobePersisten
             item.link ?? null,
             item.notes ?? null,
             JSON.stringify(item.images),
+            JSON.stringify(item.variants),
             item.garmentAttributes ? JSON.stringify(item.garmentAttributes) : null,
             item.frontShapeText ?? null,
             item.expiresAt ?? null,

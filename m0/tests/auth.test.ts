@@ -28,7 +28,7 @@ function withTempDb<T>(fn: (db: ReturnType<typeof openDb>, dir: string) => T): T
     return fn(db, dir);
   } finally {
     db.close();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 }
 
@@ -45,7 +45,7 @@ function insertUser(db: ReturnType<typeof openDb>, username: string, overrides: 
 test('openDb creates the schema and records the migration version', () => {
   withTempDb((db, dir) => {
     const version = db.prepare('PRAGMA user_version').get() as { user_version: number };
-    assert.equal(version.user_version, 9);
+    assert.equal(version.user_version, 10);
     const tables = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
       .all()
@@ -60,8 +60,11 @@ test('openDb creates the schema and records the migration version', () => {
     assert.ok(userColumns.includes('preferred_model'), 'missing users.preferred_model');
     // 重新打开同一个文件不会再执行迁移。
     const reopened = openDb(join(dir, 'test.sqlite'));
-    assert.equal((reopened.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 9);
-    reopened.close();
+    try {
+      assert.equal((reopened.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 10);
+    } finally {
+      reopened.close();
+    }
   });
 });
 

@@ -203,7 +203,12 @@ const PLURAL_NOUNS = new Set(['earrings', 'socks', 'sunglasses', 'eyeglasses']);
  * 生成 “a black T-shirt” 这类英文描述，写进试衣提示词；有版型属性时追加短语，例如
  * “a white shirt, loose fit, straight cut, hem ends at the hip”。没有属性时输出与旧版一致。
  */
-export function describeGarmentDetail(subcategoryId: string, color?: string, attributes?: GarmentAttributes): string {
+export function describeGarmentDetail(
+  subcategoryId: string,
+  color?: string,
+  attributes?: GarmentAttributes,
+  pattern?: string,
+): string {
   const subcategory = findSubcategory(subcategoryId);
   const noun = subcategory?.en ?? 'garment';
   const isPlural = PLURAL_NOUNS.has(noun);
@@ -218,6 +223,11 @@ export function describeGarmentDetail(subcategoryId: string, color?: string, att
       : isPlural
         ? `a ${trimmed.toLowerCase()} pair of ${noun}`
         : `a ${trimmed.toLowerCase()} ${noun}`;
+  }
+  const patternText = pattern?.trim();
+  if (patternText) {
+    const looksEnglish = /^[A-Za-z\s-]+$/.test(patternText);
+    detail += looksEnglish ? ` with ${patternText.toLowerCase()}` : ` with a "${patternText}" pattern`;
   }
   const shape = describeGarmentAttributesEn(attributes);
   return shape ? `${detail}, ${shape}` : detail;
@@ -236,10 +246,10 @@ function wardrobeMatchesQuery(item: WardrobeItem, query: string): boolean {
   const haystack = [
     item.brand,
     item.model,
-    item.color,
     item.notes,
     findSubcategory(item.subcategory)?.name,
     wardrobeDisplayName(item),
+    ...item.variants.flatMap((variant) => [variant.color, variant.pattern]),
   ]
     .filter(Boolean)
     .join(' ')
@@ -297,13 +307,28 @@ export function queryWardrobe(items: WardrobeItem[], query: WardrobeQuery = {}):
   const colors: string[] = [];
   const seenColors = new Set<string>();
   for (const item of items) {
-    const color = item.color?.trim();
-    if (!color || seenColors.has(color)) continue;
-    seenColors.add(color);
-    colors.push(color);
+    for (const variant of item.variants) {
+      const color = variant.color?.trim();
+      if (!color || seenColors.has(color)) continue;
+      seenColors.add(color);
+      colors.push(color);
+    }
   }
 
   return { items: page, matched: matched.length, total: items.length, hasMore: after.length > limit, colors };
+}
+
+export const WARDROBE_PRIMARY_VARIANT_ID = 'main';
+
+/** 同一款式下的一种配色/图案；图片、颜色、图案都只属于这个变体。 */
+export interface WardrobeVariant {
+  id: string;
+  color?: string;
+  pattern?: string;
+  /** 槽位 → 相对 ROOT 的图片路径。front 必有，back/细节可选。 */
+  images: Partial<Record<WardrobeSlot, string>>;
+  /** 当前正面图对应的版型描述；undefined = 旧数据/未知，不提示过期。 */
+  frontShapeText?: string;
 }
 
 export interface WardrobeItem {
@@ -314,16 +339,19 @@ export interface WardrobeItem {
   subcategory: string;
   brand?: string;
   model?: string;
+  /** 主变体的颜色投影；读取兼容旧接口用，真实数据在 variants。 */
   color?: string;
   /** 购买链接只保存，不抓取。 */
   link?: string;
   notes?: string;
-  /** 版型、层次、遮挡等属性；旧条目可能没有。 */
+  /** 版型、层次、遮挡等属性；同一款式所有变体共用。 */
   garmentAttributes?: GarmentAttributes;
-  /** 当前正面单品图对应的版型描述（describeGarmentAttributesEn）；undefined = 旧数据/未知，不提示过期。 */
+  /** 主变体 frontShapeText 的兼容投影。 */
   frontShapeText?: string;
-  /** 槽位 → 相对 ROOT 的图片路径。front 必有，back/细节可选。 */
+  /** 主变体图片的兼容投影。 */
   images: Partial<Record<WardrobeSlot, string>>;
+  /** 至少一个；第一个是主变体，旧接口的 color/images 由它派生。 */
+  variants: WardrobeVariant[];
   /** 临时单品的绝对到期时间；缺省表示长期单品。 */
   expiresAt?: string;
   createdAt: string;
@@ -335,11 +363,89 @@ export interface WardrobeItemInput {
   subcategory: string;
   brand?: string;
   model?: string;
+  /** 兼容旧接口：只修改主变体的颜色和图案。 */
   color?: string;
+  pattern?: string;
   link?: string;
   notes?: string;
   /** undefined = 请求里没带（编辑时保留原值）；null = 显式清空。 */
   garmentAttributes?: GarmentAttributes | null;
+}
+
+export interface WardrobeVariantInput {
+  color?: string;
+  pattern?: string;
+}
+
+export function wardrobeVariantLabel(variant: Pick<WardrobeVariant, 'color' | 'pattern'>, index = 0): string {
+  const parts = [variant.color?.trim(), variant.pattern?.trim()].filter((part): part is string => Boolean(part));
+  return parts.length > 0 ? parts.join(' · ') : `配色 ${index + 1}`;
+}
+
+export function primaryWardrobeVariant(item: Pick<WardrobeItem, 'variants'>): WardrobeVariant {
+  return item.variants[0]!;
+}
+
+export function findWardrobeVariant(
+  item: Pick<WardrobeItem, 'variants'>,
+  variantId: string | undefined,
+): WardrobeVariant | undefined {
+  return variantId ? item.variants.find((variant) => variant.id === variantId) : primaryWardrobeVariant(item);
+}
+
+/** 顶层旧字段始终是主变体的只读投影；所有写入都必须经过这里，避免两份状态漂移。 */
+function withPrimaryProjection(item: WardrobeItem): WardrobeItem {
+  const primary = primaryWardrobeVariant(item);
+  return {
+    ...item,
+    color: primary.color,
+    images: primary.images,
+    frontShapeText: primary.frontShapeText,
+  };
+}
+
+function normalizeStoredVariant(raw: unknown): WardrobeVariant {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('衣柜变体数据损坏');
+  const record = raw as Record<string, unknown>;
+  if (typeof record.id !== 'string' || !/^(main|wv-[a-z0-9]+)$/.test(record.id)) {
+    throw new Error('衣柜变体 id 不合法');
+  }
+  const images = record.images;
+  if (!images || typeof images !== 'object' || Array.isArray(images)) throw new Error('衣柜变体缺少图片数据');
+  return {
+    id: record.id,
+    ...(typeof record.color === 'string' && record.color.trim() ? { color: record.color.trim() } : {}),
+    ...(typeof record.pattern === 'string' && record.pattern.trim() ? { pattern: record.pattern.trim() } : {}),
+    images: images as Partial<Record<WardrobeSlot, string>>,
+    ...(typeof record.frontShapeText === 'string' ? { frontShapeText: record.frontShapeText } : {}),
+  };
+}
+
+/** 读入旧单品或新格式单品；旧数据合成唯一的 main 变体，新数据损坏时明确报错而不是悄悄降级。 */
+export function restoreWardrobeItem(raw: unknown): WardrobeItem {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('衣柜数据损坏');
+  const record = raw as Record<string, unknown>;
+  let variants: WardrobeVariant[];
+  if (record.variants === undefined) {
+    if (!record.images || typeof record.images !== 'object' || Array.isArray(record.images)) {
+      throw new Error('衣柜条目缺少图片数据');
+    }
+    variants = [
+      {
+        id: WARDROBE_PRIMARY_VARIANT_ID,
+        ...(typeof record.color === 'string' && record.color.trim() ? { color: record.color.trim() } : {}),
+        images: record.images as Partial<Record<WardrobeSlot, string>>,
+        ...(typeof record.frontShapeText === 'string' ? { frontShapeText: record.frontShapeText } : {}),
+      },
+    ];
+  } else {
+    if (!Array.isArray(record.variants) || record.variants.length === 0) throw new Error('衣柜变体数据损坏');
+    variants = record.variants.map(normalizeStoredVariant);
+    if (new Set(variants.map((variant) => variant.id)).size !== variants.length) {
+      throw new Error('衣柜变体 id 重复');
+    }
+  }
+  return withPrimaryProjection({ ...(record as unknown as WardrobeItem), variants });
 }
 
 export interface WardrobeImageInput {
@@ -399,10 +505,26 @@ export function normalizeWardrobeInput(raw: unknown): WardrobeItemInput {
     brand: text('brand', 60),
     model: text('model', 80),
     color: text('color', 40),
+    pattern: text('pattern', 60),
     link,
     notes: text('notes', 500),
     ...(garmentAttributes !== undefined ? { garmentAttributes } : {}),
   };
+}
+
+/** 校验单个变体的颜色和图案；两者都可空，界面会回落到「配色 N」。 */
+export function normalizeWardrobeVariantInput(raw: unknown): WardrobeVariantInput {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('配色信息必须是对象');
+  const record = raw as Record<string, unknown>;
+  const text = (key: string, max: number): string | undefined => {
+    const value = record[key];
+    if (value === undefined || value === null) return undefined;
+    if (typeof value !== 'string') throw new Error(`${key} 必须是文本`);
+    const trimmed = value.trim();
+    if (trimmed.length > max) throw new Error(`${key} 不能超过 ${max} 个字符`);
+    return trimmed || undefined;
+  };
+  return { color: text('color', 40), pattern: text('pattern', 60) };
 }
 
 /** 校验图片数量与大小；正面必填，背面和细节可选，细节最多 4 张。 */
@@ -419,6 +541,11 @@ export function validateWardrobeImages(files: WardrobeImageInput): void {
 
 function slotFilename(slot: WardrobeSlot): string {
   return `${slot}.jpg`;
+}
+
+/** main 沿用旧目录，其余变体各用一个子目录，删除变体时不会碰到别的配色。 */
+function variantImageDir(itemDir: string, variantId: string): string {
+  return variantId === WARDROBE_PRIMARY_VARIANT_ID ? itemDir : join(itemDir, 'variants', variantId);
 }
 
 /** 校验编辑时的图片变更；在碰磁盘前调用。 */
@@ -448,6 +575,20 @@ function toRootRelative(absolute: string): string {
   const root = resolve(ROOT) + sep;
   // 衣柜默认在 m0 目录内，存相对路径；测试用的临时目录在 ROOT 外，只能存绝对路径。
   return absolute.startsWith(root) ? absolute.slice(root.length).replaceAll('\\', '/') : absolute;
+}
+
+/** 连续快速编辑时也保证 updatedAt 严格递增，图片缓存参数才会刷新。 */
+function nextUpdatedAt(item: Pick<WardrobeItem, 'updatedAt' | 'createdAt'>): string {
+  const previous = Date.parse(item.updatedAt ?? item.createdAt ?? '') || 0;
+  return new Date(Math.max(Date.now(), previous + 1)).toISOString();
+}
+
+function newVariantId(existing: string[]): string {
+  let id = '';
+  do {
+    id = `wv-${Math.random().toString(36).slice(2, 10)}`;
+  } while (existing.includes(id));
+  return id;
 }
 
 /** 写入 JSON：先写临时文件再 rename，避免进程中断留下半截文件。 */
@@ -487,7 +628,7 @@ export class WardrobeStore {
     if (!existsSync(this.itemsFile)) return [];
     const parsed = JSON.parse(readFileSync(this.itemsFile, 'utf8')) as unknown;
     if (!Array.isArray(parsed)) throw new Error('wardrobe/items.json 必须是数组');
-    return parsed as WardrobeItem[];
+    return parsed.map(restoreWardrobeItem);
   }
 
   /** 元数据落盘：托管模式写 SQLite，本地模式原子写 JSON 文件。 */
@@ -526,11 +667,13 @@ export class WardrobeStore {
     return item && !isWardrobeItemExpired(item, this.now()) ? item : undefined;
   }
 
-  /** 只解析登记过的槽位，且路径必须落在衣柜目录内。 */
-  resolveImage(id: string, slot: string): string | undefined {
+  /** 只解析登记过的槽位，且路径必须落在衣柜目录内；不传 variantId 时使用主变体。 */
+  resolveImage(id: string, slot: string, variantId?: string): string | undefined {
     const item = this.get(id);
     if (!item || !isWardrobeSlot(slot)) return undefined;
-    const relativePath = item.images[slot];
+    const variant = findWardrobeVariant(item, variantId);
+    if (!variant || (variantId && variant.id !== variantId)) return undefined;
+    const relativePath = variant.images[slot];
     if (!relativePath) return undefined;
     const absolute = resolve(ROOT, relativePath);
     const wardrobeRoot = resolve(this.dir) + sep;
@@ -566,7 +709,15 @@ export class WardrobeStore {
     }
 
     const createdAt = this.now();
-    const item: WardrobeItem = {
+    const primary: WardrobeVariant = {
+      id: WARDROBE_PRIMARY_VARIANT_ID,
+      ...(normalized.color ? { color: normalized.color } : {}),
+      ...(normalized.pattern ? { pattern: normalized.pattern } : {}),
+      images,
+      // 新建时正面图和版型同时确定，视为已同步。
+      frontShapeText: describeGarmentAttributesEn(normalized.garmentAttributes ?? undefined),
+    };
+    const item: WardrobeItem = withPrimaryProjection({
       id,
       category: categoryOfSubcategory(normalized.subcategory),
       subcategory: normalized.subcategory,
@@ -576,14 +727,14 @@ export class WardrobeStore {
       link: normalized.link,
       notes: normalized.notes,
       ...(normalized.garmentAttributes ? { garmentAttributes: normalized.garmentAttributes } : {}),
-      // 新建时正面图和版型同时确定，视为已同步。
-      frontShapeText: describeGarmentAttributesEn(normalized.garmentAttributes ?? undefined),
+      frontShapeText: primary.frontShapeText,
       images,
+      variants: [primary],
       ...(scope === 'temporary'
         ? { expiresAt: new Date(createdAt.getTime() + TEMPORARY_WARDROBE_RETENTION_MS).toISOString() }
         : {}),
       createdAt: createdAt.toISOString(),
-    };
+    });
     this.items.push(item);
     this.persist(this.items);
     return item;
@@ -599,7 +750,8 @@ export class WardrobeStore {
     const normalized = normalizeWardrobeInput(input);
     validateWardrobeImageChanges(imageChanges);
 
-    const nextImages: Partial<Record<WardrobeSlot, string>> = { ...existing.images };
+    const currentPrimary = primaryWardrobeVariant(existing);
+    const nextImages: Partial<Record<WardrobeSlot, string>> = { ...currentPrimary.images };
     const removedSlots: WardrobeSlot[] = [];
     for (const [slot, value] of Object.entries(imageChanges)) {
       if (value === null) {
@@ -642,29 +794,49 @@ export class WardrobeStore {
 
       const previousStamp = Date.parse(current.updatedAt ?? current.createdAt ?? '') || 0;
       const updatedAt = new Date(Math.max(Date.now(), previousStamp + 1)).toISOString();
-      const updated: WardrobeItem = {
-        ...current,
+      // 请求没带 garmentAttributes 时保留原值；显式 null 才清空。
+      const nextAttributes =
+        normalized.garmentAttributes === null
+          ? undefined
+          : normalized.garmentAttributes ?? current.garmentAttributes;
+      const oldShapeText = describeGarmentAttributesEn(current.garmentAttributes);
+      const nextShapeText = describeGarmentAttributesEn(nextAttributes);
+      const shapeChanged = oldShapeText !== nextShapeText;
+      const frontReplaced =
+        Object.prototype.hasOwnProperty.call(imageChanges, 'front') && imageChanges.front !== null;
+      const variants = current.variants.map((variant, index) => {
+        if (index === 0) {
+          // 正面图换了（上传/重生成）就重新同步；只改版型属性不换图时保留旧描述，从而标记为过期。
+          let frontShapeText = variant.frontShapeText;
+          if (frontReplaced) frontShapeText = nextShapeText;
+          else if (shapeChanged) frontShapeText = variant.frontShapeText !== undefined ? variant.frontShapeText : oldShapeText;
+          return {
+            ...variant,
+            color: normalized.color,
+            pattern: normalized.pattern,
+            images: nextImages,
+            ...(frontShapeText !== undefined ? { frontShapeText } : {}),
+          };
+        }
+        // 共享版型变了，其他变体的旧图也要各自记为「尚未按新版型重生成」。
+        if (shapeChanged && variant.frontShapeText === undefined) {
+          return { ...variant, frontShapeText: oldShapeText };
+        }
+        return variant;
+      });
+      const { garmentAttributes: _oldAttributes, ...currentWithoutAttributes } = current;
+      const updated = withPrimaryProjection({
+        ...currentWithoutAttributes,
         category: categoryOfSubcategory(normalized.subcategory),
         subcategory: normalized.subcategory,
         brand: normalized.brand,
         model: normalized.model,
-        color: normalized.color,
         link: normalized.link,
         notes: normalized.notes,
-        images: nextImages,
+        variants,
+        ...(nextAttributes ? { garmentAttributes: nextAttributes } : {}),
         updatedAt,
-      };
-      // 请求没带 garmentAttributes 时保留原值；显式 null 才清空。
-      if (normalized.garmentAttributes === null) delete updated.garmentAttributes;
-      else if (normalized.garmentAttributes !== undefined) updated.garmentAttributes = normalized.garmentAttributes;
-      // 正面图换了（上传/重生成）就重新同步；只改版型属性不换图时保留旧描述，从而标记为过期。
-      const nextShapeText = describeGarmentAttributesEn(updated.garmentAttributes);
-      if (Object.prototype.hasOwnProperty.call(imageChanges, 'front') && imageChanges.front !== null) {
-        updated.frontShapeText = nextShapeText;
-      } else if (nextShapeText !== describeGarmentAttributesEn(current.garmentAttributes)) {
-        updated.frontShapeText =
-          current.frontShapeText !== undefined ? current.frontShapeText : describeGarmentAttributesEn(current.garmentAttributes);
-      }
+      });
       const nextItems = [...this.items];
       nextItems[currentIndex] = updated;
       this.persist(nextItems);
@@ -673,7 +845,7 @@ export class WardrobeStore {
       // JSON 写成功后再清理被删除槽位的文件；清理失败只留下不可达文件。
       const wardrobeRoot = resolve(this.dir) + sep;
       for (const slot of removedSlots) {
-        const relativePath = existing.images[slot];
+        const relativePath = currentPrimary.images[slot];
         if (!relativePath) continue;
         const absolute = resolve(ROOT, relativePath);
         if (absolute.startsWith(wardrobeRoot)) rmSync(absolute, { force: true });
@@ -696,6 +868,194 @@ export class WardrobeStore {
       }
       throw error;
     }
+  }
+
+  /** 给现有款式增加一个配色/图案；新变体只写入自己的图片目录，不继承其他变体的图。 */
+  async addVariant(
+    itemId: string,
+    input: unknown,
+    files: WardrobeImageInput,
+  ): Promise<WardrobeItem | undefined> {
+    const existing = this.findRaw(itemId);
+    if (!existing || isWardrobeItemExpired(existing, this.now())) return undefined;
+    const normalized = normalizeWardrobeVariantInput(input);
+    validateWardrobeImages(files);
+
+    const variantId = newVariantId(existing.variants.map((variant) => variant.id));
+    const itemDir = join(this.imagesDir, itemId);
+    const directory = variantImageDir(itemDir, variantId);
+    mkdirSync(directory, { recursive: true });
+    const images: Partial<Record<WardrobeSlot, string>> = {};
+    const writeSlot = async (slot: WardrobeSlot, buffer: Buffer): Promise<void> => {
+      const normalizedBytes = await normalizeUploadImage(buffer);
+      const absolute = join(directory, slotFilename(slot));
+      writeFileSync(absolute, normalizedBytes);
+      images[slot] = toRootRelative(absolute);
+    };
+
+    try {
+      await writeSlot('front', files.front);
+      if (files.back) await writeSlot('back', files.back);
+      for (const [index, detail] of (files.details ?? []).entries()) {
+        await writeSlot(`detail-${index + 1}` as WardrobeSlot, detail);
+      }
+
+      const currentIndex = this.items.findIndex((item) => item.id === itemId);
+      if (currentIndex < 0) throw new Error('衣柜里没有这件衣服');
+      const current = this.items[currentIndex]!;
+      if (isWardrobeItemExpired(current, this.now())) throw new Error('这件衣服已到期');
+      const variant: WardrobeVariant = {
+        id: variantId,
+        ...(normalized.color ? { color: normalized.color } : {}),
+        ...(normalized.pattern ? { pattern: normalized.pattern } : {}),
+        images,
+        frontShapeText: describeGarmentAttributesEn(current.garmentAttributes),
+      };
+      const updated = withPrimaryProjection({
+        ...current,
+        variants: [...current.variants, variant],
+        updatedAt: nextUpdatedAt(current),
+      });
+      const nextItems = [...this.items];
+      nextItems[currentIndex] = updated;
+      this.persist(nextItems);
+      this.items = nextItems;
+      return updated;
+    } catch (error) {
+      rmSync(directory, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
+  /** 修改一个变体的颜色、图案或图片；不触碰其他变体。 */
+  async updateVariant(
+    itemId: string,
+    variantId: string,
+    input: unknown,
+    imageChanges: WardrobeImageChanges = {},
+  ): Promise<WardrobeItem | undefined> {
+    const existing = this.findRaw(itemId);
+    if (!existing || isWardrobeItemExpired(existing, this.now())) return undefined;
+    const currentVariant = findWardrobeVariant(existing, variantId);
+    if (!currentVariant || currentVariant.id !== variantId) return undefined;
+    const normalized = normalizeWardrobeVariantInput(input);
+    validateWardrobeImageChanges(imageChanges);
+
+    const nextImages: Partial<Record<WardrobeSlot, string>> = { ...currentVariant.images };
+    const removedSlots: WardrobeSlot[] = [];
+    for (const [slot, value] of Object.entries(imageChanges)) {
+      if (value === null) {
+        delete nextImages[slot as WardrobeSlot];
+        removedSlots.push(slot as WardrobeSlot);
+      }
+    }
+    if (!nextImages.front) throw new Error('正面图不能删除');
+    const detailCount = Object.keys(nextImages).filter((slot) => slot.startsWith('detail-')).length;
+    if (detailCount > WARDROBE_MAX_DETAILS) throw new Error(`细节图最多 ${WARDROBE_MAX_DETAILS} 张`);
+
+    const prepared: Array<{ slot: WardrobeSlot; bytes: Buffer }> = [];
+    for (const [slot, value] of Object.entries(imageChanges)) {
+      if (value === null) continue;
+      prepared.push({ slot: slot as WardrobeSlot, bytes: await normalizeUploadImage(value as Buffer) });
+    }
+
+    const currentIndex = this.items.findIndex((item) => item.id === itemId);
+    if (currentIndex < 0) return undefined;
+    const current = this.items[currentIndex]!;
+    if (isWardrobeItemExpired(current, this.now())) return undefined;
+    const directory = variantImageDir(join(this.imagesDir, itemId), variantId);
+    mkdirSync(directory, { recursive: true });
+
+    const backups = new Map<string, Buffer>();
+    const createdPaths: string[] = [];
+    try {
+      for (const { slot, bytes } of prepared) {
+        const absolute = join(directory, slotFilename(slot));
+        if (existsSync(absolute)) backups.set(absolute, readFileSync(absolute));
+        else createdPaths.push(absolute);
+        writeFileSync(absolute, bytes);
+        nextImages[slot] = toRootRelative(absolute);
+      }
+
+      const frontReplaced =
+        Object.prototype.hasOwnProperty.call(imageChanges, 'front') && imageChanges.front !== null;
+      const nextVariant: WardrobeVariant = {
+        ...currentVariant,
+        color: normalized.color,
+        pattern: normalized.pattern,
+        images: nextImages,
+        ...(frontReplaced
+          ? { frontShapeText: describeGarmentAttributesEn(current.garmentAttributes) }
+          : {}),
+      };
+      const updated = withPrimaryProjection({
+        ...current,
+        variants: current.variants.map((variant) => (variant.id === variantId ? nextVariant : variant)),
+        updatedAt: nextUpdatedAt(current),
+      });
+      const nextItems = [...this.items];
+      nextItems[currentIndex] = updated;
+      this.persist(nextItems);
+      this.items = nextItems;
+
+      const wardrobeRoot = resolve(this.dir) + sep;
+      for (const slot of removedSlots) {
+        const relativePath = currentVariant.images[slot];
+        if (!relativePath) continue;
+        const absolute = resolve(ROOT, relativePath);
+        if (absolute.startsWith(wardrobeRoot)) rmSync(absolute, { force: true });
+      }
+      return updated;
+    } catch (error) {
+      for (const [path, bytes] of backups) {
+        try {
+          writeFileSync(path, bytes);
+        } catch {
+          // 回滚尽力而为；JSON 未写入，原条目仍指向旧文件。
+        }
+      }
+      for (const path of createdPaths) {
+        try {
+          rmSync(path, { force: true });
+        } catch {
+          // 同上，留给后续排查。
+        }
+      }
+      throw error;
+    }
+  }
+
+  /** 删除一个配色；最后一个不能单独删，删主变体时剩下的第一个自动成为主变体投影。 */
+  removeVariant(itemId: string, variantId: string): WardrobeItem | undefined {
+    const index = this.items.findIndex((item) => item.id === itemId);
+    if (index < 0) return undefined;
+    const current = this.items[index]!;
+    if (isWardrobeItemExpired(current, this.now())) return undefined;
+    const variant = current.variants.find((entry) => entry.id === variantId);
+    if (!variant) return undefined;
+    if (current.variants.length <= 1) throw new Error('至少保留一个配色；要删除整款请删除单品');
+
+    const updated = withPrimaryProjection({
+      ...current,
+      variants: current.variants.filter((entry) => entry.id !== variantId),
+      updatedAt: nextUpdatedAt(current),
+    });
+    const nextItems = [...this.items];
+    nextItems[index] = updated;
+    this.persist(nextItems);
+    this.items = nextItems;
+
+    if (variantId !== WARDROBE_PRIMARY_VARIANT_ID) {
+      rmSync(variantImageDir(join(this.imagesDir, itemId), variantId), { recursive: true, force: true });
+    } else {
+      const wardrobeRoot = resolve(this.dir) + sep;
+      for (const relativePath of Object.values(variant.images)) {
+        if (!relativePath) continue;
+        const absolute = resolve(ROOT, relativePath);
+        if (absolute.startsWith(wardrobeRoot)) rmSync(absolute, { force: true });
+      }
+    }
+    return updated;
   }
 
   private deleteRaw(ids: string[]): void {
@@ -753,7 +1113,16 @@ export class WardrobeStore {
   }
 }
 
-/** 版型属性改过但正面单品图还没按新版型重生成；旧数据（无 frontShapeText）不算过期。 */
+/** 版型属性改过但某个变体的正面图还没按新版型重生成；旧数据（无 frontShapeText）不算过期。 */
+export function isWardrobeVariantFrontShapeStale(
+  item: Pick<WardrobeItem, 'garmentAttributes'>,
+  variant: Pick<WardrobeVariant, 'frontShapeText'>,
+): boolean {
+  if (variant.frontShapeText === undefined) return false;
+  return variant.frontShapeText !== describeGarmentAttributesEn(item.garmentAttributes);
+}
+
+/** 主变体是否过期；保留旧签名给既有调用方。 */
 export function isFrontShapeStale(
   item: Pick<WardrobeItem, 'garmentAttributes' | 'frontShapeText'>,
 ): boolean {

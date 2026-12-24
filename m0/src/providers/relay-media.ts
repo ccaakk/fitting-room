@@ -10,12 +10,18 @@ import {
 } from '../garment-attributes.ts';
 import { asRecord, describeError, errorSnippet, HttpError, requestJson, sleep } from '../http.ts';
 import type { ProviderRunResult, TestCase } from '../types.ts';
+import { buildShapeBlueprint, buildShapeBlueprintSheet } from '../garment-shape-spec.ts';
+import { BAG_CARRY_RULES, collectCarryExceptions, renderCarryExceptions } from './carry-exceptions.ts';
 
 export const RELAY_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export const RELAY_MAX_TOTAL_BASE64_BYTES = 30 * 1024 * 1024;
 export const RELAY_MAX_BODY_BYTES = 50 * 1024 * 1024;
-export const RELAY_MAX_IMAGES = 10;
-export const RELAY_MAX_GARMENTS = RELAY_MAX_IMAGES - 1;
+/**
+ * 中转参考图总上限：1 姿势人物图 + 9 张单品照 + 1 张版型蓝图 + 1 张身份原图。
+ * 单品照上限单独固定为 9，不因姿势图 / 蓝图 / 原图占位而减少。
+ */
+export const RELAY_MAX_IMAGES = 12;
+export const RELAY_MAX_GARMENTS = 9;
 
 export interface RelayImage {
   label: string;
@@ -27,6 +33,92 @@ export interface RelayPlan {
   imageCount: number;
   aspectRatio: string;
   resolution: string;
+}
+
+export interface RelayImageLayout {
+  garmentImageNos: number[];
+  sheetImageNo?: number;
+  identityImageNo?: number;
+  imageCount: number;
+}
+
+/**
+ * 试衣请求的图片顺序：人物 → 各单品照 → 合并版型蓝图（可选）→ 身份参考（可选）。
+ * 所有编号（提示词、请求校验、runner 加载）都从这里取，避免各处 index + 2 漂移。
+ */
+export function buildRelayImageLayout(testCase: TestCase, includeSheet: boolean): RelayImageLayout {
+  const garmentCount = testCase.garmentImages.length;
+  const garmentImageNos = testCase.garmentImages.map((_, index) => index + 2);
+  const imageCount = 1 + garmentCount + (includeSheet ? 1 : 0) + (testCase.identityReference ? 1 : 0);
+  if (imageCount > RELAY_MAX_IMAGES) {
+    fail(`姿势人物图、单品照、版型蓝图和身份原图共需要 ${imageCount} 张图，超过 ${RELAY_MAX_IMAGES} 张上限`);
+  }
+  const sheetImageNo = includeSheet ? garmentCount + 2 : undefined;
+  const identityImageNo = testCase.identityReference
+    ? garmentCount + 2 + (includeSheet ? 1 : 0)
+    : undefined;
+  return {
+    garmentImageNos,
+    ...(sheetImageNo !== undefined ? { sheetImageNo } : {}),
+    ...(identityImageNo !== undefined ? { identityImageNo } : {}),
+    imageCount,
+  };
+}
+
+export interface RelayShapePanel {
+  key: string;
+  garmentIndex: number;
+  imageNo: number;
+  signature: string;
+}
+
+export interface RelayShapeContext {
+  sheet: { png: Buffer; signature: string };
+  panels: RelayShapePanel[];
+}
+
+export interface RelayShapePreparation {
+  context?: RelayShapeContext;
+  skipped?: 'no-capacity';
+}
+
+const BLUEPRINT_PANEL_KEYS = 'ABCDEFGHIJ';
+
+/** 给带版型属性的单品生成蓝图并合成一张面板表；没属性/放不下时返回空。 */
+export async function prepareRelayShape(testCase: TestCase): Promise<RelayShapePreparation> {
+  const candidates: Array<RelayShapePanel & { png: Buffer }> = [];
+  for (const [index, garment] of testCase.garmentImages.entries()) {
+    const blueprint = await buildShapeBlueprint({
+      categories: garment.categories,
+      attributes: garment.garmentAttributes,
+    });
+    if (!blueprint) continue;
+    candidates.push({
+      key: BLUEPRINT_PANEL_KEYS[candidates.length] ?? `P${candidates.length + 1}`,
+      garmentIndex: index,
+      imageNo: index + 2,
+      signature: blueprint.signature,
+      png: blueprint.png,
+    });
+  }
+  if (candidates.length === 0) return {};
+  try {
+    buildRelayImageLayout(testCase, true);
+  } catch {
+    return { skipped: 'no-capacity' };
+  }
+  const png = await buildShapeBlueprintSheet(candidates.map(({ key, png }) => ({ key, png })));
+  return {
+    context: {
+      sheet: { png, signature: candidates.map((panel) => panel.signature).join('+') },
+      panels: candidates.map(({ key, garmentIndex, imageNo, signature }) => ({
+        key,
+        garmentIndex,
+        imageNo,
+        signature,
+      })),
+    },
+  };
 }
 
 export interface RelayStatus {
@@ -46,19 +138,20 @@ function fail(message: string): never {
   throw new Error(`[relay] ${message}`);
 }
 
-export function planRelay(testCase: TestCase): RelayPlan {
+export function planRelay(testCase: TestCase, includeSheet = false): RelayPlan {
   const images = testCase.garmentImages;
   if (images.length === 0) fail('至少需要 1 张衣服图');
-  if (images.length > RELAY_MAX_GARMENTS) fail(`relay 通道最多 ${RELAY_MAX_GARMENTS} 张衣服图（人物图之外）`);
-  if (testCase.identityReference && images.length + 2 > RELAY_MAX_IMAGES) {
-    fail(`带身份参考图时最多 ${RELAY_MAX_GARMENTS - 1} 张衣服图（人物图与身份参考图之外）`);
+  if (images.length > RELAY_MAX_GARMENTS) {
+    fail(`relay 通道最多 ${RELAY_MAX_GARMENTS} 张单品图（姿势人物图、版型蓝图、身份原图之外）`);
   }
   if (testCase.mode === 'single' && images.length !== 1) fail('single 模式只能有 1 张衣服图');
-  if (testCase.mode === 'outfit' && images.length > RELAY_MAX_GARMENTS) fail(`outfit 模式最多 ${RELAY_MAX_GARMENTS} 张衣服图`);
+  if (testCase.mode === 'outfit' && images.length > RELAY_MAX_GARMENTS) {
+    fail(`outfit 模式最多 ${RELAY_MAX_GARMENTS} 张单品图`);
+  }
 
   const aspectRatio = testCase.options?.relayAspectRatio ?? '2:3';
   const resolution = testCase.options?.relayResolution ?? '1K';
-  const imageCount = images.length + 1 + (testCase.identityReference ? 1 : 0);
+  const imageCount = buildRelayImageLayout(testCase, includeSheet).imageCount;
   return { imageCount, aspectRatio, resolution };
 }
 
@@ -70,10 +163,57 @@ export function toDataUrl(bytes: Buffer, mime: string): string {
   return `data:${mime};base64,${bytes.toString('base64')}`;
 }
 
-/** 上装/外套叠穿时，外层衣服需要知道的「内层是谁、哪些部位要露出来」。 */
+/** 上装/外套叠穿时，这件衣服在整组上装里的绝对位置和所有内层图片。 */
 interface UpperLayerContext {
+  position: number;
+  total: number;
   innerImageNo: number;
+  outerImageNo?: number;
+  innerImageNos: number[];
   innerVisibleParts?: GarmentVisiblePart[];
+}
+
+function imageList(imageNos: number[]): string {
+  if (imageNos.length === 1) return `Image ${imageNos[0]}`;
+  if (imageNos.length === 2) return `Images ${imageNos[0]} and ${imageNos[1]}`;
+  return `Images ${imageNos.slice(0, -1).join(', ')} and ${imageNos[imageNos.length - 1]}`;
+}
+
+function upperLayerRole(context: UpperLayerContext): string {
+  if (context.position === 0) return context.total === 2 ? 'inner' : 'innermost';
+  if (context.position === context.total - 1) return context.total === 2 ? 'outer' : 'outermost';
+  return 'middle';
+}
+
+/** 用绝对位置描述这件上装，避免中间层对外层时也被叫成含糊的 "the inner layer"。 */
+function upperLayerPlacementLine(context: UpperLayerContext): string {
+  const role = upperLayerRole(context);
+  if (context.position === 0) {
+    return `This is the ${role} of ${context.total} upper-body layers; Image ${context.outerImageNo} is worn over it.`;
+  }
+  const under = context.outerImageNo ? ` and under Image ${context.outerImageNo}` : '';
+  return `This is the ${role} of ${context.total} upper-body layers: wear it over ${imageList(context.innerImageNos)}${under}.`;
+}
+
+function innerLayerReference(context: UpperLayerContext): string {
+  return context.innerImageNos.length === 1
+    ? `the inner garment in Image ${context.innerImageNos[0]}`
+    : `the inner layers in ${imageList(context.innerImageNos)}`;
+}
+
+function layeredRules(
+  garment: TestCase['garmentImages'][number],
+  context: UpperLayerContext,
+): string {
+  const visible = describeVisiblePartsEn(context.innerVisibleParts) || 'collar, cuffs and hem';
+  const phrase = matchDetailsPhrase(describeGarmentAttributesEn(garment.garmentAttributes) !== '');
+  const inner = innerLayerReference(context);
+  const innerCount = context.innerImageNos.length;
+  const keep = innerCount === 1
+    ? `Keep ${inner} on the person underneath; do not replace, remove or restyle it. Let its ${visible} remain recognizable only where this garment naturally leaves them exposed.`
+    : `Keep ${inner} on the person underneath; do not replace, remove, swap or merge them. Let the inner layers remain recognizable only where this garment naturally leaves them exposed.`;
+  const innerGarments = innerCount === 1 ? 'the inner garment' : 'the inner garments';
+  return `${keep} Never draw an inner layer over this garment. Do not copy this garment's fabric, colour or collar over ${innerGarments}. Show real layering with natural thickness and folds at the neckline, cuffs and hem, matching this garment's ${phrase}.`;
 }
 
 /** 带版型属性时不写 "cut"，避免模型照参考图抄剪裁；剪裁由提示词末尾的版型区块指定。 */
@@ -86,58 +226,48 @@ function styledOuterwearLine(
   garment: TestCase['garmentImages'][number],
   imageNo: number,
   style: OuterwearWearStyle,
-  innerImageNo?: number,
-  innerVisibleParts?: GarmentVisiblePart[],
+  context?: UpperLayerContext,
 ): string {
   const detail = garment.detail?.trim();
   const phrase = matchDetailsPhrase(describeGarmentAttributesEn(garment.garmentAttributes) !== '');
   const start = `Image ${imageNo}: ${detail ?? 'an outerwear piece'}.`;
-  const inner = innerImageNo
-    ? `the garment in Image ${innerImageNo} (the inner layer)`
-    : `the person's existing top`;
-  const keepInner = innerImageNo
-    ? `Keep the inner garment on the person; do not replace, remove or restyle it.`
+  const placement = context ? ` ${upperLayerPlacementLine(context)}` : '';
+  const inner = context ? innerLayerReference(context) : `the person's existing top`;
+  const innerCount = context?.innerImageNos.length ?? 0;
+  const innerPronoun = innerCount > 1 ? 'them' : 'it';
+  const innerGarment = innerCount > 1 ? 'the inner garments' : 'the inner garment';
+  const keepInner = context
+    ? `Keep ${inner} on underneath; do not replace, remove, swap or merge ${innerPronoun}; never draw an inner layer over this garment.`
     : `Keep the person's pose, body and the rest of their outfit unchanged.`;
 
   if (style === 'closed') {
-    const covered = innerImageNo
-      ? `Keep the inner garment on but mostly covered; let it show only where it naturally peeks out at the collar, cuffs or hem.`
+    const covered = context
+      ? `Keep ${inner} on but mostly covered by this closed layer; let ${innerPronoun} show only where ${innerPronoun} naturally peeks out at the collar, cuffs or hem. Do not open the garment or expose the inner layers just to prove they exist.`
       : `The existing top is mostly covered and should show only where it naturally peeks out at the collar, cuffs or hem.`;
-    return `${start} Put this jacket or coat on over ${inner} and wear it fully closed: fasten its buttons or zip it up according to its own closure so the front is closed. ${covered} ${keepInner} Do not copy this garment's fabric, colour or collar over the inner garment. Show natural thickness and folds, matching this garment's ${phrase}.`;
+    return `${start}${placement} Put this jacket or coat on over ${inner} and wear it fully closed: fasten its buttons or zip it up according to its own closure so the front is closed. ${covered} ${keepInner} Do not copy this garment's fabric, colour or collar over ${innerGarment}. Show natural thickness and folds, matching this garment's ${phrase}.`;
   }
   if (style === 'half-open') {
-    const opening = innerImageNo
-      ? `leaving an open section that shows the inner garment underneath. Keep the inner garment on and visible through the opening; do not replace, remove or restyle it.`
+    const opening = context
+      ? `leaving an open section that shows ${inner} underneath. Keep ${inner} on underneath and visible only through the actual opening; do not draw an inner layer over this garment.`
       : `leaving part of the person's existing top visible through the opening. Keep the existing top otherwise unchanged.`;
-    return `${start} Put this jacket or coat on over ${inner} and wear it half-open: fasten or zip only part of the front (for example, button or zip it halfway), ${opening} Do not copy this garment's fabric, colour or collar over the inner garment. Show real layering with natural thickness and folds, matching this garment's ${phrase}.`;
+    return `${start}${placement} Put this jacket or coat on over ${inner} and wear it half-open: fasten or zip only part of the front (for example, button or zip it halfway), ${opening} ${keepInner} Do not copy this garment's fabric, colour or collar over ${innerGarment}. Show real layering with natural thickness and folds, matching this garment's ${phrase}.`;
   }
   if (style === 'draped') {
-    const visible = describeVisiblePartsEn(innerVisibleParts) || 'collar, cuffs and hem where they show';
-    const innerRule = innerImageNo
-      ? `Keep the inner garment on and visible, including its ${visible}; do not replace, remove or restyle it.`
+    const innerRule = context
+      ? `Keep ${inner} on underneath and naturally visible through the open front; never draw an inner layer over this draped outer layer.`
       : `Keep the existing top visible and unchanged.`;
-    return `${start} Drape this jacket or coat over the person's shoulders without putting the arms through the sleeves; both sleeves hang naturally down at the sides and the front stays open. ${innerRule} Keep the person's arms and hands as in Image 1. Match this garment's ${phrase}.`;
+    return `${start}${placement} Drape this jacket or coat over the person's shoulders without putting the arms through the sleeves; both sleeves hang naturally down at the sides and the front stays open. ${innerRule} Keep the person's arms and hands as in Image 1. Match this garment's ${phrase}.`;
   }
   return start;
 }
 
-/** 指定包包的携带方式；未指定时沿用旧的「自然携带」文案。 */
+/** 指定包包只做识别；具体动作集中在 CARRY EXCEPTIONS，姿势锁只对该区块让路。 */
 function bagCarryLine(
   imageNo: number,
   detail: string | undefined,
   style: BagCarryStyle,
 ): string {
-  const actions: Record<BagCarryStyle, string> = {
-    shoulder: 'Wear this bag on one shoulder, with the strap resting on the shoulder and the bag hanging at the person\'s side.',
-    crossbody: 'Wear this bag crossbody, with the strap crossing the torso diagonally and the bag resting at the opposite hip.',
-    handheld: 'Have the person hold this bag by its top handle in one hand, with the bag hanging at their side.',
-    backpack: 'Have the person wear this bag on their back with both shoulder straps on.',
-    forearm: 'Carry this bag hooked over the forearm at the crook of the elbow, with the handles resting at the inner elbow.',
-    clutch: 'Have the person hold this bag in one hand or tuck it under the arm against the body.',
-    wrist: 'Hang this bag from the person\'s wrist by its strap or short handle.',
-    front: 'Wear this bag crossbody with the strap crossing the torso and the bag positioned in front of the chest.',
-  };
-  return `Image ${imageNo}: ${detail ?? 'a bag'}. ${actions[style]} Keep the bag's color, shape and details exact. Adjust only the arm or shoulder position needed to carry it; keep the rest of the pose, body and clothing unchanged. Do not add other bags or props.`;
+  return `Image ${imageNo}: ${detail ?? 'a bag'}. Apply the ${BAG_CARRY_RULES[style].title} instruction for Image ${imageNo} in CARRY EXCEPTIONS. Keep the bag's color, shape and details exact. Do not add other bags or props.`;
 }
 
 function layeredGarmentLine(
@@ -147,18 +277,17 @@ function layeredGarmentLine(
 ): string | undefined {
   const has = (category: string): boolean => garment.categories.includes(category as never);
   const detail = garment.detail?.trim();
-  const innerNo = context.innerImageNo;
-  const visible = describeVisiblePartsEn(context.innerVisibleParts) || 'collar, cuffs and hem where they show';
-  const phrase = matchDetailsPhrase(describeGarmentAttributesEn(garment.garmentAttributes) !== '');
-  const rules = `Keep that inner garment on the person; do not replace, remove, hide or restyle it. Keep the inner garment's ${visible} visible; do not copy this garment's fabric, colour or collar over the inner garment's visible parts. Show real layering with natural thickness and folds at the neckline, cuffs and hem, matching this garment's ${phrase}.`;
+  const placement = upperLayerPlacementLine(context);
+  const inner = innerLayerReference(context);
+  const rules = layeredRules(garment, context);
   if (has('outwear')) {
     if (garment.wearStyle && garment.wearStyle !== 'open') {
-      return styledOuterwearLine(garment, imageNo, garment.wearStyle, innerNo, context.innerVisibleParts);
+      return styledOuterwearLine(garment, imageNo, garment.wearStyle, context);
     }
-    return `Image ${imageNo}: ${detail ?? 'an outerwear piece'}. Put this jacket or coat on over the garment in Image ${innerNo} (the inner layer). ${rules}`;
+    return `Image ${imageNo}: ${detail ?? 'an outerwear piece'}. ${placement} Put this jacket or coat on over ${inner}. ${rules}`;
   }
   if (has('tops')) {
-    return `Image ${imageNo}: ${detail ?? 'a top garment'}. Layer this garment over the garment in Image ${innerNo} (the inner layer). ${rules}`;
+    return `Image ${imageNo}: ${detail ?? 'a top garment'}. ${placement} Layer this garment over ${inner}. ${rules}`;
   }
   return undefined;
 }
@@ -262,7 +391,19 @@ export const TRYON_FIT_LINES = [
   'Clothing conforms to this unchanged body; never change the body to make a garment look better or to make it fit. If the described garment fits loosely or tightly, show that on the body as it is.',
 ];
 
-export function buildRelayPrompt(testCase: TestCase): string {
+/** 有版型蓝图时的合身约束：形状来自蓝图面板，不再用"覆盖参考图"的冗长措辞。 */
+export const TRYON_BLUEPRINT_FIT_LINES = [
+  'Fit each garment to the silhouette in its blueprint panel: the same width, length, shoulder seam position, sleeve length, and hem and cuff landing shown there. Do not slim, shorten, lengthen, crop, tuck in, blouse, flare or restyle it beyond that shape to make it look more flattering.',
+  'Preserve natural wrinkles and imperfect drape. A loose or oversized garment keeps visible excess fabric and folds; a slim garment stays slim. Clothing conforms to this unchanged body; never change the body to make a garment fit better.',
+];
+
+export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext): string {
+  const layout = buildRelayImageLayout(testCase, Boolean(shape?.sheet));
+  const carryExceptions = collectCarryExceptions(testCase.garmentImages);
+  const carryBlock = renderCarryExceptions(carryExceptions);
+  const poseAuthorityNote = carryExceptions.length > 0
+    ? ', except for the specific adjustment explicitly authorised in CARRY EXCEPTIONS'
+    : '';
   // 上装/外套按数组顺序从内到外排列（buildTryonCase 已按层排序）；后面的每一层都叠在上一层之上。
   const upperIndices = testCase.garmentImages
     .map((garment, index) => ({ garment, index }))
@@ -272,16 +413,36 @@ export function buildRelayPrompt(testCase: TestCase): string {
   for (let position = 1; position < upperIndices.length; position += 1) {
     const current = upperIndices[position]!;
     const inner = upperIndices[position - 1]!;
+    const outer = upperIndices[position + 1];
     layerByIndex.set(current, {
+      position,
+      total: upperIndices.length,
       innerImageNo: inner + 2,
+      innerImageNos: upperIndices.slice(0, position).map((index) => index + 2),
+      ...(outer !== undefined ? { outerImageNo: outer + 2 } : {}),
       innerVisibleParts: testCase.garmentImages[inner]!.garmentAttributes?.visibleParts,
     });
   }
   const garments = testCase.garmentImages.map((garment, index) =>
     describeGarmentBase(garment, index, layerByIndex.get(index)),
   );
-  // 版型要求单独成块，放到提示词靠后（在身体/脸锁定之前）：模型对末尾指令更敏感，
-  // 且带版型属性的单品已在上面去掉了「按参考图抄 cut」的说法，这里明确以文字为准。
+  // 有蓝图时：形状目标来自蓝图面板（图），颜色/细节仍来自单品照。
+  // 没有蓝图时保留旧的纯文字版型区块，行为不变。
+  const blueprintBlock =
+    shape?.sheet && layout.sheetImageNo !== undefined
+      ? [
+          `SHAPE BLUEPRINT (Image ${layout.sheetImageNo}) — GEOMETRY SOURCE.`,
+          `Image ${layout.sheetImageNo} is a sheet of target-silhouette diagrams, one labelled panel per garment listed below. Each panel shows a simple body with the garment's target outline: its width, length, shoulder seam position, sleeve length and where the hem and cuffs land. The sheet is only a geometry guide: never copy the body diagram, guide lines, panel letters or any text from it into the final image.`,
+          'For every panel below, draw its garment with the outline shown in that panel. Use the garment\'s own photo only for colour, pattern, fabric and design details; its cut comes from the panel, not from what the photo appears to show.',
+          ...shape.panels.flatMap((panel) => {
+            const garment = testCase.garmentImages[panel.garmentIndex];
+            if (!garment) return [];
+            const detail = garment.detail?.trim() || 'this garment';
+            const summary = describeGarmentAttributesEn(garment.garmentAttributes);
+            return [`- Panel ${panel.key} → Image ${panel.imageNo} (${detail})${summary ? `: ${summary}` : ''}.`];
+          }),
+        ]
+      : [];
   const shapeLines = testCase.garmentImages.flatMap((garment, index) => {
     const instructions = describeGarmentShapeInstructionsEn(garment.garmentAttributes);
     if (instructions.length === 0) return [];
@@ -289,56 +450,102 @@ export function buildRelayPrompt(testCase: TestCase): string {
     return [`- Image ${index + 2} (${detail}): ${instructions.join(' ')}`];
   });
   const shapeBlock =
-    shapeLines.length > 0
-      ? [
-          'GARMENT FIT AND SHAPE — HIGHEST PRIORITY. These requirements override the width, cut and length visible in the garment reference photos:',
-          ...shapeLines,
-          "Draw every listed garment on the person with exactly this shape, even where its reference photo shows a different cut; do not keep the reference photo's proportions for these garments.",
-        ]
-      : [];
+    blueprintBlock.length > 0
+      ? blueprintBlock
+      : shapeLines.length > 0
+        ? [
+            'GARMENT FIT AND SHAPE — HIGHEST PRIORITY. These requirements override the width, cut and length visible in the garment reference photos:',
+            ...shapeLines,
+            "Draw every listed garment on the person with exactly this shape, even where its reference photo shows a different cut; do not keep the reference photo's proportions for these garments.",
+          ]
+        : [];
+
+  const layeringLock = upperIndices.length >= 2
+    ? (() => {
+        const layerOrder = upperIndices
+          .map((index, position) => {
+            const role =
+              position === 0
+                ? upperIndices.length === 2 ? 'inner' : 'innermost'
+                : position === upperIndices.length - 1
+                  ? upperIndices.length === 2 ? 'outer' : 'outermost'
+                  : 'middle';
+            return `Image ${index + 2} (${role})`;
+          })
+          .join(' → ');
+        const outermostImageNo = upperIndices[upperIndices.length - 1]! + 2;
+        return [
+          `UPPER-BODY LAYERING LOCK — HIGHEST PRIORITY. Wear all ${upperIndices.length} upper-body layers together, from innermost to outermost: ${layerOrder}.`,
+          `Every one of these upper-body garments must appear on the person. Do not omit, replace, swap, merge or flatten any layer. Image ${outermostImageNo} must be worn over the inner layers; no inner layer may be drawn outside it.`,
+          'If an outer layer is closed, inner layers may be hidden except where they naturally peek out at the collar, cuffs or hem; they are still worn underneath.',
+        ];
+      })()
+    : [];
 
   const preservePrompt = testCase.options?.preservePrompt?.trim() ?? '';
   // 选中的姿势不是原图时，最后一张是同一人的原始全身照，只用来锁身份；服装图编号不变。
-  const identityImageNo = testCase.identityReference ? testCase.garmentImages.length + 2 : undefined;
+  const identityImageNo = layout.identityImageNo;
   const garmentRange =
     testCase.garmentImages.length === 1
       ? 'Image 2 is a garment reference photo'
       : `Images 2-${testCase.garmentImages.length + 1} are garment reference photos`;
+  const sheetSentence = layout.sheetImageNo !== undefined
+    ? `Image ${layout.sheetImageNo} is a shape blueprint sheet, not a garment.`
+    : '';
   const introLine = identityImageNo
-    ? `You are editing a fashion photo. Image 1 is the person in the chosen pose; ${garmentRange}; the last image (Image ${identityImageNo}) is the original photo of the same person and is used only as an identity reference.`
-    : 'You are editing a fashion photo. Image 1 is the person; the other images are garment reference photos.';
+    ? `You are editing a fashion photo. Image 1 is the person in the chosen pose and the only source for the scene, background, lighting, camera angle, framing and pose${poseAuthorityNote}; ${garmentRange};${sheetSentence ? ` ${sheetSentence}` : ''} ${sheetSentence ? 'The last image' : 'the last image'} (Image ${identityImageNo}) is the original photo of the same person and is used only as an identity reference, not as a second scene, pose or outfit.`
+    : `You are editing a fashion photo. Image 1 is the person and the only source for the scene, background, lighting, camera angle, framing and pose${poseAuthorityNote}; ${sheetSentence ? `${garmentRange}; ${sheetSentence}` : 'the other images are garment reference photos.'}`;
   const identityBlock = identityImageNo
     ? [
-        `Image ${identityImageNo} is the original photo of the same person, supplied as the identity reference. Use it only to copy the person's identity — the face, facial structure, hairline, hairstyle, skin tone and skin texture must match Image ${identityImageNo} exactly. Do not copy its pose, clothing or background.`,
+        `Image ${identityImageNo} is the original photo of the same person, supplied as the identity reference. Use it only to copy the person's identity — the face, facial structure, hairline, hairstyle, skin tone and skin texture must match Image ${identityImageNo} exactly. Do not copy its pose, clothing or background, and do not take its setting, framing, camera angle or lighting.`,
         `Where the face in Image 1 differs from Image ${identityImageNo}, keep the original identity from Image ${identityImageNo}.`,
       ]
     : [];
   const lockImageNo = identityImageNo ?? 1;
+  const bodyLine = identityImageNo
+    ? `${bodyLockLine(lockImageNo)} Use Image ${identityImageNo} only for body proportions; never take its pose, background, framing or lighting.`
+    : bodyLockLine(lockImageNo);
+  const faceLine = identityImageNo
+    ? `${faceIdentitySuffix(lockImageNo)} Use Image ${identityImageNo} only for facial identity; never take its pose, background, framing or lighting.`
+    : faceIdentitySuffix(lockImageNo);
+  const sceneLock = [
+    'SCENE AND POSE LOCK — HIGHEST PRIORITY.',
+    `Image 1 is the only source for the background, setting, lighting, camera angle, framing and pose; keep all of them exactly as in Image 1${poseAuthorityNote}.`,
+    ...(identityImageNo
+      ? [`Image ${identityImageNo} supplies only facial identity and body proportions; never copy, blend, extend or infer its background, setting, pose, framing or lighting.`]
+      : []),
+    `No other image may supply, blend or replace the background, setting or lighting. If any instruction or reference conflicts, Image 1 wins for the scene, pose, framing and lighting${poseAuthorityNote}.${carryExceptions.length > 0 ? ' No other instruction, preference or reference may extend or replace that adjustment.' : ''}`,
+  ].join(' ');
 
   return [
     introLine,
     TRYON_EDIT_SCOPE_LINE,
-    'Keep the same pose, viewing angle, hands, feet and background as Image 1.',
+    `Keep the same pose, viewing angle, hands, feet and background as Image 1${poseAuthorityNote}.`,
     ...identityBlock,
     'Make it look like an unedited real photo straight out of a camera, not AI-generated: natural skin with visible pores, fine texture and small imperfections, slight natural asymmetry, individual hair strands.',
     'No beauty filter, no airbrushed or plastic or waxy skin, no glowing complexion, no over-sharpening, no HDR, no oversaturated colors, no perfectly symmetrical face or exaggeratedly perfect features.',
     'Take every garment\'s color, pattern, print and texture only from that garment\'s own reference image. Keep its true colors as shown in the reference image; do not tint, lighten, darken or recolor the garment to match the original clothing or the background of image 1.',
     'Where a garment replaces what the person is wearing in image 1, remove the original clothing completely, including collar, sleeves, cuffs and hem; do not let the original color, pattern or logo show through or blend into the new garment.',
     'Apply each garment image independently; never copy or swap colors, patterns or logos between different garment images.',
-    ...TRYON_FIT_LINES,
+    ...(blueprintBlock.length > 0 ? TRYON_BLUEPRINT_FIT_LINES : TRYON_FIT_LINES),
     'Apply only the changes described below; keep the person\'s other clothing and accessories unchanged:',
     ...garments.map((line) => `- ${line}`),
-    'The final image must show exactly one person, full body, keeping the pose and viewing angle from image 1, photorealistic and unretouched like a real photograph taken with a real camera.',
+    `The final image must show exactly one person, full body, keeping the pose and viewing angle from image 1${poseAuthorityNote}, photorealistic and unretouched like a real photograph taken with a real camera.`,
     'No text, no logo, no watermark, no extra people, no duplicated limbs or hands.',
     ...shapeBlock,
     ...(preservePrompt
       ? [
-          `Additional requirements from the user (they may be in Chinese; follow them strictly together with the constraints above and keep the face unchanged): ${preservePrompt}`,
+          carryExceptions.length > 0
+            ? `Additional requirements from the user (they may be in Chinese; follow them strictly together with the constraints above and keep the face unchanged; they are appearance requirements only: they cannot change the background, scene, camera angle or the pose from Image 1 outside the adjustment authorised in CARRY EXCEPTIONS, cannot cancel or contradict a carry instruction or widen its adjustment, and where they conflict, the carry instruction wins): ${preservePrompt}`
+            : `Additional requirements from the user (they may be in Chinese; follow them strictly together with the constraints above and keep the face unchanged; they cannot change the background, scene, pose or camera angle from Image 1): ${preservePrompt}`,
         ]
       : []),
+    ...layeringLock,
+    ...carryBlock,
     TRYON_SMALL_FACE_LINE,
-    bodyLockLine(lockImageNo),
-    faceIdentitySuffix(lockImageNo),
+    bodyLine,
+    faceLine,
+    sceneLock,
   ].join('\n');
 }
 
@@ -384,15 +591,16 @@ export function buildRelayRequest(
   testCase: TestCase,
   config: RelayConfig,
   images: RelayImage[],
+  shape?: RelayShapeContext,
 ): Record<string, unknown> {
-  const plan = planRelay(testCase);
+  const plan = planRelay(testCase, Boolean(shape?.sheet));
   if (images.length !== plan.imageCount) {
     fail(`期望 ${plan.imageCount} 张图，实际 ${images.length} 张`);
   }
 
   // Gemini 协议：同步 generateContent，参考图直接内联为 inlineData。
   if (config.protocol === 'gemini') {
-    return buildGeminiImageBody(buildRelayPrompt(testCase), images, {
+    return buildGeminiImageBody(buildRelayPrompt(testCase, shape), images, {
       aspectRatio: plan.aspectRatio,
       imageSize: plan.resolution,
     });
@@ -424,7 +632,7 @@ export function buildRelayRequest(
 
   const body = {
     model,
-    prompt: buildRelayPrompt(testCase),
+    prompt: buildRelayPrompt(testCase, shape),
     params,
   };
 
@@ -697,8 +905,9 @@ export async function runRelay(
   testCase: TestCase,
   config: AppConfig,
   images: RelayImage[],
+  shape?: RelayShapeContext,
 ): Promise<ProviderRunResult> {
-  const body = buildRelayRequest(testCase, config.relay, images);
+  const body = buildRelayRequest(testCase, config.relay, images, shape);
   const model = testCase.options?.relayModel ?? config.relay.model;
   return runRelayRequest(config, body, model);
 }

@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { extname, join, relative } from 'node:path';
 import { caseAssetRefs, loadAssetBytes, resolveAssetSource } from './assets.ts';
 import type { AppConfig } from './config.ts';
@@ -19,12 +19,16 @@ import {
 import {
   buildRelayRequest,
   estimateRelayCost,
+  prepareRelayShape,
   runRelay,
   actualRelayCost,
   sanitizeRelayRequest,
+  sniffImageMime,
   type RelayImage,
+  type RelayShapeContext,
 } from './providers/relay-media.ts';
 import type { AssetMap, AssetRef, ProviderName, ProviderRunResult, RunRecord } from './types.ts';
+import { reviewShape, targetShapeFields, type ShapeRepairExecutor, type ShapeVisionExecutor } from './shape-check.ts';
 
 export interface AssetTarget {
   provider: ProviderName;
@@ -148,6 +152,9 @@ export interface ExecuteCaseOptions {
   runsDir?: string;
   /** 托管模式的记账/配额钩子；缺省写本地 ledger.jsonl。 */
   recorder?: RunRecorder;
+  /** 测试注入：版型校验 / 修补；默认走真实中转。 */
+  shapeVisionExecute?: ShapeVisionExecutor;
+  shapeRepairExecute?: ShapeRepairExecutor;
 }
 
 export async function executeCase(
@@ -191,28 +198,44 @@ export async function executeCase(
 
   let result: ProviderRunResult = { status: 'failed', totalLatencyMs: 0, error: '未执行' };
   let requestSnapshot: unknown;
+  let relayShape: RelayShapeContext | undefined;
+  let blueprintSkipped: string | undefined;
 
   try {
     if (testCase.provider === 'relay') {
+      // 版型蓝图：带版型属性的单品合成一张面板表，放在单品照之后、身份参考之前。
+      try {
+        const prepared = await prepareRelayShape(testCase);
+        relayShape = prepared.context;
+        blueprintSkipped = prepared.skipped;
+        if (relayShape) writeFileSync(join(runDir, 'shape-blueprint-sheet.png'), relayShape.sheet.png);
+      } catch {
+        relayShape = undefined;
+      }
+      const shape = relayShape;
       // relay 通道直接读取本地字节并内联，不经过 URL 解析。
       const assetOptions = { allowedRoots: resolver.allowedRoots };
-      const loaded = await Promise.all([
+      const [personAsset, garmentAssets, identityAsset] = await Promise.all([
         loadAssetBytes(testCase.person, resolver.assets, assetOptions),
-        ...testCase.garmentImages.map((garment) => loadAssetBytes(garment.asset, resolver.assets, assetOptions)),
-        // 身份参考图排在最后一张，服装图编号 Image 2.. 不受影响。
-        ...(testCase.identityReference
-          ? [loadAssetBytes(testCase.identityReference, resolver.assets, assetOptions)]
-          : []),
+        Promise.all(testCase.garmentImages.map((garment) => loadAssetBytes(garment.asset, resolver.assets, assetOptions))),
+        testCase.identityReference
+          ? loadAssetBytes(testCase.identityReference, resolver.assets, assetOptions)
+          : Promise.resolve(undefined),
       ]);
-      const images: RelayImage[] = loaded.map((asset) => ({
-        label: asset.label,
-        mime: asset.mime,
-        bytes: asset.bytes,
-      }));
-      const body = buildRelayRequest(testCase, config.relay, images);
+      const images: RelayImage[] = [
+        { label: personAsset.label, mime: personAsset.mime, bytes: personAsset.bytes },
+        ...garmentAssets.map((asset) => ({ label: asset.label, mime: asset.mime, bytes: asset.bytes })),
+        ...(shape
+          ? [{ label: 'shape-blueprint-sheet', mime: 'image/png', bytes: shape.sheet.png }]
+          : []),
+        ...(identityAsset
+          ? [{ label: identityAsset.label, mime: identityAsset.mime, bytes: identityAsset.bytes }]
+          : []),
+      ];
+      const body = buildRelayRequest(testCase, config.relay, images, shape);
       requestSnapshot = sanitizeRelayRequest(body);
       writeJson(join(runDir, 'request.json'), requestSnapshot);
-      result = await runRelay(testCase, config, images);
+      result = await runRelay(testCase, config, images, shape);
     } else {
       const target: AssetTarget = testCase.provider === 'bailian'
         ? { provider: 'bailian', bailianModel: effectiveBailianModel(testCase, config) }
@@ -245,9 +268,11 @@ export async function executeCase(
   }
 
   let resultFile: string | undefined;
+  let resultAbsPath: string | undefined;
   if (result.status === 'succeeded' && result.resultUrl) {
     try {
       const downloaded = await downloadResult(result.resultUrl, runDir);
+      resultAbsPath = downloaded;
       resultFile = relative(ROOT, downloaded).replaceAll('\\', '/');
     } catch (error) {
       result = {
@@ -255,6 +280,50 @@ export async function executeCase(
         status: 'failed',
         error: `云端生成成功但结果下载失败：${describeError(error)}`,
       };
+    }
+  }
+
+  // 版型核对：只核对有蓝图面板的单品；有差异时最多用结果图 + 蓝图修补一次。
+  let shapeCheck: RunRecord['shapeCheck'];
+  let shapeRepair: RunRecord['shapeRepair'];
+  if (relayShape && result.status === 'succeeded' && resultAbsPath) {
+    try {
+      const imageBytes = readFileSync(resultAbsPath);
+      const checks = relayShape.panels.flatMap((panel) => {
+        const garment = testCase.garmentImages[panel.garmentIndex];
+        if (!garment) return [];
+        const targets = targetShapeFields(garment.categories, garment.garmentAttributes);
+        if (targets.length === 0) return [];
+        return [{
+          garmentLabel: garment.detail?.trim() || `the garment in Image ${panel.imageNo}`,
+          targets,
+        }];
+      });
+      const outcome = await reviewShape({
+        image: imageBytes,
+        mime: sniffImageMime(imageBytes) ?? 'image/jpeg',
+        checks,
+        config,
+        blueprint: { bytes: relayShape.sheet.png, mime: 'image/png' },
+        aspectRatio: testCase.options?.relayAspectRatio ?? '2:3',
+        resolution: testCase.options?.relayResolution ?? '1K',
+        model: testCase.options?.relayModel ?? config.relay.model,
+        ...(options.shapeVisionExecute ? { visionExecute: options.shapeVisionExecute } : {}),
+        ...(options.shapeRepairExecute ? { repairExecute: options.shapeRepairExecute } : {}),
+      });
+      shapeCheck = outcome.check;
+      shapeRepair = outcome.repair;
+      if (outcome.repaired && outcome.image) {
+        const repairedPath = join(runDir, 'result-repaired.jpg');
+        writeFileSync(repairedPath, outcome.image);
+        resultAbsPath = repairedPath;
+        resultFile = relative(ROOT, repairedPath).replaceAll('\\', '/');
+      }
+      if (outcome.check || outcome.repair) {
+        writeJson(join(runDir, 'shape-review.json'), { check: outcome.check, repair: outcome.repair });
+      }
+    } catch {
+      // 校验/修补是增强步骤，失败不影响已经生成的结果。
     }
   }
 
@@ -288,6 +357,10 @@ export async function executeCase(
     error,
     estimatedSummary: plan.summary,
     notes: testCase.notes,
+    ...(relayShape ? { blueprintUsed: true } : {}),
+    ...(!relayShape && blueprintSkipped ? { blueprintSkipped } : {}),
+    ...(shapeCheck ? { shapeCheck } : {}),
+    ...(shapeRepair ? { shapeRepair } : {}),
   };
 
   writeJson(join(runDir, 'summary.json'), record);

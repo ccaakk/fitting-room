@@ -21,6 +21,15 @@ import {
   type GarmentAttributes,
 } from './garment-attributes.ts';
 import { describeGarmentDetail, findSubcategory, WARDROBE_MAX_DETAILS } from './wardrobe.ts';
+import { buildShapeBlueprint } from './garment-shape-spec.ts';
+import {
+  buildShapeEditRequest,
+  buildShapeRepairPrompt,
+  checkGeneratedShape,
+  targetShapeFields,
+  type ShapeVisionExecutor,
+} from './shape-check.ts';
+import type { ShapeCheckSummary, ShapeRepairSummary } from './types.ts';
 
 export const GARMENT_ASPECT_RATIO = '1:1';
 export const GARMENT_RESOLUTION = '1K';
@@ -31,6 +40,59 @@ export interface GarmentSource {
 }
 
 export type GarmentExecutor = (config: AppConfig, body: Record<string, unknown>) => Promise<ProviderRunResult>;
+
+export interface GarmentPromptOptions {
+  /** 有版型蓝图时，Image 1 是蓝图（决定剪裁），Image 2 才是原单品照（只提供颜色/细节）。 */
+  blueprint?: boolean;
+}
+
+/**
+ * 有版型蓝图时的提示词：蓝图负责形状，原照只负责颜色、面料和设计细节。
+ * 不再让模型"推翻参考照片的剪裁"——参考图换成蓝图本身，模型照它画即可。
+ */
+function buildBlueprintGarmentPrompt(
+  subcategory: string,
+  color: string | undefined,
+  attributes: GarmentAttributes | undefined,
+  detailCount: number,
+): string {
+  const detail = describeGarmentDetail(subcategory, color);
+  const occluded = attributes?.occluded === true;
+  const visibleParts = describeVisiblePartsEn(attributes?.visibleParts);
+  const hint = occluded ? attributes?.reconstructionHint?.replace(/\s+/g, ' ').trim() : '';
+  const detailBlock = detailCount === 0
+    ? []
+    : [
+        `${detailCount === 1 ? 'Image 3 is a close-up detail photo' : `Images 3-${detailCount + 2} are close-up detail photos`} of the same garment. Use ${detailCount === 1 ? 'it' : 'them'} to reproduce the exact fabric texture, weave or knit, pattern, print, buttons, zipper, trims, stitching and labels ${detailCount === 1 ? 'it shows' : 'they show'}. Where a detail photo and Image 2 show the same detail differently, follow the detail photo. ${detailCount === 1 ? 'It only describes' : 'They only describe'} details: the overall cut comes from Image 1, while colour and design details come from Image 2. Do not copy the background, hands, hangers or props from the detail ${detailCount === 1 ? 'photo' : 'photos'}.`,
+      ];
+  return [
+    `Draw ${detail} as a clean standalone white-background product photo, using the silhouette blueprint in Image 1 as its exact shape.`,
+    'Image 1 is a geometry guide only: it shows the target width, length, shoulder seam position, sleeve length and where the hem and cuffs land on a simple body diagram. It is not the garment and has no colour, fabric or design. Do not reproduce the body diagram, guide lines, labels or any text from Image 1 in the output.',
+    occluded
+      ? `Image 2 shows only the visible parts of this garment${visibleParts ? ` (${visibleParts})` : ''}, with other clothing or the wearer covering the rest.`
+      : 'Image 2 shows the garment itself; if a person is wearing or holding it, remove the person, hands, body, other clothing and the background completely.',
+    occluded
+      ? 'Reconstruct a complete, coherent garment, inferring the hidden portions only from the material, colour, construction and design shown in the visible parts of Image 2.'
+      : 'Keep only this single garment.',
+    ...(hint
+      ? [
+          `USER NOTES FOR THE HIDDEN PARTS — the user knows this garment and may be adding their own judgment: "${hint}". Apply these notes to the portions covered in Image 2 and treat them as authoritative over guesses from the visible parts. They do not override clear evidence in Image 2: keep every visible colour and design detail exactly as shown, and do not add features the notes do not ask for.`,
+        ]
+      : []),
+    'Image 2 is the reference photo of the actual garment. Take colour, pattern, print, buttons, zipper, collar, fabric texture and every design detail from Image 2; do not redesign them. The overall cut comes from Image 1, not from Image 2.',
+    ...detailBlock,
+    'Show it flat-laid or naturally standing upright, front view, centered, filling about 80% of the frame.',
+    ...(occluded
+      ? [
+          'The garment covering it is NOT part of this garment. Never copy the covering garment\'s colour, knit or fabric texture, collar, cuffs or category; the result must be the inner garment itself, not the covering garment or a hybrid.',
+          'Do not add decoration, logos or design features that the visible parts do not support. If the visible evidence does not establish the full outline, use the simplest continuous garment consistent with it.',
+        ]
+      : []),
+    'Pure plain white background with soft, even studio lighting and a subtle natural shadow. Photorealistic fabric texture.',
+    'No text, no logo, no watermark, no props, no extra items, no people.',
+    'Output a square product photo.',
+  ].join('\n');
+}
 
 /**
  * 把裁剪图/单品照还原成干净的白底商品图。
@@ -43,7 +105,9 @@ export function buildGarmentPrompt(
   color?: string,
   attributes?: GarmentAttributes,
   detailCount = 0,
+  options: GarmentPromptOptions = {},
 ): string {
+  if (options.blueprint) return buildBlueprintGarmentPrompt(subcategory, color, attributes, detailCount);
   const detail = describeGarmentDetail(subcategory, color);
   const shape = describeGarmentShapeInstructionsEn(attributes);
   const occluded = attributes?.occluded === true;
@@ -91,15 +155,17 @@ export function buildGarmentPrompt(
 
 /**
  * 按当前中转协议组装请求体：gemini 走 inlineData，media 走 params.images（与姿势生成一致）。
- * 细节图作为附加参考图排在源图之后（Image 2..N），与提示词里的编号对应。
+ * 带版型蓝图时顺序为 蓝图 → 原单品照 → 细节图；否则仍是 原单品照 → 细节图。
  */
 export function buildGarmentRequest(
   prompt: string,
   source: GarmentSource,
   config: RelayConfig,
   detailImages: GarmentSource[] = [],
+  blueprint?: GarmentSource,
 ): Record<string, unknown> {
   if (source.bytes.length === 0) throw new Error('[garment] 参考图为空');
+  if (blueprint && blueprint.bytes.length === 0) throw new Error('[garment] 版型蓝图为空');
   if (detailImages.length > WARDROBE_MAX_DETAILS) {
     throw new Error(`[garment] 细节图最多 ${WARDROBE_MAX_DETAILS} 张`);
   }
@@ -107,16 +173,15 @@ export function buildGarmentRequest(
     if (detail.bytes.length === 0) throw new Error('[garment] 细节图为空');
   }
 
+  const ordered: GarmentSource[] = blueprint ? [blueprint, source, ...detailImages] : [source, ...detailImages];
   const model = config.model;
   if (config.protocol === 'gemini') {
-    const images = [
-      { label: 'source', mime: source.mime, bytes: source.bytes },
-      ...detailImages.map((detail, index) => ({
-        label: `detail ${index + 1}`,
-        mime: detail.mime,
-        bytes: detail.bytes,
-      })),
-    ];
+    const labels = blueprint ? ['shape blueprint', 'source'] : ['source'];
+    const images = ordered.map((image, index) => ({
+      label: labels[index] ?? `detail ${index - labels.length + 1}`,
+      mime: image.mime,
+      bytes: image.bytes,
+    }));
     return buildGeminiImageBody(prompt, images, {
       aspectRatio: GARMENT_ASPECT_RATIO,
       imageSize: GARMENT_RESOLUTION,
@@ -125,7 +190,7 @@ export function buildGarmentRequest(
 
   const isBanana = /banana/i.test(model);
   const params: Record<string, unknown> = {
-    images: [source, ...detailImages].map((image) => toDataUrl(image.bytes, image.mime)),
+    images: ordered.map((image) => toDataUrl(image.bytes, image.mime)),
     ...(isBanana
       ? { aspectRatio: GARMENT_ASPECT_RATIO, imageSize: GARMENT_RESOLUTION }
       : { aspect_ratio: GARMENT_ASPECT_RATIO, resolution: GARMENT_RESOLUTION, quality: 'auto' }),
@@ -163,6 +228,10 @@ export interface GarmentGenerationInput {
   config: AppConfig;
   /** 测试注入；默认走真实中转。 */
   execute?: GarmentExecutor;
+  /** 测试注入：生成后的版型校验；默认走中转视觉模型。 */
+  shapeVisionExecute?: ShapeVisionExecutor;
+  /** 测试注入：版型修补；默认走真实中转生图。 */
+  shapeRepairExecute?: GarmentExecutor;
   /** 测试用：改写运行目录和账本写入，避免碰真实 runs/。 */
   runsDir?: string;
   recordLedger?: (record: WardrobeRunRecord) => void;
@@ -230,13 +299,34 @@ export async function runGarmentImageGeneration(input: GarmentGenerationInput): 
 
   let result: ProviderRunResult = { status: 'failed', totalLatencyMs: 0, error: '未执行' };
   let image: Buffer | undefined;
+  let blueprintUsed = false;
+
+  const subcategoryEntry = findSubcategory(subcategory);
+  let blueprint: Awaited<ReturnType<typeof buildShapeBlueprint>>;
+  try {
+    blueprint = subcategoryEntry
+      ? await buildShapeBlueprint({
+          categories: [subcategoryEntry.category],
+          attributes: input.garmentAttributes,
+        })
+      : undefined;
+  } catch {
+    blueprint = undefined;
+  }
+  if (blueprint) {
+    writeFileSync(join(runDir, 'shape-blueprint.png'), blueprint.png);
+    blueprintUsed = true;
+  }
 
   try {
     const body = buildGarmentRequest(
-      buildGarmentPrompt(subcategory, color || undefined, input.garmentAttributes, details.length),
+      buildGarmentPrompt(subcategory, color || undefined, input.garmentAttributes, details.length, {
+        blueprint: blueprintUsed,
+      }),
       { bytes: source, mime: 'image/jpeg' },
       config.relay,
       details.map((bytes) => ({ bytes, mime: 'image/jpeg' })),
+      blueprint ? { bytes: blueprint.png, mime: 'image/png' } : undefined,
     );
     writeJson(join(runDir, 'request.json'), sanitizeRelayRequest(body));
     const execute = input.execute ?? runRelayRequest;
@@ -260,6 +350,77 @@ export async function runGarmentImageGeneration(input: GarmentGenerationInput): 
         status: 'failed',
         error: `云端生成成功但结果图片处理失败：${describeError(error)}`,
       };
+    }
+  }
+
+  // 生成后校验：只看结果图上能看清的版型字段；不一致时用结果图 + 蓝图修一次，绝不再发旧单品照。
+  let shapeCheck: ShapeCheckSummary | undefined;
+  let shapeRepair: ShapeRepairSummary | undefined;
+  if (blueprintUsed && blueprint && image && subcategoryEntry) {
+    const targets = targetShapeFields([subcategoryEntry.category], input.garmentAttributes);
+    if (targets.length > 0) {
+      const label = describeGarmentDetail(subcategory, color || undefined);
+      const checked = await checkGeneratedShape({
+        image,
+        mime: 'image/jpeg',
+        targets,
+        config,
+        garmentLabel: label,
+        ...(input.shapeVisionExecute ? { execute: input.shapeVisionExecute } : {}),
+      });
+      shapeCheck = {
+        status: checked.status,
+        checkedFields: checked.checkedFields,
+        ...(checked.unverifiableFields.length > 0 ? { unverifiableFields: checked.unverifiableFields } : {}),
+        mismatches: checked.mismatches,
+        ...(checked.reason ? { reason: checked.reason } : {}),
+        ...(checked.costCny !== undefined ? { costCny: checked.costCny } : {}),
+      };
+      if (checked.status === 'mismatch' && checked.mismatches.length > 0) {
+        const fields = [...new Set(checked.mismatches.map((mismatch) => mismatch.field))];
+        try {
+          const prompt = buildShapeRepairPrompt({ mismatches: checked.mismatches, blueprintImageNo: 2 });
+          const repairBody = buildShapeEditRequest(
+            prompt,
+            [
+              { bytes: image, mime: 'image/jpeg' },
+              { bytes: blueprint.png, mime: 'image/png' },
+            ],
+            config.relay,
+            { aspectRatio: GARMENT_ASPECT_RATIO, resolution: GARMENT_RESOLUTION },
+          );
+          writeJson(join(runDir, 'shape-repair-request.json'), sanitizeRelayRequest(repairBody));
+          const repairExecute = input.shapeRepairExecute ?? runRelayRequest;
+          const repairResult = await repairExecute(config, repairBody);
+          writeJson(join(runDir, 'shape-repair-response.json'), redactUrlsDeep({
+            providerTaskId: repairResult.providerTaskId,
+            status: repairResult.status,
+            usage: repairResult.usage,
+            error: repairResult.error,
+          }));
+          if (repairResult.status === 'succeeded' && repairResult.resultUrl) {
+            const repairedBytes = await normalizeUploadImage(await downloadGenerated(repairResult.resultUrl));
+            image = repairedBytes;
+            shapeRepair = {
+              attempted: true,
+              status: 'succeeded',
+              fields,
+              ...(actualRelayCost(repairResult.usage) !== undefined
+                ? { costCny: actualRelayCost(repairResult.usage) }
+                : {}),
+            };
+          } else {
+            shapeRepair = {
+              attempted: true,
+              status: 'failed',
+              fields,
+              ...(repairResult.error ? { error: redactUrlsInText(repairResult.error) } : {}),
+            };
+          }
+        } catch (repairError) {
+          shapeRepair = { attempted: true, status: 'failed', fields, error: describeError(repairError) };
+        }
+      }
     }
   }
 
@@ -293,6 +454,9 @@ export async function runGarmentImageGeneration(input: GarmentGenerationInput): 
     estimatedSummary: `单品图 ${subcategoryName}${color ? ` ${color}` : ''} · ${config.relay.model}`,
     subcategory,
     ...(color ? { color } : {}),
+    ...(blueprintUsed ? { blueprintUsed: true } : {}),
+    ...(shapeCheck ? { shapeCheck } : {}),
+    ...(shapeRepair ? { shapeRepair } : {}),
   };
 
   writeJson(join(runDir, 'summary.json'), record);
