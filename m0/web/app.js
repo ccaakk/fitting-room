@@ -127,6 +127,7 @@
   const wardrobeFilters = $('wardrobe-filters');
   const historyFiltersEl = $('history-filters');
   const comboEl = $('combo');
+  const comboDock = $('combo-dock');
   const comboOptionsPanel = $('combo-options');
   const comboOptionsToggle = $('combo-options-toggle');
   const startBtn = $('start');
@@ -2731,19 +2732,16 @@
     }
   }
 
-  /** 底栏「搭配选项」里的四组本次设置；只在有内容时显示，不占固定高度。 */
+  /** 底栏「搭配选项」里的四组本次设置；只在有内容时显示，点开才浮出，不占据固定高度。 */
   const COMBO_OPTION_GROUPS = ['combo-variants', 'upper-layer', 'outerwear-wear', 'bag-carry'];
   let comboOptionsOpen = false;
-  let comboOptionsHadGroups = false;
 
-  /** 按四组选项的显隐更新底栏按钮与面板：首次出现自动展开，全部消失自动收起。 */
+  /** 按四组选项的显隐更新底栏按钮与面板：不自动展开，全部消失自动收起。 */
   function syncComboOptions() {
     const count = COMBO_OPTION_GROUPS
       .map((id) => $(id))
       .filter((node) => node && !node.hidden).length;
-    if (count > 0 && !comboOptionsHadGroups) comboOptionsOpen = true;
     if (count === 0) comboOptionsOpen = false;
-    comboOptionsHadGroups = count > 0;
     if (comboOptionsToggle) {
       comboOptionsToggle.hidden = count === 0;
       comboOptionsToggle.textContent = count > 0 ? `搭配选项（${count}）` : '搭配选项';
@@ -2753,10 +2751,29 @@
     if (comboOptionsPanel) comboOptionsPanel.hidden = !(comboOptionsOpen && count > 0);
   }
 
+  function closeComboOptions() {
+    if (!comboOptionsOpen) return;
+    comboOptionsOpen = false;
+    syncComboOptions();
+  }
+
   if (comboOptionsToggle && comboOptionsPanel) {
     comboOptionsToggle.addEventListener('click', () => {
       comboOptionsOpen = !comboOptionsOpen;
       syncComboOptions();
+    });
+  }
+
+  if (comboDock) {
+    // 浮层：点栏外或按 Esc 收起
+    document.addEventListener('click', (event) => {
+      // 选项被点击后 renderCombo 会换掉节点，event.target 已脱离文档；composedPath 保留点击时的路径
+      const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+      if (path.includes(comboDock) || comboDock.contains(event.target)) return;
+      closeComboOptions();
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') closeComboOptions();
     });
   }
 
@@ -2770,6 +2787,8 @@
     comboEl.textContent = '';
     const model = currentModel();
     const pose = selectedPose(model);
+    // 桌面端没选齐（模特 + 姿势 + 至少一件单品）时整栏隐藏，把底部空间让给选衣服
+    if (comboDock) comboDock.classList.toggle('is-empty', !(model && pose && totalGarments() > 0));
     if (!model || !pose) {
       comboEl.append(el('span', 'muted combo-empty', '选择模特和衣服后显示组合预览'));
       return;

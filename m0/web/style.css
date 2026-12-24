@@ -542,11 +542,13 @@ button.ghost:hover {
   position: sticky;
   bottom: 0;
   z-index: 20;
-  display: grid;
-  gap: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
   /* 内容较短时 margin-top:auto 把它推到底部；吸底时贴住视口底边 */
   margin: auto -24px -24px;
-  padding: 12px 24px calc(14px + env(safe-area-inset-bottom, 0px));
+  padding: 8px 24px calc(8px + env(safe-area-inset-bottom, 0px));
   border-top: 1px solid var(--line-strong);
   border-radius: 0 0 4px 4px;
   background: rgba(255, 253, 248, 0.96);
@@ -554,17 +556,52 @@ button.ghost:hover {
   box-shadow: 0 -10px 26px rgba(20, 19, 16, 0.1);
 }
 
-.combo-dock-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+/* 没选齐（模特 + 姿势 + 至少一件单品）时整栏隐藏，把底部空间让给选衣服 */
+.combo-dock.is-empty {
+  display: none;
+}
+
+.combo-dock-head,
+.combo-dock-foot,
+.combo {
+  display: contents;
 }
 
 .combo-dock-title {
+  order: 1;
   margin: 0;
-  font-size: 15px;
+  font-size: 13px;
   letter-spacing: 0.08em;
+  white-space: nowrap;
+}
+
+.combo-strip {
+  order: 2;
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 5px 5px 2px 4px;
+  gap: 6px;
+}
+
+.combo img {
+  height: 40px;
+}
+
+.combo-caption {
+  display: none;
+}
+
+.combo-remove {
+  top: -5px;
+  right: -5px;
+  width: 16px;
+  height: 16px;
+  font-size: 11px;
+}
+
+.combo .hint.is-warn {
+  order: 5;
+  flex-basis: 100%;
 }
 
 .combo-options-toggle.active {
@@ -573,47 +610,72 @@ button.ghost:hover {
   background: var(--paper-deep);
 }
 
+#combo-options-toggle {
+  order: 3;
+}
+
+/* 搭配选项：浮在底栏上方，不推高页面、不占选衣服的空间 */
 .combo-options {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 21;
   display: grid;
   gap: 8px;
-  max-height: min(40vh, 320px);
+  max-height: min(50vh, 360px);
   overflow-y: auto;
-  padding-right: 4px;
+  padding: 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--paper);
   scrollbar-width: thin;
+  box-shadow: 0 12px 32px rgba(20, 19, 16, 0.16);
 }
 
 .combo-options .outerwear-wear {
   margin-top: 0;
 }
 
-.combo-dock-foot {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 12px;
-}
-
+/* 余额 / 扣费说明顶栏已有；只有警告（未配置 Key、余额不足）才占第二行 */
 .combo-dock-foot #cost-hint {
+  order: 6;
+  display: none;
   margin: 0;
   font-size: 12px;
   line-height: 1.45;
 }
 
+.combo-dock-foot #cost-hint.is-warn {
+  display: block;
+  flex-basis: 100%;
+}
+
 .combo-dock-foot #start {
+  order: 4;
   width: auto;
-  min-width: 148px;
+  min-width: 120px;
   margin: 0;
-  padding: 11px 20px;
+  padding: 9px 16px;
 }
 
 @media (max-width: 520px) {
-  .combo-dock-foot {
-    grid-template-columns: 1fr;
-    gap: 8px;
+  .combo-dock {
+    gap: 6px 8px;
+  }
+
+  /* 窄屏省掉「03 确认组合」标题，把宽度让给缩略图和按钮 */
+  .combo-dock-title {
+    display: none;
+  }
+
+  .combo img {
+    height: 36px;
   }
 
   .combo-dock-foot #start {
-    width: 100%;
+    min-width: 0;
+    padding: 9px 12px;
   }
 }
 
@@ -2956,11 +3018,7 @@ body.auth-locked .layout {
 
   .combo-dock {
     margin: auto -16px -16px;
-    padding: 10px 16px calc(12px + env(safe-area-inset-bottom, 0px));
-  }
-
-  .combo img {
-    height: 52px;
+    padding: 8px 16px calc(8px + env(safe-area-inset-bottom, 0px));
   }
 
   .product-link-row {
