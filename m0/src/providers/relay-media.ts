@@ -503,6 +503,44 @@ function garmentShapeAttributes(garment: TestCase['garmentImages'][number]): Gar
   return filtered && Object.keys(filtered).length > 0 ? filtered : undefined;
 }
 
+function accessoryPlacementLine(
+  garment: TestCase['garmentImages'][number],
+  imageNo: number,
+  detail?: string,
+): string {
+  const product = detail ?? 'an accessory';
+  const subcategory = garment.subcategory;
+  const category = garment.categories[0];
+  const kind = subcategory ?? category;
+  const match = 'matching its color, material and size';
+
+  if (kind === 'necklace' || kind === 'necklaces') {
+    return `Image ${imageNo}: ${product}. Place this necklace around the neck, ${match}. Keep the person's clothing unchanged.`;
+  }
+  if (kind === 'earrings') {
+    return `Image ${imageNo}: ${product}. Put these earrings on the ears, ${match}. Keep the person's face, hair and clothing unchanged.`;
+  }
+  if (kind === 'bracelet' || kind === 'bracelets') {
+    return `Image ${imageNo}: ${product}. Wear this bracelet around the wrist, ${match}. Keep the person's clothing and hands otherwise unchanged.`;
+  }
+  if (kind === 'ring' || kind === 'rings') {
+    return `Image ${imageNo}: ${product}. Put this ring on a finger, ${match}. Keep the person's clothing and hands otherwise unchanged.`;
+  }
+  if (kind === 'brooch' || kind === 'brooches') {
+    return `Image ${imageNo}: ${product}. Pin this brooch onto the garment at the position shown in its reference image, ${match}. Do not wear it as a necklace and do not move the clothing.`;
+  }
+  if (kind === 'hairband') {
+    return `Image ${imageNo}: ${product}. Place this headband across the top of the head as shown, ${match}. Keep the hairstyle and clothing unchanged; you may adjust only the hair touching the headband.`;
+  }
+  if (kind === 'hair-clip') {
+    return `Image ${imageNo}: ${product}. This hair clip must be clipped into the hair on the same side as its reference image, ${match}. Keep the hairstyle and clothing unchanged; you may part only the hair needed to show the clip.`;
+  }
+  if (kind === 'hair-tie') {
+    return `Image ${imageNo}: ${product}. Wrap this hair tie around the base of the ponytail or bun shown in its reference image, ${match}. Keep the hairstyle and clothing unchanged; do not restyle the hair.`;
+  }
+  return `Image ${imageNo}: ${product}. Put this hair accessory on the head or in the hair at the position shown in its reference image, ${match}. Keep the person's face, hairstyle and clothing unchanged.`;
+}
+
 function describeGarmentBase(
   garment: TestCase['garmentImages'][number],
   index: number,
@@ -566,8 +604,15 @@ function describeGarmentBase(
   if (has('glasses')) {
     return `Image ${imageNo}: ${detail ?? 'glasses'}. Put these glasses on the person's face over the eyes, matching their shape and color. Keep the person's face, expression and clothing unchanged.`;
   }
-  if (has('necklaces') || has('earrings')) {
-    return `Image ${imageNo}: ${detail ?? 'a piece of jewelry'}. Have the person wear this jewelry in its natural place (necklace around the neck, earrings on the ears), matching its color and size. Keep the person's clothing unchanged.`;
+  if (
+    has('necklaces') ||
+    has('earrings') ||
+    has('bracelets') ||
+    has('rings') ||
+    has('brooches') ||
+    has('hair-accessories')
+  ) {
+    return accessoryPlacementLine(garment, imageNo, detail);
   }
   if (has('scarves')) {
     return scarfWearLine(garment, imageNo, detail);

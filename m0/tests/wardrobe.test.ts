@@ -1109,3 +1109,85 @@ test('skirt styles and shoe constructions exist as selectable subcategories', ()
   assert.match(pumps, /high heel/);
   assert.match(describeGarmentDetail('mary-janes', '黑色'), /a pair of Mary Jane shoes/);
 });
+
+test('remaining garment and accessory groups expose specific subcategories', () => {
+  for (const [id, group, category] of [
+    ['tank-top', 'tops', 'tops'],
+    ['polo', 'tops', 'tops'],
+    ['cardigan', 'tops', 'outwear'],
+    ['vest', 'tops', 'outwear'],
+    ['blazer', 'tops', 'outwear'],
+    ['trench-coat', 'tops', 'outwear'],
+    ['coat', 'tops', 'outwear'],
+    ['down-jacket', 'tops', 'outwear'],
+    ['leather-jacket', 'tops', 'outwear'],
+    ['wide-leg-pants', 'bottoms', 'bottoms'],
+    ['straight-pants', 'bottoms', 'bottoms'],
+    ['cargo-pants', 'bottoms', 'bottoms'],
+    ['sweatpants', 'bottoms', 'bottoms'],
+    ['leggings', 'bottoms', 'bottoms'],
+    ['shorts', 'bottoms', 'bottoms'],
+    ['beret', 'hats', 'hats'],
+    ['fedora', 'hats', 'hats'],
+    ['bucket-bag', 'bags', 'bags'],
+    ['clutch', 'bags', 'bags'],
+    ['messenger-bag', 'bags', 'bags'],
+    ['belt-bag', 'bags', 'bags'],
+    ['silk-scarf', 'scarves', 'scarves'],
+    ['bandana', 'scarves', 'scarves'],
+    ['bow-tie', 'ties', 'ties'],
+    ['ascot', 'ties', 'ties'],
+    ['goggles', 'glasses', 'glasses'],
+    ['no-show-socks', 'socks', 'socks'],
+    ['over-knee-socks', 'socks', 'socks'],
+    ['slouch-socks', 'socks', 'socks'],
+    ['fishnet-stockings', 'socks', 'socks'],
+    ['bracelet', 'jewelry', 'bracelets'],
+    ['ring', 'jewelry', 'rings'],
+    ['brooch', 'jewelry', 'brooches'],
+    ['hairband', 'hair-accessories', 'hair-accessories'],
+    ['hair-clip', 'hair-accessories', 'hair-accessories'],
+    ['hair-tie', 'hair-accessories', 'hair-accessories'],
+  ] as const) {
+    assert.equal(findSubcategory(id)?.category, category, `missing subcategory ${id}`);
+    assert.equal(findGroupOfSubcategory(id)?.id, group, `wrong group for ${id}`);
+  }
+  assert.equal(findGroupOfSubcategory('outerwear')?.id, 'tops');
+  assert.equal(findGroupOfSubcategory('cardigan')?.accessory, undefined);
+  assert.equal(findGroupOfSubcategory('hairband')?.accessory, true);
+  assert.ok(['bracelets', 'rings', 'brooches', 'hair-accessories'].every((category) =>
+    isAccessoryCategory(category as never),
+  ));
+  assert.ok(['bracelets', 'rings', 'brooches', 'hair-accessories'].every((category) =>
+    isDressCompanionCategory(category as never),
+  ));
+  assert.ok(['bracelets', 'rings', 'brooches', 'hair-accessories'].every((category) =>
+    !isCostumeCompanionCategory(category as never),
+  ));
+
+  for (const [id, noun] of [
+    ['wide-leg-pants', 'wide-leg trousers'],
+    ['straight-pants', 'straight trousers'],
+    ['cargo-pants', 'cargo trousers'],
+    ['sweatpants', 'sweatpants'],
+    ['leggings', 'leggings'],
+    ['shorts', 'shorts'],
+    ['no-show-socks', 'no-show socks'],
+    ['over-knee-socks', 'over-knee socks'],
+    ['fishnet-stockings', 'fishnet stockings'],
+  ] as const) {
+    assert.equal(describeGarmentDetail(id), `a pair of ${noun}`);
+  }
+  assert.match(describeGarmentDetail('bracelet', '金色'), /a bracelet/);
+  assert.match(describeGarmentDetail('hairband', '黑色'), /a headband/);
+});
+
+test('new sock subcategories get layering defaults', () => {
+  assert.equal(defaultSockLengthOf('no-show-socks'), 'no-show');
+  assert.equal(defaultSockLengthOf('over-knee-socks'), 'over-knee');
+  assert.equal(defaultSockLengthOf('slouch-socks'), 'mid-calf');
+  assert.equal(defaultSockLengthOf('fishnet-stockings'), 'over-knee');
+  assert.equal(sockLayerRankOf('no-show-socks'), 0);
+  assert.equal(sockLayerRankOf('over-knee-socks'), 4);
+  assert.ok(sockLayerRankOf('no-show-socks') < sockLayerRankOf('slouch-socks'));
+});

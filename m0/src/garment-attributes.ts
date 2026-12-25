@@ -103,9 +103,13 @@ export type GarmentBootShaft = (typeof GARMENT_BOOT_SHAFT_VALUES)[number];
 export const SOCK_LENGTH_DEFAULTS: Readonly<Record<string, GarmentSockLength>> = {
   tights: 'waist',
   stockings: 'over-knee',
+  'fishnet-stockings': 'over-knee',
+  'over-knee-socks': 'over-knee',
   'knee-high-socks': 'knee',
+  'slouch-socks': 'mid-calf',
   'crew-socks': 'mid-calf',
   socks: 'ankle',
+  'no-show-socks': 'no-show',
 };
 
 export function defaultSockLengthOf(subcategory: string | undefined): GarmentSockLength | undefined {

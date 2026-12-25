@@ -1594,6 +1594,10 @@ test('preview server serves bootstrap, media whitelist and tryon', async () => {
     assert.ok(bootstrap.json.catalog.attributeFieldsByCategory.tops.includes('sleeveLength'));
     // 整套造型是一整身 look，没有单件版型属性。
     assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.costume, []);
+    assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.bracelets, []);
+    assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.rings, []);
+    assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.brooches, []);
+    assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory['hair-accessories'], []);
     // 前端用同一份筒长配置推断袜子叠穿顺序。
     assert.deepEqual(bootstrap.json.catalog.sockLayering, {
       lengths: ['no-show', 'ankle', 'mid-calf', 'knee', 'over-knee', 'waist'],
@@ -1603,8 +1607,21 @@ test('preview server serves bootstrap, media whitelist and tryon', async () => {
         'knee-high-socks': 'knee',
         'crew-socks': 'mid-calf',
         socks: 'ankle',
+        'no-show-socks': 'no-show',
+        'over-knee-socks': 'over-knee',
+        'slouch-socks': 'mid-calf',
+        'fishnet-stockings': 'over-knee',
       },
     });
+    const hairGroup = bootstrap.json.catalog.taxonomy.find(
+      (group: { id: string }) => group.id === 'hair-accessories',
+    );
+    assert.ok(hairGroup);
+    assert.equal(hairGroup.accessory, true);
+    assert.deepEqual(
+      hairGroup.subcategories.map((sub: { id: string }) => sub.id),
+      ['hairband', 'hair-clip', 'hair-tie'],
+    );
     const taxonomyCategories: string[] = bootstrap.json.catalog.taxonomy.flatMap(
       (group: { subcategories: Array<{ category: string }> }) =>
         group.subcategories.map((sub: { category: string }) => sub.category),

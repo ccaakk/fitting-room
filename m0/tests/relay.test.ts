@@ -386,6 +386,36 @@ test('relay prompt describes accessories and coexists with a dress', () => {
   assert.match(promptFor(['glasses'], 'a pair of sunglasses'), /over the eyes/);
   assert.match(promptFor(['necklaces'], 'a silver necklace'), /around the neck/);
   assert.match(promptFor(['earrings'], 'a pair of earrings'), /on the ears/);
+  assert.match(promptFor(['bracelets'], 'a gold bracelet'), /around the wrist/i);
+  assert.match(promptFor(['rings'], 'a silver ring'), /on (?:a|the) finger/i);
+  const brooch = promptFor(['brooches'], 'a pearl brooch');
+  assert.match(brooch, /pin this brooch onto the garment/i);
+  assert.doesNotMatch(brooch, /around the neck/i);
+
+  const hairPrompt = (subcategory: string, detail: string) =>
+    buildRelayPrompt(makeCase({
+      garmentImages: [{
+        asset: { url: 'https://example.com/hair.jpg' },
+        categories: ['hair-accessories'],
+        subcategory,
+        detail,
+      }],
+    }));
+  assert.match(hairPrompt('hairband', 'a black headband'), /across the top of the head/i);
+  assert.match(hairPrompt('hair-clip', 'a pearl hair clip'), /clipped into the hair/i);
+  assert.match(hairPrompt('hair-tie', 'a red hair tie'), /hair tie.*base of the ponytail or bun/i);
+  assert.match(hairPrompt('hair-clip', 'a pearl hair clip'), /do not restyle|keep the hairstyle/i);
+
+  const stacked = buildRelayPrompt(makeCase({
+    garmentImages: [
+      { asset: { url: 'https://example.com/ring.jpg' }, categories: ['rings'], subcategory: 'ring', detail: 'a gold ring' },
+      { asset: { url: 'https://example.com/bracelet.jpg' }, categories: ['bracelets'], subcategory: 'bracelet', detail: 'a silver bracelet' },
+      { asset: { url: 'https://example.com/clip.jpg' }, categories: ['hair-accessories'], subcategory: 'hair-clip', detail: 'a blue hair clip' },
+    ],
+  }));
+  assert.match(stacked, /Image 2: a gold ring\.[^\n]*finger/i);
+  assert.match(stacked, /Image 3: a silver bracelet\.[^\n]*wrist/i);
+  assert.match(stacked, /Image 4: a blue hair clip\.[^\n]*clipped into the hair/i);
   assert.match(promptFor(['scarves'], 'a scarf'), /around the person's neck/);
   const tie = promptFor(['ties'], 'a tie');
   assert.match(tie, /Image 2: a tie\./);

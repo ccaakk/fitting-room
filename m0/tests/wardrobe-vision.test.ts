@@ -313,7 +313,7 @@ test('vision prompt asks for occluded inner layers and real fit attributes', () 
   assert.match(prompt, /sheer, nude or skin-toned stockings, pantyhose and tights \(肉色丝袜, 裸色丝袜, 连裤袜\)/);
   assert.match(prompt, /Never omit them as body/);
   assert.match(prompt, /Bare legs with no sheen, seam, waistband or colour difference are skin and must NOT be listed as legwear/);
-  assert.match(prompt, /stockings \(丝袜 \/ stockings\), tights \(连裤袜 \/ tights\)/);
+  assert.match(prompt, /stockings \(丝袜 \/ stockings\),.*tights \(连裤袜 \/ tights\)/);
   assert.match(prompt, /"sockLength".*"sockSheerness".*"sockStyle"/);
   assert.match(prompt, /"sockLength":"waist","sockSheerness":"sheer","sockStyle":"plain"/);
   // 鞋类只有鞋跟高度和靴筒高度；帽/包/眼镜/首饰仍无属性。
@@ -369,7 +369,7 @@ test('vision prompt requires strong evidence for occluded outerwear and bottoms 
   // 外套/下装的严格品类列表从品类表动态生成。
   assert.match(
     prompt,
-    /Outerwear and bottoms are large items — outerwear \(外套\), jeans \(牛仔裤\), casual-pants \(休闲裤\), slacks \(西裤\), skirt \(半身裙\)/,
+    /Outerwear and bottoms are large items — .*outerwear \(外套\),.*jeans \(牛仔裤\),.*slacks \(西裤\),.*shorts \(短裤\),.*skirt \(半身裙\)/,
   );
   assert.match(prompt, /a scarf, shawl, tie, bag strap or long hair can cover parts of an upper-body or lower-body garment/);
   assert.match(prompt, /Never assume a hidden jacket, coat, trousers or skirt is there just because an accessory covers the area/);
@@ -1607,6 +1607,72 @@ test('vision prompt records high-low hems, slits, skirt styles and shoe construc
   assert.match(prompt, /pumps/);
   assert.match(prompt, /Do not choose "heels" just because/i);
   assert.match(prompt, /closed-toe, low-cut, slip-on shoe.*pumps/i);
+});
+
+test('vision prompt records high-low hems, slits, skirt styles and shoe construction', () => {
+  const prompt = buildVisionPrompt();
+  assert.match(prompt, /hemShape/);
+  assert.match(prompt, /backHemLandmark/);
+  assert.match(prompt, /front hem is visibly shorter than the back/i);
+  assert.match(prompt, /slit: "both-sides"|"both-sides"/);
+  assert.match(prompt, /ruffle tiers.*not slits/i);
+  assert.match(prompt, /qipao-dress/);
+  assert.match(prompt, /pumps/);
+  assert.match(prompt, /Do not choose "heels" just because/i);
+  assert.match(prompt, /closed-toe, low-cut, slip-on shoe.*pumps/i);
+});
+
+test('vision prompt guides selection of specific garments, socks, jewelry and hair accessories', () => {
+  const prompt = buildVisionPrompt();
+  for (const id of [
+    'tank-top',
+    'polo',
+    'cardigan',
+    'vest',
+    'blazer',
+    'trench-coat',
+    'coat',
+    'down-jacket',
+    'leather-jacket',
+    'wide-leg-pants',
+    'straight-pants',
+    'cargo-pants',
+    'sweatpants',
+    'leggings',
+    'shorts',
+    'beret',
+    'fedora',
+    'bucket-bag',
+    'clutch',
+    'messenger-bag',
+    'belt-bag',
+    'silk-scarf',
+    'bandana',
+    'bow-tie',
+    'ascot',
+    'goggles',
+    'no-show-socks',
+    'over-knee-socks',
+    'slouch-socks',
+    'fishnet-stockings',
+    'bracelet',
+    'ring',
+    'brooch',
+    'hairband',
+    'hair-clip',
+    'hair-tie',
+  ]) {
+    assert.match(prompt, new RegExp(`\\b${id}\\b`), id);
+  }
+  assert.match(prompt, /tops and outerwear.*construction/i);
+  assert.match(prompt, /blazer.*lapel/i);
+  assert.match(prompt, /cardigan.*open front/i);
+  assert.match(prompt, /shorts.*hemLandmark/i);
+  assert.match(prompt, /no-show\s+socks?.*only.*visible|only.*visible.*no-show\s+socks?/i);
+  assert.match(prompt, /select jewelry.*by where it is worn/i);
+  assert.match(prompt, /brooch.*not.*necklace/i);
+  assert.match(prompt, /hairband.*head|headband.*across the head/i);
+  assert.match(prompt, /costume.*hair accessor|hair accessor.*costume/i);
 });
 
 test('vision candidate planning keeps high-low hem and slit attributes on a skirt item', () => {
