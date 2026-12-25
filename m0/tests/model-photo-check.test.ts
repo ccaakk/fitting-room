@@ -1,0 +1,367 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import sharp from 'sharp';
+import type { AppConfig } from '../src/config.ts';
+import type { ChatCompletionResult } from '../src/providers/relay-vision.ts';
+import { RunBlockedError } from '../src/run-service.ts';
+import { QuotaExceededError, type RunRecorder, type RunReservation } from '../src/run-store.ts';
+import type { PoseRunRecord, RunRecord, WardrobeRunRecord } from '../src/types.ts';
+import { checkModelPhoto } from '../src/model-photo-check.ts';
+
+function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
+  return {
+    sampleModel: 'gpt-image-1',
+    relay: {
+      apiKey: 'fake-key',
+      baseUrl: 'https://relay.invalid',
+      model: 'tt-image-2.5',
+      version: 'flare',
+      protocol: 'media',
+      unitCostCny: 0.05,
+      visionModel: 'vision-model',
+    },
+    dashscopeBaseUrl: 'https://dashscope.aliyuncs.com/api/v1',
+    bailianModel: 'aitryon-plus',
+    aidgeEndpoint: 'https://aidge.invalid/',
+    signedUrlTtlSeconds: 3600,
+    pollIntervalMs: 5000,
+    pollTimeoutMs: 300_000,
+    costs: { bailianUnitCny: 0.5, aidge1kUnitCny: 0.4, aidge2kUnitCny: 0.5 },
+    ...overrides,
+  };
+}
+
+async function sampleImage(width = 120, height = 240): Promise<Buffer> {
+  return sharp({ create: { width, height, channels: 3, background: '#445566' } }).png().toBuffer();
+}
+
+function ok(content: string): ChatCompletionResult {
+  return { status: 'succeeded', totalLatencyMs: 1, content, usage: { cost: 0.01 } };
+}
+
+function failed(error: string): ChatCompletionResult {
+  return { status: 'failed', totalLatencyMs: 1, error };
+}
+
+function verdict(overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    personCount: 1,
+    headInFrame: true,
+    upperBodyInFrame: true,
+    lowerBodyInFrame: true,
+    feetInFrame: true,
+    fullBodyInFrame: true,
+    issues: [],
+    headBox: [600, 280, 740, 460],
+    ...overrides,
+  });
+}
+
+function makeRecorder(): { recorder: RunRecorder; reservations: RunReservation[]; settled: WardrobeRunRecord[] } {
+  const reservations: RunReservation[] = [];
+  const settled: WardrobeRunRecord[] = [];
+  return {
+    reservations,
+    settled,
+    recorder: {
+      reserve: (input) => reservations.push(input),
+      settle: (record: RunRecord | PoseRunRecord | WardrobeRunRecord) => {
+        settled.push(record as WardrobeRunRecord);
+      },
+    },
+  };
+}
+
+test('model photo check asks for full-body parts, sends a normalized JPEG and returns the head box', async () => {
+  let seen: Record<string, unknown> | undefined;
+  const result = await checkModelPhoto({
+    image: await sampleImage(120, 240),
+    config: makeConfig(),
+    recordLedger: () => {},
+    execute: async (_config, body) => {
+      seen = body;
+      return ok(verdict());
+    },
+  });
+  assert.equal(result.status, 'passed');
+  if (result.status !== 'passed') return;
+  assert.deepEqual(result.imageSize, { width: 120, height: 240 });
+  assert.deepEqual(result.headBox, [600, 280, 740, 460]);
+
+  assert.ok(seen);
+  const messages = seen.messages as Array<{ content: Array<{ type: string; text?: string; image_url?: { url: string } }> }>;
+  const prompt = messages[0]!.content[0]!.text ?? '';
+  assert.match(prompt, /headInFrame/);
+  assert.match(prompt, /upperBodyInFrame/);
+  assert.match(prompt, /lowerBodyInFrame/);
+  assert.match(prompt, /feetInFrame/);
+  assert.match(prompt, /fullBodyInFrame/);
+  assert.match(prompt, /headBox/);
+  assert.match(prompt, /top of the hair/i);
+  assert.match(prompt, /soles/i);
+  assert.match(prompt, /hands/i);
+  assert.match(prompt, /pockets|behind the back/i);
+  assert.match(prompt, /back/i);
+  assert.match(prompt, /do not guess/i);
+  assert.match(prompt, /0-1000/);
+  const imageUrl = messages[0]!.content[1]!.image_url!.url;
+  assert.match(imageUrl, /^data:image\/jpeg;base64,/);
+  assert.deepEqual(seen.response_format, { type: 'json_object' });
+});
+
+test('model photo check rejects missing body parts with specific single-part messages', async () => {
+  const cases: Array<[string, RegExp]> = [
+    ['headInFrame', /头部没有完整入镜/],
+    ['upperBodyInFrame', /上半身没有完整入镜/],
+    ['lowerBodyInFrame', /下半身没有完整入镜/],
+    ['feetInFrame', /双脚（含鞋底）没有完整入镜/],
+  ];
+  for (const [field, expected] of cases) {
+    const result = await checkModelPhoto({
+      image: await sampleImage(),
+      config: makeConfig(),
+      recordLedger: () => {},
+      execute: async () => ok(verdict({ [field]: false, fullBodyInFrame: false })),
+    });
+    assert.equal(result.status, 'rejected', field);
+    if (result.status !== 'rejected') continue;
+    assert.match(result.message, expected);
+    assert.match(result.message, /从头到脚完整入镜/);
+    assert.ok(result.issues.length > 0);
+  }
+});
+
+test('model photo check rejects all parts missing as one combined message', async () => {
+  const result = await checkModelPhoto({
+    image: await sampleImage(),
+    config: makeConfig(),
+    recordLedger: () => {},
+    execute: async () =>
+      ok(
+        verdict({
+          headInFrame: false,
+          upperBodyInFrame: false,
+          lowerBodyInFrame: false,
+          feetInFrame: false,
+          fullBodyInFrame: false,
+          headBox: null,
+        }),
+      ),
+  });
+  assert.equal(result.status, 'rejected');
+  if (result.status !== 'rejected') return;
+  assert.deepEqual(result.issues, [
+    'head-incomplete',
+    'upper-body-incomplete',
+    'lower-body-incomplete',
+    'feet-incomplete',
+  ]);
+  assert.match(result.message, /头部没有完整入镜/);
+  assert.match(result.message, /上半身没有完整入镜/);
+  assert.match(result.message, /下半身没有完整入镜/);
+  assert.match(result.message, /双脚（含鞋底）没有完整入镜/);
+});
+
+test('model photo check rejects no-person, multiple-people and body-incomplete results', async () => {
+  const none = await checkModelPhoto({
+    image: await sampleImage(),
+    config: makeConfig(),
+    recordLedger: () => {},
+    execute: async () =>
+      ok(verdict({ personCount: 0, headInFrame: false, upperBodyInFrame: false, lowerBodyInFrame: false, feetInFrame: false, fullBodyInFrame: false, headBox: null })),
+  });
+  assert.equal(none.status, 'rejected');
+  if (none.status === 'rejected') {
+    assert.deepEqual(none.issues, ['no-person']);
+    assert.match(none.message, /没有看到清晰的人物/);
+  }
+
+  const many = await checkModelPhoto({
+    image: await sampleImage(),
+    config: makeConfig(),
+    recordLedger: () => {},
+    execute: async () => ok(verdict({ personCount: 2 })),
+  });
+  assert.equal(many.status, 'rejected');
+  if (many.status === 'rejected') {
+    assert.deepEqual(many.issues, ['multiple-people']);
+    assert.match(many.message, /多位人物/);
+  }
+
+  const body = await checkModelPhoto({
+    image: await sampleImage(),
+    config: makeConfig(),
+    recordLedger: () => {},
+    execute: async () => ok(verdict({ fullBodyInFrame: false })),
+  });
+  assert.equal(body.status, 'rejected');
+  if (body.status === 'rejected') {
+    assert.deepEqual(body.issues, ['body-incomplete']);
+    assert.match(body.message, /整个身体没有完整入镜/);
+  }
+});
+
+test('model photo check treats malformed, missing or wrong-typed fields as unconfirmable', async () => {
+  for (const content of [
+    'not json',
+    '{}',
+    verdict({ personCount: '1' }),
+    verdict({ personCount: -1 }),
+    verdict({ personCount: 1.5 }),
+    verdict({ headInFrame: 'yes' }),
+    verdict({ upperBodyInFrame: 1 }),
+    verdict({ lowerBodyInFrame: null }),
+    verdict({ feetInFrame: undefined }),
+    verdict({ fullBodyInFrame: undefined }),
+    JSON.stringify({ ...JSON.parse(verdict()), headInFrame: undefined }),
+  ]) {
+    const result = await checkModelPhoto({
+      image: await sampleImage(),
+      config: makeConfig(),
+      recordLedger: () => {},
+      execute: async () => ok(content),
+    });
+    assert.equal(result.status, 'failed', content);
+    if (result.status === 'failed') {
+      assert.equal(result.reason, 'invalid-response');
+      assert.match(result.message, /无法确认/);
+    }
+  }
+});
+
+test('model photo check accepts a passing verdict without a usable head box', async () => {
+  for (const headBox of [null, undefined, [100, 200, 100, 300], [100, 100, 110, 110]]) {
+    const result = await checkModelPhoto({
+      image: await sampleImage(),
+      config: makeConfig(),
+      recordLedger: () => {},
+      execute: async () => ok(verdict({ headBox })),
+    });
+    assert.equal(result.status, 'passed');
+    if (result.status === 'passed') assert.equal(result.headBox, undefined);
+  }
+});
+
+test('model photo check retries once without JSON mode when the relay rejects response_format', async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const { recorder, settled, reservations } = makeRecorder();
+  const result = await checkModelPhoto({
+    image: await sampleImage(),
+    config: makeConfig(),
+    recorder,
+    execute: async (_config, body) => {
+      bodies.push(body);
+      if (bodies.length === 1) return failed('视觉模型请求失败 HTTP 400: response_format is not supported');
+      return ok(verdict());
+    },
+  });
+  assert.equal(result.status, 'passed');
+  assert.equal(bodies.length, 2);
+  assert.deepEqual(bodies[0]!.response_format, { type: 'json_object' });
+  assert.equal(bodies[1]!.response_format, undefined);
+  assert.equal(reservations.length, 1);
+  assert.equal(settled.length, 1);
+  assert.equal(settled[0]!.status, 'succeeded');
+  assert.equal(settled[0]!.actualCostCny, 0.01);
+});
+
+test('model photo check reports request failures and executor throws as failed while settling the cost', async () => {
+  for (const execute of [async () => failed('视觉模型请求失败 HTTP 502'), async () => Promise.reject(new Error('boom'))]) {
+    const { recorder, settled } = makeRecorder();
+    const result = await checkModelPhoto({
+      image: await sampleImage(),
+      config: makeConfig(),
+      recorder,
+      execute,
+    });
+    assert.equal(result.status, 'failed');
+    if (result.status === 'failed') {
+      assert.equal(result.reason, 'request-failed');
+      assert.match(result.message, /视觉模型暂时不可用/);
+    }
+    assert.equal(settled.length, 1);
+    assert.equal(settled[0]!.status, 'failed');
+    assert.equal(settled[0]!.kind, 'vision');
+    assert.match(settled[0]!.estimatedSummary, /模特照片校验/);
+  }
+});
+
+test('model photo check records rejected photos as settled vision runs', async () => {
+  const { recorder, settled, reservations } = makeRecorder();
+  const result = await checkModelPhoto({
+    image: await sampleImage(),
+    config: makeConfig(),
+    recorder,
+    execute: async () => ok(verdict({ feetInFrame: false, fullBodyInFrame: false })),
+  });
+  assert.equal(result.status, 'rejected');
+  assert.equal(reservations.length, 1);
+  assert.equal(reservations[0]!.kind, 'vision');
+  assert.equal(settled.length, 1);
+  assert.equal(settled[0]!.status, 'succeeded');
+  assert.match(settled[0]!.estimatedSummary, /不合格/);
+});
+
+test('model photo check fails fast when vision is not configured or the key is missing', async () => {
+  let called = false;
+  const execute = async () => {
+    called = true;
+    return ok(verdict());
+  };
+  const noVision = makeConfig({ relay: { ...makeConfig().relay, visionModel: undefined } });
+  await assert.rejects(
+    async () => checkModelPhoto({ image: await sampleImage(), config: noVision, recordLedger: () => {}, execute }),
+    (error: unknown) => error instanceof RunBlockedError && error.status === 409 && /视觉模型未配置/.test(error.message),
+  );
+  const noKey = makeConfig({ relay: { ...makeConfig().relay, apiKey: '' } });
+  await assert.rejects(
+    async () => checkModelPhoto({ image: await sampleImage(), config: noKey, recordLedger: () => {}, execute }),
+    (error: unknown) => error instanceof RunBlockedError && error.status === 400 && /照片校验需要/.test(error.message),
+  );
+  assert.equal(called, false);
+});
+
+test('model photo check rejects bad images before reserving quota', async () => {
+  let reserved = false;
+  const { recorder, settled } = makeRecorder();
+  recorder.reserve = () => {
+    reserved = true;
+  };
+  await assert.rejects(
+    async () =>
+      checkModelPhoto({
+        image: Buffer.from('not an image'),
+        config: makeConfig(),
+        recorder,
+        execute: async () => ok(verdict()),
+      }),
+    (error: unknown) => error instanceof RunBlockedError && error.status === 400,
+  );
+  assert.equal(reserved, false);
+  assert.equal(settled.length, 0);
+});
+
+test('model photo check propagates quota errors before calling the model and settles nothing', async () => {
+  let called = false;
+  const settled: WardrobeRunRecord[] = [];
+  await assert.rejects(
+    async () =>
+      checkModelPhoto({
+        image: await sampleImage(),
+        config: makeConfig(),
+        recorder: {
+          reserve: () => {
+            throw new QuotaExceededError('本月额度不足');
+          },
+          settle: (record) => settled.push(record as WardrobeRunRecord),
+        },
+        execute: async () => {
+          called = true;
+          return ok(verdict());
+        },
+      }),
+    (error: unknown) => error instanceof QuotaExceededError,
+  );
+  assert.equal(called, false);
+  assert.equal(settled.length, 0);
+});

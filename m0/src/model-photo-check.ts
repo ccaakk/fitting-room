@@ -1,0 +1,270 @@
+import sharp from 'sharp';
+import { visionEstimateCostCny, type AppConfig } from './config.ts';
+import { describeError, redactUrlsInText } from './http.ts';
+import { normalizeFaceDetailBox, normalizeUploadImage, type NormalizedImageBox } from './image-prep.ts';
+import { appendLedger } from './ledger.ts';
+import { actualRelayCost, toDataUrl } from './providers/relay-media.ts';
+import {
+  buildVisionChatBody,
+  runChatCompletion,
+  type ChatCompletionResult,
+} from './providers/relay-vision.ts';
+import type { RunRecorder } from './run-store.ts';
+import { RunBlockedError } from './run-service.ts';
+import type { WardrobeRunRecord } from './types.ts';
+import type { VisionExecutor } from './wardrobe-vision.ts';
+
+export type ModelPhotoIssueCode =
+  | 'no-person'
+  | 'multiple-people'
+  | 'head-incomplete'
+  | 'upper-body-incomplete'
+  | 'lower-body-incomplete'
+  | 'feet-incomplete'
+  | 'body-incomplete';
+
+export interface ModelPhotoCheckInput {
+  /** 上传的原始字节；模块内部负责 normalizeUploadImage。 */
+  image: Buffer;
+  config: AppConfig;
+  /** 托管模式的按用户记账器；设置后替代 recordLedger。 */
+  recorder?: RunRecorder;
+  /** 测试注入记账，避免写真实 ledger；默认 appendLedger。 */
+  recordLedger?: (record: WardrobeRunRecord) => void;
+  /** 测试注入视觉执行器；默认走真实中转 chat/completions。 */
+  execute?: VisionExecutor;
+}
+
+export type ModelPhotoCheckResult =
+  | { status: 'passed'; imageSize: { width: number; height: number }; headBox?: NormalizedImageBox }
+  | { status: 'rejected'; issues: ModelPhotoIssueCode[]; message: string }
+  | { status: 'failed'; reason: 'request-failed' | 'invalid-response'; message: string };
+
+export type ModelPhotoCheckFn = (input: ModelPhotoCheckInput) => Promise<ModelPhotoCheckResult>;
+
+const PHOTO_CHECK_PROMPT = [
+  'You are checking whether an uploaded photo is usable as a full-body model or pose reference for a virtual fitting room.',
+  'Return strict JSON only:',
+  '{"personCount": <integer>, "headInFrame": <boolean>, "upperBodyInFrame": <boolean>, "lowerBodyInFrame": <boolean>, "feetInFrame": <boolean>, "fullBodyInFrame": <boolean>, "issues": [<issue codes>], "headBox": [x0,y0,x1,y1] or null}',
+  'Rules:',
+  '- personCount is the number of clearly visible people; ignore tiny distant background passersby. A valid photo must have exactly one main person.',
+  '- headInFrame: the whole head, from the top of the hair to the chin, is inside the frame.',
+  '- upperBodyInFrame: the shoulders, torso, waist and hips are fully inside the frame.',
+  '- lowerBodyInFrame: the hips, legs and knees are fully inside the frame.',
+  '- feetInFrame: both feet or shoes, including the soles, are fully inside the frame.',
+  '- A body part is true only when it is completely inside the frame and not cut off by any image edge or hidden by foreground objects or other people. Merely seeing a small part of it is not enough.',
+  '- fullBodyInFrame: true only when the entire person from the top of the head to the bottom of both feet or shoes is inside the frame.',
+  '- Hands and fingers do not need to be fully visible: hands in pockets, behind the back, or naturally hidden by the body do not make the photo invalid.',
+  '- The person may face the camera or show their back.',
+  '- If you are not sure, do not guess: set the related field to false and list the issue.',
+  '- issues: choose any that apply from ["no-person","multiple-people","head-incomplete","upper-body-incomplete","lower-body-incomplete","feet-incomplete","body-incomplete"].',
+  '- headBox: [x0,y0,x1,y1] on a 0-1000 normalized scale tightly covering the entire head of the main person from the top of the hair to the chin and both sides of the face; otherwise null.',
+].join('\n');
+
+function extractJsonObject(content: string): Record<string, unknown> | undefined {
+  const trimmed = content.trim();
+  const candidates = [trimmed];
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+  if (fenced) candidates.push(fenced[1]!.trim());
+  const start = trimmed.indexOf('{');
+  const end = trimmed.lastIndexOf('}');
+  if (start >= 0 && end > start) candidates.push(trimmed.slice(start, end + 1));
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // 尝试下一种候选格式。
+    }
+  }
+  return undefined;
+}
+
+function wantsJsonModeRetry(result: ChatCompletionResult): boolean {
+  const error = result.error ?? '';
+  return result.status === 'failed' && /HTTP 400/.test(error) && /response_format/i.test(error);
+}
+
+function makeCheckRunId(): string {
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('.', '-').replace('Z', '');
+  const suffix = Math.random().toString(36).slice(2, 6);
+  return `check-${stamp}-${suffix}`;
+}
+
+const PART_ISSUE_MESSAGES: Record<ModelPhotoIssueCode, string> = {
+  'no-person': '画面里没有看到清晰的人物',
+  'multiple-people': '画面里有多位人物，只能保留一位清晰人物',
+  'head-incomplete': '头部没有完整入镜',
+  'upper-body-incomplete': '上半身没有完整入镜',
+  'lower-body-incomplete': '下半身没有完整入镜',
+  'feet-incomplete': '双脚（含鞋底）没有完整入镜',
+  'body-incomplete': '整个身体没有完整入镜',
+};
+
+function rejectedMessage(issues: ModelPhotoIssueCode[]): string {
+  if (issues.includes('no-person')) {
+    return '照片未导入：画面里没有看到清晰的人物。请上传一位人物从头到脚完整入镜的单人全身照。';
+  }
+  if (issues.includes('multiple-people')) {
+    return '照片未导入：画面里有多位人物，只能保留一位清晰人物。请让其他人物离开画面后重试。';
+  }
+  const reasons = issues.map((code) => PART_ISSUE_MESSAGES[code]).join('、');
+  return `照片未导入：${reasons}。请让一位人物从头到脚完整入镜，不要裁切或遮挡后重试。`;
+}
+
+type ParsedVerdict =
+  | { ok: true; personCount: number; parts: Partial<Record<ModelPhotoIssueCode, boolean>>; fullBody: boolean; headBox?: NormalizedImageBox }
+  | { ok: false };
+
+function parseVerdict(content: string | undefined): ParsedVerdict {
+  if (!content) return { ok: false };
+  const parsed = extractJsonObject(content);
+  if (!parsed) return { ok: false };
+  const personCount = parsed.personCount;
+  if (typeof personCount !== 'number' || !Number.isInteger(personCount) || personCount < 0) return { ok: false };
+  const flags = ['headInFrame', 'upperBodyInFrame', 'lowerBodyInFrame', 'feetInFrame', 'fullBodyInFrame'] as const;
+  for (const key of flags) {
+    if (typeof parsed[key] !== 'boolean') return { ok: false };
+  }
+  return {
+    ok: true,
+    personCount,
+    parts: {
+      'head-incomplete': parsed.headInFrame === true,
+      'upper-body-incomplete': parsed.upperBodyInFrame === true,
+      'lower-body-incomplete': parsed.lowerBodyInFrame === true,
+      'feet-incomplete': parsed.feetInFrame === true,
+    },
+    fullBody: parsed.fullBodyInFrame === true,
+    headBox: normalizeFaceDetailBox(parsed.headBox),
+  };
+}
+
+function decide(
+  parsed: ParsedVerdict & { ok: true },
+  imageSize: { width: number; height: number },
+): ModelPhotoCheckResult {
+  if (parsed.personCount === 0) {
+    const issues: ModelPhotoIssueCode[] = ['no-person'];
+    return { status: 'rejected', issues, message: rejectedMessage(issues) };
+  }
+  if (parsed.personCount > 1) {
+    const issues: ModelPhotoIssueCode[] = ['multiple-people'];
+    return { status: 'rejected', issues, message: rejectedMessage(issues) };
+  }
+  const issues: ModelPhotoIssueCode[] = [];
+  for (const [code, inFrame] of Object.entries(parsed.parts) as Array<[ModelPhotoIssueCode, boolean]>) {
+    if (!inFrame) issues.push(code);
+  }
+  if (issues.length === 0 && !parsed.fullBody) issues.push('body-incomplete');
+  if (issues.length > 0) return { status: 'rejected', issues, message: rejectedMessage(issues) };
+  return {
+    status: 'passed',
+    imageSize,
+    ...(parsed.headBox ? { headBox: parsed.headBox } : {}),
+  };
+}
+
+function failedResult(reason: 'request-failed' | 'invalid-response'): ModelPhotoCheckResult {
+  return {
+    status: 'failed',
+    reason,
+    message:
+      reason === 'request-failed'
+        ? '照片校验失败：视觉模型暂时不可用，本次没有导入，请稍后重试。'
+        : '照片校验失败：无法确认照片是否满足单人全身照要求，本次没有导入，请换一张清晰的单人全身照后重试。',
+  };
+}
+
+function assertPhotoCheckVisionReady(config: AppConfig): string {
+  const visionModel = config.relay.visionModel?.trim();
+  if (!visionModel) {
+    throw new RunBlockedError('视觉模型未配置，请联系管理员在“模型设置”中填写', 409);
+  }
+  if (!config.relay.apiKey) {
+    throw new RunBlockedError('照片校验需要 RELAY_API_KEY 或 SAMPLE_API_KEY');
+  }
+  return visionModel;
+}
+
+/**
+ * 调用一次视觉模型校验上传照片是否为单人完整全身照，同时返回头部框用于自动裁剪面部细节。
+ * 视觉模型未配置/缺 Key/坏图/额度不足时抛出带状态码的阻断错误；模型调用本身失败或结果无法确认时返回 failed。
+ * 不创建运行目录，只预留额度并结算一条 vision 账本记录。
+ */
+export async function checkModelPhoto(input: ModelPhotoCheckInput): Promise<ModelPhotoCheckResult> {
+  const { config } = input;
+  const visionModel = assertPhotoCheckVisionReady(config);
+
+  let normalized: Buffer;
+  try {
+    normalized = await normalizeUploadImage(input.image);
+  } catch (error) {
+    throw new RunBlockedError(describeError(error), 400);
+  }
+  const meta = await sharp(normalized).metadata();
+  const width = meta.width ?? 0;
+  const height = meta.height ?? 0;
+  if (!width || !height) throw new RunBlockedError('上传内容不是可识别的图片', 400);
+  const imageSize = { width, height };
+
+  const runId = makeCheckRunId();
+  const startedAtMs = Date.now();
+  const startedAt = new Date(startedAtMs).toISOString();
+  const estimatedCostCny = visionEstimateCostCny(config.relay);
+  input.recorder?.reserve({
+    runId,
+    kind: 'vision',
+    provider: 'relay',
+    model: visionModel,
+    unitCostCny: estimatedCostCny,
+    estimatedCostCny,
+    startedAt,
+  });
+
+  const imageDataUrl = toDataUrl(normalized, 'image/jpeg');
+  const execute = input.execute ?? runChatCompletion;
+  let result: ChatCompletionResult = { status: 'failed', totalLatencyMs: 0, error: '未执行' };
+  let outcome: ModelPhotoCheckResult;
+  try {
+    let body = buildVisionChatBody({ model: visionModel, prompt: PHOTO_CHECK_PROMPT, imageDataUrl });
+    result = await execute(config, body);
+    if (wantsJsonModeRetry(result)) {
+      body = buildVisionChatBody({ model: visionModel, prompt: PHOTO_CHECK_PROMPT, imageDataUrl, jsonMode: false });
+      result = await execute(config, body);
+    }
+    if (result.status !== 'succeeded') {
+      outcome = failedResult('request-failed');
+    } else {
+      const parsed = parseVerdict(result.content);
+      outcome = parsed.ok ? decide(parsed, imageSize) : failedResult('invalid-response');
+    }
+  } catch (error) {
+    result = { status: 'failed', totalLatencyMs: Date.now() - startedAtMs, error: describeError(error) };
+    outcome = failedResult('request-failed');
+  }
+
+  const error = result.error ? redactUrlsInText(result.error) : undefined;
+  const rejected = outcome.status === 'rejected';
+  const invalid = outcome.status === 'failed' && outcome.reason === 'invalid-response';
+  const record: WardrobeRunRecord = {
+    kind: 'vision',
+    runId,
+    provider: 'relay',
+    model: visionModel,
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    durationMs: Date.now() - startedAtMs,
+    status: outcome.status === 'failed' ? 'failed' : 'succeeded',
+    estimatedCostCny,
+    actualCostCny: actualRelayCost(result.usage),
+    ...(result.providerTaskId ? { providerTaskId: result.providerTaskId } : {}),
+    ...(error || invalid ? { error: error ?? '返回结果无法确认是否为单人完整全身照' } : {}),
+    estimatedSummary: `模特照片校验：${outcome.status === 'passed' ? '合格' : rejected ? '不合格' : '失败'} · ${visionModel}`,
+  };
+  if (input.recorder) input.recorder.settle(record);
+  else (input.recordLedger ?? appendLedger)(record);
+  return outcome;
+}

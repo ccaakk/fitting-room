@@ -18,13 +18,36 @@ import type { VisionStreamEvent } from '../src/wardrobe-vision-stream.ts';
 import { WardrobeStore, type WardrobeItem } from '../src/wardrobe.ts';
 import {
   buildTryonCase,
-  createPreviewServer,
+  createPreviewServer as createRawPreviewServer,
   decodeUploadDataUrl,
   parseTryonSelection,
   resultDownloadFilename,
   WEB_HOST,
   WebError,
 } from '../src/web.ts';
+import type { ModelPhotoCheckFn } from '../src/model-photo-check.ts';
+
+const passPhotoCheck: ModelPhotoCheckFn = async () => ({
+  status: 'passed',
+  imageSize: { width: 8, height: 8 },
+});
+
+function rejectedPhotoCheck(message = '照片未导入：双脚（含鞋底）没有完整入镜。'): ModelPhotoCheckFn {
+  return async () => ({ status: 'rejected', issues: ['feet-incomplete'], message });
+}
+
+function failedPhotoCheck(): ModelPhotoCheckFn {
+  return async () => ({
+    status: 'failed',
+    reason: 'invalid-response',
+    message: '照片校验失败：无法确认照片是否满足单人全身照要求，本次没有导入。',
+  });
+}
+
+/** 预览服务默认注入“全身校验通过”stub；测试显式传 checkModelPhoto 可覆盖（传 undefined 走真实模块）。 */
+function createPreviewServer(deps: Parameters<typeof createRawPreviewServer>[0]): ReturnType<typeof createRawPreviewServer> {
+  return createRawPreviewServer({ checkModelPhoto: passPhotoCheck, ...deps });
+}
 
 const ASSETS: AssetMap = {
   modelFemale: { file: 'fixtures/models/female-front.jpg' },
@@ -3521,7 +3544,7 @@ test('preview server manages wardrobe variants through item-scoped routes', asyn
   }
 });
 
-test('preview server imports a photo as a pose without calling AI or recording budget', async () => {
+test('preview server imports a photo as a pose after the full-body check', async () => {
   mkdirSync(RUNS_DIR, { recursive: true });
   const dir = mkdtempSync(join(RUNS_DIR, 'test-pose-import-'));
   const models = new ModelStore(dir, ASSETS, null);
@@ -3786,19 +3809,19 @@ test('layered socks: allows two, rejects a third, orders inner (longer) first, a
   }
 });
 
-test('model import auto-saves detected face detail and tolerates a failed detection', async () => {
+test('model import auto-saves face detail from the single full-body check result', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'm0-face-import-'));
   const models = new ModelStore(dir, ASSETS, null);
-  let locateCalls = 0;
+  let checkCalls = 0;
   const server = createPreviewServer({
     config: makeConfig(),
     assets: ASSETS,
     models,
     listRuns: () => [],
     refreshReport: () => undefined,
-    locateModelHead: async () => {
-      locateCalls++;
-      return [600, 250, 700, 350];
+    checkModelPhoto: async () => {
+      checkCalls++;
+      return { status: 'passed', imageSize: { width: 120, height: 240 }, headBox: [600, 250, 700, 350] };
     },
   });
   await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
@@ -3815,7 +3838,7 @@ test('model import auto-saves detected face detail and tolerates a failed detect
     assert.equal(created.json.model.faceDetailReady, true);
     assert.ok(Array.isArray(created.json.model.faceDetailBox));
     assert.equal(created.json.model.faceDetailBox.length, 4);
-    assert.equal(locateCalls, 1);
+    assert.equal(checkCalls, 1);
     assert.equal(models.hasSourceFaceDetail(created.json.model.id), true);
     assert.deepEqual(models.getSourceFaceDetail(created.json.model.id)?.box, created.json.model.faceDetailBox);
   } finally {
@@ -3831,23 +3854,231 @@ test('model import auto-saves detected face detail and tolerates a failed detect
     models: failingModels,
     listRuns: () => [],
     refreshReport: () => undefined,
-    locateModelHead: async () => {
-      throw new Error('vision unavailable');
-    },
+    checkModelPhoto: failedPhotoCheck(),
   });
   await new Promise<void>((resolve) => failingServer.listen(0, WEB_HOST, resolve));
   const failingPort = (failingServer.address() as { port: number }).port;
   try {
     const created = await jsonRequest(failingPort, 'POST', '/api/models', {
-      name: '失败兜底',
+      name: '校验无法确认',
       dataUrl: await jpegDataUrl(),
     });
-    assert.equal(created.status, 200);
-    assert.equal(created.json.model.faceDetailReady, false);
-    assert.equal(failingModels.hasSourceFaceDetail(created.json.model.id), false);
+    assert.equal(created.status, 502);
+    assert.equal(failingModels.list().filter((model) => !model.builtin).length, 0);
   } finally {
     await new Promise<void>((resolve) => failingServer.close(() => resolve()));
     rmSync(failingDir, { recursive: true, force: true });
+  }
+});
+
+test('model import is rejected with the body-part reason and never saves or generates', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-model-reject-'));
+  const models = new ModelStore(dir, ASSETS, null);
+  let generateCalls = 0;
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    checkModelPhoto: rejectedPhotoCheck('照片未导入：头部没有完整入镜。请让一位人物从头到脚完整入镜，不要裁切或遮挡后重试。'),
+    generatePose: async () => {
+      generateCalls++;
+      throw new Error('校验失败不应触发生成');
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    for (const studio of [false, true]) {
+      const rejected = await jsonRequest(port, 'POST', '/api/models', {
+        name: '半身照',
+        dataUrl: await jpegDataUrl(),
+        studio,
+      });
+      assert.equal(rejected.status, 400);
+      assert.match(rejected.json.error, /头部没有完整入镜/);
+    }
+    assert.equal(models.list().filter((model) => !model.builtin).length, 0);
+    assert.equal(generateCalls, 0);
+
+    // 字段校验发生在付费视觉调用之前。
+    let checkCalls = 0;
+    const counting = createPreviewServer({
+      config: makeConfig(),
+      assets: ASSETS,
+      models,
+      listRuns: () => [],
+      refreshReport: () => undefined,
+      checkModelPhoto: async () => {
+        checkCalls++;
+        return { status: 'passed', imageSize: { width: 8, height: 8 } };
+      },
+    });
+    await new Promise<void>((resolve) => counting.listen(0, WEB_HOST, resolve));
+    const countingPort = (counting.address() as { port: number }).port;
+    try {
+      const noName = await jsonRequest(countingPort, 'POST', '/api/models', {
+        name: ' ',
+        dataUrl: await jpegDataUrl(),
+      });
+      assert.equal(noName.status, 400);
+      assert.equal(checkCalls, 0);
+    } finally {
+      await new Promise<void>((resolve) => counting.close(() => resolve()));
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('model import reports check failures and missing vision configuration without saving', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-model-check-fail-'));
+  const models = new ModelStore(dir, ASSETS, null);
+  const failing = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    checkModelPhoto: failedPhotoCheck(),
+  });
+  await new Promise<void>((resolve) => failing.listen(0, WEB_HOST, resolve));
+  const failingPort = (failing.address() as { port: number }).port;
+  try {
+    const response = await jsonRequest(failingPort, 'POST', '/api/models', {
+      name: '无法确认',
+      dataUrl: await jpegDataUrl(),
+    });
+    assert.equal(response.status, 502);
+    assert.match(response.json.error, /无法确认/);
+  } finally {
+    await new Promise<void>((resolve) => failing.close(() => resolve()));
+  }
+
+  const unconfigured = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    checkModelPhoto: undefined,
+  });
+  await new Promise<void>((resolve) => unconfigured.listen(0, WEB_HOST, resolve));
+  const unconfiguredPort = (unconfigured.address() as { port: number }).port;
+  try {
+    const response = await jsonRequest(unconfiguredPort, 'POST', '/api/models', {
+      name: '未配视觉',
+      dataUrl: await jpegDataUrl(),
+    });
+    assert.equal(response.status, 409);
+    assert.match(response.json.error, /视觉模型未配置/);
+  } finally {
+    await new Promise<void>((resolve) => unconfigured.close(() => resolve()));
+  }
+  assert.equal(models.list().filter((model) => !model.builtin).length, 0);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('pose import runs the full-body check before saving and keeps quota on rejection', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-pose-check-'));
+  const models = new ModelStore(dir, ASSETS, null);
+  let mode: 'pass' | 'reject' | 'fail' = 'pass';
+  let checkCalls = 0;
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    checkModelPhoto: async () => {
+      checkCalls++;
+      if (mode === 'reject') return { status: 'rejected', issues: ['feet-incomplete'], message: '照片未导入：双脚（含鞋底）没有完整入镜。' };
+      if (mode === 'fail') return { status: 'failed', reason: 'invalid-response', message: '照片校验失败：无法确认照片是否满足单人全身照要求。' };
+      return { status: 'passed', imageSize: { width: 8, height: 8 } };
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const created = await jsonRequest(port, 'POST', '/api/models', {
+      name: '姿势校验',
+      dataUrl: await jpegDataUrl(),
+    });
+    assert.equal(created.status, 200);
+    const modelId = created.json.model.id as string;
+    assert.equal(checkCalls, 1);
+
+    mode = 'reject';
+    const rejected = await jsonRequest(port, 'POST', `/api/models/${modelId}/poses/import`, {
+      dataUrl: await jpegDataUrl('#00ff00'),
+    });
+    assert.equal(rejected.status, 400);
+    assert.match(rejected.json.error, /双脚/);
+    assert.equal(models.get(modelId)?.poses.filter((pose) => pose.presetId === 'imported').length, 0);
+    assert.equal(models.get(modelId)?.sourcePoseId, 'source');
+
+    mode = 'fail';
+    const failed = await jsonRequest(port, 'POST', `/api/models/${modelId}/poses/import`, {
+      dataUrl: await jpegDataUrl('#00ff00'),
+    });
+    assert.equal(failed.status, 502);
+    assert.equal(models.get(modelId)?.poses.filter((pose) => pose.presetId === 'imported').length, 0);
+
+    mode = 'pass';
+    const imported = await jsonRequest(port, 'POST', `/api/models/${modelId}/poses/import`, {
+      dataUrl: await jpegDataUrl('#00ff00'),
+    });
+    assert.equal(imported.status, 200);
+    assert.equal(checkCalls, 4);
+    assert.equal(models.get(modelId)?.poses.filter((pose) => pose.presetId === 'imported').length, 1);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pose import checks quota and preconditions before paying for the vision check', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-pose-quota-'));
+  const models = new ModelStore(dir, ASSETS, null);
+  const model = await models.add({ name: '满额姿势' }, await tinyJpeg());
+  for (let index = 0; index < 20; index += 1) {
+    await models.addImportedPose(model.id, await tinyJpeg());
+  }
+  let checkCalls = 0;
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    checkModelPhoto: async () => {
+      checkCalls++;
+      return { status: 'passed', imageSize: { width: 8, height: 8 } };
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const full = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses/import`, {
+      dataUrl: await jpegDataUrl(),
+    });
+    assert.equal(full.status, 409);
+    assert.match(full.json.error, /最多导入 20 张照片/);
+    assert.equal(checkCalls, 0);
+
+    assert.equal((await jsonRequest(port, 'POST', '/api/models/modelFemale/poses/import', {
+      dataUrl: await jpegDataUrl(),
+    })).status, 409);
+    assert.equal((await jsonRequest(port, 'POST', '/api/models/md-missing/poses/import', {
+      dataUrl: await jpegDataUrl(),
+    })).status, 404);
+    assert.equal((await jsonRequest(port, 'POST', `/api/models/${model.id}/poses/import`, {})).status, 400);
+    assert.equal(checkCalls, 0);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

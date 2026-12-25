@@ -5959,7 +5959,7 @@
     }
     const submit = $('model-import-submit');
     submit.disabled = true;
-    submit.textContent = '保存中…';
+    submit.textContent = '正在校验全身照…';
     try {
       const studio = $('model-studio').checked;
       const preservePrompt = preservePromptInput ? preservePromptInput.value.trim() : '';
@@ -5972,6 +5972,10 @@
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `保存失败 HTTP ${response.status}`);
+      if (data.budget) {
+        state.budget = data.budget;
+        renderHeader();
+      }
       state.models.push(data.model);
       state.poseByModel[data.model.id] = data.model.sourcePoseId;
       closeModalEl(modelImportModal);
@@ -6220,7 +6224,7 @@
       poseImport.busy = false;
       renderPoseImportPreview();
       if (poseImportSubmit) poseImportSubmit.disabled = false;
-      if (poseImportNote) poseImportNote.textContent = '选好了，点右边按钮导入。';
+      if (poseImportNote) poseImportNote.textContent = '选好了，点右边按钮校验并导入。';
     } catch (error) {
       poseImport.busy = false;
       poseImport.dataUrl = '';
@@ -6241,7 +6245,7 @@
     }
   }
 
-  /** 把已选照片直接登记为姿势：不调用 AI、不产生费用，也不进后台任务表。 */
+  /** 提交前先做一次视觉模型单人完整全身校验，通过后才登记为姿势；校验会记账。 */
   async function importPosePhoto() {
     const model = currentModel();
     if (!model || model.builtin || poseImport.busy || !poseImport.dataUrl) return;
@@ -6251,12 +6255,12 @@
     setPoseImportError('');
     if (poseImportSubmit) {
       poseImportSubmit.disabled = true;
-      poseImportSubmit.textContent = '导入中…';
+      poseImportSubmit.textContent = '正在校验…';
     }
     if (poseImportFile) poseImportFile.disabled = true;
     if (poseImportNote) {
-      poseImportNote.textContent = '';
-      poseImportNote.hidden = true;
+      poseImportNote.textContent = '正在校验是否为单人全身照…';
+      poseImportNote.hidden = false;
     }
 
     try {
@@ -6267,6 +6271,10 @@
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `导入失败 HTTP ${response.status}`);
+      if (data.budget) {
+        state.budget = data.budget;
+        renderHeader();
+      }
 
       const target = state.models.find((item) => item.id === modelId);
       if (target && data.pose) {
@@ -6282,7 +6290,7 @@
       poseImport.busy = false;
       resetPoseImport({ keepNote: true });
       if (poseImportNote && target && data.pose && currentModel()?.id === modelId) {
-        poseImportNote.textContent = `已导入为「${data.pose.label || '新姿势'}」，并设为当前姿势。不产生费用。`;
+        poseImportNote.textContent = `已通过全身校验并导入为「${data.pose.label || '新姿势'}」，设为当前姿势。`;
         poseImportNote.hidden = false;
       }
     } catch (error) {
@@ -6292,6 +6300,10 @@
         poseImportSubmit.textContent = '导入为新姿势';
       }
       if (poseImportFile) poseImportFile.disabled = false;
+      if (poseImportNote) {
+        poseImportNote.textContent = '';
+        poseImportNote.hidden = true;
+      }
       setPoseImportError(error instanceof Error ? error.message : String(error));
     }
   }

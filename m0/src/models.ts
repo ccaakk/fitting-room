@@ -131,7 +131,7 @@ export function normalizePreservePrompt(raw: unknown): string {
 }
 
 /** 导入照片数量上限；AI 生成的自定义姿势不受此限制。 */
-function assertImportedQuota(model: ModelProfile): void {
+export function assertImportedQuota(model: ModelProfile): void {
   const count = model.poses.filter((pose) => pose.presetId === IMPORTED_POSE_PRESET_ID).length;
   if (count >= MAX_IMPORTED_POSES_PER_MODEL) {
     throw new ModelError(`每个模特最多导入 ${MAX_IMPORTED_POSES_PER_MODEL} 张照片，可先删除不用的导入姿势`, 409);

@@ -15,6 +15,7 @@ import type { AssetMap, PoseRunRecord, RunRecord } from '../src/types.ts';
 import { createUserWithPassword, getUserByUsername } from '../src/users.ts';
 import { createUserWardrobeStore } from '../src/user-data.ts';
 import { createPreviewServer, WEB_HOST, type HostedConfig } from '../src/web.ts';
+import type { ModelPhotoCheckInput } from '../src/model-photo-check.ts';
 import { pruneExpiredTemporaryWardrobe, WardrobeStoreRegistry } from '../src/wardrobe-registry.ts';
 
 const ASSETS: AssetMap = {
@@ -88,6 +89,10 @@ async function startHosted(options: StartHostedOptions = {}): Promise<HostedCtx>
     ? await createUserWithPassword(db, { username: 'bob', password: 'bob-password-1' })
     : getUserByUsername(db, 'bob')!;
   const extraDeps = { ...(options.extraDeps ?? {}) };
+  if (!('checkModelPhoto' in extraDeps)) {
+    // 默认注入“全身校验通过” stub，避免大部分托管用例依赖真实视觉模型；显式传 undefined 可走真实模块。
+    extraDeps.checkModelPhoto = async () => ({ status: 'passed', imageSize: { width: 8, height: 8 } });
+  }
   if (options.onWardrobeStores) {
     const registry = new WardrobeStoreRegistry((userId) => createUserWardrobeStore(db, dir, userId));
     options.onWardrobeStores(registry);
@@ -2329,7 +2334,7 @@ test('hosted server shares the admin vision model and scopes photo parsing per u
 test('hosted model source media and face detail are isolated per owner', async () => {
   const ctx = await startHosted({
     extraDeps: {
-      locateModelHead: async () => [300, 250, 500, 450],
+      checkModelPhoto: async () => ({ status: 'passed', imageSize: { width: 120, height: 240 }, headBox: [300, 250, 500, 450] }),
     },
   });
   try {
@@ -2372,5 +2377,112 @@ test('hosted model source media and face detail are isolated per owner', async (
     assert.equal(bobSave.status, 404);
   } finally {
     await ctx.close();
+  }
+});
+
+test('hosted photo check bills only the importing user', async () => {
+  let checkCalls = 0;
+  const ctx = await startHosted({
+    extraDeps: {
+      checkModelPhoto: async (input: ModelPhotoCheckInput) => {
+        checkCalls++;
+        const startedAt = '2026-12-25T00:00:00.000Z';
+        const runId = `check-hosted-${checkCalls}`;
+        input.recorder?.reserve({
+          runId,
+          kind: 'vision',
+          provider: 'relay',
+          model: 'vision-model',
+          unitCostCny: 0.02,
+          estimatedCostCny: 0.02,
+          startedAt,
+        });
+        input.recorder?.settle({
+          kind: 'vision',
+          runId,
+          provider: 'relay',
+          model: 'vision-model',
+          startedAt,
+          finishedAt: '2026-12-25T00:00:01.000Z',
+          durationMs: 1000,
+          status: 'succeeded',
+          estimatedCostCny: 0.02,
+          actualCostCny: 0.02,
+          estimatedSummary: '模特照片校验：合格 · vision-model',
+        });
+        return { status: 'passed', imageSize: { width: 8, height: 8 } };
+      },
+    },
+  });
+  try {
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
+    const created = await call(ctx.port, 'POST', '/api/models', {
+      cookie: aliceCookie,
+      body: { name: '计费模特', dataUrl: await jpegDataUrl() },
+    });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    assert.equal(checkCalls, 1);
+    assert.equal(created.json.budget.reservedCny, 0.02);
+
+    const aliceBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
+    assert.equal(aliceBoot.json.me.monthlySpendCny, 0.02);
+    const bobBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: bobCookie });
+    assert.equal(bobBoot.json.me.monthlySpendCny, 0);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('hosted photo check respects the monthly cap and blocks when vision is unconfigured', async () => {
+  const ctx = await startHosted({
+    extraDeps: {
+      checkModelPhoto: async (input: ModelPhotoCheckInput) => {
+        input.recorder?.reserve({
+          runId: 'check-cap',
+          kind: 'vision',
+          provider: 'relay',
+          model: 'vision-model',
+          unitCostCny: 0.02,
+          estimatedCostCny: 0.02,
+          startedAt: '2026-12-25T00:00:00.000Z',
+        });
+        return { status: 'passed', imageSize: { width: 8, height: 8 } };
+      },
+    },
+  });
+  try {
+    const adminCookie = await login(ctx.port, 'admin', 'admin-password-1');
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    await call(ctx.port, 'PATCH', `/api/admin/users/${ctx.aliceId}`, {
+      cookie: adminCookie,
+      body: { monthlyCapCny: 0.01 },
+    });
+    const capped = await call(ctx.port, 'POST', '/api/models', {
+      cookie: aliceCookie,
+      body: { name: '超额模特', dataUrl: await jpegDataUrl() },
+    });
+    assert.equal(capped.status, 403, JSON.stringify(capped.json));
+    assert.match(capped.json.error, /本月额度不足/);
+    const boot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
+    assert.equal(boot.json.catalog.models.filter((item: { builtin: boolean }) => !item.builtin).length, 0);
+    assert.equal(boot.json.me.monthlySpendCny, 0);
+  } finally {
+    await ctx.close();
+  }
+
+  const noVision = await startHosted({ extraDeps: { checkModelPhoto: undefined } });
+  try {
+    const aliceCookie = await login(noVision.port, 'alice', 'alice-password-1');
+    const blocked = await call(noVision.port, 'POST', '/api/models', {
+      cookie: aliceCookie,
+      body: { name: '未配视觉', dataUrl: await jpegDataUrl() },
+    });
+    assert.equal(blocked.status, 409, JSON.stringify(blocked.json));
+    assert.match(blocked.json.error, /视觉模型未配置/);
+    const boot = await call(noVision.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
+    assert.equal(boot.json.me.monthlySpendCny, 0);
+  } finally {
+    await noVision.close();
   }
 });

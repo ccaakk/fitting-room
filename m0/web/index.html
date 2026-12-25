@@ -269,7 +269,7 @@
       <details class="more-info">
         <summary>识别说明</summary>
         <p>视觉模型会先确认画面主体（画面里最主要的人物，或正在展示的单件衣物），背景里的路人、挂放的其他衣物和杂物不计入，被忽略的物品会在识别结果里提示。</p>
-        <p>照片会发送给视觉模型服务识别，可能需要几十秒；照片本身不会存入衣柜。识别结果会一边返回一边显示，每件单品由你手动点击加入衣柜，不必等整批识别或全部一起保存；中途失败时已加入的不会撤回。</p>
+        <p>照片会发送给视觉模型服务识别，可能需要几十秒；照片本身不会存入衣柜。识别结果会一边返回一边显示，每件单品由你手动点击加入衣柜；中途失败时已加入的不会撤回。</p>
       </details>
       <div class="photo-import-source">
         <label class="upload-btn">
@@ -429,10 +429,11 @@
           <input type="file" id="model-photo" accept="image/jpeg,image/png,image/webp" />
         </label>
         <ul class="model-import-tips">
-          <li>单人、正面站立，从头顶到脚底完整入镜，不要裁掉手脚。</li>
+          <li>单人全身照，正面或背面均可：从头顶到双脚（含鞋底）完整入镜，不要裁切，也不要被前景物或其他人遮挡；手插兜、背手或被身体遮住不影响。</li>
           <li>光线均匀、背景干净，照片越清晰越容易保持长相和体型。</li>
-          <li>JPEG / PNG / WebP，不超过 10MB。照片只存本机；试衣或生成姿势时会发给中转服务。</li>
+          <li>JPEG / PNG / WebP，不超过 10MB。照片只存本机；导入校验、试衣或生成姿势时会发给中转服务。</li>
         </ul>
+        <p class="hint">提交时会调用视觉模型校验单人全身入镜；校验不通过、无法确认或未配置视觉模型时不会保存。</p>
         <div id="model-import-preview" class="model-import-preview" hidden></div>
         <label class="model-preserve-field">保真关键词（可选）
           <textarea id="model-preserve-prompt" maxlength="200" rows="2" placeholder="例如：不要改动脸型和五官；不要美颜磨皮；不要瘦脸瘦身；保持真实身材比例"></textarea>
@@ -455,7 +456,7 @@
           </label>
           <p class="hint" id="model-studio-cost"></p>
         </div>
-        <p class="hint">不勾选时只保存原照片：保存后原图直接作为第一个姿势试衣，不生成、不产生费用。</p>
+        <p class="hint">不勾选时只保存原照片：保存后原图直接作为第一个姿势试衣，不生成棚拍套图；导入前的全身校验仍会产生一次视觉模型费用。</p>
         <div id="model-import-error" class="error" hidden></div>
         <button type="submit" class="primary" id="model-import-submit">保存到我的模特</button>
       </form>
@@ -510,7 +511,7 @@
       </div>
       <section class="import-pose" aria-labelledby="pose-import-title">
         <h3 class="import-pose-title" id="pose-import-title">或者：从手机导入照片</h3>
-        <p class="hint">拍照或从相册选一张，直接成为该模特的新姿势，可用来试衣、可删除；不调用 AI、不产生费用，也不改动原始全身照。请确认是同一位模特本人。</p>
+        <p class="hint">拍照或从相册选一张，校验通过后成为该模特的新姿势，可用来试衣、可删除，也不改动原始全身照。要求单人全身照：从头顶到双脚（含鞋底）完整入镜，不要裁切或遮挡，手插兜不影响，背面也可以。校验会调用视觉模型并计一次视觉费用，不通过或无法确认时不会导入。请确认是同一位模特本人。</p>
         <p class="hint" id="pose-import-studio-note" hidden>棚拍模特的导入照片不会变成白底，也不会替换已有的白底默认姿势，只作为额外姿势并列显示。</p>
         <label class="import-pose-picker">选择或拍摄照片
           <input type="file" id="pose-import-file" accept="image/*" />
@@ -591,8 +592,8 @@
           </div>
         </div>
         <label>视觉识别模型
-          <input id="relay-settings-vision-model" autocomplete="off" spellcheck="false" placeholder="例如 gemini-2.5-flash；留空则照片导入不可用" />
-          <span class="settings-field-hint">用于衣柜“从照片导入”识别照片里的单品，走中转 /v1/chat/completions，全站共享、仅管理员可改；留空则照片导入不可用。</span>
+          <input id="relay-settings-vision-model" autocomplete="off" spellcheck="false" placeholder="例如 gemini-2.5-flash；留空则照片导入与模特/姿势导入不可用" />
+          <span class="settings-field-hint">用于衣柜“从照片导入”识别照片里的单品，以及导入模特、导入姿势照片前的单人全身入镜校验，走中转 /v1/chat/completions，全站共享、仅管理员可改；留空则这些导入都不可用。</span>
         </label>
         <label>接口协议
           <select id="relay-settings-protocol">

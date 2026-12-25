@@ -26,11 +26,17 @@ import {
   normalizeUploadImage,
   UPLOAD_MAX_BYTES,
 } from './image-prep.ts';
-import { locateModelHead as defaultLocateModelHead } from './model-head-locator.ts';
+import {
+  checkModelPhoto as defaultCheckModelPhoto,
+  type ModelPhotoCheckFn,
+  type ModelPhotoCheckResult,
+} from './model-photo-check.ts';
 import { findPosePreset, makeCustomPosePreset, POSE_PRESETS, type PosePreset } from './model-presets.ts';
 import {
+  assertImportedQuota,
   ModelError,
   ModelStore,
+  normalizeModelName,
   normalizePreservePrompt,
   type ModelPose,
   type ModelProfile,
@@ -1206,8 +1212,8 @@ interface ServerDeps {
   ) => Promise<RunRecord>;
   /** 测试时注入假姿势生成函数，默认走真实中转调用。 */
   generatePose?: PoseGenerateFn;
-  /** 测试时注入假头部定位函数，默认走真实视觉模型调用；导入模特时尽力定位一次。 */
-  locateModelHead?: (input: { image: Buffer; config: AppConfig }) => Promise<unknown>;
+  /** 测试时注入假照片校验函数，默认走真实视觉模型调用；导入模特和导入姿势照片前强制校验。 */
+  checkModelPhoto?: ModelPhotoCheckFn;
   /** 测试时注入假照片解析函数，默认走真实视觉模型调用。 */
   parseWardrobePhoto?: (input: {
     image: Buffer;
@@ -2369,6 +2375,22 @@ function serveModelImage(res: ServerResponse, modelId: string, poseId: string, d
   sendFile(res, filePath, { noStore: true });
 }
 
+/** 导入模特 / 姿势照片前的强制全身校验：不合格 400，无法确认 502，额度/配置错误按 RunBlockedError 透传。 */
+async function requireFullBodyPhoto(
+  image: Buffer,
+  deps: ServerDeps,
+): Promise<Extract<ModelPhotoCheckResult, { status: 'passed' }>> {
+  const check = deps.checkModelPhoto ?? defaultCheckModelPhoto;
+  const result = await check({
+    image,
+    config: deps.config,
+    ...(deps.recorder ? { recorder: deps.recorder } : {}),
+  });
+  if (result.status === 'rejected') throw new WebError(result.message, 400);
+  if (result.status === 'failed') throw new WebError(result.message, 502);
+  return result;
+}
+
 async function handleModelImport(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
   const models = requireModels(deps);
   const root = asObject(await readBody(req));
@@ -2376,21 +2398,19 @@ async function handleModelImport(req: IncomingMessage, res: ServerResponse, deps
   if (root.studio !== undefined && typeof root.studio !== 'boolean') {
     throw new WebError('studio 必须是布尔值');
   }
+  // 先校验字段，避免无效表单也发起付费视觉校验。
+  normalizeModelName(root);
   const preservePrompt = normalizePreservePrompt(root.preservePrompt);
   const bytes = decodeUploadDataUrl(root.dataUrl);
 
-  // 首次导入时尽力用视觉模型定位头部并换算成面部细节框；失败不阻断导入，前端可手动优化。
+  // 一次视觉调用同时完成单人全身校验和头部定位；校验不通过不保存模特、不写文件。
+  const check = await requireFullBodyPhoto(bytes, deps);
+
+  // 校验通过后用同一次结果换算面部细节框；框缺失或换算失败不阻断导入，前端可手动优化。
   let faceDetailBox: [number, number, number, number] | undefined;
   try {
-    const normalized = await normalizeUploadImage(bytes);
-    const locate = deps.locateModelHead ?? defaultLocateModelHead;
-    const [headBox, meta] = await Promise.all([
-      locate({ image: normalized, config: deps.config }),
-      sharp(normalized).metadata(),
-    ]);
-    const validHeadBox = normalizeFaceDetailBox(headBox);
-    if (validHeadBox) {
-      faceDetailBox = faceDetailBoxFromHeadBox(validHeadBox, meta.width ?? 0, meta.height ?? 0);
+    if (check.headBox) {
+      faceDetailBox = faceDetailBoxFromHeadBox(check.headBox, check.imageSize.width, check.imageSize.height);
     }
   } catch {
     faceDetailBox = undefined;
@@ -2401,7 +2421,7 @@ async function handleModelImport(req: IncomingMessage, res: ServerResponse, deps
     preservePrompt,
     ...(faceDetailBox ? { faceDetailBox } : {}),
   });
-  sendJson(res, 200, { model: modelPayload(model, models) });
+  sendJson(res, 200, { model: modelPayload(model, models), budget: budgetOf(deps) });
 }
 
 async function handleModelFaceDetailSave(
@@ -2592,8 +2612,8 @@ async function handlePoseGenerate(
 }
 
 /**
- * 直接导入一张用户照片作为姿势：不调用 AI、不记账、不进入后台任务表，
- * AI 任务进行中或额度不足时也能用。
+ * 直接导入一张用户照片作为姿势：先调用视觉模型校验单人完整全身照，通过后才写入。
+ * 校验是一次付费视觉调用，会记账并受月度额度约束；失败不写文件、不占导入配额。
  */
 async function handlePoseImport(
   req: IncomingMessage,
@@ -2609,10 +2629,14 @@ async function handlePoseImport(
   const root = asObject(await readBody(req));
   if (typeof root.dataUrl !== 'string' || !root.dataUrl) throw new WebError('请选择一张照片');
   const bytes = decodeUploadDataUrl(root.dataUrl);
+  // 付费校验前先检查导入数量上限，超限时不调用视觉模型。
+  assertImportedQuota(model);
+  await requireFullBodyPhoto(bytes, deps);
   const pose = await models.addImportedPose(modelId, bytes);
   sendJson(res, 200, {
     pose: posePayload(modelId, pose),
     sourcePoseId: models.get(modelId)?.sourcePoseId ?? '',
+    budget: budgetOf(deps),
   });
 }
 
