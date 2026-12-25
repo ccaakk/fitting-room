@@ -1875,7 +1875,7 @@ function parseDataUrlImage(value: unknown, label: string): Buffer {
   }
 }
 
-/** 从照片解析衣柜候选单品：视觉模型识别 + 按 bbox 裁剪（单件用整张原图）。 */
+/** 从照片解析衣柜候选单品：视觉模型识别 + 按 bbox 裁剪（单件人物照用整张原图）。 */
 async function handleWardrobePhotoParse(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
   const root = asObject(await readBody(req));
   const bytes = parseDataUrlImage(root.image, '照片');

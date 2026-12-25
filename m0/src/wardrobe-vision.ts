@@ -55,6 +55,21 @@ export interface VisionAction {
   prompt: string;
 }
 
+/** 照片主体类型：人物穿搭的主人物、无人物时的展示衣物，或没有可识别主体。 */
+export type VisionSubjectType = 'person' | 'garment' | 'none';
+
+/** 视觉模型先确认的照片主体；主体之外的物品会被过滤掉。 */
+export interface VisionSubject {
+  type: VisionSubjectType;
+  /** 主体的一句描述，只作诊断用，不参与过滤。 */
+  description?: string;
+  /** 主体范围（0-1000 归一化坐标），已交换反序并 clamp；none 或缺失时没有。 */
+  bbox?: [number, number, number, number];
+}
+
+/** 主体描述最多保留的字符数。 */
+const VISION_SUBJECT_DESCRIPTION_MAX_LENGTH = 120;
+
 export interface CropRect {
   left: number;
   top: number;
@@ -75,10 +90,15 @@ export function buildVisionPrompt(): string {
   );
   const strictList = strictSubcategories.map((sub) => `${sub.id} (${sub.name})`).join(', ');
   return [
-    'You are analyzing a photo to build a personal wardrobe. List every wearable garment and accessory visible in the photo, and describe the pose of the main person if a person is visible.',
-    'If the photo shows multiple people, describe only the main person in the foreground.',
+    'You are analyzing a photo to build a personal wardrobe. First confirm the photo\'s subject as described below, then list every wearable garment and accessory that belongs to that subject, and describe the pose of the main person if a person is visible.',
+    'STEP 1 — CONFIRM THE SUBJECT before you list anything. Decide what the photo mainly presents and return it in a top-level "subject" object: {"type": "person" | "garment" | "none", "description": a few English words about what the photo mainly shows, "bbox": [x0, y0, x1, y1] on the same 0-1000 normalized scale as item boxes}.',
+    '- "person": the photo mainly shows one or more people wearing clothes. The subject is the main person — the largest, most central, fully visible person in the foreground. "bbox" encloses that person from head to feet (or to the frame edge when cut off); "description" says what they wear (for example "woman in a beige cardigan"). Ignore every other person.',
+    '- "garment": no person is wearing the presented clothes. The subject is the garment or outfit the photo presents — a piece on a hanger, laid flat, or on a mannequin, or a few pieces laid out together as one outfit. "bbox" must enclose that garment or all pieces of the outfit; "description" names it (for example "white shirt on a hanger", "plaid shirt and jeans laid flat").',
+    '- "none": no wearable garment is presented.',
+    'If the photo shows multiple people, the subject is the main person in the foreground; describe only that person and ignore everyone else.',
+    'List only items that belong to the subject: worn or carried by the subject person, or — for type "garment" — part of the presented garment or outfit. Never list clothing hanging on a rack, shelf, bed, chair or sofa; clothes seen in a mirror, reflection, photograph, screen or poster; background mannequins; other people\'s clothes; or a garment held up separately — unless that is the confirmed subject itself.',
     'Only include clothing, shoes, bags, hats, glasses, scarves, ties, socks and jewelry. Do NOT include the person, body, hair, background, furniture or any other non-wearable object.',
-    'LEGWEAR AUDIT — required before you answer. Look at the main person\'s legs and feet, from the hem down to the shoes and toes, and decide whether they are bare skin or covered by legwear. Report this in a top-level "legwearCheck" object: {"legsVisible": true or false, "hosiery": "none" or the subcategory id of the legwear you see, "evidence": a few words on what you saw}. "hosiery" is "none" or one of the 袜子 group ids (for example "tights", "stockings", "knee-high-socks", "crew-socks", "socks"). Set "legsVisible" to false when the legs are hidden by trousers, a long skirt, the frame edge, or no person is visible. Nude, flesh-toned hosiery (肉色丝袜, 裸色丝袜) is the easiest case to miss because it is close to the skin colour: judge by sheen, evenness of tone, a waistband, a reinforced toe seam or a fabric edge above the shoe, not by colour contrast alone. If any of those signs is present, "hosiery" must not be "none" and the legwear must also be listed as an item in "items". Only when the legs clearly show bare skin with none of those signs, set "hosiery" to "none" and do not add a legwear item.',
+    'LEGWEAR AUDIT — required before you answer. Look at the subject person\'s legs and feet, from the hem down to the shoes and toes, and decide whether they are bare skin or covered by legwear. Report this in a top-level "legwearCheck" object: {"legsVisible": true or false, "hosiery": "none" or the subcategory id of the legwear you see, "evidence": a few words on what you saw}. "hosiery" is "none" or one of the 袜子 group ids (for example "tights", "stockings", "knee-high-socks", "crew-socks", "socks"). Set "legsVisible" to false when the legs are hidden by trousers, a long skirt, the frame edge, or the subject is not a person. Nude, flesh-toned hosiery (肉色丝袜, 裸色丝袜) is the easiest case to miss because it is close to the skin colour: judge by sheen, evenness of tone, a waistband, a reinforced toe seam or a fabric edge above the shoe, not by colour contrast alone. If any of those signs is present, "hosiery" must not be "none" and the legwear must also be listed as an item in "items". Only when the legs clearly show bare skin with none of those signs, set "hosiery" to "none" and do not add a legwear item. This audit applies only when "subject"."type" is "person".',
     'Legwear and hosiery: sheer, nude or skin-toned stockings, pantyhose and tights (肉色丝袜, 裸色丝袜, 连裤袜) can look like bare legs and are easy to miss. Look for a slight sheen, a colour that is more even or different from the surrounding skin, a waistband at the waist, a reinforced toe seam or an edge above the shoe. When you see them, list them as separate items with color (for example 肉色) and sock attributes: use "tights" for waist-to-toe pantyhose and "stockings" for sheer legwear ending on the thigh. Never omit them as body. Bare legs with no sheen, seam, waistband or colour difference are skin and must NOT be listed as legwear.',
     'Socks and stockings worn under shoes or trousers are still separate items when any part of them is visible at the ankle, above the shoe, or between a hem and the shoe.',
     'Layered legwear: socks can be worn over stockings, pantyhose or tights. When you see socks over hosiery, list BOTH as separate items in the 袜子 group — the inner hosiery (for example tights or stockings) and the outer socks — each with its own subcategory, color and sockLength / sockSheerness / sockStyle. Never merge them into one item, and never omit the inner hosiery just because the feet are covered by the outer socks: the inner hosiery visible above or around the outer socks (for example sheer tights on the legs above short socks) must still be listed. Example: 肉色连裤袜 with 白色短袜 worn over them → two items, one "tights" (color 肉色) and one "socks" (color 白色).',
@@ -91,7 +111,7 @@ export function buildVisionPrompt(): string {
     'Also give a short color name in Chinese (for example 白色, 黑色, 牛仔蓝; use 肉色 or 裸色 for skin-toned hosiery), at most 20 characters.',
     'Also give a bounding box around that item in the original photo: [x0, y0, x1, y1], where (x0, y0) is the top-left corner and (x1, y1) is the bottom-right corner, normalized to 0-1000 by the full image width and height (0 = left/top edge, 1000 = right/bottom edge).',
     'For an occluded item, draw the box tight around the visible parts that identify it (for example only the collar and cuffs), not around the whole hidden area and never around the garment covering it. Boxes of layered garments may overlap.',
-    'List each item once. If the photo shows a single garment on its own, return that one item with a box covering the garment.',
+    'List each item once. If the photo shows a single garment on its own (subject type "garment"), return a subject bbox and one item box covering the garment, not the surrounding clothes or objects.',
     'At most 10 items. If there are no wearable items, return an empty items array.',
     'For each item also give a "garmentAttributes" object describing the garment as it really is, not an idealized version:',
     `- "layer": only for tops and outerwear: 0 for an inner/base layer, 1 for a middle layer, 2 for an outer layer, judged by how the garment is actually worn in this photo. Omit it when the photo gives no layering evidence.`,
@@ -108,13 +128,14 @@ export function buildVisionPrompt(): string {
     'Only include fit, silhouette, hemLandmark, sleeveLength, cuffLandmark, drape, sockLength, sockSheerness, sockStyle, scarfLength, scarfWidth, tieWidth and tieLength when that part of the garment is clearly visible enough to judge. Omit any attribute you cannot see; never guess typical proportions from the category. "layers" is the exception: it is an editable capability suggestion based on garment type, so still suggest it for tops and outerwear when the garment type is clear. An occluded inner garment usually has only layer/layers, occluded and visibleParts.',
     'For a scarf or tie, give a length only when the hanging ends or the tie tip are visible enough to judge where they land: if the scarf is knotted, tucked, covered or cut off by the frame, omit "scarfLength"; if the tie tip is hidden or cut off by the frame, omit "tieLength". Width can be given whenever the fabric or blade is clearly visible.',
     'Example legwear item, only when sheer hosiery is actually visible: {"subcategory":"tights","color":"肉色","bbox":[320,420,680,920],"garmentAttributes":{"sockLength":"waist","sockSheerness":"sheer","sockStyle":"plain"}}.',
-    'Also describe the main person\'s body pose/action in an "action" object:',
+    'When "subject"."type" is "person", also describe the main person\'s body pose/action in an "action" object:',
     '- "label": a short Chinese label for the pose, at most 12 characters (for example 侧身叉腰, 正面站立).',
     '- "prompt": one English pose instruction for an image editing model, under 30 words. Describe only the body posture: body orientation, arm and hand positions, leg stance, and head or gaze direction. Do NOT mention clothing, background, lighting, camera type, lens or framing, and do not describe actions that need furniture or props that are not visible in the photo.',
-    '- If no person is visible in the photo, set both "label" and "prompt" to empty strings.',
-    'FINAL CHECK before writing the JSON: (1) if "legwearCheck"."hosiery" is not "none", "items" must contain that legwear item with its own bbox and sock attributes (sockLength, sockSheerness, sockStyle); (2) if the legs show any sheen, waistband, toe seam or fabric edge above the shoe, "legwearCheck"."hosiery" must not be "none"; (3) a legwear item\'s bbox covers the legs or feet it occupies.',
+    '- If the subject is not a person (type "garment" or "none"), set both "label" and "prompt" to empty strings.',
+    'FINAL CHECK before writing the JSON: (1) if "legwearCheck"."hosiery" is not "none", "items" must contain that legwear item with its own bbox and sock attributes (sockLength, sockSheerness, sockStyle); (2) if the legs show any sheen, waistband, toe seam or fabric edge above the shoe, "legwearCheck"."hosiery" must not be "none"; (3) a legwear item\'s bbox covers the legs or feet it occupies; (4) "subject" is present and every item in "items" belongs to the subject, with its bbox inside the subject bbox or overlapping it for an item worn at the edge (such as a bag in the hand); (5) "legwearCheck" and "action" describe only the subject person, and "action" is empty when the subject is not a person.',
     'Reply with JSON only, no markdown, no explanation, in exactly this shape:',
-    '{"action":{"label":"侧身叉腰","prompt":"standing with the body angled 45 degrees to the left, right hand on hip, left arm relaxed, weight on the right leg, looking toward the camera"},"legwearCheck":{"legsVisible":true,"hosiery":"tights","evidence":"even sheen and a waistband above the hem"},"items":[{"subcategory":"knit","color":"米色","bbox":[100,180,900,640],"garmentAttributes":{"layer":2,"layers":[1,2],"fit":"loose","silhouette":"boxy","hemLandmark":"hip","sleeveLength":"long","cuffLandmark":"wrist","drape":"medium"}},{"subcategory":"shirt","color":"白色","bbox":[360,180,640,280],"garmentAttributes":{"layer":0,"occluded":true,"visibleParts":["collar","cuff"],"occlusionConfidence":"weak","occludedBy":"outerwear"}},{"subcategory":"outerwear","color":"藏青","bbox":[120,260,880,560],"garmentAttributes":{"layer":2,"layers":[1,2],"occluded":true,"occlusionConfidence":"strong","occludedBy":"scarf","visibleParts":["collar","sleeve","hem"],"silhouette":"boxy","hemLandmark":"hip"}},{"subcategory":"tights","color":"肉色","bbox":[320,600,680,960],"garmentAttributes":{"sockLength":"waist","sockSheerness":"sheer","sockStyle":"plain"}}]}',
+    '{"subject":{"type":"person","description":"woman in a beige cardigan standing in a clothing store","bbox":[80,40,920,980]},"action":{"label":"侧身叉腰","prompt":"standing with the body angled 45 degrees to the left, right hand on hip, left arm relaxed, weight on the right leg, looking toward the camera"},"legwearCheck":{"legsVisible":true,"hosiery":"tights","evidence":"even sheen and a waistband above the hem"},"items":[{"subcategory":"knit","color":"米色","bbox":[100,180,900,640],"garmentAttributes":{"layer":2,"layers":[1,2],"fit":"loose","silhouette":"boxy","hemLandmark":"hip","sleeveLength":"long","cuffLandmark":"wrist","drape":"medium"}},{"subcategory":"shirt","color":"白色","bbox":[360,180,640,280],"garmentAttributes":{"layer":0,"occluded":true,"visibleParts":["collar","cuff"],"occlusionConfidence":"weak","occludedBy":"outerwear"}},{"subcategory":"outerwear","color":"藏青","bbox":[120,260,880,560],"garmentAttributes":{"layer":2,"layers":[1,2],"occluded":true,"occlusionConfidence":"strong","occludedBy":"scarf","visibleParts":["collar","sleeve","hem"],"silhouette":"boxy","hemLandmark":"hip"}},{"subcategory":"tights","color":"肉色","bbox":[320,600,680,960],"garmentAttributes":{"sockLength":"waist","sockSheerness":"sheer","sockStyle":"plain"}}]}',
+    'Example for a single garment photo: {"subject":{"type":"garment","description":"white shirt on a hanger","bbox":[240,120,760,880]},"action":{"label":"","prompt":""},"legwearCheck":{"legsVisible":false,"hosiery":"none","evidence":"no person visible"},"items":[{"subcategory":"shirt","color":"白色","bbox":[250,130,750,870]}]}.',
   ].join('\n');
 }
 
@@ -142,8 +163,29 @@ export function parseLegwearCheck(raw: unknown): VisionLegwearCheck | undefined 
   return Object.keys(check).length > 0 ? check : undefined;
 }
 
+/** 宽松解析顶层 subject：type 必须是 person / garment / none，其余整段丢弃。 */
+export function parseVisionSubject(raw: unknown): VisionSubject | undefined {
+  const record = asRecord(raw);
+  if (!record) return undefined;
+  const type = typeof record.type === 'string' ? record.type.trim().toLowerCase() : '';
+  if (type !== 'person' && type !== 'garment' && type !== 'none') return undefined;
+  if (type === 'none') return { type: 'none' };
+  const subject: VisionSubject = { type };
+  const description = normalizeActionText(record.description);
+  if (description) subject.description = description.slice(0, VISION_SUBJECT_DESCRIPTION_MAX_LENGTH);
+  const bbox = normalizedBbox(record.bbox);
+  if (bbox && bbox[2] > bbox[0] && bbox[3] > bbox[1]) subject.bbox = bbox;
+  return subject;
+}
+
 export type VisionOutputParse =
-  | { ok: true; items: unknown[]; action: VisionAction | null; legwearCheck?: VisionLegwearCheck }
+  | {
+      ok: true;
+      items: unknown[];
+      action: VisionAction | null;
+      legwearCheck?: VisionLegwearCheck;
+      subject?: VisionSubject;
+    }
   | { ok: false; error: string };
 
 function normalizeActionText(value: unknown): string {
@@ -180,22 +222,26 @@ export function parseVisionOutput(text: string): VisionOutputParse {
     return { ok: false, error: '视觉模型返回的 JSON 缺少 items 数组' };
   }
   const legwearCheck = parseLegwearCheck(record.legwearCheck);
+  const subject = parseVisionSubject(record.subject);
   return {
     ok: true,
     items: record.items,
     action: parseVisionAction(record.action),
     ...(legwearCheck ? { legwearCheck } : {}),
+    ...(subject ? { subject } : {}),
   };
 }
 
 /**
  * 模型在 legwearCheck 里判断腿上有袜类、却没把它列进 items 时给一条核对提示；
- * 已列出袜类、判断为 none、腿没露出来或 hosiery 不是袜类细分时不给提示。
+ * 已列出袜类、判断为 none、腿没露出来、主体不是人物或 hosiery 不是袜类细分时不给提示。
  */
 export function legwearAuditWarnings(
   check: VisionLegwearCheck | undefined,
   candidates: ReadonlyArray<{ category: Category | null }>,
+  subject?: VisionSubject,
 ): string[] {
+  if (subject && subject.type !== 'person') return [];
   if (!check || check.legsVisible === false || !check.hosiery || check.hosiery === 'none') return [];
   const legwear = findSubcategory(check.hosiery);
   if (!legwear || legwear.category !== 'socks') return [];
@@ -278,7 +324,7 @@ export interface VisionCandidatePlan {
 export interface VisionPlanResult {
   candidates: VisionCandidatePlan[];
   warnings: string[];
-  /** 是否需要按 bbox 裁剪（多件时为 true）。 */
+  /** 是否需要按 bbox 裁剪（多件，或主体为单件衣物且主体框明显小于整图时为 true）。 */
   cropped: boolean;
 }
 
@@ -311,6 +357,73 @@ function normalizedBbox(bbox: unknown): [number, number, number, number] | undef
   if (y1 < y0) [y0, y1] = [y1, y0];
   const clamp = (value: number): number => Math.min(1000, Math.max(0, value));
   return [clamp(x0), clamp(y0), clamp(x1), clamp(y1)];
+}
+
+/** 主体过滤：主体框四边外扩比例（与裁剪留边一致）和归一化坐标下的绝对下限。 */
+const SUBJECT_FILTER_MARGIN_RATIO = 0.06;
+const SUBJECT_FILTER_MARGIN_MIN = 24;
+/** 单品框至少这么大比例的面积落在（外扩后的）主体框内才算属于主体。 */
+const SUBJECT_FILTER_INSIDE_RATIO = 0.6;
+/** 主体为单件衣物时，主体框面积达到整图该比例就不裁剪，继续用整张原图。 */
+const SINGLE_SUBJECT_CROP_SKIP_AREA_RATIO = 0.95;
+
+/** 把归一化 bbox 四边外扩后 clamp 到 0-1000。 */
+function expandNormalizedBbox(
+  bbox: [number, number, number, number],
+  ratio: number,
+  min: number,
+): [number, number, number, number] {
+  const [x0, y0, x1, y1] = bbox;
+  const padX = Math.max(min, (x1 - x0) * ratio);
+  const padY = Math.max(min, (y1 - y0) * ratio);
+  const clamp = (value: number): number => Math.min(1000, Math.max(0, value));
+  return [clamp(x0 - padX), clamp(y0 - padY), clamp(x1 + padX), clamp(y1 + padY)];
+}
+
+/** 判断单品原始 bbox 是否属于主体；零面积框按中心点判断。 */
+function isItemInsideSubject(
+  itemBbox: [number, number, number, number],
+  subjectBbox: [number, number, number, number],
+): boolean {
+  const [ix0, iy0, ix1, iy1] = itemBbox;
+  const [sx0, sy0, sx1, sy1] = subjectBbox;
+  const itemArea = (ix1 - ix0) * (iy1 - iy0);
+  if (itemArea <= 0) {
+    const cx = (ix0 + ix1) / 2;
+    const cy = (iy0 + iy1) / 2;
+    return cx >= sx0 && cx <= sx1 && cy >= sy0 && cy <= sy1;
+  }
+  const overlapX = Math.max(0, Math.min(ix1, sx1) - Math.max(ix0, sx0));
+  const overlapY = Math.max(0, Math.min(iy1, sy1) - Math.max(iy0, sy0));
+  return (overlapX * overlapY) / itemArea >= SUBJECT_FILTER_INSIDE_RATIO;
+}
+
+interface SubjectFilterResult {
+  active: boolean;
+  items: unknown[];
+  dropped: number;
+}
+
+/** 按确认的主体过滤 items：能判定落在主体之外的丢弃；没有可判定 bbox 的保留。 */
+function filterItemsBySubject(rawItems: unknown[], subject: VisionSubject | undefined): SubjectFilterResult {
+  if (!subject || subject.type === 'none' || !subject.bbox) {
+    return { active: false, items: rawItems, dropped: 0 };
+  }
+  const subjectBbox = normalizedBbox(subject.bbox);
+  if (!subjectBbox) return { active: false, items: rawItems, dropped: 0 };
+  const expanded = expandNormalizedBbox(subjectBbox, SUBJECT_FILTER_MARGIN_RATIO, SUBJECT_FILTER_MARGIN_MIN);
+  const items: unknown[] = [];
+  let dropped = 0;
+  for (const raw of rawItems) {
+    const record = asRecord(raw);
+    const itemBbox = record ? normalizedBbox(record.bbox) : undefined;
+    if (itemBbox && !isItemInsideSubject(itemBbox, expanded)) {
+      dropped += 1;
+      continue;
+    }
+    items.push(raw);
+  }
+  return { active: true, items, dropped };
 }
 
 interface ParsedVisionItem {
@@ -367,10 +480,53 @@ function layeredWarnings(items: ParsedVisionItem[]): string[] {
   return warnings;
 }
 
-/** 校验模型输出、映射品类、计算裁剪区域；单件时不裁剪。 */
-export function planVisionCandidates(rawItems: unknown[], imageWidth: number, imageHeight: number): VisionPlanResult {
+/**
+ * 单件候选的裁剪决定：只有主体为单件衣物、且裁剪后明显小于整图时才裁；
+ * 人物照单件、无主体或衣服本来就占满整图时继续用整张原图。
+ */
+function planSingleCandidate(
+  item: ParsedVisionItem,
+  cropToSubject: boolean,
+  imageArea: number,
+): { rect: CropRect | null; warning?: string } {
+  if (!cropToSubject) return { rect: null };
+  if (!item.rect) {
+    return { rect: null, warning: '识别到单件衣物但没有有效的位置信息，已使用整张照片作为正面图' };
+  }
+  if (item.rect.width * item.rect.height >= imageArea * SINGLE_SUBJECT_CROP_SKIP_AREA_RATIO) return { rect: null };
+  return { rect: item.rect };
+}
+
+/** 把内部解析结果转成对外的候选计划。 */
+function toCandidatePlan(item: ParsedVisionItem, rect: CropRect | null): VisionCandidatePlan {
+  return {
+    subcategory: item.subcategory,
+    category: item.category,
+    color: item.color,
+    ...(item.garmentAttributes ? { garmentAttributes: item.garmentAttributes } : {}),
+    rect,
+  };
+}
+
+/** 校验模型输出、映射品类、计算裁剪区域；人物照单件不裁剪，主体为单件衣物时裁到主体。 */
+export function planVisionCandidates(
+  rawItems: unknown[],
+  imageWidth: number,
+  imageHeight: number,
+  subject?: VisionSubject,
+): VisionPlanResult {
   const warnings: string[] = [];
   let items = rawItems;
+  // 先按确认的主体过滤，再截断：主体之外的物品不占 10 件名额，也不触发遮挡跳过提示。
+  const filtered = filterItemsBySubject(rawItems, subject);
+  if (filtered.active && filtered.dropped > 0) {
+    warnings.push(
+      filtered.items.length === 0
+        ? `识别到的 ${filtered.dropped} 件单品都不属于画面主体，已全部忽略；请确认照片主体完整或手动添加单品`
+        : `已忽略 ${filtered.dropped} 件不属于画面主体的单品（可能来自背景、其他人物或周围物品），只保留主体上的单品；如有遗漏请手动添加`,
+    );
+  }
+  if (filtered.active) items = filtered.items;
   if (items.length > MAX_VISION_ITEMS) {
     warnings.push(`识别到 ${items.length} 件单品，只保留前 ${MAX_VISION_ITEMS} 件`);
     items = items.slice(0, MAX_VISION_ITEMS);
@@ -408,22 +564,19 @@ export function planVisionCandidates(rawItems: unknown[], imageWidth: number, im
     kept.push(item);
   }
 
+  const cropSingle = subject?.type === 'garment';
+  const imageArea = imageWidth * imageHeight;
+
   if (kept.length === 0) return { candidates: [], warnings, cropped: false };
-  // 单件照片：整张原图就是这件单品的正面图，不裁剪。
+  // 单件照片：人物照仍用整张原图；主体为单件衣物时裁到主体范围。
   if (kept.length === 1) {
     const only = kept[0]!;
+    const single = planSingleCandidate(only, cropSingle, imageArea);
+    if (single.warning) warnings.push(single.warning);
     return {
-      candidates: [
-        {
-          subcategory: only.subcategory,
-          category: only.category,
-          color: only.color,
-          ...(only.garmentAttributes ? { garmentAttributes: only.garmentAttributes } : {}),
-          rect: null,
-        },
-      ],
+      candidates: [toCandidatePlan(only, single.rect)],
       warnings,
-      cropped: false,
+      cropped: single.rect !== null,
     };
   }
 
@@ -436,29 +589,17 @@ export function planVisionCandidates(rawItems: unknown[], imageWidth: number, im
   }
   if (valid.length === 1) {
     const only = valid[0]!;
+    const single = planSingleCandidate(only, cropSingle, imageArea);
+    if (single.warning) warnings.push(single.warning);
     return {
-      candidates: [
-        {
-          subcategory: only.subcategory,
-          category: only.category,
-          color: only.color,
-          ...(only.garmentAttributes ? { garmentAttributes: only.garmentAttributes } : {}),
-          rect: null,
-        },
-      ],
+      candidates: [toCandidatePlan(only, single.rect)],
       warnings,
-      cropped: false,
+      cropped: single.rect !== null,
     };
   }
   warnings.push(...layeredWarnings(valid));
   return {
-    candidates: valid.map((item) => ({
-      subcategory: item.subcategory,
-      category: item.category,
-      color: item.color,
-      ...(item.garmentAttributes ? { garmentAttributes: item.garmentAttributes } : {}),
-      rect: item.rect!,
-    })),
+    candidates: valid.map((item) => toCandidatePlan(item, item.rect!)),
     warnings,
     cropped: true,
   };
@@ -596,9 +737,9 @@ export async function runWardrobeVisionParse(input: VisionParseInput): Promise<V
       if (!parsed.ok) {
         result = { ...result, status: 'failed', error: parsed.error };
       } else {
-        const plan = planVisionCandidates(parsed.items, width, height);
-        warnings = [...plan.warnings, ...legwearAuditWarnings(parsed.legwearCheck, plan.candidates)];
-        action = parsed.action;
+        const plan = planVisionCandidates(parsed.items, width, height, parsed.subject);
+        warnings = [...plan.warnings, ...legwearAuditWarnings(parsed.legwearCheck, plan.candidates, parsed.subject)];
+        action = parsed.subject && parsed.subject.type !== 'person' ? null : parsed.action;
         for (const candidate of plan.candidates) {
           try {
             const image = candidate.rect ? await cropCandidate(normalized, candidate.rect) : normalized;

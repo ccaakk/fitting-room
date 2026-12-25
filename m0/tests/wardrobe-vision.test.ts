@@ -15,6 +15,7 @@ import {
   legwearAuditWarnings,
   parseLegwearCheck,
   parseVisionOutput,
+  parseVisionSubject,
   planVisionCandidates,
   resolveBbox,
   runWardrobeVisionParse,
@@ -883,6 +884,452 @@ test('vision parse warns when the legwear check reports hosiery that was not lis
       items: [{ subcategory: 'dress', color: '黑色', bbox: [100, 100, 900, 900] }],
     });
     assert.doesNotMatch(bare.warnings.join('\n'), /模型判断腿部穿着/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+type SubjectBbox = [number, number, number, number];
+
+function personSubject(bbox: SubjectBbox = [100, 100, 900, 900]) {
+  return { type: 'person' as const, bbox };
+}
+
+function garmentSubject(bbox: SubjectBbox = [100, 100, 900, 900]) {
+  return { type: 'garment' as const, bbox };
+}
+
+test('vision prompt confirms the photo subject first and scopes items to it', () => {
+  const prompt = buildVisionPrompt();
+  assert.match(prompt, /STEP 1 — CONFIRM THE SUBJECT before you list anything/);
+  assert.match(prompt, /"type": "person" \| "garment" \| "none"/);
+  assert.match(prompt, /largest, most central, fully visible person in the foreground/);
+  assert.match(prompt, /rack, shelf, bed, chair or sofa/);
+  assert.match(prompt, /mirror, reflection, photograph, screen or poster/);
+  assert.match(prompt, /background mannequins/);
+  assert.match(prompt, /held up separately/);
+  assert.match(prompt, /"bbox" must enclose that garment or all pieces of the outfit/);
+  assert.match(prompt, /This audit applies only when "subject"\."type" is "person"/);
+  assert.match(prompt, /When "subject"\."type" is "person", also describe the main person's body pose\/action/);
+  assert.match(
+    prompt,
+    /If the subject is not a person \(type "garment" or "none"\), set both "label" and "prompt" to empty strings/,
+  );
+  assert.match(prompt, /\(4\) "subject" is present and every item in "items" belongs to the subject/);
+  assert.match(prompt, /\(5\) "legwearCheck" and "action" describe only the subject person/);
+  assert.match(prompt, /Example for a single garment photo/);
+  assert.match(prompt, /"subject":\{"type":"person","description":"[^"]+","bbox":\[80,40,920,980\]\}/);
+  assert.match(
+    prompt,
+    /"subject":\{"type":"garment","description":"white shirt on a hanger","bbox":\[240,120,760,880\]\}/,
+  );
+});
+
+test('parseVisionOutput extracts the confirmed subject and tolerates missing or malformed values', () => {
+  const parsed = parseVisionOutput(
+    JSON.stringify({
+      subject: { type: ' Person ', description: '  woman   in a beige cardigan ', bbox: [900, 900, 100, 100] },
+      items: [],
+    }),
+  );
+  assert.equal(parsed.ok, true);
+  assert.deepEqual(parsed.ok && parsed.subject, {
+    type: 'person',
+    description: 'woman in a beige cardigan',
+    bbox: [100, 100, 900, 900],
+  });
+
+  const minimal = parseVisionOutput(
+    JSON.stringify({ subject: { type: 'garment', bbox: [200, 100, 800, 900] }, items: [] }),
+  );
+  assert.deepEqual(minimal.ok && minimal.subject, { type: 'garment', bbox: [200, 100, 800, 900] });
+
+  assert.deepEqual(parseVisionSubject({ type: 'none', description: 'x', bbox: [1, 2, 3, 4] }), { type: 'none' });
+  assert.equal(parseVisionSubject({ type: 'person', bbox: 'bad' })?.bbox, undefined);
+  assert.equal(parseVisionSubject({ type: 'person', bbox: [5, 5, 5, 5] })?.bbox, undefined);
+  assert.equal(parseVisionSubject({ type: 'animal', bbox: [1, 2, 3, 4] }), undefined);
+  assert.equal(parseVisionSubject('person'), undefined);
+  assert.equal(parseVisionSubject(null), undefined);
+  assert.equal(parseVisionSubject({ type: 'person', description: 'x'.repeat(200) })?.description?.length, 120);
+
+  const missing = parseVisionOutput('{"items":[]}');
+  assert.equal(missing.ok && 'subject' in missing, false);
+  const malformed = parseVisionOutput('{"subject":"person","items":[]}');
+  assert.equal(malformed.ok && 'subject' in malformed, false);
+  assert.equal(malformed.ok && malformed.subject, undefined);
+});
+
+test('planVisionCandidates keeps only items inside the confirmed subject and warns about ignored ones', () => {
+  const planned = planVisionCandidates(
+    [
+      { subcategory: 'tshirt', color: '白色', bbox: [200, 200, 700, 500] },
+      { subcategory: 'handbag', color: '棕色', bbox: [850, 500, 1000, 600] },
+      { subcategory: 'knit', color: '米色', bbox: [900, 500, 1000, 600] },
+    ],
+    1000,
+    1000,
+    personSubject(),
+  );
+  assert.deepEqual(
+    planned.candidates.map((candidate) => candidate.subcategory),
+    ['tshirt', 'handbag'],
+  );
+  assert.equal(planned.cropped, true);
+  assert.ok(
+    planned.warnings.includes(
+      '已忽略 1 件不属于画面主体的单品（可能来自背景、其他人物或周围物品），只保留主体上的单品；如有遗漏请手动添加',
+    ),
+  );
+});
+
+test('planVisionCandidates keeps items without a usable box and never counts them as outside the subject', () => {
+  const planned = planVisionCandidates(
+    [
+      { subcategory: 'tshirt', color: '白色', bbox: [200, 200, 700, 500] },
+      { subcategory: 'knit', color: '米色' },
+      { subcategory: 'shirt', color: '蓝色', bbox: [1, 2, 3] },
+    ],
+    1000,
+    1000,
+    personSubject(),
+  );
+  assert.deepEqual(
+    planned.candidates.map((candidate) => candidate.subcategory),
+    ['tshirt'],
+  );
+  assert.equal(
+    planned.warnings.some((warning) => warning.includes('不属于画面主体')),
+    false,
+  );
+});
+
+test('planVisionCandidates tests zero-area item boxes by their center point', () => {
+  const inside = planVisionCandidates(
+    [
+      { subcategory: 'tshirt', color: '白色', bbox: [200, 200, 700, 500] },
+      { subcategory: 'earrings', color: '金色', bbox: [500, 300, 500, 300] },
+    ],
+    1000,
+    1000,
+    personSubject(),
+  );
+  assert.deepEqual(
+    inside.candidates.map((candidate) => candidate.subcategory),
+    ['tshirt', 'earrings'],
+  );
+
+  const outside = planVisionCandidates(
+    [
+      { subcategory: 'tshirt', color: '白色', bbox: [200, 200, 700, 500] },
+      { subcategory: 'earrings', color: '金色', bbox: [970, 300, 970, 300] },
+    ],
+    1000,
+    1000,
+    personSubject(),
+  );
+  assert.deepEqual(
+    outside.candidates.map((candidate) => candidate.subcategory),
+    ['tshirt'],
+  );
+  assert.ok(outside.warnings.some((warning) => warning.includes('已忽略 1 件不属于画面主体的单品')));
+});
+
+test('planVisionCandidates reports when every item falls outside the confirmed subject', () => {
+  const planned = planVisionCandidates(
+    [
+      { subcategory: 'knit', color: '米色', bbox: [900, 500, 1000, 600] },
+      { subcategory: 'jeans', color: '蓝色', bbox: [900, 600, 1000, 900] },
+    ],
+    1000,
+    1000,
+    personSubject(),
+  );
+  assert.deepEqual(planned.candidates, []);
+  assert.equal(planned.cropped, false);
+  assert.ok(
+    planned.warnings.includes('识别到的 2 件单品都不属于画面主体，已全部忽略；请确认照片主体完整或手动添加单品'),
+  );
+  assert.equal(
+    planned.warnings.some((warning) => warning.includes('没有识别到有效的单品位置')),
+    false,
+  );
+});
+
+test('planVisionCandidates ignores a missing, none or boxless subject like legacy output', () => {
+  const items = [
+    { subcategory: 'tshirt', color: '白色', bbox: [200, 200, 700, 500] },
+    { subcategory: 'knit', color: '米色', bbox: [900, 500, 1000, 600] },
+  ];
+  const legacy = planVisionCandidates(items, 1000, 1000);
+  assert.deepEqual(planVisionCandidates(items, 1000, 1000, { type: 'none' }), legacy);
+  assert.deepEqual(planVisionCandidates(items, 1000, 1000, { type: 'person' }), legacy);
+  assert.equal(legacy.candidates.length, 2);
+});
+
+test('planVisionCandidates filters by subject before applying the item limit', () => {
+  const outsideItem = (i: number) => ({
+    subcategory: 'knit',
+    color: '米色',
+    bbox: [900, 40 + i * 70, 1000, 90 + i * 70],
+  });
+  const insideItem = (i: number) => ({
+    subcategory: 'tshirt',
+    color: '白色',
+    bbox: [100 + (i % 4) * 200, 100 + Math.floor(i / 4) * 200, 160 + (i % 4) * 200, 160 + Math.floor(i / 4) * 200],
+  });
+
+  const sixOutsideFirst = planVisionCandidates(
+    [...Array.from({ length: 6 }, (_, i) => outsideItem(i)), ...Array.from({ length: 6 }, (_, i) => insideItem(i))],
+    1000,
+    1000,
+    personSubject(),
+  );
+  assert.deepEqual(
+    sixOutsideFirst.candidates.map((candidate) => candidate.subcategory),
+    Array(6).fill('tshirt'),
+  );
+  assert.equal(
+    sixOutsideFirst.warnings.some((warning) => warning.includes('只保留前')),
+    false,
+  );
+
+  const twelveInside = planVisionCandidates(
+    [...Array.from({ length: 3 }, (_, i) => outsideItem(i)), ...Array.from({ length: 12 }, (_, i) => insideItem(i))],
+    1000,
+    1000,
+    personSubject(),
+  );
+  assert.equal(twelveInside.candidates.length, 10);
+  assert.ok(
+    twelveInside.warnings.includes(
+      '已忽略 3 件不属于画面主体的单品（可能来自背景、其他人物或周围物品），只保留主体上的单品；如有遗漏请手动添加',
+    ),
+  );
+  assert.ok(twelveInside.warnings.includes('识别到 12 件单品，只保留前 10 件'));
+});
+
+test('planVisionCandidates ignores background items before applying the occlusion skip', () => {
+  const planned = planVisionCandidates(
+    [
+      { subcategory: 'tshirt', color: '白色', bbox: [200, 200, 700, 500] },
+      {
+        subcategory: 'outerwear',
+        color: '黑色',
+        bbox: [900, 100, 1000, 400],
+        garmentAttributes: { occluded: true, visibleParts: ['collar'], occlusionConfidence: 'weak' },
+      },
+    ],
+    1000,
+    1000,
+    personSubject(),
+  );
+  assert.deepEqual(
+    planned.candidates.map((candidate) => candidate.subcategory),
+    ['tshirt'],
+  );
+  assert.ok(planned.warnings.some((warning) => warning.includes('已忽略 1 件不属于画面主体的单品')));
+  assert.equal(
+    planned.warnings.some((warning) => warning.includes('已跳过一件被遮挡')),
+    false,
+  );
+});
+
+test('planVisionCandidates crops a single garment photo to the confirmed garment subject', () => {
+  const planned = planVisionCandidates(
+    [{ subcategory: 'dress', color: '红色', bbox: [200, 200, 600, 800] }],
+    1000,
+    1000,
+    garmentSubject([180, 180, 620, 820]),
+  );
+  assert.equal(planned.candidates.length, 1);
+  assert.equal(planned.cropped, true);
+  assert.deepEqual(planned.candidates[0]!.rect, resolveBbox([200, 200, 600, 800], 1000, 1000));
+});
+
+test('planVisionCandidates falls back to the whole photo when a single garment has no usable box', () => {
+  const planned = planVisionCandidates([{ subcategory: 'dress', color: '红色' }], 1000, 1000, garmentSubject());
+  assert.equal(planned.candidates.length, 1);
+  assert.equal(planned.cropped, false);
+  assert.equal(planned.candidates[0]!.rect, null);
+  assert.ok(planned.warnings.includes('识别到单件衣物但没有有效的位置信息，已使用整张照片作为正面图'));
+});
+
+test('planVisionCandidates keeps the whole photo when the single garment fills the frame', () => {
+  const planned = planVisionCandidates(
+    [{ subcategory: 'dress', color: '红色', bbox: [5, 5, 995, 995] }],
+    1000,
+    1000,
+    garmentSubject([0, 0, 1000, 1000]),
+  );
+  assert.equal(planned.candidates.length, 1);
+  assert.equal(planned.cropped, false);
+  assert.equal(planned.candidates[0]!.rect, null);
+  assert.deepEqual(planned.warnings, []);
+});
+
+test('planVisionCandidates keeps the whole photo for a single item on a person subject', () => {
+  const planned = planVisionCandidates(
+    [{ subcategory: 'dress', color: '红色', bbox: [200, 200, 600, 800] }],
+    1000,
+    1000,
+    personSubject(),
+  );
+  assert.equal(planned.candidates.length, 1);
+  assert.equal(planned.cropped, false);
+  assert.equal(planned.candidates[0]!.rect, null);
+});
+
+test('planVisionCandidates crops the remaining single garment when another item has no valid box', () => {
+  const planned = planVisionCandidates(
+    [
+      { subcategory: 'dress', color: '红色', bbox: [200, 200, 600, 800] },
+      { subcategory: 'knit', color: '米色', bbox: [1, 2, 3] },
+    ],
+    1000,
+    1000,
+    garmentSubject(),
+  );
+  assert.deepEqual(
+    planned.candidates.map((candidate) => candidate.subcategory),
+    ['dress'],
+  );
+  assert.equal(planned.cropped, true);
+  assert.deepEqual(planned.candidates[0]!.rect, resolveBbox([200, 200, 600, 800], 1000, 1000));
+  assert.ok(planned.warnings.includes('1 件单品的裁剪区域无效，已跳过'));
+});
+
+test('legwearAuditWarnings only audits a person subject', () => {
+  const candidates = [{ category: 'bottoms' as const }];
+  assert.deepEqual(legwearAuditWarnings({ legsVisible: true, hosiery: 'tights' }, candidates, { type: 'garment' }), []);
+  assert.deepEqual(legwearAuditWarnings({ legsVisible: true, hosiery: 'tights' }, candidates, { type: 'none' }), []);
+  assert.deepEqual(legwearAuditWarnings({ legsVisible: true, hosiery: 'tights' }, candidates, personSubject()), [
+    '识别提示：模型判断腿部穿着连裤袜，但没有列为单品，请核对是否漏了袜类',
+  ]);
+});
+
+test('vision parse keeps only the main person items and warns about ignored background items', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-vision-subject-person-'));
+  try {
+    const outcome = await runWardrobeVisionParse({
+      image: await flatJpeg(600, 800),
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (): Promise<ChatCompletionResult> => ({
+        status: 'succeeded',
+        totalLatencyMs: 5,
+        content: JSON.stringify({
+          subject: { type: 'person', description: 'woman in a white tee', bbox: [100, 100, 900, 900] },
+          action: { label: '正面站立', prompt: 'standing facing the camera with arms relaxed' },
+          items: [
+            { subcategory: 'tshirt', color: '白色', bbox: [200, 200, 800, 800] },
+            { subcategory: 'knit', color: '米色', bbox: [900, 500, 1000, 600] },
+          ],
+        }),
+      }),
+    });
+    assert.equal(outcome.record.status, 'succeeded');
+    assert.equal(outcome.record.itemCount, 1);
+    assert.deepEqual(
+      outcome.candidates.map((candidate) => candidate.subcategory),
+      ['tshirt'],
+    );
+    assert.equal(outcome.candidates[0]!.cropped, false);
+    assert.match(outcome.warnings.join('\n'), /已忽略 1 件不属于画面主体的单品/);
+    assert.deepEqual(outcome.action, { label: '正面站立', prompt: 'standing facing the camera with arms relaxed' });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('vision parse crops a single garment to its subject and drops a non-person action', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-vision-subject-garment-'));
+  try {
+    const outcome = await runWardrobeVisionParse({
+      image: await flatJpeg(1000, 1000),
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (): Promise<ChatCompletionResult> => ({
+        status: 'succeeded',
+        totalLatencyMs: 5,
+        content: JSON.stringify({
+          subject: { type: 'garment', description: 'white shirt on a hanger', bbox: [240, 120, 760, 880] },
+          action: { label: '正面站立', prompt: 'standing facing the camera' },
+          legwearCheck: { legsVisible: true, hosiery: 'tights', evidence: 'sheen' },
+          items: [{ subcategory: 'shirt', color: '白色', bbox: [250, 130, 750, 870] }],
+        }),
+      }),
+    });
+    assert.equal(outcome.record.status, 'succeeded');
+    assert.equal(outcome.action, null);
+    assert.equal(outcome.candidates.length, 1);
+    assert.equal(outcome.candidates[0]!.cropped, true);
+    const meta = await sharp(outcome.candidates[0]!.image).metadata();
+    assert.ok((meta.width ?? 0) < 1000 && (meta.height ?? 0) < 1000);
+    assert.doesNotMatch(outcome.warnings.join('\n'), /模型判断腿部穿着/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('vision parse audits legwear against the filtered subject candidates', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-vision-subject-legwear-'));
+  try {
+    const outcome = await runWardrobeVisionParse({
+      image: await flatJpeg(600, 800),
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (): Promise<ChatCompletionResult> => ({
+        status: 'succeeded',
+        totalLatencyMs: 5,
+        content: JSON.stringify({
+          subject: { type: 'person', bbox: [100, 100, 900, 900] },
+          legwearCheck: { legsVisible: true, hosiery: 'tights', evidence: 'sheen' },
+          items: [
+            { subcategory: 'dress', color: '黑色', bbox: [200, 200, 800, 800] },
+            { subcategory: 'tights', color: '肉色', bbox: [900, 500, 1000, 600] },
+          ],
+        }),
+      }),
+    });
+    assert.deepEqual(
+      outcome.candidates.map((candidate) => candidate.subcategory),
+      ['dress'],
+    );
+    const joined = outcome.warnings.join('\n');
+    assert.match(joined, /已忽略 1 件不属于画面主体的单品/);
+    assert.match(joined, /模型判断腿部穿着连裤袜，但没有列为单品/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('vision parse succeeds with no candidates when every item falls outside the subject', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-vision-subject-empty-'));
+  try {
+    const outcome = await runWardrobeVisionParse({
+      image: await flatJpeg(600, 800),
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (): Promise<ChatCompletionResult> => ({
+        status: 'succeeded',
+        totalLatencyMs: 5,
+        content: JSON.stringify({
+          subject: { type: 'person', bbox: [100, 100, 900, 900] },
+          items: [
+            { subcategory: 'knit', color: '米色', bbox: [900, 500, 1000, 600] },
+            { subcategory: 'knit', color: '灰色', bbox: [900, 600, 1000, 700] },
+          ],
+        }),
+      }),
+    });
+    assert.equal(outcome.record.status, 'succeeded');
+    assert.equal(outcome.record.itemCount, 0);
+    assert.deepEqual(outcome.candidates, []);
+    assert.match(outcome.warnings.join('\n'), /识别到的 2 件单品都不属于画面主体，已全部忽略/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
