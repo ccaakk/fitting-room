@@ -597,6 +597,16 @@
       label: '领带长度',
       options: [['short', '短（带尖在腰上）'], ['standard', '标准（到腰头）'], ['long', '长（过腰头）']],
     },
+    {
+      key: 'heelHeight',
+      label: '鞋跟高度',
+      options: [['flat', '平底'], ['low', '低跟'], ['mid', '中跟'], ['high', '高跟']],
+    },
+    {
+      key: 'bootShaftHeight',
+      label: '靴筒高度',
+      options: [['ankle', '踝部'], ['mid-calf', '中筒'], ['knee', '及膝'], ['over-knee', '过膝']],
+    },
   ];
 
   const GARMENT_ATTRIBUTE_FIELD_KEYS = GARMENT_ATTRIBUTE_FIELDS.map((field) => field.key);
@@ -760,9 +770,11 @@
         ? '围巾属性'
         : allowedKeys.some((key) => key.startsWith('tie'))
           ? '领带属性'
-          : upper
-            ? '版型与叠穿'
-            : '版型属性';
+          : allowedKeys.some((key) => key === 'heelHeight' || key === 'bootShaftHeight')
+            ? '鞋类属性'
+            : upper
+              ? '版型与叠穿'
+              : '版型属性';
     details.append(summary);
 
     if (upper) {

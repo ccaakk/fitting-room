@@ -23,6 +23,41 @@ test('shape blueprint is only produced for shape-bearing garment categories with
   assert.ok(shapeGeometryFor(['bottoms'], { hemLandmark: 'ankle' }));
 });
 
+test('shoe blueprint is drawn only from heel height and boot shaft height', async () => {
+  assert.equal(shapeGeometryFor(['shoes'], { heelHeight: 'high', bootShaftHeight: 'knee' })?.family, 'shoes');
+  const flat = shapeGeometryFor(['shoes'], { heelHeight: 'flat' })!;
+  const high = shapeGeometryFor(['shoes'], { heelHeight: 'high' })!;
+  assert.equal(flat.heelLift, 0);
+  assert.ok(high.heelLift! > 0);
+  const midCalf = shapeGeometryFor(['shoes'], { bootShaftHeight: 'mid-calf' })!;
+  const knee = shapeGeometryFor(['shoes'], { bootShaftHeight: 'knee' })!;
+  assert.ok(knee.shaftTopY! < midCalf.shaftTopY!);
+  assert.equal(flat.shaftTopY, undefined);
+
+  // 签名只看鞋跟高度和靴筒高度，服装字段不改变签名。
+  assert.notEqual(shapeSignature(['shoes'], { heelHeight: 'flat' }), shapeSignature(['shoes'], { heelHeight: 'high' }));
+  assert.notEqual(
+    shapeSignature(['shoes'], { bootShaftHeight: 'ankle' }),
+    shapeSignature(['shoes'], { bootShaftHeight: 'knee' }),
+  );
+  assert.equal(
+    shapeSignature(['shoes'], { heelHeight: 'low', bootShaftHeight: 'knee', fit: 'loose' }),
+    shapeSignature(['shoes'], { heelHeight: 'low', bootShaftHeight: 'knee' }),
+  );
+
+  const boots = await buildShapeBlueprint({
+    categories: ['shoes'],
+    attributes: { heelHeight: 'high', bootShaftHeight: 'knee' },
+  });
+  assert.ok(boots);
+  assert.ok(boots.png.subarray(0, 4).equals(PNG_MAGIC));
+  assert.match(boots.svg, /stroke="#b91c1c"[^>]*stroke-dasharray/);
+  assert.match(boots.svg, /OUTLINE GUIDE - NOT FABRIC/);
+  // 侧视鞋蓝图：有地面线和腿部参考，不画正面人体示意图。
+  assert.match(boots.svg, /<line x1="24" y1="700"/);
+  assert.doesNotMatch(boots.svg, /cx="360" cy="66"/);
+});
+
 test('fit and silhouette change the target widths predictably', () => {
   const slim = shapeGeometryFor(['tops'], { fit: 'slim' })!;
   const oversized = shapeGeometryFor(['tops'], { fit: 'oversized' })!;

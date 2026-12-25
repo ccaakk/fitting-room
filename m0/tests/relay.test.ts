@@ -1160,6 +1160,33 @@ test('prepareRelayShape builds one blueprint per clothing garment and skips acce
   );
 });
 
+test('prepareRelayShape builds a side-view shoe blueprint when shoe attributes are set', async () => {
+  const boots = {
+    asset: { url: 'https://example.com/boots.jpg' },
+    categories: ['shoes' as const],
+    detail: 'a pair of boots, high heel, knee-high boot shaft',
+    garmentAttributes: { heelHeight: 'high' as const, bootShaftHeight: 'knee' as const },
+  };
+  const ready = await prepareRelayShape(makeCase({ garmentImages: [boots] }));
+  assert.ok(ready.context);
+  assert.equal(ready.context.panels.length, 1);
+  assert.deepEqual(
+    ready.context.panels.map((panel) => [panel.garmentIndex, panel.garmentImageNo, panel.imageNo]),
+    [[0, 2, 3]],
+  );
+
+  const prompt = buildRelayPrompt(makeCase({ garmentImages: [boots] }), ready.context);
+  assert.match(
+    prompt,
+    /For shoes, it is a side view next to a light-grey leg and ground guide, marking the toe shape, sole thickness, heel height and boot shaft height/,
+  );
+  assert.match(
+    prompt,
+    /Fit each pair of shoes that has a blueprint image to the side-view outline in its blueprint image: the same toe shape, sole thickness, heel height and boot shaft height/,
+  );
+  assert.match(prompt, /For shoes, the heel height and boot shaft height in the outline are authoritative/);
+});
+
 test('buildRelayRequest includes the per-garment blueprint image at the layout position', () => {
   const testCase = makeCase({
     garmentImages: [{

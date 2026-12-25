@@ -64,6 +64,16 @@ test('targetShapeFields keeps only visible shape fields applicable to the catego
   assert.deepEqual(bottom.map((target) => target.field), ['hemLandmark']);
 
   assert.deepEqual(targetShapeFields(['shoes'], { fit: 'loose' }), []);
+  // 鞋只看鞋跟高度和靴筒高度，服装字段不参与。
+  assert.deepEqual(targetShapeFields(['shoes'], {
+    heelHeight: 'high',
+    bootShaftHeight: 'knee',
+    fit: 'loose',
+    hemLandmark: 'ankle',
+  }), [
+    { field: 'heelHeight', value: 'high' },
+    { field: 'bootShaftHeight', value: 'knee' },
+  ]);
   assert.deepEqual(targetShapeFields(['tops'], undefined), []);
 });
 

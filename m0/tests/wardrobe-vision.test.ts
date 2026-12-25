@@ -282,7 +282,13 @@ test('vision prompt asks for occluded inner layers and real fit attributes', () 
   assert.match(prompt, /stockings \(丝袜 \/ stockings\), tights \(连裤袜 \/ tights\)/);
   assert.match(prompt, /"sockLength".*"sockSheerness".*"sockStyle"/);
   assert.match(prompt, /"sockLength":"waist","sockSheerness":"sheer","sockStyle":"plain"/);
-  assert.match(prompt, /Shoes, hats, bags, glasses and jewelry have no shape attributes/);
+  // 鞋类只有鞋跟高度和靴筒高度；帽/包/眼镜/首饰仍无属性。
+  assert.match(
+    prompt,
+    /For items in the 鞋 group only: "heelHeight" \(how high the heel is\), one of "flat", "low", "mid", "high"; "bootShaftHeight" \(where the top of the boot shaft ends on the leg; boots only\), one of "ankle", "mid-calf", "knee", "over-knee"/,
+  );
+  assert.match(prompt, /Never output heelHeight or bootShaftHeight for items outside the 鞋 group/);
+  assert.match(prompt, /Hats, bags, glasses and jewelry have no shape attributes, and shoes have only heelHeight and bootShaftHeight/);
 });
 
 test('vision prompt requires a legwear audit and shows legwear in the output example', () => {
@@ -316,7 +322,7 @@ test('vision prompt asks for scarf and tie size attributes only within their gro
     /For items in the 领带 group only: "tieWidth" \(the width of the blade\), one of "skinny", "standard", "wide"; "tieLength" \(where the tip ends when the knot sits at the collar\), one of "short", "standard", "long"/,
   );
   assert.match(prompt, /Never output scarfLength or scarfWidth for items outside the 围巾 group, and never output tieWidth or tieLength for items outside the 领带 group/);
-  assert.match(prompt, /sockStyle, scarfLength, scarfWidth, tieWidth and tieLength when that part of the garment is clearly visible enough to judge/);
+  assert.match(prompt, /sockStyle, scarfLength, scarfWidth, tieWidth, tieLength, heelHeight and bootShaftHeight when that part of the garment is clearly visible enough to judge/);
   assert.match(
     prompt,
     /if the scarf is knotted, tucked, covered or cut off by the frame, omit "scarfLength"; if the tie tip is hidden or cut off by the frame, omit "tieLength"/,
@@ -527,6 +533,38 @@ test('planVisionCandidates filters attributes by the resolved category', () => {
   // 围巾只保留围巾尺寸，领带只保留领带尺寸。
   assert.deepEqual(plan.candidates[2]!.garmentAttributes, { scarfLength: 'knee', scarfWidth: 'wide' });
   assert.deepEqual(plan.candidates[3]!.garmentAttributes, { tieWidth: 'skinny', tieLength: 'long' });
+});
+
+test('planVisionCandidates keeps only heel and boot shaft attributes on shoes', () => {
+  const plan = planVisionCandidates(
+    [
+      {
+        subcategory: 'boots',
+        color: '黑色',
+        bbox: [300, 500, 500, 900],
+        garmentAttributes: { heelHeight: 'high', bootShaftHeight: 'knee', fit: 'loose', sockLength: 'ankle' },
+      },
+      {
+        subcategory: 'sneakers',
+        color: '白色',
+        bbox: [500, 500, 700, 900],
+        garmentAttributes: { heelHeight: 'flat', bootShaftHeight: 'nope' },
+      },
+      {
+        subcategory: 'tshirt',
+        color: '白色',
+        bbox: [100, 100, 400, 400],
+        garmentAttributes: { heelHeight: 'high', fit: 'loose' },
+      },
+    ],
+    1000,
+    1000,
+  );
+  assert.equal(plan.candidates.length, 3);
+  assert.deepEqual(plan.candidates[0]!.garmentAttributes, { heelHeight: 'high', bootShaftHeight: 'knee' });
+  assert.deepEqual(plan.candidates[1]!.garmentAttributes, { heelHeight: 'flat' });
+  // 鞋类字段不会留在其他品类上。
+  assert.deepEqual(plan.candidates[2]!.garmentAttributes, { fit: 'loose' });
 });
 
 test('planVisionCandidates keeps suggested layer capability', () => {

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import sharp, { type OverlayOptions } from 'sharp';
-import type { GarmentAttributes } from './garment-attributes.ts';
+import type { GarmentAttributes, GarmentBootShaft, GarmentHeelHeight } from './garment-attributes.ts';
 import type { Category } from './types.ts';
 
 /**
@@ -10,7 +10,7 @@ import type { Category } from './types.ts';
  * 纯本地计算，不调用模型；同一组属性签名相同，可缓存复用。
  */
 
-export type ShapeFamily = 'tops' | 'bottoms' | 'dresses';
+export type ShapeFamily = 'tops' | 'bottoms' | 'dresses' | 'shoes';
 
 export const BLUEPRINT_WIDTH = 720;
 export const BLUEPRINT_HEIGHT = 960;
@@ -70,6 +70,32 @@ const FIT_SCALE: Record<string, number> = { slim: 0.9, regular: 1.02, loose: 1.2
 const FIT_SHOULDER_EXTRA: Record<string, number> = { slim: -4, regular: 4, loose: 16, oversized: 34 };
 const FIT_ORDER = ['slim', 'regular', 'loose', 'oversized'] as const;
 
+/**
+ * 鞋类侧视蓝图的固定画布坐标（720×960）：地面线、鞋头/鞋跟 X、鞋底厚度和腿部参考线。
+ * 鞋跟抬升与靴筒上沿由 heelHeight / bootShaftHeight 映射到像素（见下方两张表）。
+ */
+const SHOE = {
+  groundY: 700,
+  heelX: 190,
+  toeX: 600,
+  soleThickness: 24,
+  heelWidth: 52,
+  legX: 258,
+  ankleGuideY: 600,
+  midCalfGuideY: 460,
+  kneeGuideY: 320,
+  overKneeGuideY: 200,
+} as const;
+
+const SHOE_HEEL_LIFT: Record<GarmentHeelHeight, number> = { flat: 0, low: 18, mid: 46, high: 82 };
+
+const SHOE_SHAFT_TOP_Y: Record<GarmentBootShaft, number> = {
+  ankle: 540,
+  'mid-calf': 460,
+  knee: 320,
+  'over-knee': 200,
+};
+
 export interface ShapeGeometry {
   family: ShapeFamily;
   /** 上装/连衣裙用：肩、胸、腰、下摆半宽和落点。 */
@@ -82,6 +108,10 @@ export interface ShapeGeometry {
   /** 袖子终点；没有袖长/袖口属性时为 undefined（蓝图不替用户决定袖子）。 */
   sleeveEndY?: number;
   silhouette?: string;
+  /** 鞋类用：鞋跟抬升像素（后跟座离地高度）；没有 heelHeight 时为 undefined。 */
+  heelLift?: number;
+  /** 鞋类用：靴筒上沿 Y；没有 bootShaftHeight（或不是靴子）时为 undefined。 */
+  shaftTopY?: number;
   wrap: boolean;
   /** 原始适用字段，供签名和调试。 */
   fields: Partial<GarmentAttributes>;
@@ -91,12 +121,19 @@ export function shapeFamilyOf(categories: Category[]): ShapeFamily | undefined {
   if (categories.includes('dresses')) return 'dresses';
   if (categories.includes('tops') || categories.includes('outwear')) return 'tops';
   if (categories.includes('bottoms')) return 'bottoms';
+  if (categories.includes('shoes')) return 'shoes';
   return undefined;
 }
 
 function applicableFields(family: ShapeFamily, attributes?: GarmentAttributes): Partial<GarmentAttributes> | undefined {
   if (!attributes) return undefined;
   const fields: Partial<GarmentAttributes> = {};
+  if (family === 'shoes') {
+    // 鞋只画鞋跟高度和靴筒高度；fit/下摆/袖子对鞋没有意义。
+    if (attributes.heelHeight) fields.heelHeight = attributes.heelHeight;
+    if (attributes.bootShaftHeight) fields.bootShaftHeight = attributes.bootShaftHeight;
+    return Object.keys(fields).length > 0 ? fields : undefined;
+  }
   if (attributes.fit) fields.fit = attributes.fit;
   if (attributes.silhouette) fields.silhouette = attributes.silhouette;
   if (attributes.hemLandmark) fields.hemLandmark = attributes.hemLandmark;
@@ -121,6 +158,8 @@ export function shapeSignature(categories: Category[], attributes?: GarmentAttri
     fields.hemLandmark ?? '',
     fields.sleeveLength ?? '',
     fields.cuffLandmark ?? '',
+    fields.heelHeight ?? '',
+    fields.bootShaftHeight ?? '',
   ];
   return createHash('sha256').update(tuple.join('|')).digest('hex').slice(0, 16);
 }
@@ -139,6 +178,22 @@ export function shapeGeometryFor(
   if (!family) return undefined;
   const fields = applicableFields(family, attributes);
   if (!fields) return undefined;
+
+  if (family === 'shoes') {
+    return {
+      family,
+      shoulderHalf: 0,
+      bustHalf: 0,
+      waistHalf: 0,
+      hipHalf: 0,
+      hemHalf: 0,
+      hemY: SHOE.groundY,
+      ...(fields.heelHeight ? { heelLift: SHOE_HEEL_LIFT[fields.heelHeight] } : {}),
+      ...(fields.bootShaftHeight ? { shaftTopY: SHOE_SHAFT_TOP_Y[fields.bootShaftHeight] } : {}),
+      wrap: false,
+      fields,
+    };
+  }
 
   const fit = fields.fit;
   const scale = fit ? FIT_SCALE[fit]! : 1.02;
@@ -291,6 +346,57 @@ function bodySvg(): string {
   ].join('\n');
 }
 
+/** 鞋类参考图：地面线 + 踝/小腿中/膝/膝上水平参考线 + 浅灰小腿和侧视脚形。 */
+function shoeGuideSvg(): string {
+  const guides = [SHOE.ankleGuideY, SHOE.midCalfGuideY, SHOE.kneeGuideY, SHOE.overKneeGuideY]
+    .map(
+      (y) =>
+        `<line x1="24" y1="${y}" x2="${BLUEPRINT_WIDTH - 24}" y2="${y}" stroke="#dbe3ee" stroke-width="2" stroke-dasharray="10 8"/>`,
+    )
+    .join('\n');
+  const leg = `<path d="M ${SHOE.legX} 110 L ${SHOE.legX} ${SHOE.ankleGuideY}" fill="none" stroke="#e6e9ee" stroke-width="76" stroke-linecap="round"/>`;
+  const foot = `<path d="M ${SHOE.legX - 38} ${SHOE.ankleGuideY} Q ${SHOE.legX - 44} ${SHOE.groundY - 40} ${SHOE.heelX + 70} ${SHOE.groundY - 16} L ${SHOE.toeX - 60} ${SHOE.groundY - 16} Q ${SHOE.toeX - 10} ${SHOE.groundY - 22} ${SHOE.toeX - 8} ${SHOE.groundY - 48} L ${SHOE.legX + 34} ${SHOE.ankleGuideY - 6} Z" fill="#f3f5f8" stroke="#c7ccd4" stroke-width="5" stroke-linejoin="round"/>`;
+  const ground = `<line x1="24" y1="${SHOE.groundY}" x2="${BLUEPRINT_WIDTH - 24}" y2="${SHOE.groundY}" stroke="#c7ccd4" stroke-width="5"/>`;
+  return [guides, ground, leg, foot].join('\n');
+}
+
+/** 侧视鞋轮廓：鞋头 → 鞋底/足弓 → 鞋跟块（高度 heelLift）→ 后帮或靴筒（上沿 shaftTopY）→ 鞋背 → 鞋头。 */
+function shoePath(geometry: ShapeGeometry): string {
+  const lift = geometry.heelLift ?? 0;
+  const groundY = SHOE.groundY;
+  const sole = SHOE.soleThickness;
+  const heelX = SHOE.heelX;
+  const toeX = SHOE.toeX;
+  const ballX = toeX - 160;
+  const seatX = heelX + SHOE.heelWidth;
+  const collarY = groundY - sole - 112;
+  const vampY = groundY - sole - 96;
+  const toeTopY = groundY - sole - 32;
+  const shaftTopY = geometry.shaftTopY;
+  const parts: string[] = [`M ${n(toeX)} ${n(groundY)}`, `L ${n(ballX)} ${n(groundY)}`];
+  if (lift > 0) {
+    // 足弓从鞋掌上扬到鞋跟座，鞋跟块再落回地面。
+    parts.push(`Q ${n(seatX + 150)} ${n(groundY - lift * 0.55)} ${n(seatX)} ${n(groundY - lift)}`);
+    parts.push(`L ${n(seatX - 6)} ${n(groundY)}`);
+    parts.push(`L ${n(heelX)} ${n(groundY)}`);
+    parts.push(`L ${n(heelX)} ${n(groundY - lift)}`);
+  } else {
+    parts.push(`L ${n(heelX)} ${n(groundY)}`);
+  }
+  if (shaftTopY !== undefined) {
+    parts.push(`L ${n(heelX)} ${n(shaftTopY)}`);
+    parts.push(`L ${n(heelX + 86)} ${n(shaftTopY)}`);
+    parts.push(`L ${n(heelX + 104)} ${n(groundY - sole - 78)}`);
+  } else {
+    parts.push(`L ${n(heelX + 8)} ${n(collarY)}`);
+    parts.push(`L ${n(heelX + 142)} ${n(vampY)}`);
+  }
+  parts.push(`Q ${n(heelX + 250)} ${n(toeTopY)} ${n(toeX - 20)} ${n(toeTopY)}`);
+  parts.push(`L ${n(toeX)} ${n(toeTopY + 18)}`);
+  parts.push('Z');
+  return parts.join(' ');
+}
+
 function topPath(geometry: ShapeGeometry): string {
   const y = BODY.shoulderY;
   const hemY = geometry.hemY;
@@ -342,10 +448,13 @@ function wrapLines(geometry: ShapeGeometry): string {
 }
 
 function garmentSvg(geometry: ShapeGeometry): string {
-  const outline = geometry.family === 'bottoms' ? bottomsPath(geometry) : topPath(geometry);
   const stroke =
     `fill="none" stroke="${OUTLINE_COLOR}" stroke-width="6" stroke-dasharray="${OUTLINE_DASH}" ` +
     'stroke-linejoin="round" stroke-linecap="round"';
+  if (geometry.family === 'shoes') {
+    return [`<path d="${shoePath(geometry)}" ${stroke}/>`, captionSvg()].join('\n');
+  }
+  const outline = geometry.family === 'bottoms' ? bottomsPath(geometry) : topPath(geometry);
   const sleeves =
     geometry.family === 'bottoms'
       ? []
@@ -379,7 +488,7 @@ export function buildShapeBlueprintSvg(input: {
   const svg = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${BLUEPRINT_WIDTH}" height="${BLUEPRINT_HEIGHT}" viewBox="0 0 ${BLUEPRINT_WIDTH} ${BLUEPRINT_HEIGHT}">`,
     `<rect width="100%" height="100%" fill="#ffffff"/>`,
-    bodySvg(),
+    geometry.family === 'shoes' ? shoeGuideSvg() : bodySvg(),
     garmentSvg(geometry),
     '</svg>',
   ].join('\n');

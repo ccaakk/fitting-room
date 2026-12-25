@@ -28,6 +28,24 @@ function makeCase(categories: Array<{ category: Category; blueprint?: boolean }>
   };
 }
 
+test('hasRelayBlueprint is true for shoes with shoe attributes and false otherwise', () => {
+  const highHeels = {
+    asset: { url: 'https://example.com/heels.jpg' },
+    categories: ['shoes'] as Category[],
+    garmentAttributes: { heelHeight: 'high' as const },
+  };
+  const boots = {
+    asset: { url: 'https://example.com/boots.jpg' },
+    categories: ['shoes'] as Category[],
+    garmentAttributes: { bootShaftHeight: 'knee' as const },
+  };
+  assert.equal(hasRelayBlueprint(highHeels), true);
+  assert.equal(hasRelayBlueprint(boots), true);
+  assert.equal(hasRelayBlueprint(garment('shoes')), false);
+  assert.equal(hasRelayBlueprint({ ...garment('shoes'), garmentAttributes: { fit: 'loose' as const } }), false);
+  assert.equal(hasRelayBlueprint(garment('socks')), false);
+});
+
 test('relay stage planner keeps one stage when the full reference set fits in 16 images', () => {
   const testCase = makeCase([
     ...Array.from({ length: 5 }, () => ({ category: 'tops' as const, blueprint: true })),

@@ -1,9 +1,11 @@
 import type { AppConfig, RelayConfig } from './config.ts';
 import { relayVersionParam } from './config.ts';
 import {
+  GARMENT_BOOT_SHAFT_VALUES,
   GARMENT_CUFF_LANDMARK_VALUES,
   GARMENT_DRAPE_VALUES,
   GARMENT_FIT_VALUES,
+  GARMENT_HEEL_HEIGHT_VALUES,
   GARMENT_HEM_LANDMARK_VALUES,
   GARMENT_SILHOUETTE_VALUES,
   GARMENT_SLEEVE_LENGTH_VALUES,
@@ -12,7 +14,7 @@ import {
   describeSilhouetteOverrideEn,
   type GarmentAttributes,
 } from './garment-attributes.ts';
-import { shapeFamilyOf } from './garment-shape-spec.ts';
+import { shapeFamilyOf, type ShapeFamily } from './garment-shape-spec.ts';
 import { asRecord } from './http.ts';
 import {
   buildGeminiImageBody,
@@ -37,9 +39,15 @@ import { describeError } from './http.ts';
  * 不一致时只修这些差异一次，并且只发结果图和蓝图（绝不发旧单品照，避免又被旧剪裁锚住）。
  */
 
-export type ShapeField = 'fit' | 'silhouette' | 'hemLandmark' | 'sleeveLength' | 'cuffLandmark' | 'drape';
-
-const FIELD_ORDER: ShapeField[] = ['fit', 'silhouette', 'hemLandmark', 'sleeveLength', 'cuffLandmark', 'drape'];
+export type ShapeField =
+  | 'fit'
+  | 'silhouette'
+  | 'hemLandmark'
+  | 'sleeveLength'
+  | 'cuffLandmark'
+  | 'drape'
+  | 'heelHeight'
+  | 'bootShaftHeight';
 
 const FIELD_VALUES: Record<ShapeField, readonly string[]> = {
   fit: GARMENT_FIT_VALUES,
@@ -48,6 +56,8 @@ const FIELD_VALUES: Record<ShapeField, readonly string[]> = {
   sleeveLength: GARMENT_SLEEVE_LENGTH_VALUES,
   cuffLandmark: GARMENT_CUFF_LANDMARK_VALUES,
   drape: GARMENT_DRAPE_VALUES,
+  heelHeight: GARMENT_HEEL_HEIGHT_VALUES,
+  bootShaftHeight: GARMENT_BOOT_SHAFT_VALUES,
 };
 
 const FIELD_LABELS: Record<ShapeField, string> = {
@@ -57,6 +67,16 @@ const FIELD_LABELS: Record<ShapeField, string> = {
   sleeveLength: 'Sleeve length',
   cuffLandmark: 'Cuff position',
   drape: 'Fabric drape',
+  heelHeight: 'Heel height',
+  bootShaftHeight: 'Boot shaft height',
+};
+
+/** 每个蓝图家族能画、也能核对的目标字段；鞋只看鞋跟高度和靴筒高度。 */
+const FAMILY_SHAPE_FIELDS: Record<ShapeFamily, readonly ShapeField[]> = {
+  tops: ['fit', 'silhouette', 'hemLandmark', 'sleeveLength', 'cuffLandmark', 'drape'],
+  dresses: ['fit', 'silhouette', 'hemLandmark', 'sleeveLength', 'cuffLandmark', 'drape'],
+  bottoms: ['fit', 'silhouette', 'hemLandmark', 'drape'],
+  shoes: ['heelHeight', 'bootShaftHeight'],
 };
 
 export interface ShapeImage {
@@ -86,7 +106,7 @@ export interface ShapeCheckResult {
   costCny?: number;
 }
 
-/** 只取该品类能画出、也确实填了的版型字段；下装不看袖子。 */
+/** 只取该品类能画出、也确实填了的版型字段；下装不看袖子，鞋只看鞋跟高度和靴筒高度。 */
 export function targetShapeFields(
   categories: Category[],
   attributes?: GarmentAttributes,
@@ -94,8 +114,7 @@ export function targetShapeFields(
   const family = shapeFamilyOf(categories);
   if (!family || !attributes) return [];
   const targets: ShapeTarget[] = [];
-  for (const field of FIELD_ORDER) {
-    if (family === 'bottoms' && (field === 'sleeveLength' || field === 'cuffLandmark')) continue;
+  for (const field of FAMILY_SHAPE_FIELDS[family]) {
     const value = attributes[field];
     if (typeof value === 'string' && FIELD_VALUES[field].includes(value)) {
       targets.push({ field, value });

@@ -92,6 +92,7 @@ function buildBlueprintGarmentPrompt(
 ): string {
   const detail = describeGarmentDetail(subcategory, color, undefined, pattern);
   const category = findSubcategory(subcategory)?.category;
+  const shoes = category === 'shoes';
   const occluded = canReconstructOccludedGarment(attributes, category);
   const visibleParts = describeVisiblePartsEn(attributes?.visibleParts);
   const occluder = occluded ? occluderReferenceEn(attributes) : '';
@@ -105,22 +106,34 @@ function buildBlueprintGarmentPrompt(
         `${detailCount === 1 ? 'Image 3 is a close-up detail photo' : `Images 3-${detailCount + 2} are close-up detail photos`} of the same garment. Use ${detailCount === 1 ? 'it' : 'them'} to reproduce the exact fabric texture, weave or knit, pattern, print, buttons, zipper, trims, stitching and labels ${detailCount === 1 ? 'it shows' : 'they show'}. Where a detail photo and Image 2 show the same detail differently, follow the detail photo. ${detailCount === 1 ? 'It only describes' : 'They only describe'} details: the overall cut comes from Image 1, while colour and design details come from Image 2. Do not copy the background, hands, hangers or props from the detail ${detailCount === 1 ? 'photo' : 'photos'}.`,
       ];
   return [
-    `Draw ${detail} as a clean standalone white-background product photo, using the silhouette blueprint in Image 1 as its exact shape.`,
-    'Image 1 is a geometry guide only: a flat, outline-only line diagram that shows the target width, length, shoulder seam position, sleeve length and where the hem and cuffs land on a simple body diagram. It has no colour, fabric, texture, shading or folds and is not the garment. Copy only its outer silhouette proportions from Image 1; do not reproduce the body diagram, guide lines, labels, caption or any text from Image 1 in the output, and do not render the garment as a flat or vector-like shape.',
+    shoes
+      ? `Draw ${detail} as a clean standalone white-background product photo, using the side-view shoe blueprint in Image 1 as its exact shape.`
+      : `Draw ${detail} as a clean standalone white-background product photo, using the silhouette blueprint in Image 1 as its exact shape.`,
+    shoes
+      ? 'Image 1 is a geometry guide only: a flat, outline-only side-view line diagram of a shoe that shows the toe shape, sole thickness, heel height and boot shaft height, next to a simple grey leg and ground guide. It has no colour, fabric, texture, shading or folds and is not the shoe. Copy only its outer silhouette proportions from Image 1; do not reproduce the grey leg, ground line, guide lines, labels, caption or any text from Image 1 in the output, and do not render the shoes as a flat or vector-like shape.'
+      : 'Image 1 is a geometry guide only: a flat, outline-only line diagram that shows the target width, length, shoulder seam position, sleeve length and where the hem and cuffs land on a simple body diagram. It has no colour, fabric, texture, shading or folds and is not the garment. Copy only its outer silhouette proportions from Image 1; do not reproduce the body diagram, guide lines, labels, caption or any text from Image 1 in the output, and do not render the garment as a flat or vector-like shape.',
     occluded
       ? `Image 2 shows only the visible parts of this garment${visibleParts ? ` (${visibleParts})` : ''}, with ${occluder || 'other clothing or the wearer'} covering the rest.`
-      : 'Image 2 shows the garment itself; if a person is wearing or holding it, remove the person, hands, body, other clothing and the background completely.',
+      : shoes
+        ? 'Image 2 shows the shoes themselves; if a person is wearing or holding them, remove the person, feet, legs, hands, other clothing and the background completely.'
+        : 'Image 2 shows the garment itself; if a person is wearing or holding it, remove the person, hands, body, other clothing and the background completely.',
     occluded
       ? 'Reconstruct a complete, coherent garment, inferring the hidden portions only from the material, colour, construction and design shown in the visible parts of Image 2.'
-      : 'Keep only this single garment.',
+      : shoes
+        ? 'Keep only this single pair of shoes.'
+        : 'Keep only this single garment.',
     ...(template ? [garmentStructureTemplateLine(template)] : []),
     ...(hint
       ? [
           `USER NOTES FOR THE HIDDEN PARTS — the user knows this garment and may be adding their own judgment: "${hint}". Apply these notes to the portions covered in Image 2 and treat them as authoritative over guesses from the visible parts. They do not override clear evidence in Image 2: keep every visible colour and design detail exactly as shown, and do not add features the notes do not ask for.`,
         ]
       : []),
-    'Image 2 is the reference photo of the actual garment. Take colour, pattern, print, buttons, zipper, collar, fabric texture, weave or knit, thickness, natural folds and every design detail from Image 2; do not redesign them. The overall cut comes from Image 1, not from Image 2. Render the garment as real cloth with natural folds and drape, never flat like the diagram.',
-    'LENGTH AND SILHOUETTE OVERRIDE — Image 1\'s outline is deliberate even when it is unusually long for the garment type (for example a hoodie with its hem at mid-calf). Reproduce its full length exactly: do not shorten it to the usual length for this garment type, and do not let the cut or length of the garment in Image 2 pull it back to a standard hip-length or knee-length version.',
+    shoes
+      ? 'Image 2 is the reference photo of the actual shoes. Take colour, pattern, print, material, texture, stitching, laces, buckles, zips, soles and every design detail from Image 2; do not redesign them. The overall shape, heel height and boot shaft height come from Image 1, not from Image 2. Render the shoes as real, three-dimensional footwear, never flat like the diagram.'
+      : 'Image 2 is the reference photo of the actual garment. Take colour, pattern, print, buttons, zipper, collar, fabric texture, weave or knit, thickness, natural folds and every design detail from Image 2; do not redesign them. The overall cut comes from Image 1, not from Image 2. Render the garment as real cloth with natural folds and drape, never flat like the diagram.',
+    shoes
+      ? 'HEIGHT AND SILHOUETTE OVERRIDE — Image 1\'s outline is deliberate: draw the heel at exactly the heel height shown and, for boots, the shaft ending at exactly the height shown. Do not flatten a heel, shorten a boot shaft, or let the shoes in Image 2 pull the outline back to a standard version.'
+      : 'LENGTH AND SILHOUETTE OVERRIDE — Image 1\'s outline is deliberate even when it is unusually long for the garment type (for example a hoodie with its hem at mid-calf). Reproduce its full length exactly: do not shorten it to the usual length for this garment type, and do not let the cut or length of the garment in Image 2 pull it back to a standard hip-length or knee-length version.',
     ...(shapeInstructions.length > 0
       ? [
           'GARMENT SHAPE AND DRAPE — apply these together with the Image 1 silhouette:',
@@ -129,7 +142,9 @@ function buildBlueprintGarmentPrompt(
         ]
       : []),
     ...detailBlock,
-    'Show it flat-laid or naturally standing upright, front view, centered, filling about 80% of the frame, with realistic fabric weight and natural folds.',
+    shoes
+      ? 'Show the pair of shoes side by side in side view or a slight three-quarter angle, standing on an invisible ground line, centered, filling about 80% of the frame.'
+      : 'Show it flat-laid or naturally standing upright, front view, centered, filling about 80% of the frame, with realistic fabric weight and natural folds.',
     ...(occluded
       ? [
           'The garment covering it is NOT part of this garment. Never copy the covering garment\'s colour, knit or fabric texture, collar, cuffs or shape; the result must be this garment itself, not the covering garment or a hybrid.',
@@ -160,8 +175,8 @@ export function buildGarmentPrompt(
   const detail = describeGarmentDetail(subcategory, color, undefined, options.pattern);
   const shape = describeGarmentShapeInstructionsEn(attributes);
   const category = findSubcategory(subcategory)?.category;
-  // 围巾 / 领带只谈尺寸与宽度，不提肩缝、袖长、下摆这类上衣措辞。
-  const accessoryShape = category === 'scarves' || category === 'ties';
+  // 围巾 / 领带只谈尺寸与宽度，鞋只谈鞋跟/靴筒，不提肩缝、袖长、下摆这类上衣措辞。
+  const accessoryShape = category === 'scarves' || category === 'ties' || category === 'shoes';
   const occluded = canReconstructOccludedGarment(attributes, category);
   const visibleParts = describeVisiblePartsEn(attributes?.visibleParts);
   const occluder = occluded ? occluderReferenceEn(attributes) : '';

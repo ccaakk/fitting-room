@@ -79,6 +79,14 @@ export type GarmentTieWidth = (typeof GARMENT_TIE_WIDTH_VALUES)[number];
 export const GARMENT_TIE_LENGTH_VALUES = ['short', 'standard', 'long'] as const;
 export type GarmentTieLength = (typeof GARMENT_TIE_LENGTH_VALUES)[number];
 
+/** 鞋跟高度：平底 / 低跟 / 中跟 / 高跟。 */
+export const GARMENT_HEEL_HEIGHT_VALUES = ['flat', 'low', 'mid', 'high'] as const;
+export type GarmentHeelHeight = (typeof GARMENT_HEEL_HEIGHT_VALUES)[number];
+
+/** 靴筒高度：靴筒上沿落在腿上的位置（只对靴子有意义）。 */
+export const GARMENT_BOOT_SHAFT_VALUES = ['ankle', 'mid-calf', 'knee', 'over-knee'] as const;
+export type GarmentBootShaft = (typeof GARMENT_BOOT_SHAFT_VALUES)[number];
+
 /** 细分缺省筒长：只用于推断袜类叠穿顺序，不会写进衣柜属性。 */
 export const SOCK_LENGTH_DEFAULTS: Readonly<Record<string, GarmentSockLength>> = {
   tights: 'waist',
@@ -102,7 +110,7 @@ export function sockLayerRankOf(subcategory: string | undefined, attributes?: Ga
   return GARMENT_SOCK_LENGTH_VALUES.indexOf(length);
 }
 
-/** 会按品类裁剪的版型 / 袜类 / 围巾 / 领带属性字段（不含层次和通用元信息）。 */
+/** 会按品类裁剪的版型 / 袜类 / 围巾 / 领带 / 鞋类属性字段（不含层次和通用元信息）。 */
 export const GARMENT_ATTRIBUTE_FIELD_KEYS = [
   'fit',
   'silhouette',
@@ -117,6 +125,8 @@ export const GARMENT_ATTRIBUTE_FIELD_KEYS = [
   'scarfWidth',
   'tieWidth',
   'tieLength',
+  'heelHeight',
+  'bootShaftHeight',
 ] as const;
 export type GarmentAttributeField = (typeof GARMENT_ATTRIBUTE_FIELD_KEYS)[number];
 
@@ -132,8 +142,9 @@ const BOTTOM_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = ['fit', 'silho
 const SOCK_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = ['sockLength', 'sockSheerness', 'sockStyle'];
 const SCARF_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = ['scarfLength', 'scarfWidth'];
 const TIE_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = ['tieWidth', 'tieLength'];
+const SHOE_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = ['heelHeight', 'bootShaftHeight'];
 
-/** 各品类可用的属性字段；鞋、帽、包、眼镜、首饰没有版型字段，围巾和领带只有尺寸字段。 */
+/** 各品类可用的属性字段；帽、包、眼镜、首饰没有版型字段，围巾和领带只有尺寸字段，鞋只有鞋跟高度和靴筒高度。 */
 export function applicableGarmentAttributeFields(category: Category | undefined): readonly GarmentAttributeField[] {
   if (!category) return [];
   if (
@@ -148,6 +159,7 @@ export function applicableGarmentAttributeFields(category: Category | undefined)
   if (category === 'socks') return SOCK_ATTRIBUTE_FIELDS;
   if (category === 'scarves') return SCARF_ATTRIBUTE_FIELDS;
   if (category === 'ties') return TIE_ATTRIBUTE_FIELDS;
+  if (category === 'shoes') return SHOE_ATTRIBUTE_FIELDS;
   return [];
 }
 
@@ -239,6 +251,9 @@ export interface GarmentAttributes {
   /** 领带专属：带身宽度与带尖落点；其他品类不保存。 */
   tieWidth?: GarmentTieWidth;
   tieLength?: GarmentTieLength;
+  /** 鞋类专属：鞋跟高度与靴筒高度（靴筒高度只对靴子有意义）；其他品类不保存。 */
+  heelHeight?: GarmentHeelHeight;
+  bootShaftHeight?: GarmentBootShaft;
   /** 识别时看到的层次 / 默认优先层次。 */
   layer?: GarmentLayer;
   /** 可穿层次能力；只有多个层次时才保存，缺省时按 layer 或品类默认单层处理。 */
@@ -304,6 +319,10 @@ export function parseGarmentAttributes(raw: unknown): GarmentAttributes | undefi
   if (tieWidth !== undefined) attrs.tieWidth = tieWidth;
   const tieLength = pickEnum(record.tieLength, GARMENT_TIE_LENGTH_VALUES);
   if (tieLength !== undefined) attrs.tieLength = tieLength;
+  const heelHeight = pickEnum(record.heelHeight, GARMENT_HEEL_HEIGHT_VALUES);
+  if (heelHeight !== undefined) attrs.heelHeight = heelHeight;
+  const bootShaftHeight = pickEnum(record.bootShaftHeight, GARMENT_BOOT_SHAFT_VALUES);
+  if (bootShaftHeight !== undefined) attrs.bootShaftHeight = bootShaftHeight;
   const layer = pickEnum(record.layer, GARMENT_LAYER_VALUES);
   if (layer !== undefined) attrs.layer = layer;
 
@@ -561,6 +580,20 @@ const TIE_LENGTH_PHRASES: Record<GarmentTieLength, string> = {
   long: 'tip ends below the waistband',
 };
 
+const HEEL_HEIGHT_PHRASES: Record<GarmentHeelHeight, string> = {
+  flat: 'flat heel',
+  low: 'low heel',
+  mid: 'mid-height heel',
+  high: 'high heel',
+};
+
+const BOOT_SHAFT_PHRASES: Record<GarmentBootShaft, string> = {
+  ankle: 'ankle-high boot shaft',
+  'mid-calf': 'mid-calf boot shaft',
+  knee: 'knee-high boot shaft',
+  'over-knee': 'over-knee boot shaft',
+};
+
 /** 英文版型短语，供单品图重生成和试衣提示词共用；没有可描述字段时返回空串。 */
 export function describeGarmentAttributesEn(attrs: GarmentAttributes | undefined): string {
   if (!attrs) return '';
@@ -578,6 +611,8 @@ export function describeGarmentAttributesEn(attrs: GarmentAttributes | undefined
   if (attrs.scarfWidth) phrases.push(SCARF_WIDTH_PHRASES[attrs.scarfWidth]);
   if (attrs.tieWidth) phrases.push(TIE_WIDTH_PHRASES[attrs.tieWidth]);
   if (attrs.tieLength) phrases.push(TIE_LENGTH_PHRASES[attrs.tieLength]);
+  if (attrs.heelHeight) phrases.push(HEEL_HEIGHT_PHRASES[attrs.heelHeight]);
+  if (attrs.bootShaftHeight) phrases.push(BOOT_SHAFT_PHRASES[attrs.bootShaftHeight]);
   return phrases.join(', ');
 }
 
@@ -686,6 +721,20 @@ const TIE_LENGTH_INSTRUCTIONS: Record<GarmentTieLength, string> = {
   long: 'This is a long tie: with the knot seated at the shirt collar, the tip ends below the waistband, hanging over the front of the lower garment; when the tie is worn loose with the knot lowered, it sits even lower.',
 };
 
+const HEEL_HEIGHT_INSTRUCTIONS: Record<GarmentHeelHeight, string> = {
+  flat: 'It has a flat sole: the heel is no higher than the toe and the whole sole rests on the ground.',
+  low: 'It has a low heel about 2–3 cm high: the back of the shoe is only slightly raised off the ground.',
+  mid: 'It has a mid-height heel about 5–6 cm high: the heel is clearly raised, and the sole slopes down toward the toe.',
+  high: 'It has a high heel about 8–10 cm high: the heel lifts the back of the foot well off the ground, and the shoe slopes clearly down toward the toes.',
+};
+
+const BOOT_SHAFT_INSTRUCTIONS: Record<GarmentBootShaft, string> = {
+  ankle: 'The boot shaft ends at the ankle bone, just above the foot.',
+  'mid-calf': 'The boot shaft ends at mid-calf, halfway between the ankle and the knee.',
+  knee: 'The boot shaft ends at the knee, just below the kneecap.',
+  'over-knee': 'The boot shaft rises above the knee onto the lower thigh.',
+};
+
 /**
  * 具体到画面几何的版型要求（试衣和单品图重生共用）。相比 "boxy cut" 这类标签，
  * 逐条写清宽度、肩线、下摆落点，图生图模型才更可能按文字而不是参考图像素走。
@@ -706,6 +755,8 @@ export function describeGarmentShapeInstructionsEn(attrs: GarmentAttributes | un
   if (attrs.scarfWidth) lines.push(SCARF_WIDTH_INSTRUCTIONS[attrs.scarfWidth]);
   if (attrs.tieWidth) lines.push(TIE_WIDTH_INSTRUCTIONS[attrs.tieWidth]);
   if (attrs.tieLength) lines.push(TIE_LENGTH_INSTRUCTIONS[attrs.tieLength]);
+  if (attrs.heelHeight) lines.push(HEEL_HEIGHT_INSTRUCTIONS[attrs.heelHeight]);
+  if (attrs.bootShaftHeight) lines.push(BOOT_SHAFT_INSTRUCTIONS[attrs.bootShaftHeight]);
   return lines;
 }
 

@@ -266,6 +266,46 @@ test('scarf and tie size attributes are parsed, filtered and described per categ
   assert.ok(tieLines.some((line) => /worn loose with the knot lowered/.test(line)));
 });
 
+test('shoe attributes are parsed, filtered and described per category', () => {
+  assert.deepEqual(applicableGarmentAttributeFields('shoes'), ['heelHeight', 'bootShaftHeight']);
+
+  assert.deepEqual(
+    parseGarmentAttributes({ heelHeight: 'high', bootShaftHeight: 'knee', fit: 'loose', silhouette: 'bogus' }),
+    { heelHeight: 'high', bootShaftHeight: 'knee', fit: 'loose' },
+  );
+  assert.deepEqual(parseGarmentAttributes({ heelHeight: 'bogus', bootShaftHeight: 'mid' }), undefined);
+
+  // 鞋只保留鞋跟高度和靴筒高度，服装字段丢掉；其他品类不保留鞋类字段。
+  assert.deepEqual(
+    filterGarmentAttributesByCategory(
+      { heelHeight: 'high', bootShaftHeight: 'knee', fit: 'loose', sockLength: 'ankle', occluded: true },
+      'shoes',
+    ),
+    { heelHeight: 'high', bootShaftHeight: 'knee', occluded: true },
+  );
+  assert.deepEqual(filterGarmentAttributesByCategory({ heelHeight: 'flat', fit: 'loose' }, 'tops'), { fit: 'loose' });
+
+  // 保存前规范化：靴子保留鞋类属性，丢掉版型与层次字段。
+  assert.deepEqual(
+    normalizeWardrobeInput({
+      subcategory: 'boots',
+      garmentAttributes: { heelHeight: 'low', bootShaftHeight: 'mid-calf', fit: 'loose', layer: 0 },
+    }).garmentAttributes,
+    { heelHeight: 'low', bootShaftHeight: 'mid-calf' },
+  );
+
+  // 英文短语。
+  assert.equal(
+    describeGarmentAttributesEn({ heelHeight: 'high', bootShaftHeight: 'knee' }),
+    'high heel, knee-high boot shaft',
+  );
+
+  // 形状整句：鞋跟高度说明离地程度，靴筒高度说明上沿落点。
+  const shoeLines = describeGarmentShapeInstructionsEn({ heelHeight: 'high', bootShaftHeight: 'knee' });
+  assert.ok(shoeLines.some((line) => /It has a high heel about 8–10 cm high/.test(line)));
+  assert.ok(shoeLines.some((line) => /The boot shaft ends at the knee, just below the kneecap/.test(line)));
+});
+
 test('wardrobe input keeps, omits and clears garment attributes', () => {
   assert.deepEqual(
     normalizeWardrobeInput({ subcategory: 'shirt', garmentAttributes: { fit: 'loose', layer: 0, junk: 'x' } }).garmentAttributes,

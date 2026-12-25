@@ -454,6 +454,67 @@ test('garment blueprint prompt forces an unusually long outline (mid-calf hoodie
   assert.doesNotMatch(prompt, /overrides the cut visible in Image 1/);
 });
 
+test('shoe blueprint prompt uses side-view wording with heel and boot shaft height', () => {
+  const prompt = buildGarmentPrompt(
+    'boots',
+    '黑色',
+    { heelHeight: 'high', bootShaftHeight: 'knee' },
+    0,
+    { blueprint: true },
+  );
+  assert.match(prompt, /a pair of boots in "黑色"/);
+  assert.match(prompt, /side-view shoe blueprint in Image 1/);
+  assert.match(prompt, /toe shape, sole thickness, heel height and boot shaft height/);
+  assert.match(prompt, /HEIGHT AND SILHOUETTE OVERRIDE — Image 1's outline is deliberate/);
+  assert.match(prompt, /Show the pair of shoes side by side in side view or a slight three-quarter angle/);
+  assert.match(prompt, /The boot shaft ends at the knee/);
+  assert.match(prompt, /It has a high heel about 8–10 cm high/);
+  assert.doesNotMatch(prompt, /shoulder seam position/);
+  assert.doesNotMatch(prompt, /where the hem and cuffs land/);
+
+  // 没有蓝图走普通路径时，鞋也不提肩缝 / 袖长 / 下摆。
+  const fallback = buildGarmentPrompt('sneakers', '白色', { heelHeight: 'flat' });
+  assert.match(fallback, /GARMENT SIZE AND PROPORTIONS — HIGHEST PRIORITY/);
+  assert.match(fallback, /It has a flat sole/);
+  assert.doesNotMatch(fallback, /shoulder seam position/);
+  assert.doesNotMatch(fallback, /GARMENT FIT AND SHAPE — HIGHEST PRIORITY/);
+});
+
+test('garment generation builds a shoe blueprint for boots with shoe attributes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-garment-shoe-blueprint-'));
+  try {
+    const generated = await tinyJpeg();
+    const bodies: Array<Record<string, unknown>> = [];
+    const outcome = await runGarmentImageGeneration({
+      image: await tinyJpeg(),
+      subcategory: 'boots',
+      color: '黑色',
+      garmentAttributes: { heelHeight: 'high', bootShaftHeight: 'knee' },
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (_config, body): Promise<ProviderRunResult> => {
+        bodies.push(body);
+        return {
+          status: 'succeeded',
+          providerTaskId: 'task-shoe-g1',
+          resultUrl: `data:image/jpeg;base64,${generated.toString('base64')}`,
+          totalLatencyMs: 10,
+        };
+      },
+    });
+    assert.equal(outcome.record.status, 'succeeded');
+    const body = bodies[0]!;
+    assert.match(body.prompt as string, /side-view shoe blueprint in Image 1/);
+    const images = (body.params as { images: string[] }).images;
+    assert.equal(images.length, 2);
+    assert.equal(images[0]!.startsWith('data:image/png;base64,'), true);
+    assert.ok(existsSync(join(dir, outcome.record.runId, 'shape-blueprint.png')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('buildGarmentRequest puts the blueprint first, then the source photo, then detail photos', () => {
   const blueprint = { bytes: Buffer.from([9, 9, 9]), mime: 'image/png' };
   const source = { bytes: Buffer.from([1, 2, 3]), mime: 'image/jpeg' };

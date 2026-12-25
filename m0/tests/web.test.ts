@@ -1467,6 +1467,7 @@ test('preview server serves bootstrap, media whitelist and tryon', async () => {
     assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.hats, []);
     assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.scarves, ['scarfLength', 'scarfWidth']);
     assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.ties, ['tieWidth', 'tieLength']);
+    assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.shoes, ['heelHeight', 'bootShaftHeight']);
     assert.ok(bootstrap.json.catalog.attributeFieldsByCategory.tops.includes('sleeveLength'));
     // 前端用同一份筒长配置推断袜子叠穿顺序。
     assert.deepEqual(bootstrap.json.catalog.sockLayering, {

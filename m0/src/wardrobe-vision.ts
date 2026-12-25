@@ -3,9 +3,11 @@ import { join } from 'node:path';
 import sharp from 'sharp';
 import { visionEstimateCostCny, type AppConfig } from './config.ts';
 import {
+  GARMENT_BOOT_SHAFT_VALUES,
   GARMENT_CUFF_LANDMARK_VALUES,
   GARMENT_DRAPE_VALUES,
   GARMENT_FIT_VALUES,
+  GARMENT_HEEL_HEIGHT_VALUES,
   GARMENT_HEM_LANDMARK_VALUES,
   GARMENT_SILHOUETTE_VALUES,
   GARMENT_SLEEVE_LENGTH_VALUES,
@@ -126,8 +128,9 @@ export function buildVisionPrompt(): string {
     `- For items in the 袜子 group only: "sockLength" (where the sock or stocking top ends on the leg), one of ${single(GARMENT_SOCK_LENGTH_VALUES)}; "sockSheerness" (how much skin shows through), one of ${single(GARMENT_SOCK_SHEERNESS_VALUES)}; "sockStyle", one of ${single(GARMENT_SOCK_STYLE_VALUES)}.`,
     `- For items in the 围巾 group only: "scarfLength" (where the hanging ends reach when the scarf hangs freely around the neck), one of ${single(GARMENT_SCARF_LENGTH_VALUES)}; "scarfWidth" (the width of the fabric), one of ${single(GARMENT_SCARF_WIDTH_VALUES)}.`,
     `- For items in the 领带 group only: "tieWidth" (the width of the blade), one of ${single(GARMENT_TIE_WIDTH_VALUES)}; "tieLength" (where the tip ends when the knot sits at the collar), one of ${single(GARMENT_TIE_LENGTH_VALUES)}.`,
-    'Never output fit, silhouette, hemLandmark, sleeveLength, cuffLandmark or drape for items in the 袜子 group, and never output sockLength, sockSheerness or sockStyle for any other group. Never output scarfLength or scarfWidth for items outside the 围巾 group, and never output tieWidth or tieLength for items outside the 领带 group. Shoes, hats, bags, glasses and jewelry have no shape attributes: output only occluded / visibleParts when relevant.',
-    'Only include fit, silhouette, hemLandmark, sleeveLength, cuffLandmark, drape, sockLength, sockSheerness, sockStyle, scarfLength, scarfWidth, tieWidth and tieLength when that part of the garment is clearly visible enough to judge. Omit any attribute you cannot see; never guess typical proportions from the category. "layers" is the exception: it is an editable capability suggestion based on garment type, so still suggest it for tops and outerwear when the garment type is clear. An occluded inner garment usually has only layer/layers, occluded and visibleParts.',
+    `- For items in the 鞋 group only: "heelHeight" (how high the heel is), one of ${single(GARMENT_HEEL_HEIGHT_VALUES)}; "bootShaftHeight" (where the top of the boot shaft ends on the leg; boots only), one of ${single(GARMENT_BOOT_SHAFT_VALUES)}.`,
+    'Never output fit, silhouette, hemLandmark, sleeveLength, cuffLandmark or drape for items in the 袜子 group, and never output sockLength, sockSheerness or sockStyle for any other group. Never output scarfLength or scarfWidth for items outside the 围巾 group, and never output tieWidth or tieLength for items outside the 领带 group. Never output heelHeight or bootShaftHeight for items outside the 鞋 group. Hats, bags, glasses and jewelry have no shape attributes, and shoes have only heelHeight and bootShaftHeight: output only occluded / visibleParts for them when relevant.',
+    'Only include fit, silhouette, hemLandmark, sleeveLength, cuffLandmark, drape, sockLength, sockSheerness, sockStyle, scarfLength, scarfWidth, tieWidth, tieLength, heelHeight and bootShaftHeight when that part of the garment is clearly visible enough to judge. Omit any attribute you cannot see; never guess typical proportions from the category. "layers" is the exception: it is an editable capability suggestion based on garment type, so still suggest it for tops and outerwear when the garment type is clear. An occluded inner garment usually has only layer/layers, occluded and visibleParts.',
     'For a scarf or tie, give a length only when the hanging ends or the tie tip are visible enough to judge where they land: if the scarf is knotted, tucked, covered or cut off by the frame, omit "scarfLength"; if the tie tip is hidden or cut off by the frame, omit "tieLength". Width can be given whenever the fabric or blade is clearly visible.',
     'Example legwear item, only when sheer hosiery is actually visible: {"subcategory":"tights","color":"肉色","bbox":[320,420,680,920],"garmentAttributes":{"sockLength":"waist","sockSheerness":"sheer","sockStyle":"plain"}}.',
     'When "subject"."type" is "person", also describe the main person\'s body pose/action in an "action" object:',
