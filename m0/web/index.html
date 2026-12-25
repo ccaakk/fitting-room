@@ -429,11 +429,11 @@
           <input type="file" id="model-photo" accept="image/jpeg,image/png,image/webp" />
         </label>
         <ul class="model-import-tips">
-          <li>全身照，正面或背面均可：画面里的主体人物（最靠前、最居中的人物）从头顶到双脚（含鞋底）完整入镜，不要裁切，也不要被前景物遮挡；手插兜、背手或被身体遮住不影响。画面里可以有其他人，只要主体人物完整即可。</li>
+          <li>全身照，正面或背面均可：画面里的主体人物（最靠前、最突出的人物）要能从头到脚辨认，头部、身体和腿脚都在画面内；半身照、截掉头部或画面到小腿/脚踝以上截断的照片不行。发梢或鞋底贴边、长裤长裙遮住脚、手插兜/背手、多人同框、镜中倒影、背景路人都不影响。</li>
           <li>光线均匀、背景干净，照片越清晰越容易保持长相和体型。</li>
           <li>JPEG / PNG / WebP，不超过 10MB。照片只存本机；导入校验、试衣或生成姿势时会发给中转服务。</li>
         </ul>
-        <p class="hint">提交时会调用视觉模型校验主体人物是否全身入镜；校验不通过、无法确认或未配置视觉模型时不会保存。</p>
+        <p class="hint">提交时会调用视觉模型校验主体人物是否能从头到脚辨认（只拦截明显不完整的照片）；校验不通过、无法确认或未配置视觉模型时不会保存。</p>
         <div id="model-import-preview" class="model-import-preview" hidden></div>
         <label class="model-preserve-field">保真关键词（可选）
           <textarea id="model-preserve-prompt" maxlength="200" rows="2" placeholder="例如：不要改动脸型和五官；不要美颜磨皮；不要瘦脸瘦身；保持真实身材比例"></textarea>
@@ -511,7 +511,7 @@
       </div>
       <section class="import-pose" aria-labelledby="pose-import-title">
         <h3 class="import-pose-title" id="pose-import-title">或者：从手机导入照片</h3>
-        <p class="hint">拍照或从相册选一张，校验通过后成为该模特的新姿势，可用来试衣、可删除，也不改动原始全身照。要求画面主体人物全身入镜：从头顶到双脚（含鞋底）完整入镜，不要裁切或遮挡，手插兜不影响，背面也可以；画面里可以有其他人，但主体人物必须完整。校验会调用视觉模型并计一次视觉费用，不通过或无法确认时不会导入。请确认是同一位模特本人。</p>
+        <p class="hint">拍照或从相册选一张，校验通过后成为该模特的新姿势，可用来试衣、可删除，也不改动原始全身照。要求画面主体人物能从头到脚辨认即可：半身照、截掉头部或腿脚的照片不行；发梢/鞋底贴边、长裤长裙遮脚、手插兜、背面、多人同框、镜中倒影都不影响。校验会调用视觉模型并计一次视觉费用，不通过或无法确认时不会导入。请确认是同一位模特本人。</p>
         <p class="hint" id="pose-import-studio-note" hidden>棚拍模特的导入照片不会变成白底，也不会替换已有的白底默认姿势，只作为额外姿势并列显示。</p>
         <label class="import-pose-picker">选择或拍摄照片
           <input type="file" id="pose-import-file" accept="image/*" />

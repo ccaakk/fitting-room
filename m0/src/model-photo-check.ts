@@ -43,22 +43,23 @@ export type ModelPhotoCheckFn = (input: ModelPhotoCheckInput) => Promise<ModelPh
 
 const PHOTO_CHECK_PROMPT = [
   'You are checking whether an uploaded photo is usable as a full-body model or pose reference for a virtual fitting room.',
+  'Be lenient: ordinary phone full-body photos are acceptable. The goal is to block clearly incomplete photos (for example half-body shots, a missing head, or a frame that ends above the ankles), not to require studio perfection.',
   'Return strict JSON only:',
   '{"personCount": <integer>, "headInFrame": <boolean>, "upperBodyInFrame": <boolean>, "lowerBodyInFrame": <boolean>, "feetInFrame": <boolean>, "fullBodyInFrame": <boolean>, "issues": [<issue codes>], "headBox": [x0,y0,x1,y1] or null}',
   'Rules:',
-  '- personCount is the total number of clearly visible people; ignore tiny distant background passersby. More than one person is allowed.',
-  '- Identify the main subject: the largest, most central person in the foreground. Judge only the main subject; other people in the background or near the edges do not matter, even if they are cropped or partly out of frame. If no single main subject can be determined, set the related fields to false.',
-  '- headInFrame: the main subject\'s whole head, from the top of the hair to the chin, is inside the frame.',
-  '- upperBodyInFrame: the main subject\'s shoulders, torso, waist and hips are fully inside the frame.',
-  '- lowerBodyInFrame: the main subject\'s hips, legs and knees are fully inside the frame.',
-  '- feetInFrame: the main subject\'s both feet or shoes, including the soles, are fully inside the frame.',
-  '- A body part is true only when it is completely inside the frame and not cut off by any image edge or hidden by foreground objects. Merely seeing a small part of it is not enough.',
-  '- fullBodyInFrame: true only when the entire main subject from the top of the head to the bottom of both feet or shoes is inside the frame.',
+  '- personCount is the total number of clearly visible real people; ignore tiny distant background passersby. More than one person is allowed.',
+  '- Identify the main subject: the largest, most prominent person in the foreground. Judge only the main subject; other people in the background or near the edges do not matter, even if they are cropped or partly out of frame. Ignore mirror reflections, people in posters, photos or screens, and background passersby; do not treat reflections as extra people or let them make the main subject unclear.',
+  '- headInFrame: true when the main subject\'s head and face are visible; the top of the hair may touch or be slightly cropped by the top edge.',
+  '- upperBodyInFrame: true when the main subject\'s shoulders and torso are visible; arms or hands may be cropped or hidden.',
+  '- lowerBodyInFrame: true when the main subject\'s hips and legs are visible down to the ankles or feet; long pants and long skirts are fine.',
+  '- feetInFrame: true when the main subject\'s feet or shoes are visible, or clearly extend under long pants or a skirt; soles touching or slightly cropped by the bottom edge, wide-leg pants covering part of the shoes, or one foot hidden behind the other still count as true. Only false when the frame clearly cuts off at or above the ankles and no feet are visible at all.',
+  '- fullBodyInFrame: true when the main subject is recognizable from head to feet overall, even if hair tips or soles are slightly cropped or the person is small in the scene. Only false when a major body region is clearly missing (for example half-body, head out of frame, or the frame ends above the ankles).',
+  '- Set a part field to false only when that major body region is clearly missing or clearly cut off. Do not reject for minor edge cropping, blur, background clutter, other people, mirror reflections, hands, footwear coverage, or a non-studio setting.',
+  '- Do not guess about whether a major body region is missing; when in doubt about fine details such as soles, hair tips or hands, prefer true.',
   '- Hands and fingers do not need to be fully visible: hands in pockets, behind the back, or naturally hidden by the body do not make the photo invalid.',
   '- The main subject may face the camera or show their back.',
-  '- If you are not sure, do not guess: set the related field to false and list the issue.',
   '- issues: choose any that apply from ["no-person","head-incomplete","upper-body-incomplete","lower-body-incomplete","feet-incomplete","body-incomplete"].',
-  '- headBox: [x0,y0,x1,y1] on a 0-1000 normalized scale tightly covering the entire head of the main subject from the top of the hair to the chin and both sides of the face; otherwise null.',
+  '- headBox: [x0,y0,x1,y1] on a 0-1000 normalized scale tightly covering the head of the main subject from the top of the hair to the chin and both sides of the face; otherwise null.',
 ].join('\n');
 
 function extractJsonObject(content: string): Record<string, unknown> | undefined {
@@ -104,10 +105,10 @@ const PART_ISSUE_MESSAGES: Record<ModelPhotoIssueCode, string> = {
 
 function rejectedMessage(issues: ModelPhotoIssueCode[]): string {
   if (issues.includes('no-person')) {
-    return '照片未导入：画面里没有看到清晰的人物。请上传一位主体人物从头到脚完整入镜的全身照。';
+    return '照片未导入：画面里没有看到清晰的人物。请上传主体人物从头部到脚部能完整辨认的全身照。';
   }
   const reasons = issues.map((code) => PART_ISSUE_MESSAGES[code]).join('、');
-  return `照片未导入：${reasons}。请让主体人物从头到脚完整入镜，不要裁切或遮挡后重试。`;
+  return `照片未导入：${reasons}。请上传主体人物从头部到脚部能完整辨认的全身照，不要裁掉头部或脚部后重试。`;
 }
 
 type ParsedVerdict =
@@ -146,17 +147,19 @@ function decide(
     const issues: ModelPhotoIssueCode[] = ['no-person'];
     return { status: 'rejected', issues, message: rejectedMessage(issues) };
   }
+  if (parsed.fullBody) {
+    return {
+      status: 'passed',
+      imageSize,
+      ...(parsed.headBox ? { headBox: parsed.headBox } : {}),
+    };
+  }
   const issues: ModelPhotoIssueCode[] = [];
   for (const [code, inFrame] of Object.entries(parsed.parts) as Array<[ModelPhotoIssueCode, boolean]>) {
     if (!inFrame) issues.push(code);
   }
-  if (issues.length === 0 && !parsed.fullBody) issues.push('body-incomplete');
-  if (issues.length > 0) return { status: 'rejected', issues, message: rejectedMessage(issues) };
-  return {
-    status: 'passed',
-    imageSize,
-    ...(parsed.headBox ? { headBox: parsed.headBox } : {}),
-  };
+  if (issues.length === 0) issues.push('body-incomplete');
+  return { status: 'rejected', issues, message: rejectedMessage(issues) };
 }
 
 function failedResult(reason: 'request-failed' | 'invalid-response'): ModelPhotoCheckResult {
@@ -166,7 +169,7 @@ function failedResult(reason: 'request-failed' | 'invalid-response'): ModelPhoto
     message:
       reason === 'request-failed'
         ? '照片校验失败：视觉模型暂时不可用，本次没有导入，请稍后重试。'
-        : '照片校验失败：无法确认照片中的主体人物是否完整全身入镜，本次没有导入，请换一张主体人物清晰、从头到脚完整的照片后重试。',
+        : '照片校验失败：无法确认照片中的主体人物是否从头到脚完整入镜，本次没有导入，请换一张主体人物清晰、从头部到脚都能辨认的照片后重试。',
   };
 }
 

@@ -107,6 +107,12 @@ test('model photo check asks for full-body parts, sends a normalized JPEG and re
   assert.match(prompt, /main subject/i);
   assert.match(prompt, /more than one person is allowed/i);
   assert.match(prompt, /do not matter/i);
+  assert.match(prompt, /be lenient/i);
+  assert.match(prompt, /mirror/i);
+  assert.match(prompt, /slightly cropped/i);
+  assert.match(prompt, /wide-leg/i);
+  assert.match(prompt, /soles touching/i);
+  assert.match(prompt, /only false when/i);
   const imageUrl = messages[0]!.content[1]!.image_url!.url;
   assert.match(imageUrl, /^data:image\/jpeg;base64,/);
   assert.deepEqual(seen.response_format, { type: 'json_object' });
@@ -191,7 +197,7 @@ test('model photo check rejects no-person and body-incomplete results', async ()
   if (body.status === 'rejected') {
     assert.deepEqual(body.issues, ['body-incomplete']);
     assert.match(body.message, /主体人物的整个身体没有完整入镜/);
-    assert.match(body.message, /主体人物从头到脚完整入镜/);
+    assert.match(body.message, /主体人物从头部到脚部能完整辨认/);
   }
 });
 
@@ -215,6 +221,25 @@ test('model photo check allows multiple people when the main subject is complete
   if (croppedMain.status === 'rejected') {
     assert.deepEqual(croppedMain.issues, ['feet-incomplete']);
     assert.match(croppedMain.message, /主体人物的双脚（含鞋底）没有完整入镜/);
+  }
+});
+
+test('model photo check passes when the overall full-body judgment is true despite a strict part flag', async () => {
+  for (const overrides of [
+    { feetInFrame: false },
+    { headInFrame: false },
+    { upperBodyInFrame: false },
+    { lowerBodyInFrame: false },
+    { personCount: 2, feetInFrame: false },
+  ]) {
+    const result = await checkModelPhoto({
+      image: await sampleImage(),
+      config: makeConfig(),
+      recordLedger: () => {},
+      execute: async () => ok(verdict(overrides)),
+    });
+    assert.equal(result.status, 'passed', JSON.stringify(overrides));
+    if (result.status === 'passed') assert.deepEqual(result.headBox, [600, 280, 740, 460]);
   }
 });
 

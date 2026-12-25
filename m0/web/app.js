@@ -6259,7 +6259,7 @@
     }
     if (poseImportFile) poseImportFile.disabled = true;
     if (poseImportNote) {
-      poseImportNote.textContent = '正在校验主体人物是否全身入镜…';
+      poseImportNote.textContent = '正在校验主体人物是否从头到脚入镜…';
       poseImportNote.hidden = false;
     }
 
