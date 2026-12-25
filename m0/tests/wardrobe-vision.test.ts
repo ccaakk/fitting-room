@@ -312,7 +312,15 @@ test('vision prompt asks for occluded inner layers and real fit attributes', () 
   // 肉色丝袜识别规则、袜类细分、袜类专属属性和示例。
   assert.match(prompt, /sheer, nude or skin-toned stockings, pantyhose and tights \(肉色丝袜, 裸色丝袜, 连裤袜\)/);
   assert.match(prompt, /Never omit them as body/);
-  assert.match(prompt, /Bare legs with no sheen, seam, waistband or colour difference are skin and must NOT be listed as legwear/);
+  // 只有光滑、反光、肤色均匀等裸腿也会有的迹象时，不得判为袜类。
+  assert.match(prompt, /a highlight, smoothness, hairless skin, an even tone or retouching are also normal bare legs/);
+  assert.match(prompt, /never list bare legs without any garment cue as legwear/);
+  // 出现皮肤不该有的织物迹象时，即使轻微也仍要列候选。
+  assert.match(prompt, /a colour or finish difference between the leg and exposed skin/);
+  assert.match(prompt, /an even sheen that sits on the leg like a layer of fabric/);
+  assert.match(prompt, /a fabric edge or top band above the shoe or on the calf or thigh/);
+  assert.match(prompt, /a reinforced toe seam or darker toes in an open shoe/);
+  assert.match(prompt, /If you see any of these garment cues — even subtle ones — "hosiery" must not be "none"/);
   assert.match(prompt, /stockings \(丝袜 \/ stockings\),.*tights \(连裤袜 \/ tights\)/);
   assert.match(prompt, /"sockLength".*"sockSheerness".*"sockStyle"/);
   assert.match(prompt, /"sockLength":"waist","sockSheerness":"sheer","sockStyle":"plain"/);
@@ -334,15 +342,29 @@ test('vision prompt requires a legwear audit and shows legwear in the output exa
   );
   assert.match(
     prompt,
-    /judge by sheen, evenness of tone, a waistband, a reinforced toe seam or a fabric edge above the shoe, not by colour contrast alone/,
+    /a highlight on the shin or knee, smoothness, even skin tone, missing leg hair, knee shading or retouching are NOT legwear evidence/,
   );
   assert.match(prompt, /use 肉色 or 裸色 for skin-toned hosiery/);
   assert.match(prompt, /FINAL CHECK before writing the JSON/);
-  assert.match(prompt, /"legwearCheck":\{"legsVisible":true,"hosiery":"tights"/);
+  // 最终检查只把织物迹象当作必须判为袜类的依据，裸腿反光不算。
   assert.match(
     prompt,
-    /"subcategory":"tights","color":"肉色","bbox":\[320,600,680,960\],"garmentAttributes":\{"sockLength":"waist","sockSheerness":"sheer","sockStyle":"plain"\}/,
+    /if the legs show a garment cue — a colour or finish difference from exposed skin, an even layer-like sheen, a fabric edge, top band or waistband, a toe seam or darker toes at an open shoe — "legwearCheck"\."hosiery" must not be "none"/,
   );
+  assert.match(
+    prompt,
+    /smooth or shiny bare skin alone is not a garment cue and must not produce a legwear item/,
+  );
+  // 示例用非肤色和具体织物证据，避免把肉色当默认答案或把 even sheen 当充分依据。
+  assert.match(
+    prompt,
+    /"legwearCheck":\{"legsVisible":true,"hosiery":"tights","evidence":"waistband above the hem and a stocking edge at the ankle"\}/,
+  );
+  assert.match(
+    prompt,
+    /"subcategory":"tights","color":"黑色","bbox":\[320,600,680,960\],"garmentAttributes":\{"sockLength":"waist","sockSheerness":"sheer","sockStyle":"plain"\}/,
+  );
+  assert.doesNotMatch(prompt, /"evidence":"even sheen/);
 });
 
 test('vision prompt asks for scarf and tie size attributes only within their groups', () => {
@@ -992,6 +1014,9 @@ test('vision prompt handles socks layered over hosiery and keeps both candidates
   assert.match(prompt, /list BOTH as separate items in the 袜子 group/);
   assert.match(prompt, /Never merge them into one item, and never omit the inner hosiery/);
   assert.match(prompt, /肉色连裤袜 with 白色短袜 worn over them/);
+  // 内层丝袜要是一层看得见的独立织物，不能只凭袜口上方腿面光滑就补。
+  assert.match(prompt, /must still be listed when it appears as a distinct visible layer — an area with a different tone or sheen that ends at a visible boundary above the socks/);
+  assert.match(prompt, /Do not add inner hosiery just because the bare leg above the socks looks smooth or shiny/);
 
   // 丝袜 + 外套短袜的候选即使 bbox 重叠也都保留。
   const planned = planVisionCandidates(
