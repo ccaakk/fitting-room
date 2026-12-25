@@ -426,6 +426,31 @@ test('relay prompt describes accessories and coexists with a dress', () => {
   assert.match(dressAndHat, /Image 3: a straw hat\. Put this hat on the person's head/);
 });
 
+test('dress with shoes and socks applies the shoes separately instead of keeping the original footwear', () => {
+  const prompt = buildRelayPrompt(makeCase({
+    mode: 'outfit',
+    garmentImages: [
+      { asset: { url: 'https://example.com/dress.jpg' }, categories: ['dresses'], detail: 'a navy dress' },
+      { asset: { url: 'https://example.com/socks.jpg' }, categories: ['socks'], subcategory: 'socks', detail: 'a pair of socks' },
+      { asset: { url: 'https://example.com/shoes.jpg' }, categories: ['shoes'], detail: 'black boots' },
+    ],
+  }));
+  assert.match(
+    prompt,
+    /Image 2: a navy dress\. Replace the person's entire outfit with this dress, keeping the person's legs visible and natural; the shoes are applied separately from their own reference image\./,
+  );
+  assert.doesNotMatch(prompt, /legs and footwear visible/);
+  assert.match(prompt, /Image 4: black boots\. Replace the person's footwear with these shoes/);
+  assert.match(prompt, /Keep the rest of the outfit unchanged; the shoes are applied from their own reference image\./);
+  assert.doesNotMatch(prompt, /Keep the person's shoes and the rest of the outfit unchanged/);
+
+  // 只有袜子没有鞋时，袜子行仍保留原来的鞋。
+  const socksOnly = buildRelayPrompt(makeCase({
+    garmentImages: [{ asset: { url: 'https://example.com/socks.jpg' }, categories: ['socks'], detail: 'a pair of socks' }],
+  }));
+  assert.match(socksOnly, /Keep the person's shoes and the rest of the outfit unchanged\./);
+});
+
 test('relay plan enforces image counts per mode', () => {
   assert.equal(planRelay(makeCase()).imageCount, 2);
   assert.equal(planRelay(makeCase({ mode: 'outfit' })).imageCount, 2);

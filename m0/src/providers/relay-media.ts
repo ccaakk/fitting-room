@@ -416,6 +416,7 @@ function socksLine(
   imageNo: number,
   detail: string | undefined,
   legwearLayer?: LegwearLayerContext,
+  shoesSelected = false,
 ): string {
   const attrs = garment.garmentAttributes;
   const length = attrs?.sockLength;
@@ -426,13 +427,17 @@ function socksLine(
     garment.subcategory === 'knee-high-socks' ||
     length === 'knee' ||
     length === 'over-knee';
+  // 本次同时选了鞋时，鞋由自己的参考图替换，这里不能再说「保留原来的鞋」。
+  const keepRest = shoesSelected
+    ? 'Keep the rest of the outfit unchanged; the shoes are applied from their own reference image.'
+    : "Keep the person's shoes and the rest of the outfit unchanged.";
   let base: string;
   if (isTights) {
-    base = `Image ${imageNo}: ${detail ?? 'tights'}. Put this legwear on the person's legs from the waist to the toes, matching their color, sheerness and details. Keep the person's shoes and the rest of the outfit unchanged.`;
+    base = `Image ${imageNo}: ${detail ?? 'tights'}. Put this legwear on the person's legs from the waist to the toes, matching their color, sheerness and details. ${keepRest}`;
   } else if (isLegLength) {
-    base = `Image ${imageNo}: ${detail ?? 'stockings'}. Put this legwear on the person's legs, matching the length (where the top edge ends), color and details described above. Keep the person's shoes and the rest of the outfit unchanged.`;
+    base = `Image ${imageNo}: ${detail ?? 'stockings'}. Put this legwear on the person's legs, matching the length (where the top edge ends), color and details described above. ${keepRest}`;
   } else {
-    base = `Image ${imageNo}: ${detail ?? 'socks'}. Put these socks on the person's feet, matching their color and details. Keep the person's shoes and the rest of the outfit unchanged.`;
+    base = `Image ${imageNo}: ${detail ?? 'socks'}. Put these socks on the person's feet, matching their color and details. ${keepRest}`;
   }
   if (!legwearLayer) return base;
   if (legwearLayer.position === 0) {
@@ -446,6 +451,7 @@ function describeGarmentBase(
   index: number,
   layer?: UpperLayerContext,
   legwearLayer?: LegwearLayerContext,
+  shoesSelected = false,
 ): string {
   const imageNo = index + 2; // image 1 is the person
   const categories = garment.categories;
@@ -454,7 +460,11 @@ function describeGarmentBase(
   const detail = garment.detail?.trim();
 
   if (has('dresses')) {
-    return `Image ${imageNo}: ${detail ?? 'a dress'}. Replace the person's entire outfit with this dress, keeping the person's legs and footwear visible and natural.`;
+    // 同时选了鞋时，鞋由自己的参考图应用，连衣裙这一行不能再要求保留原来的鞋。
+    const keepLegs = shoesSelected
+      ? "keeping the person's legs visible and natural; the shoes are applied separately from their own reference image"
+      : "keeping the person's legs and footwear visible and natural";
+    return `Image ${imageNo}: ${detail ?? 'a dress'}. Replace the person's entire outfit with this dress, ${keepLegs}.`;
   }
   if (has('tops') && (has('bottoms') || has('shoes'))) {
     const items = ['top', 'bottom', 'shoes'].filter((item) => (item === 'top' ? has('tops') : item === 'bottom' ? has('bottoms') : has('shoes')));
@@ -503,7 +513,7 @@ function describeGarmentBase(
     return `Image ${imageNo}: ${detail ?? 'a bag'}. Have the person carry this bag naturally (on the shoulder, across the body or in hand as the pose allows), matching its color, shape and details. Do not change the pose, clothing or hands otherwise.`;
   }
   if (has('socks')) {
-    return socksLine(garment, imageNo, detail, legwearLayer);
+    return socksLine(garment, imageNo, detail, legwearLayer, shoesSelected);
   }
   return `Image ${imageNo}: ${detail ?? 'an item to wear'}. Put this item on the person, matching its color, pattern and details. Keep the person's other clothing unchanged.`;
 }
@@ -596,8 +606,10 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
       });
     });
   }
+  // 本步是否含鞋：连衣裙和袜子的文案据此决定是否保留原来的鞋。
+  const shoesSelected = testCase.garmentImages.some((garment) => garment.categories.includes('shoes'));
   const garments = testCase.garmentImages.map((garment, index) =>
-    describeGarmentBase(garment, index, layerByIndex.get(index), legwearByIndex.get(index)),
+    describeGarmentBase(garment, index, layerByIndex.get(index), legwearByIndex.get(index), shoesSelected),
   );
   // 有蓝图时：形状目标来自每件蓝图图的红色虚线轮廓（纯标注，不含布料外观），
   // 颜色、面料、纹理和自然褶皱仍来自单品照 + 属性文字。没有蓝图时保留旧的纯文字版型区块。
@@ -822,6 +834,7 @@ function continuationGarmentLine(
   continuation: RelayContinuationContext,
   upperIndices: number[],
   sockIndices: number[],
+  shoesSelected = false,
 ): string {
   const imageNo = index + 2;
   const detail = garment.detail?.trim();
@@ -829,7 +842,10 @@ function continuationGarmentLine(
   const phrase = matchDetailsPhrase(describeGarmentAttributesEn(garment.garmentAttributes) !== '');
 
   if (has('dresses')) {
-    return `Image ${imageNo}: ${detail ?? 'a dress'}. Replace the clothing currently worn in Image 1 with this dress, keeping the person's legs and footwear visible and natural. Keep any accessories already worn in Image 1.`;
+    const keepLegs = shoesSelected
+      ? "keeping the person's legs visible and natural; the shoes are applied separately from their own reference image"
+      : "keeping the person's legs and footwear visible and natural";
+    return `Image ${imageNo}: ${detail ?? 'a dress'}. Replace the clothing currently worn in Image 1 with this dress, ${keepLegs}. Keep any accessories already worn in Image 1.`;
   }
   if (has('tops') && (has('bottoms') || has('shoes'))) {
     const items = ['top', 'bottom', 'shoes'].filter((item) =>
@@ -866,7 +882,7 @@ function continuationGarmentLine(
     return `Image ${imageNo}: ${detail ?? 'shoes'}. Replace the footwear currently worn in Image 1 with these shoes, matching their color and details.`;
   }
   if (has('socks')) {
-    const base = socksLine(garment, imageNo, detail, undefined);
+    const base = socksLine(garment, imageNo, detail, undefined, shoesSelected);
     const inner = continuationLegwearInnerRef(sockIndices, index, continuation.priorLegwearCount);
     if (inner) {
       return `${base} This legwear is worn over ${inner}; keep the inner legwear visible wherever this legwear does not cover it.`;
@@ -878,7 +894,7 @@ function continuationGarmentLine(
     return base;
   }
 
-  return `${describeGarmentBase(garment, index)} Keep the clothing already worn in Image 1 unchanged.`;
+  return `${describeGarmentBase(garment, index, undefined, undefined, shoesSelected)} Keep the clothing already worn in Image 1 unchanged.`;
 }
 
 function continuationShapeBlock(
@@ -963,8 +979,10 @@ export function buildRelayContinuationPrompt(
     .filter(({ garment }) => garment.categories.includes('socks'))
     .map(({ index }) => index);
 
+  // 本步是否含鞋：连衣裙和袜子的文案据此决定是否保留原来的鞋。
+  const shoesSelected = testCase.garmentImages.some((garment) => garment.categories.includes('shoes'));
   const garments = testCase.garmentImages.map((garment, index) =>
-    continuationGarmentLine(garment, index, continuation, upperIndices, sockIndices));
+    continuationGarmentLine(garment, index, continuation, upperIndices, sockIndices, shoesSelected));
 
   const identityImageNo = layout.identityImageNo;
   const garmentRange = testCase.garmentImages.length === 1

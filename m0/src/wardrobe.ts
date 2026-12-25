@@ -182,6 +182,11 @@ export function isAccessoryCategory(category: Category): boolean {
   return ACCESSORY_CATEGORIES.has(category);
 }
 
+/** 可与连衣裙同时选择的品类：配饰（含袜子）和鞋；上装、外套、下装、整套搭配不行。 */
+export function isDressCompanionCategory(category: Category): boolean {
+  return isAccessoryCategory(category) || category === 'shoes';
+}
+
 /** 衣柜筛选按大类（组）匹配：首饰组含项链/耳环、上装组含外套(outwear)；未知细分回落到存储的 category。 */
 export function groupIdOfItem(item: { category: string; subcategory: string }): string {
   return findGroupOfSubcategory(item.subcategory)?.id ?? item.category;

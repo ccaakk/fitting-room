@@ -103,3 +103,23 @@ test('continuation prompt puts shoes over existing legwear and keeps accessories
   });
   assert.match(hat, /Keep the clothing already worn in Image 1 unchanged/);
 });
+
+test('continuation prompt applies shoes separately when a dress and shoes arrive in the same step', () => {
+  const prompt = buildRelayContinuationPrompt(
+    makeCase([garment('dresses', 'a navy dress'), garment('shoes', 'black boots', false)]),
+    undefined,
+    {
+      priorGarmentCount: 1,
+      priorUpperCount: 0,
+      priorLegwearCount: 1,
+      priorShoeCount: 0,
+      priorCategories: ['socks'],
+    },
+  );
+  assert.match(
+    prompt,
+    /Replace the clothing currently worn in Image 1 with this dress, keeping the person's legs visible and natural; the shoes are applied separately from their own reference image\./,
+  );
+  assert.doesNotMatch(prompt, /legs and footwear visible/);
+  assert.match(prompt, /Image 3: black boots\. Put these shoes on over the legwear already worn in Image 1/);
+});

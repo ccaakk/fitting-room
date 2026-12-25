@@ -998,7 +998,7 @@
       }
       costHint.classList.toggle('is-warn', warn);
     }
-    $('limit-hint').textContent = `单品照最多 ${state.maxGarments} 件；连衣裙只能搭配配饰`;
+    $('limit-hint').textContent = `单品照最多 ${state.maxGarments} 件；连衣裙可搭配配饰、袜子和鞋`;
     syncPhotoImportEntry();
   }
 
@@ -1257,11 +1257,11 @@
     return `category:${category}`;
   }
 
-  /** 非上装槽位是否互斥；连衣裙与服务端一致，和上装/下装/鞋互斥。 */
+  /** 非上装槽位是否互斥；连衣裙与服务端一致：可与配饰、袜子、鞋同选，和上装/下装/整套搭配互斥。 */
   function slotsConflict(a, b) {
     if (a === b) return true;
-    if (a === 'dress') return b === 'bottom' || b === 'shoes';
-    if (b === 'dress') return a === 'bottom' || a === 'shoes';
+    if (a === 'dress') return b === 'bottom' || b === 'category:tops_and_bottoms';
+    if (b === 'dress') return a === 'bottom' || a === 'category:tops_and_bottoms';
     return false;
   }
 

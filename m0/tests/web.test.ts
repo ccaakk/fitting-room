@@ -124,25 +124,42 @@ test('tryon selection requires a person and 1-3 garments', () => {
   assert.deepEqual(ok.wardrobeIds, []);
 });
 
-test('tryon selection allows accessories with a dress but not other clothing', () => {
+test('tryon selection allows accessories, socks and shoes with a dress but not other clothing', () => {
   const upload = (subcategory: string) => ({ dataUrl: 'data:image/jpeg;base64,AAAA', subcategory });
 
-  // 连衣裙 + 配饰允许（配饰走上传位或衣柜位都按细分反推 category）。
+  // 连衣裙 + 配饰/袜子/鞋允许（配饰、袜子和鞋走上传位或衣柜位都按细分反推 category）。
   const dressWithHat = parseTryonSelection({
     personId: 'modelFemale',
     garmentIds: ['dress'],
     upload: upload('cap'),
   });
   assert.equal(dressWithHat.upload?.subcategory, 'cap');
+  for (const subcategory of ['socks', 'shoes']) {
+    const dressWith = parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['dress'],
+      upload: upload(subcategory),
+    });
+    assert.equal(dressWith.upload?.subcategory, subcategory);
+  }
 
-  // 连衣裙 + 上装/下装/鞋仍拒绝。
-  for (const subcategory of ['tshirt', 'jeans', 'shoes']) {
+  // 连衣裙 + 上装/下装仍拒绝。
+  for (const subcategory of ['tshirt', 'jeans']) {
     assert.throws(
       () => parseTryonSelection({ personId: 'modelFemale', garmentIds: ['dress'], upload: upload(subcategory) }),
       /连衣裙/,
       subcategory,
     );
   }
+  // 连衣裙 + 鞋 + 上装仍拒绝。
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['dress', 'topTee'],
+      upload: upload('shoes'),
+    }),
+    /连衣裙/,
+  );
   // 两条连衣裙（内置 + 上传）仍拒绝。
   assert.throws(
     () => parseTryonSelection({ personId: 'modelFemale', garmentIds: ['dress'], upload: upload('dress') }),

@@ -130,7 +130,7 @@ import {
   findSubcategory,
   findWardrobeVariant,
   GARMENT_TAXONOMY,
-  isAccessoryCategory,
+  isDressCompanionCategory,
   isFrontShapeStale,
   isWardrobeScope,
   isWardrobeSlot,
@@ -408,16 +408,16 @@ export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, mod
   if (total === 0) throw new WebError('请至少选择或上传 1 件衣服');
   if (total > MAX_TRYON_GARMENTS) throw new WebError(`最多同时选择 ${MAX_TRYON_GARMENTS} 件衣服`);
 
-  // 连衣裙只和配饰叠加，不能和上装/下装/鞋或另一条连衣裙一起选；衣柜条目和上传图都按细分反推。
+  // 连衣裙可以和配饰（含袜子）、鞋同选，不能和上装/外套/下装/整套搭配或另一条连衣裙一起选；衣柜条目和上传图都按细分反推。
   const categories: Category[] = [
     ...garmentIds.map((id) => WEB_GARMENTS.find((garment) => garment.id === id)!.category),
     ...wardrobeIds.map((id) => wardrobe!.get(id)!.category),
     ...(upload ? [categoryOfSubcategory(upload.subcategory)] : []),
   ];
   const dressCount = categories.filter((category) => category === 'dresses').length;
-  const nonAccessoryCount = categories.filter((category) => !isAccessoryCategory(category)).length;
-  if (dressCount > 0 && nonAccessoryCount > 1) {
-    throw new WebError('连衣裙只能搭配配饰，不能和其他衣服一起选');
+  const dressBlockingCount = categories.filter((category) => !isDressCompanionCategory(category)).length;
+  if (dressCount > 0 && dressBlockingCount > 1) {
+    throw new WebError('连衣裙只能搭配配饰、袜子和鞋，不能和上装、下装或其他连衣裙一起选');
   }
   const sockCount = categories.filter((category) => category === 'socks').length;
   if (sockCount > MAX_LAYERED_SOCKS) {

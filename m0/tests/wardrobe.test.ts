@@ -24,6 +24,7 @@ import {
   findSubcategory,
   GARMENT_TAXONOMY,
   isAccessoryCategory,
+  isDressCompanionCategory,
   isFrontShapeStale,
   isWardrobeSlot,
   normalizeWardrobeInput,
@@ -86,6 +87,14 @@ test('taxonomy maps subcategories to provider categories', () => {
   assert.equal(isAccessoryCategory('tops'), false);
   assert.equal(isAccessoryCategory('shoes'), false);
   assert.equal(isAccessoryCategory('dresses'), false);
+
+  // 连衣裙可同选配饰（含袜子）和鞋，不能同上装/外套/下装/整套搭配/另一条连衣裙。
+  assert.ok(['hats', 'bags', 'glasses', 'scarves', 'ties', 'socks', 'necklaces', 'earrings', 'shoes'].every((category) =>
+    isDressCompanionCategory(category as never),
+  ));
+  assert.ok(['tops', 'outwear', 'bottoms', 'dresses', 'tops_and_bottoms'].every((category) =>
+    !isDressCompanionCategory(category as never),
+  ));
 });
 
 test('sock layering ranks by explicit sock length or subcategory default', () => {
