@@ -540,6 +540,14 @@ export function faceIdentitySuffix(imageNo = 1): string {
 
 export const FACE_IDENTITY_SUFFIX = faceIdentitySuffix(1);
 
+/**
+ * 自定义姿势带表情描述时用：脸和身份锁定，但表情按动作指令来。
+ * 内置预设仍用 FACE_IDENTITY_SUFFIX，保持原来的「表情也照原图」。
+ */
+export function faceIdentitySuffixForExpression(imageNo = 1): string {
+  return `Keep the person's face, facial structure, freckles, moles, skin texture, age and hairstyle exactly as in Image ${imageNo}. Do not beautify, smooth, slim, or restyle them; the face must stay unambiguously the same person. The only exception is facial expression: apply the facial expression described in the pose instruction above; if no expression is described, keep the expression from Image ${imageNo}.`;
+}
+
 /** 整套造型自带假发/发型时用：只锁脸和五官，发型发色跟随整套参考图。 */
 export function faceIdentitySuffixForCostume(imageNo = 1): string {
   return `Keep the person's face, facial structure, freckles, moles, skin texture, age and expression exactly as in Image ${imageNo}. Do not beautify, smooth, slim, or restyle the face; the face must stay unambiguously the same person. Hairstyle and hair colour follow the costume reference image, not Image ${imageNo}.`;

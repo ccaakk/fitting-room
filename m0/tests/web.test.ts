@@ -1965,7 +1965,11 @@ test('preview server imports models, generates poses and uses the selected pose 
     // 校验：空描述、超长、预设与自定义同时给都报 400。
     const emptyCustom = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { customPrompt: '   ' });
     assert.equal(emptyCustom.status, 400);
-    const tooLong = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { customPrompt: '姿'.repeat(201) });
+    const detailedPrompt = 'Angle the body 45 degrees, right hand on hip, left knee bent, soft closed-mouth smile.'.repeat(4).slice(0, 380);
+    const detailed = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { customPrompt: detailedPrompt });
+    assert.equal(detailed.status, 200);
+    assert.equal(detailed.json.pose.customPrompt, detailedPrompt);
+    const tooLong = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { customPrompt: '姿'.repeat(401) });
     assert.equal(tooLong.status, 400);
     const both = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { presetId: 'walking', customPrompt: '随便站' });
     assert.equal(both.status, 400);

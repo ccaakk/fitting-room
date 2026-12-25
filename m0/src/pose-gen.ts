@@ -12,6 +12,7 @@ import {
   actualRelayCost,
   BODY_LOCK_LINE,
   FACE_IDENTITY_SUFFIX,
+  faceIdentitySuffixForExpression,
   sanitizeRelayRequest,
   toDataUrl,
 } from './providers/relay-media.ts';
@@ -49,12 +50,12 @@ const SUBJECT_LINES = [
  * 提示词按「先说改什么 → 再说保持什么 → 最后锁脸」的顺序拼装。
  * 锁脸后缀永远压在最后一行：脸是最容易漂移的部分，模型对末尾指令最敏感。
  */
-function composePrompt(lines: string[], extra: string): string {
+function composePrompt(lines: string[], extra: string, faceSuffix = FACE_IDENTITY_SUFFIX): string {
   const all = [...lines, ...SUBJECT_LINES];
   if (extra) {
     all.push(`Additional requirements from the user (they may be in Chinese; follow them strictly together with the constraints above): ${extra}`);
   }
-  all.push(FACE_IDENTITY_SUFFIX);
+  all.push(faceSuffix);
   return all.join('\n');
 }
 
@@ -70,10 +71,18 @@ export function buildPosePrompt(
   preservePrompt = '',
 ): string {
   const extra = preservePrompt.trim();
-  // 自定义动作的文字可能是中文，追加一句解释性提示，避免被忽略。
+  // 自定义动作的文字可能是中文，追加一句解释性提示，避免被忽略；自定义动作可同时描述表情。
+  // 只有自定义动作允许按描述改表情：内置预设照旧锁定原图表情。
   const customLine = preset.custom
-    ? 'The pose instruction above is a user description that may be written in Chinese; interpret it faithfully and apply it as the body pose while keeping every constraint above unchanged.'
+    ? 'The pose instruction above is a user description that may be written in Chinese; interpret it faithfully and reproduce the described pose, plus any facial expression it describes, as closely as possible while keeping every other constraint above unchanged. If it describes a facial expression, that expression replaces the reference expression; if it describes none, keep the reference expression from Image 1.'
     : null;
+  const poseLine = preset.custom
+    ? `Change only the pose and any facial expression described here: ${preset.prompt}`
+    : `Change only the pose: ${preset.prompt}`;
+  const studioPoseLine = preset.custom
+    ? `3) Pose and any facial expression described here: ${preset.prompt}`
+    : `3) Pose: ${preset.prompt}`;
+  const faceSuffix = preset.custom ? faceIdentitySuffixForExpression() : FACE_IDENTITY_SUFFIX;
 
   if (style === 'studio') {
     return composePrompt([
@@ -81,25 +90,25 @@ export function buildPosePrompt(
       'Change ONLY these three things, and nothing else:',
       '1) Outfit: replace the entire outfit with a plain white crew-neck T-shirt, plain dark straight-leg trousers and plain white low-top sneakers. Remove the original clothing, hats, bags, jewelry and other accessories.',
       '2) Background: Remove the original background completely. Place the person in front of a seamless plain bright white studio backdrop with soft, even studio lighting and a subtle natural floor shadow.',
-      `3) Pose: ${preset.prompt}`,
+      studioPoseLine,
       ...(customLine ? [customLine] : []),
       'Keep everything else exactly as in Image 1: the same hair, skin tone and body shape.',
       BODY_LOCK_LINE,
       ...REAL_PHOTO_LINES,
       'Show the whole body from the top of the head to the feet, centered, with a little space above the head and below the feet. Do not crop the body.',
-    ], extra);
+    ], extra, faceSuffix);
   }
 
   return composePrompt([
     'Edit Image 1. Image 1 is the source photo of one person and the only person reference.',
-    `Change only the pose: ${preset.prompt}`,
+    poseLine,
     ...(customLine ? [customLine] : []),
     'Keep the same outfit, shoes and accessories, with their exact colors, patterns, fit and details. Do not change the clothing.',
     'Keep the same background, lighting, camera angle and photographic style.',
     BODY_LOCK_LINE,
     ...REAL_PHOTO_LINES,
     'Show the whole body from the top of the head to the feet, with a little space above the head and below the feet. Do not crop the body.',
-  ], extra);
+  ], extra, faceSuffix);
 }
 
 export function buildPoseRequest(

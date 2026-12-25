@@ -452,16 +452,16 @@
         <h2 id="pose-modal-title">生成新姿势</h2>
         <button type="button" class="ghost" data-close="pose-modal" id="pose-close">关闭</button>
       </div>
-      <p class="hint" id="pose-modal-hint">每张都从原始全身照单独生成，保持脸、体型、衣服和背景不变，只改站姿。通用编辑模型不能保证完全像本人，生成后请先看效果再使用。</p>
+      <p class="hint" id="pose-modal-hint">每张都从原始全身照单独生成，保持脸、体型、衣服和背景不变，只改站姿；自定义动作里写了表情时，会按描述一并调整表情。通用编辑模型不能保证完全像本人，生成后请先看效果再使用。</p>
       <div class="preset-list" id="preset-list"></div>
       <p class="hint">已生成的姿势不能重复勾选；想换一版，先删掉旧姿势。</p>
       <div class="custom-pose">
-        <label class="custom-pose-label" for="pose-custom-input">自定义动作（用一句话描述想要的姿势）</label>
+        <label class="custom-pose-label" for="pose-custom-input">自定义动作（描述姿势、手部位置和表情细节）</label>
         <p class="hint custom-pose-source" id="pose-custom-source" hidden></p>
-        <textarea id="pose-custom-input" class="custom-pose-input" rows="2" maxlength="200"
-          placeholder="例如：侧身倚靠，一手撩头发，回眸看镜头"></textarea>
+        <textarea id="pose-custom-input" class="custom-pose-input" rows="3" maxlength="400"
+          placeholder="例如：侧身倚靠，一手撩头发，歪头看向镜头，微笑露齿"></textarea>
         <div class="custom-pose-foot">
-          <span id="pose-custom-count" class="muted">0 / 200</span>
+          <span id="pose-custom-count" class="muted">0 / 400</span>
           <button type="button" class="primary small" id="pose-custom-generate">生成自定义动作</button>
         </div>
       </div>

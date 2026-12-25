@@ -13,7 +13,7 @@ import {
   buildPoseRequest,
   runPoseGeneration,
 } from '../src/pose-gen.ts';
-import { FACE_IDENTITY_SUFFIX } from '../src/providers/relay-media.ts';
+import { FACE_IDENTITY_SUFFIX, faceIdentitySuffixForExpression } from '../src/providers/relay-media.ts';
 import { RunBlockedError } from '../src/run-service.ts';
 import type { PoseRunRecord, ProviderRunResult } from '../src/types.ts';
 
@@ -175,7 +175,8 @@ test('makeCustomPosePreset normalizes text, truncates the label and rejects empt
   assert.ok(preset.name.startsWith('自定义：'));
   assert.ok(preset.name.length <= '自定义：'.length + 13);
   assert.throws(() => makeCustomPosePreset('   '), /请填写/);
-  assert.throws(() => makeCustomPosePreset('姿'.repeat(201)), /200/);
+  assert.throws(() => makeCustomPosePreset('姿'.repeat(401)), /400/);
+  assert.equal(makeCustomPosePreset('姿'.repeat(400)).prompt.length, 400);
 });
 
 test('makeCustomPosePreset accepts an optional Chinese label for photo-recognized actions', () => {
@@ -201,16 +202,27 @@ test('makeCustomPosePreset accepts an optional Chinese label for photo-recognize
 
 test('custom pose prompt keeps identity lock and adds a Chinese-instruction hint in both modes', () => {
   const preset = makeCustomPosePreset('侧身倚靠，一手撩头发');
+  const expressionSuffix = faceIdentitySuffixForExpression();
   for (const mode of ['original', 'studio'] as const) {
     const prompt = buildPosePrompt(preset, mode);
     assert.ok(prompt.includes('侧身倚靠，一手撩头发'));
     assert.match(prompt, /Keep the person's face/i);
     assert.match(prompt, /whole body from the top of the head to the feet/i);
     assert.match(prompt, /may be written in Chinese/i);
+    // 自定义动作允许按描述调整表情：用带表情例外的锁脸后缀收尾，且身份约束只出现一次。
+    assert.ok(prompt.endsWith(expressionSuffix));
+    assert.ok(!prompt.endsWith(FACE_IDENTITY_SUFFIX));
+    assert.equal(prompt.split("Keep the person's face").length - 1, 1);
+    assert.match(prompt, /pose and any facial expression described here/i);
+    assert.match(prompt, /If it describes a facial expression, that expression replaces the reference expression/);
+    assert.match(prompt, /if it describes none, keep the reference expression from Image 1/);
+    assert.doesNotMatch(prompt, /Change only the pose:/);
   }
-  // 内置预设不应带自定义提示行。
+  // 内置预设不应带自定义提示行，仍锁定原图表情。
   const builtin = buildPosePrompt(findPosePreset('walking')!, 'original');
   assert.doesNotMatch(builtin, /may be written in Chinese/i);
+  assert.ok(builtin.endsWith(FACE_IDENTITY_SUFFIX));
+  assert.match(builtin, /Change only the pose:/);
 });
 
 test('pose generation writes sanitized artifacts, returns JPEG, and records ledger on success', async () => {

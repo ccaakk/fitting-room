@@ -65,6 +65,18 @@ test('vision prompt lists every taxonomy subcategory id and asks for JSON with n
   assert.match(prompt, /Chinese label/i);
   assert.match(prompt, /English pose instruction/i);
   assert.match(prompt, /empty strings/i);
+  // 动作提示词要带细节和表情：字数/字符上限、左右明确、看不清不猜。
+  assert.match(prompt, /pose and facial expression/i);
+  assert.match(prompt, /never more than 400 characters/i);
+  assert.match(prompt, /which leg carries the weight/i);
+  assert.match(prompt, /wrist or finger gesture/i);
+  assert.match(prompt, /viewer's left\/right/i);
+  assert.match(prompt, /never guess/i);
+  assert.match(prompt, /whether they smile/i);
+  const exampleAction = /"action":\{"label":"[^"]+","prompt":"([^"]+)"\}/.exec(prompt);
+  assert.ok(exampleAction, '示例里应有带动作描述的 action');
+  assert.ok(exampleAction[1]!.length <= 400, `示例 action.prompt 超过 400 字符：${exampleAction[1]!.length}`);
+  assert.match(exampleAction[1]!, /smile/i);
   // 整套造型：认不出普通单品的戏服 / Cosplay 归到 costume，整件作为一条，不拆件，包含配饰和假发，包和眼镜单独列。
   assert.match(prompt, /subcategory "costume"/);
   assert.match(prompt, /ONE item with subcategory "costume"/);
@@ -125,11 +137,11 @@ test('parseVisionOutput extracts a normalized pose action and tolerates missing 
   assert.deepEqual(labelFallback.ok && labelFallback.action, { label: '照片动作', prompt: 'hand on hip' });
 
   const long = parseVisionOutput(
-    JSON.stringify({ action: { label: '一'.repeat(30), prompt: 'a'.repeat(260) }, items: [] }),
+    JSON.stringify({ action: { label: '一'.repeat(30), prompt: 'a'.repeat(460) }, items: [] }),
   );
   assert.equal(long.ok, true);
   assert.equal(long.ok && long.action?.label.length, 20);
-  assert.equal(long.ok && long.action?.prompt.length, 200);
+  assert.equal(long.ok && long.action?.prompt.length, 400);
 });
 
 test('parseVisionOutput extracts the legwear check and tolerates missing or malformed values', () => {

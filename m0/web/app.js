@@ -5236,7 +5236,7 @@
   const poseImportNote = $('pose-import-note');
   const poseImportError = $('pose-import-error');
   const poseImportStudioNote = $('pose-import-studio-note');
-  const POSE_CUSTOM_MAX = 200;
+  const POSE_CUSTOM_MAX = 400;
   /** 与后端 IMPORTED_POSE_PRESET_ID 保持一致：手机导入照片的 presetId。 */
   const IMPORTED_POSE_PRESET_ID = 'imported';
   /** 导入照片的状态：busy 时（压缩/上传在途）禁用控件，避免连选覆盖。 */
@@ -5655,8 +5655,8 @@
     if (!poseImport.busy) resetPoseImport();
     if (poseImportStudioNote) poseImportStudioNote.hidden = model.style !== 'studio';
     const baseHint = model.style === 'studio'
-      ? '每张都从上传原图单独生成：保持脸、发型、肤色和体型，换成纯白棚拍背景、纯白圆领 T 恤、深色直筒长裤和白鞋，再切换站姿；原图只作参考，不会出现在姿势里。通用编辑模型不能保证完全像本人，生成后请先看效果再使用；点开始后会转到后台生成，可以关掉弹窗做别的，回来再看结果。'
-      : '每张都从原始全身照单独生成，保持脸、体型、衣服和背景不变，只改站姿。通用编辑模型不能保证完全像本人，生成后请先看效果再使用；点开始后会转到后台生成，可以关掉弹窗做别的，回来再看结果。';
+      ? '每张都从上传原图单独生成：保持脸、发型、肤色和体型，换成纯白棚拍背景、纯白圆领 T 恤、深色直筒长裤和白鞋，再切换站姿；自定义动作里写了表情时，会按描述一并调整表情；原图只作参考，不会出现在姿势里。通用编辑模型不能保证完全像本人，生成后请先看效果再使用；点开始后会转到后台生成，可以关掉弹窗做别的，回来再看结果。'
+      : '每张都从原始全身照单独生成，保持脸、体型、衣服和背景不变，只改站姿；自定义动作里写了表情时，会按描述一并调整表情。通用编辑模型不能保证完全像本人，生成后请先看效果再使用；点开始后会转到后台生成，可以关掉弹窗做别的，回来再看结果。';
     $('pose-modal-hint').textContent = model.preservePrompt
       ? `${baseHint} 保真关键词：${model.preservePrompt}`
       : baseHint;
