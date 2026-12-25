@@ -4876,11 +4876,6 @@
     return photoImportIsBusy(draft);
   }
 
-  /** 只有识别流本身会锁住所有候选卡片；保存/重新生成只锁自己那一张。 */
-  function photoImportDraftLocked(draft) {
-    return draft.parsing;
-  }
-
   function syncPhotoImportControls() {
     const draft = photoImportState();
     const busy = photoImportBusy(draft);
@@ -4927,6 +4922,7 @@
   function renderPhotoImportCandidates() {
     const draft = photoImportState();
     photoImportCandidatesEl.textContent = '';
+    // 识别到的单品全部由用户手动加入；识别流进行中也可以先编辑/单件加入已有卡片。
     const parsing = draft.parsing;
     photoImportCandidatesEl.setAttribute('aria-busy', parsing ? 'true' : 'false');
     const hasCandidates = draft.candidates.length > 0;
@@ -4937,18 +4933,17 @@
       const target = draft.scope === 'temporary' ? '临时衣柜（7 天后自动清理）' : '我的衣柜';
       const joined = draft.candidates.filter((candidate) => candidate.saved).length;
       photoImportCandidatesEl.append(
-        el('p', 'hint', `识别到 ${draft.candidates.length} 件单品，已加入 ${joined} 件到${target}；识别到一件就自动加入，未加入的可补选品类或重试。`),
+        el('p', 'hint', `识别到 ${draft.candidates.length} 件单品，已加入 ${joined} 件到${target}；每件可单独手动加入，缺品类或保存失败的可补选、重试。`),
       );
     }
     for (const warning of draft.warnings) {
       photoImportCandidatesEl.append(el('p', 'hint warning', warning));
     }
-    const draftLocked = photoImportDraftLocked(draft);
     for (const candidate of draft.candidates) {
       const card = el('div', 'photo-candidate');
       if (candidate.saved) card.classList.add('saved');
 
-      const locked = candidate.saved || candidate.saving || draftLocked || candidate.regenerating;
+      const locked = candidate.saved || candidate.saving || candidate.regenerating;
       const thumb = el('button', `photo-candidate-thumb${candidate.regenerating ? ' is-scanning' : ''}`);
       thumb.type = 'button';
       thumb.title = '查看大图';
@@ -5261,13 +5256,9 @@
       const candidate = createPhotoImportCandidate(draft, item, index);
       if (!candidate) return;
       draft.candidates.push(candidate);
-      if (photoImportCategoryReady(candidate)) {
-        enqueuePhotoImportSave(draft, candidate);
-      } else {
-        renderPhotoImportCandidates();
-        syncPhotoImportControls();
-        syncPhotoImportStatus();
-      }
+      renderPhotoImportCandidates();
+      syncPhotoImportControls();
+      syncPhotoImportStatus();
       return;
     }
     if (event.type === 'done') {
@@ -5366,7 +5357,7 @@
       if (state.photoImport !== draft) return;
       const contentType = response.headers.get('content-type') || '';
       if (!contentType.includes('application/x-ndjson')) {
-        // 兼容旧服务端：一次返回整批 JSON，这里同样逐件自动加入。
+        // 兼容旧服务端：一次返回整批 JSON，同样只展示候选，由用户逐件手动加入。
         const data = await response.json().catch(() => ({}));
         if (state.photoImport !== draft) return;
         const incoming = Array.isArray(data.candidates) ? data.candidates : [];
@@ -5375,9 +5366,6 @@
           if (candidate) draft.candidates.push(candidate);
         }
         applyPhotoImportDone(draft, data);
-        for (const candidate of draft.candidates) {
-          if (photoImportCategoryReady(candidate)) enqueuePhotoImportSave(draft, candidate);
-        }
         renderPhotoImportCandidates();
         syncPhotoImportControls();
         return;
@@ -5439,7 +5427,7 @@
   async function regeneratePhotoCandidate(id) {
     const draft = photoImportState();
     const candidate = draft.candidates.find((entry) => entry.id === id);
-    if (!candidate || candidate.saved || candidate.saving || photoImportDraftLocked(draft) || candidate.regenerating) return;
+    if (!candidate || candidate.saved || candidate.saving || candidate.regenerating) return;
     showPhotoImportError('');
     if (!candidate.subcategory || !subcategoryOf(candidate.subcategory)) {
       showPhotoImportError('请先为这件单品选择细分品类，再重新生成单品图');
@@ -5569,7 +5557,6 @@
     const draft = photoImportState();
     const candidate = draft.candidates.find((entry) => entry.id === id);
     if (!candidate || candidate.saved || candidate.saving || candidate.regenerating) return;
-    if (photoImportDraftLocked(draft)) return;
     if (!photoImportCategoryReady(candidate)) {
       showPhotoImportError('请先为这件单品选择细分品类，再加入衣柜');
       return;
