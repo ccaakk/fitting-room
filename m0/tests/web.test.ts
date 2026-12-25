@@ -167,6 +167,21 @@ test('tryon selection allows accessories, socks and shoes with a dress but not o
   );
 });
 
+test('tryon selection treats a costume as a full-body outfit like a dress', () => {
+  const upload = (subcategory: string) => ({ dataUrl: 'data:image/jpeg;base64,AAAA', subcategory });
+
+  // 整套造型单独选可以；不能和上装、下装、连衣裙一起选。
+  const alone = parseTryonSelection({ personId: 'modelFemale', upload: upload('costume') });
+  assert.equal(alone.upload?.subcategory, 'costume');
+  for (const garmentIds of [['topTee'], ['bottomJeans'], ['dress']]) {
+    assert.throws(
+      () => parseTryonSelection({ personId: 'modelFemale', garmentIds, upload: upload('costume') }),
+      /整套造型/,
+      garmentIds.join(','),
+    );
+  }
+});
+
 test('tryon selection validates per-tryon outerwear wear styles', async () => {
   const upload = (subcategory: string) => ({ dataUrl: 'data:image/jpeg;base64,AAAA', subcategory });
 
@@ -175,9 +190,9 @@ test('tryon selection validates per-tryon outerwear wear styles', async () => {
     personId: 'modelFemale',
     garmentIds: ['topTee'],
     upload: upload('outerwear'),
-    outerwearWear: [{ source: 'upload', style: 'draped' }],
+    outerwearWear: [{ source: 'upload', style: 'closed' }],
   });
-  assert.deepEqual(parsedUpload.outerwearWear, [{ source: 'upload', style: 'draped' }]);
+  assert.deepEqual(parsedUpload.outerwearWear, [{ source: 'upload', style: 'closed' }]);
   assert.throws(
     () => parseTryonSelection({
       personId: 'modelFemale',
@@ -192,7 +207,7 @@ test('tryon selection validates per-tryon outerwear wear styles', async () => {
       personId: 'modelFemale',
       garmentIds: ['topTee'],
       upload: upload('outerwear'),
-      outerwearWear: [{ source: 'upload', style: 'unknown' }],
+      outerwearWear: [{ source: 'upload', style: 'draped' }],
     }),
     /穿着方式不合法/,
   );
@@ -2830,7 +2845,7 @@ test('preview server parses a photo into wardrobe candidates and regenerates a g
   const base = makeConfig();
   const config = { ...base, relay: { ...base.relay, visionModel: 'gemini-2.5-flash' } };
   const seenVisionModels: Array<string | undefined> = [];
-  const seenRegenerate: Array<{ subcategory: string; color?: string; detailCount: number }> = [];
+  const seenRegenerate: Array<{ subcategory: string; color?: string; pattern?: string; detailCount: number }> = [];
   const server = createPreviewServer({
     config,
     assets: ASSETS,
@@ -2870,6 +2885,7 @@ test('preview server parses a photo into wardrobe candidates and regenerates a g
       seenRegenerate.push({
         subcategory: input.subcategory,
         color: input.color,
+        pattern: input.pattern,
         detailCount: input.detailImages?.length ?? 0,
       });
       return {
@@ -2920,7 +2936,7 @@ test('preview server parses a photo into wardrobe candidates and regenerates a g
     });
     assert.equal(regenerated.status, 200);
     assert.match(regenerated.json.image, /^data:image\/jpeg;base64,/);
-    assert.deepEqual(seenRegenerate, [{ subcategory: 'tshirt', color: '白色', detailCount: 0 }]);
+    assert.deepEqual(seenRegenerate, [{ subcategory: 'tshirt', color: '白色', pattern: undefined, detailCount: 0 }]);
 
     const withDetails = await jsonRequest(port, 'POST', '/api/wardrobe/regenerate-garment', {
       image: await jpegDataUrl(),
@@ -2928,7 +2944,17 @@ test('preview server parses a photo into wardrobe candidates and regenerates a g
       details: [await jpegDataUrl(), await jpegDataUrl()],
     });
     assert.equal(withDetails.status, 200);
-    assert.deepEqual(seenRegenerate[1], { subcategory: 'tshirt', color: undefined, detailCount: 2 });
+    assert.deepEqual(seenRegenerate[1], { subcategory: 'tshirt', color: undefined, pattern: undefined, detailCount: 2 });
+
+    // pattern 去掉首尾空格后下发；新的具体鞋型细分也通过校验。
+    const withPattern = await jsonRequest(port, 'POST', '/api/wardrobe/regenerate-garment', {
+      image: await jpegDataUrl(),
+      subcategory: 'sneakers',
+      color: '白色',
+      pattern: ' 条纹 ',
+    });
+    assert.equal(withPattern.status, 200);
+    assert.deepEqual(seenRegenerate[2], { subcategory: 'sneakers', color: '白色', pattern: '条纹', detailCount: 0 });
 
     const tooManyDetails = await jsonRequest(port, 'POST', '/api/wardrobe/regenerate-garment', {
       image: await jpegDataUrl(),
@@ -2945,7 +2971,7 @@ test('preview server parses a photo into wardrobe candidates and regenerates a g
       })).status,
       400,
     );
-    assert.equal(seenRegenerate.length, 2);
+    assert.equal(seenRegenerate.length, 3);
 
     assert.equal(
       (await jsonRequest(port, 'POST', '/api/wardrobe/regenerate-garment', { image: await jpegDataUrl(), subcategory: 'nope' })).status,

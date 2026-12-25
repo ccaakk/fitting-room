@@ -172,7 +172,7 @@ export interface GarmentLayerProfile {
 }
 
 /** 外套本次试衣的穿着方式；只随单次请求传递，不存进衣柜属性。 */
-export const OUTERWEAR_WEAR_VALUES = ['open', 'closed', 'half-open', 'draped'] as const;
+export const OUTERWEAR_WEAR_VALUES = ['open', 'closed', 'half-open'] as const;
 export type OuterwearWearStyle = (typeof OUTERWEAR_WEAR_VALUES)[number];
 
 /** 包包本次试衣的携带方式；只随单次请求传递，不存进衣柜属性。 */

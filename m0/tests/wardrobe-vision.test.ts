@@ -65,6 +65,13 @@ test('vision prompt lists every taxonomy subcategory id and asks for JSON with n
   assert.match(prompt, /Chinese label/i);
   assert.match(prompt, /English pose instruction/i);
   assert.match(prompt, /empty strings/i);
+  // 整套造型：认不出普通单品的戏服 / Cosplay 归到 costume，整件作为一条，不拆件。
+  assert.match(prompt, /subcategory "costume"/);
+  assert.match(prompt, /ONE item with subcategory "costume"/);
+  assert.match(prompt, /整套造型/);
+  // 鞋组优先选具体鞋型，看不清或都不符合才用兜底的 shoes。
+  assert.match(prompt, /For the 鞋 group, choose the most specific shoe type/);
+  assert.match(prompt, /use "shoes" only when the type is unclear or none of these fits/);
 });
 
 test('parseVisionOutput handles plain JSON, code fences, surrounding text and malformed output', () => {
@@ -216,6 +223,17 @@ test('planVisionCandidates maps subcategories, trims colors and crops only when 
   const single = planVisionCandidates([{ subcategory: 'dress', color: '黑色' }], 1000, 2000);
   assert.equal(single.cropped, false);
   assert.deepEqual(single.candidates, [{ subcategory: 'dress', category: 'dresses', color: '黑色', rect: null }]);
+
+  // 整套造型映射到连衣裙大类，试衣时按全身替换并沿用连衣裙的互斥规则。
+  const costume = planVisionCandidates([{ subcategory: 'costume', color: '红色' }], 1000, 2000);
+  assert.equal(costume.cropped, false);
+  assert.deepEqual(costume.candidates, [{ subcategory: 'costume', category: 'dresses', color: '红色', rect: null }]);
+
+  // 具体鞋型保留细分，大类仍是 shoes；旧的 shoes 兜底继续有效。
+  for (const [subcategory, color] of [['boots', '黑色'], ['sneakers', '白色'], ['shoes', '棕色']] as const) {
+    const shoe = planVisionCandidates([{ subcategory, color }], 1000, 2000);
+    assert.deepEqual(shoe.candidates, [{ subcategory, category: 'shoes', color, rect: null }]);
+  }
 
   // 超过 10 件截断并提示。
   const many = Array.from({ length: 12 }, (_, index) => ({

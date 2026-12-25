@@ -319,12 +319,6 @@ function styledOuterwearLine(
       : `leaving part of the person's existing top visible through the opening. Keep the existing top otherwise unchanged.`;
     return `${start}${placement} Put this jacket or coat on over ${inner} and wear it half-open: fasten or zip only part of the front (for example, button or zip it halfway), ${opening} ${keepInner} Do not copy this garment's fabric, colour or collar over ${innerGarment}. Show real layering with natural thickness and folds, matching this garment's ${phrase}.`;
   }
-  if (style === 'draped') {
-    const innerRule = context
-      ? `Keep ${inner} on underneath and naturally visible through the open front; never draw an inner layer over this draped outer layer.`
-      : `Keep the existing top visible and unchanged.`;
-    return `${start}${placement} Drape this jacket or coat over the person's shoulders without putting the arms through the sleeves; both sleeves hang naturally down at the sides and the front stays open. ${innerRule} Keep the person's arms and hands as in Image 1. Match this garment's ${phrase}.`;
-  }
   return start;
 }
 
@@ -460,7 +454,14 @@ function describeGarmentBase(
   const detail = garment.detail?.trim();
 
   if (has('dresses')) {
-    // 同时选了鞋时，鞋由自己的参考图应用，连衣裙这一行不能再要求保留原来的鞋。
+    // 同时选了鞋时，鞋由自己的参考图应用，连衣裙 / 整套造型这一行不能再要求保留原来的鞋。
+    if (garment.subcategory === 'costume') {
+      // 整套造型可能盖住腿，不能要求腿露出来；只说腿和鞋保持原样。
+      const keepLegs = shoesSelected
+        ? "keeping the person's legs natural; the shoes are applied separately from their own reference image"
+        : "keeping the person's legs and footwear natural";
+      return `Image ${imageNo}: ${detail ?? 'a costume'}. Replace the person's entire outfit with this costume, ${keepLegs}.`;
+    }
     const keepLegs = shoesSelected
       ? "keeping the person's legs visible and natural; the shoes are applied separately from their own reference image"
       : "keeping the person's legs and footwear visible and natural";
@@ -842,6 +843,12 @@ function continuationGarmentLine(
   const phrase = matchDetailsPhrase(describeGarmentAttributesEn(garment.garmentAttributes) !== '');
 
   if (has('dresses')) {
+    if (garment.subcategory === 'costume') {
+      const keepLegs = shoesSelected
+        ? "keeping the person's legs natural; the shoes are applied separately from their own reference image"
+        : "keeping the person's legs and footwear natural";
+      return `Image ${imageNo}: ${detail ?? 'a costume'}. Replace the clothing currently worn in Image 1 with this costume, ${keepLegs}. Keep any accessories already worn in Image 1.`;
+    }
     const keepLegs = shoesSelected
       ? "keeping the person's legs visible and natural; the shoes are applied separately from their own reference image"
       : "keeping the person's legs and footwear visible and natural";
@@ -859,9 +866,7 @@ function continuationGarmentLine(
       ? 'wear it fully closed, fastening its own buttons or zip'
       : garment.wearStyle === 'half-open'
         ? 'wear it half-open, fastening or zipping only part of the front'
-        : garment.wearStyle === 'draped'
-          ? 'drape it over the shoulders without putting the arms through the sleeves'
-          : 'wear it open';
+        : 'wear it open';
     return `Image ${imageNo}: ${detail ?? 'an outerwear piece'}. Put this jacket or coat on over ${inner}, ${style}; keep ${inner} on underneath and do not remove or replace it. Keep it visible only where this outer layer naturally leaves it exposed. Match this garment's ${phrase}.`;
   }
   if (has('tops')) {

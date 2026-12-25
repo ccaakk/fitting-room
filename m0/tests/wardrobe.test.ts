@@ -55,7 +55,16 @@ test('taxonomy maps subcategories to provider categories', () => {
   assert.equal(categoryOfSubcategory('jeans'), 'bottoms');
   assert.equal(categoryOfSubcategory('skirt'), 'bottoms');
   assert.equal(categoryOfSubcategory('dress'), 'dresses');
-  assert.equal(categoryOfSubcategory('shoes'), 'shoes');
+  // 戏服 / Cosplay 归到整套造型，试衣行为沿用连衣裙（占全身位）。
+  assert.equal(categoryOfSubcategory('costume'), 'dresses');
+  assert.equal(findGroupOfSubcategory('costume')?.id, 'costumes');
+  assert.equal(findSubcategory('costume')?.name, '戏服 / Cosplay');
+  // 鞋：6 个具体鞋型 + 保留的 shoes 兜底，category 都是 shoes（互斥、连衣裙搭配、无蓝图不变）。
+  for (const id of ['sneakers', 'leather-shoes', 'boots', 'heels', 'sandals', 'slippers', 'shoes']) {
+    assert.equal(categoryOfSubcategory(id), 'shoes');
+    assert.equal(findGroupOfSubcategory(id)?.id, 'shoes');
+  }
+  assert.equal(findSubcategory('shoes')?.name, '其他鞋');
   assert.throws(() => categoryOfSubcategory('unknown'), /未知/);
 
   assert.equal(findGroupOfSubcategory('outerwear')?.id, 'tops');
@@ -423,6 +432,11 @@ test('garment detail produces English prompt fragments', () => {
   assert.equal(describeGarmentDetail('socks'), 'a pair of socks');
   assert.equal(describeGarmentDetail('stockings'), 'a pair of stockings');
   assert.equal(describeGarmentDetail('tights'), 'a pair of tights');
+  assert.equal(describeGarmentDetail('shoes'), 'a pair of shoes');
+  assert.equal(describeGarmentDetail('sneakers', 'black'), 'a black pair of sneakers');
+  assert.equal(describeGarmentDetail('leather-shoes', '黑色'), 'a pair of leather shoes in "黑色"');
+  assert.equal(describeGarmentDetail('boots', '黑色'), 'a pair of boots in "黑色"');
+  assert.equal(describeGarmentDetail('heels', 'black'), 'a black pair of high heels');
   assert.equal(
     describeGarmentDetail('tights', '肉色', { sockLength: 'waist', sockSheerness: 'sheer', sockStyle: 'plain' }),
     'a pair of tights in "肉色", worn from the waist to the toes, sheer and translucent, with the skin showing through, plain solid colour',

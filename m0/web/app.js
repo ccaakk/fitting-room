@@ -72,7 +72,7 @@
     resolvedLayers: new Map(),
     /** 本次试衣手动指定的上装层次：单品身份 → 0 | 1 | 2；只影响本单。 */
     layerOverrides: new Map(),
-    /** 本次试衣的外套穿着方式：单品身份 → open | closed | half-open | draped；未记录按敞开。 */
+    /** 本次试衣的外套穿着方式：单品身份 → open | closed | half-open；未记录按敞开。 */
     outerwearWear: new Map(),
     /** 本次试衣的包包携带方式：单品身份 → 携带方式；未记录按自然携带。 */
     bagCarry: new Map(),
@@ -998,7 +998,7 @@
       }
       costHint.classList.toggle('is-warn', warn);
     }
-    $('limit-hint').textContent = `单品照最多 ${state.maxGarments} 件；连衣裙可搭配配饰、袜子和鞋`;
+    $('limit-hint').textContent = `单品照最多 ${state.maxGarments} 件；连衣裙/整套造型可搭配配饰、袜子和鞋`;
     syncPhotoImportEntry();
   }
 
@@ -1257,7 +1257,7 @@
     return `category:${category}`;
   }
 
-  /** 非上装槽位是否互斥；连衣裙与服务端一致：可与配饰、袜子、鞋同选，和上装/下装/整套搭配互斥。 */
+  /** 非上装槽位是否互斥；连衣裙 / 整套造型与服务端一致：可与配饰、袜子、鞋同选，和上装/下装/整套搭配互斥。 */
   function slotsConflict(a, b) {
     if (a === b) return true;
     if (a === 'dress') return b === 'bottom' || b === 'category:tops_and_bottoms';
@@ -1345,7 +1345,7 @@
     return state.garmentIds.size + state.wardrobeIds.size + (state.upload ? 1 : 0);
   }
 
-  /** 非上装/连衣裙与现有选择的基础冲突；上装之间的层次冲突交给求解器，袜子之间允许叠穿。 */
+  /** 非上装/连衣裙/整套造型与现有选择的基础冲突；上装之间的层次冲突交给求解器，袜子之间允许叠穿。 */
   function baseConflictEntries(category, exclude) {
     const targetUpper = isUpperBodyCategory(category);
     const targetSlot = slotOfCategory(category);
@@ -1491,7 +1491,7 @@
     return { victims, placement };
   }
 
-  /** 统一的选择切换逻辑：连衣裙/槽位互斥、上装自动编排、受 maxGarments 上限约束。 */
+  /** 统一的选择切换逻辑：连衣裙/整套造型/槽位互斥、上装自动编排、受 maxGarments 上限约束。 */
   function toggleSelection(kind, id, category, attributes) {
     if (wardrobeLocked()) return false;
     const set = kind === 'builtin' ? state.garmentIds : state.wardrobeIds;
@@ -2261,7 +2261,7 @@
     preview.append(img);
   }
 
-  /** 手动上传和链接主图共用：品类校验、连衣裙只和配饰叠加、件数上限；替换上传位不重复占名额。 */
+  /** 手动上传和链接主图共用：品类校验、连衣裙/整套造型只和配饰叠加、件数上限；替换上传位不重复占名额。 */
   function applyUploadSelection(next) {
     if (wardrobeLocked()) return false;
     const sub = subcategoryOf(next.subcategory);
@@ -2650,7 +2650,6 @@
     ['open', '敞开'],
     ['closed', '扣上 / 拉上'],
     ['half-open', '半开'],
-    ['draped', '披在肩上'],
   ];
 
   function selectionEntryKey(entry) {
@@ -3869,6 +3868,7 @@
           ...(details.length > 0 ? { details } : {}),
           subcategory,
           color: $('import-color').value,
+          pattern: $('import-pattern').value,
           ...(attributes && typeof attributes === 'object' ? { garmentAttributes: attributes } : {}),
         }),
       });

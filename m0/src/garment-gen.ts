@@ -47,6 +47,8 @@ export type GarmentExecutor = (config: AppConfig, body: Record<string, unknown>)
 export interface GarmentPromptOptions {
   /** 有版型蓝图时，Image 1 是蓝图（决定剪裁），Image 2 才是原单品照（只提供颜色/细节）。 */
   blueprint?: boolean;
+  /** 图案（手动填写，例如 条纹 / stripes），和试衣提示词一样拼进单品英文描述。 */
+  pattern?: string;
 }
 
 const JACKET_STRUCTURE =
@@ -86,8 +88,9 @@ function buildBlueprintGarmentPrompt(
   color: string | undefined,
   attributes: GarmentAttributes | undefined,
   detailCount: number,
+  pattern?: string,
 ): string {
-  const detail = describeGarmentDetail(subcategory, color);
+  const detail = describeGarmentDetail(subcategory, color, undefined, pattern);
   const category = findSubcategory(subcategory)?.category;
   const occluded = canReconstructOccludedGarment(attributes, category);
   const visibleParts = describeVisiblePartsEn(attributes?.visibleParts);
@@ -152,8 +155,9 @@ export function buildGarmentPrompt(
   detailCount = 0,
   options: GarmentPromptOptions = {},
 ): string {
-  if (options.blueprint) return buildBlueprintGarmentPrompt(subcategory, color, attributes, detailCount);
-  const detail = describeGarmentDetail(subcategory, color);
+  if (options.blueprint)
+    return buildBlueprintGarmentPrompt(subcategory, color, attributes, detailCount, options.pattern);
+  const detail = describeGarmentDetail(subcategory, color, undefined, options.pattern);
   const shape = describeGarmentShapeInstructionsEn(attributes);
   const category = findSubcategory(subcategory)?.category;
   // 围巾 / 领带只谈尺寸与宽度，不提肩缝、袖长、下摆这类上衣措辞。
@@ -283,6 +287,7 @@ export interface GarmentGenerationInput {
   detailImages?: Buffer[];
   subcategory: string;
   color?: string;
+  pattern?: string;
   garmentAttributes?: GarmentAttributes;
   config: AppConfig;
   /** 测试注入；默认走真实中转。 */
@@ -333,6 +338,7 @@ export async function runGarmentImageGeneration(input: GarmentGenerationInput): 
   }
 
   const color = input.color?.trim() ?? '';
+  const pattern = input.pattern?.trim();
   const runsRoot = input.runsDir ?? RUNS_DIR;
   const runId = makeGarmentRunId();
   const startedAtMs = Date.now();
@@ -381,6 +387,7 @@ export async function runGarmentImageGeneration(input: GarmentGenerationInput): 
     const body = buildGarmentRequest(
       buildGarmentPrompt(subcategory, color || undefined, input.garmentAttributes, details.length, {
         blueprint: blueprintUsed,
+        pattern,
       }),
       { bytes: source, mime: 'image/jpeg' },
       config.relay,
@@ -418,7 +425,7 @@ export async function runGarmentImageGeneration(input: GarmentGenerationInput): 
   if (blueprintUsed && blueprint && image && subcategoryEntry) {
     const targets = targetShapeFields([subcategoryEntry.category], input.garmentAttributes);
     if (targets.length > 0) {
-      const label = describeGarmentDetail(subcategory, color || undefined);
+      const label = describeGarmentDetail(subcategory, color || undefined, undefined, pattern);
       const checked = await checkGeneratedShape({
         image,
         mime: 'image/jpeg',

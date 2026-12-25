@@ -60,7 +60,7 @@ export interface GarmentSubcategory {
 export interface GarmentGroup {
   id: string;
   name: string;
-  /** 配饰大类：整组都是配饰，试衣时可和连衣裙叠加。 */
+  /** 配饰大类：整组都是配饰，试衣时可和连衣裙 / 整套造型叠加。 */
   accessory?: boolean;
   subcategories: GarmentSubcategory[];
 }
@@ -97,9 +97,25 @@ export const GARMENT_TAXONOMY: GarmentGroup[] = [
     subcategories: [{ id: 'dress', name: '连衣裙', en: 'dress', category: 'dresses' }],
   },
   {
+    // 戏服 / Cosplay 这类整身造型不硬塞进具体单品。试衣上按连衣裙的全身替换处理，
+    // 互斥、校验、属性、蓝图、分步和 provider 支持都沿用 dresses，只有提示词措辞区分。
+    id: 'costumes',
+    name: '整套造型',
+    subcategories: [{ id: 'costume', name: '戏服 / Cosplay', en: 'costume', category: 'dresses' }],
+  },
+  {
     id: 'shoes',
     name: '鞋',
-    subcategories: [{ id: 'shoes', name: '鞋', en: 'shoes', category: 'shoes' }],
+    subcategories: [
+      { id: 'sneakers', name: '运动鞋', en: 'sneakers', category: 'shoes' },
+      { id: 'leather-shoes', name: '皮鞋', en: 'leather shoes', category: 'shoes' },
+      { id: 'boots', name: '靴子', en: 'boots', category: 'shoes' },
+      { id: 'heels', name: '高跟鞋', en: 'high heels', category: 'shoes' },
+      { id: 'sandals', name: '凉鞋', en: 'sandals', category: 'shoes' },
+      { id: 'slippers', name: '拖鞋', en: 'slippers', category: 'shoes' },
+      // 兜底：旧衣柜数据存的都是 shoes，识别不出具体鞋型时也用它。
+      { id: 'shoes', name: '其他鞋', en: 'shoes', category: 'shoes' },
+    ],
   },
   {
     id: 'hats',
@@ -182,7 +198,7 @@ export function isAccessoryCategory(category: Category): boolean {
   return ACCESSORY_CATEGORIES.has(category);
 }
 
-/** 可与连衣裙同时选择的品类：配饰（含袜子）和鞋；上装、外套、下装、整套搭配不行。 */
+/** 可与连衣裙 / 整套造型同时选择的品类：配饰（含袜子）和鞋；上装、外套、下装、整套搭配不行。 */
 export function isDressCompanionCategory(category: Category): boolean {
   return isAccessoryCategory(category) || category === 'shoes';
 }
@@ -220,6 +236,13 @@ const PLURAL_NOUNS = new Set([
   'tights',
   'sunglasses',
   'eyeglasses',
+  'shoes',
+  'sneakers',
+  'leather shoes',
+  'boots',
+  'high heels',
+  'sandals',
+  'slippers',
 ]);
 
 /**

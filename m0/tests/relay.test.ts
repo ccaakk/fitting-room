@@ -221,7 +221,7 @@ test('relay prompt states absolute roles and a global lock for three upper layer
 });
 
 test('relay prompt follows the selected outerwear wear style', () => {
-  const makeLayered = (wearStyle?: 'open' | 'closed' | 'half-open' | 'draped') => buildRelayPrompt(makeCase({
+  const makeLayered = (wearStyle?: 'open' | 'closed' | 'half-open') => buildRelayPrompt(makeCase({
     mode: 'outfit',
     garmentImages: [
       {
@@ -254,10 +254,6 @@ test('relay prompt follows the selected outerwear wear style', () => {
   assert.match(halfOpen, /wear it half-open: fasten or zip only part of the front/);
   assert.match(halfOpen, /shows the inner garment in Image 2 underneath/);
   assert.match(halfOpen, /visible only through the actual opening/);
-
-  const draped = makeLayered('draped');
-  assert.match(draped, /Drape this jacket or coat over the person's shoulders without putting the arms through the sleeves/);
-  assert.match(draped, /both sleeves hang naturally down at the sides/);
 
   const singleClosed = buildRelayPrompt(makeCase({
     mode: 'single',
@@ -449,6 +445,30 @@ test('dress with shoes and socks applies the shoes separately instead of keeping
     garmentImages: [{ asset: { url: 'https://example.com/socks.jpg' }, categories: ['socks'], detail: 'a pair of socks' }],
   }));
   assert.match(socksOnly, /Keep the person's shoes and the rest of the outfit unchanged\./);
+});
+
+test('costume replaces the whole outfit with costume wording and does not ask for visible legs', () => {
+  const costume = { asset: { url: 'https://example.com/costume.jpg' }, categories: ['dresses' as const], subcategory: 'costume', detail: 'a costume in "红色"' };
+  const single = buildRelayPrompt(makeCase({
+    garmentImages: [costume],
+  }));
+  assert.match(single, /Image 2: a costume in "红色"\. Replace the person's entire outfit with this costume, keeping the person's legs and footwear natural\./);
+  assert.doesNotMatch(single, /this dress/);
+  assert.doesNotMatch(single, /legs and footwear visible/);
+
+  // 同时选了鞋：整套造型行不保留原来的鞋，腿也不要求露出来。
+  const withShoes = buildRelayPrompt(makeCase({
+    mode: 'outfit',
+    garmentImages: [
+      costume,
+      { asset: { url: 'https://example.com/shoes.jpg' }, categories: ['shoes'], detail: 'black boots' },
+    ],
+  }));
+  assert.match(
+    withShoes,
+    /Image 2: a costume in "红色"\. Replace the person's entire outfit with this costume, keeping the person's legs natural; the shoes are applied separately from their own reference image\./,
+  );
+  assert.doesNotMatch(withShoes, /Replace the person's entire outfit with this dress/);
 });
 
 test('relay plan enforces image counts per mode', () => {

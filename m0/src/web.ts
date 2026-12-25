@@ -408,7 +408,7 @@ export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, mod
   if (total === 0) throw new WebError('请至少选择或上传 1 件衣服');
   if (total > MAX_TRYON_GARMENTS) throw new WebError(`最多同时选择 ${MAX_TRYON_GARMENTS} 件衣服`);
 
-  // 连衣裙可以和配饰（含袜子）、鞋同选，不能和上装/外套/下装/整套搭配或另一条连衣裙一起选；衣柜条目和上传图都按细分反推。
+  // 连衣裙 / 整套造型可以和配饰（含袜子）、鞋同选，不能和上装/外套/下装/整套搭配或另一件整身衣服一起选；衣柜条目和上传图都按细分反推。
   const categories: Category[] = [
     ...garmentIds.map((id) => WEB_GARMENTS.find((garment) => garment.id === id)!.category),
     ...wardrobeIds.map((id) => wardrobe!.get(id)!.category),
@@ -417,7 +417,7 @@ export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, mod
   const dressCount = categories.filter((category) => category === 'dresses').length;
   const dressBlockingCount = categories.filter((category) => !isDressCompanionCategory(category)).length;
   if (dressCount > 0 && dressBlockingCount > 1) {
-    throw new WebError('连衣裙只能搭配配饰、袜子和鞋，不能和上装、下装或其他连衣裙一起选');
+    throw new WebError('连衣裙/整套造型只能搭配配饰、袜子和鞋，不能和上装、下装或其他整身衣服一起选');
   }
   const sockCount = categories.filter((category) => category === 'socks').length;
   if (sockCount > MAX_LAYERED_SOCKS) {
@@ -761,7 +761,6 @@ const OUTERWEAR_WEAR_LABELS: Record<OuterwearWearStyle, string> = {
   open: '敞开',
   closed: '扣上/拉上',
   'half-open': '半开',
-  draped: '披肩',
 };
 
 /** 查找某件选中外套的临时穿着方式；未指定时返回 undefined，提示词按敞开处理。 */
@@ -1161,6 +1160,7 @@ interface ServerDeps {
     detailImages?: Buffer[];
     subcategory: string;
     color?: string;
+    pattern?: string;
     config: AppConfig;
     runsDir?: string;
     recorder?: RunRecorder;
@@ -1912,6 +1912,8 @@ async function handleGarmentRegenerate(req: IncomingMessage, res: ServerResponse
   if (!findSubcategory(subcategory)) throw new WebError('请选择有效的细分品类');
   const colorRaw = typeof root.color === 'string' ? root.color.trim() : '';
   const color = colorRaw.slice(0, 40);
+  const patternRaw = typeof root.pattern === 'string' ? root.pattern.trim() : '';
+  const pattern = patternRaw.slice(0, 60);
   const garmentAttributes = parseGarmentAttributes(root.garmentAttributes);
   const rawDetails = root.details === undefined ? [] : root.details;
   if (!Array.isArray(rawDetails)) throw new WebError('细节图必须是数组');
@@ -1925,6 +1927,7 @@ async function handleGarmentRegenerate(req: IncomingMessage, res: ServerResponse
     ...(detailImages.length > 0 ? { detailImages } : {}),
     subcategory,
     color: color || undefined,
+    ...(pattern ? { pattern } : {}),
     garmentAttributes,
     config: deps.config,
     runsDir: deps.runsDir,

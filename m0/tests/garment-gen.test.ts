@@ -53,6 +53,20 @@ test('garment prompt asks for a clean white-background product photo of the garm
   assert.match(buildGarmentPrompt('jeans'), /a jeans/);
 });
 
+test('garment prompt includes the pattern and uses pair wording for shoes', () => {
+  const plain = buildGarmentPrompt('shirt', '白色', undefined, 0, { pattern: '条纹' });
+  assert.match(plain, /a shirt in "白色" with a "条纹" pattern/);
+  const blueprint = buildGarmentPrompt('shirt', 'white', undefined, 0, { blueprint: true, pattern: 'stripes' });
+  assert.match(blueprint, /Draw a white shirt with stripes as a clean standalone white-background product photo/);
+  // 不传 pattern 时提示词保持原样。
+  assert.doesNotMatch(buildGarmentPrompt('shirt', '白色'), /with a "条纹" pattern/);
+  // 鞋是成对名词，输出 a pair of ...，不是 a shoes / a sneakers。
+  assert.match(buildGarmentPrompt('sneakers', 'black'), /a black pair of sneakers/);
+  assert.match(buildGarmentPrompt('boots', '黑色'), /a pair of boots in "黑色"/);
+  assert.match(buildGarmentPrompt('shoes'), /a pair of shoes/);
+  assert.doesNotMatch(buildGarmentPrompt('shoes'), /a shoes/);
+});
+
 test('garment prompt preserves real proportions and reconstructs occluded inner garments', () => {
   const plain = buildGarmentPrompt('shirt', '白色');
   assert.match(plain, /Preserve the real cut and proportions/);

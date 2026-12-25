@@ -123,3 +123,26 @@ test('continuation prompt applies shoes separately when a dress and shoes arrive
   assert.doesNotMatch(prompt, /legs and footwear visible/);
   assert.match(prompt, /Image 3: black boots\. Put these shoes on over the legwear already worn in Image 1/);
 });
+
+test('continuation prompt replaces the outfit with a costume using costume wording', () => {
+  const testCase = makeCase([
+    {
+      asset: { url: 'https://example.com/costume.jpg' },
+      categories: ['dresses'],
+      subcategory: 'costume',
+      detail: 'a costume in "红色"',
+    },
+  ]);
+  const prompt = buildRelayContinuationPrompt(testCase, undefined, {
+    priorGarmentCount: 1,
+    priorUpperCount: 0,
+    priorLegwearCount: 0,
+    priorShoeCount: 0,
+    priorCategories: ['tops'],
+  });
+  assert.match(
+    prompt,
+    /Image 2: a costume in "红色"\. Replace the clothing currently worn in Image 1 with this costume, keeping the person's legs and footwear natural\. Keep any accessories already worn in Image 1\./,
+  );
+  assert.doesNotMatch(prompt, /with this dress/);
+});
