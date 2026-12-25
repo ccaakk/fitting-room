@@ -5,11 +5,16 @@ import { join } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
 import {
+  canReconstructOccludedGarment,
+  defaultSockLengthOf,
   describeGarmentAttributesEn,
   describeGarmentShapeInstructionsEn,
+  filterGarmentAttributesByCategory,
   normalizeGarmentLayerAttributes,
   parseGarmentAttributes,
+  requiresStrongOcclusionEvidence,
   resolveLayerProfile,
+  sockLayerRankOf,
 } from '../src/garment-attributes.ts';
 import {
   categoryOfSubcategory,
@@ -60,17 +65,89 @@ test('taxonomy maps subcategories to provider categories', () => {
   assert.equal(categoryOfSubcategory('backpack'), 'bags');
   assert.equal(categoryOfSubcategory('sunglasses'), 'glasses');
   assert.equal(categoryOfSubcategory('scarf'), 'scarves');
+  assert.equal(categoryOfSubcategory('tie'), 'ties');
+  assert.equal(findSubcategory('tie')?.name, '领带');
+  assert.equal(findGroupOfSubcategory('tie')?.id, 'ties');
   assert.equal(categoryOfSubcategory('socks'), 'socks');
+  assert.equal(categoryOfSubcategory('crew-socks'), 'socks');
+  assert.equal(categoryOfSubcategory('knee-high-socks'), 'socks');
+  assert.equal(categoryOfSubcategory('stockings'), 'socks');
+  assert.equal(categoryOfSubcategory('tights'), 'socks');
+  assert.equal(findGroupOfSubcategory('tights')?.id, 'socks');
+  assert.equal(findSubcategory('tights')?.name, '连裤袜');
   assert.equal(categoryOfSubcategory('necklace'), 'necklaces');
   assert.equal(categoryOfSubcategory('earrings'), 'earrings');
   assert.equal(findGroupOfSubcategory('earrings')?.id, 'jewelry');
   assert.equal(findGroupOfSubcategory('necklace')?.accessory, true);
-  assert.ok(['hats', 'bags', 'glasses', 'scarves', 'socks', 'necklaces', 'earrings'].every((category) =>
+  assert.ok(['hats', 'bags', 'glasses', 'scarves', 'ties', 'socks', 'necklaces', 'earrings'].every((category) =>
     isAccessoryCategory(category as never),
   ));
   assert.equal(isAccessoryCategory('tops'), false);
   assert.equal(isAccessoryCategory('shoes'), false);
   assert.equal(isAccessoryCategory('dresses'), false);
+});
+
+test('sock layering ranks by explicit sock length or subcategory default', () => {
+  assert.equal(defaultSockLengthOf('tights'), 'waist');
+  assert.equal(defaultSockLengthOf('stockings'), 'over-knee');
+  assert.equal(defaultSockLengthOf('knee-high-socks'), 'knee');
+  assert.equal(defaultSockLengthOf('crew-socks'), 'mid-calf');
+  assert.equal(defaultSockLengthOf('socks'), 'ankle');
+  assert.equal(defaultSockLengthOf('tshirt'), undefined);
+
+  assert.equal(sockLayerRankOf('tights'), 5);
+  assert.equal(sockLayerRankOf('socks'), 1);
+  // 显式筒长覆盖细分缺省。
+  assert.equal(sockLayerRankOf('socks', { sockLength: 'over-knee' }), 4);
+  assert.equal(sockLayerRankOf('tights', { sockLength: 'no-show' }), 0);
+  // 未知细分/无属性排在可选的最外层。
+  assert.equal(sockLayerRankOf(undefined), -1);
+  assert.equal(sockLayerRankOf('tshirt'), -1);
+  assert.ok(sockLayerRankOf('tights') > sockLayerRankOf('crew-socks'));
+});
+
+test('occlusion attributes keep occluder and confidence only when occluded', () => {
+  const parsed = parseGarmentAttributes({
+    occluded: true,
+    occludedBy: '  scarf ',
+    occlusionConfidence: 'strong',
+    visibleParts: ['collar'],
+  });
+  assert.deepEqual(parsed, {
+    occluded: true,
+    occludedBy: 'scarf',
+    occlusionConfidence: 'strong',
+    visibleParts: ['collar'],
+  });
+
+  // 没标遮挡时丢弃遮挡物与置信度；非法置信度也丢弃。
+  assert.deepEqual(parseGarmentAttributes({ occludedBy: 'scarf', occlusionConfidence: 'strong' }), undefined);
+  assert.deepEqual(parseGarmentAttributes({ occluded: true, occlusionConfidence: 'certain' }), { occluded: true });
+  // 遮挡物截断到长度上限。
+  const long = parseGarmentAttributes({ occluded: true, occludedBy: 'x'.repeat(80) });
+  assert.equal(long?.occludedBy?.length, 40);
+  // 通用元信息按品类裁剪时保留。
+  const filtered = filterGarmentAttributesByCategory(
+    { occluded: true, occludedBy: 'tie', occlusionConfidence: 'weak', fit: 'loose' },
+    'scarves',
+  );
+  assert.deepEqual(filtered, { occluded: true, occludedBy: 'tie', occlusionConfidence: 'weak' });
+});
+
+test('occlusion completion rules require strong evidence only for outerwear and bottoms', () => {
+  assert.equal(requiresStrongOcclusionEvidence('outwear'), true);
+  assert.equal(requiresStrongOcclusionEvidence('bottoms'), true);
+  assert.equal(requiresStrongOcclusionEvidence('tops'), false);
+  assert.equal(requiresStrongOcclusionEvidence('dresses'), false);
+  assert.equal(requiresStrongOcclusionEvidence(undefined), false);
+
+  assert.equal(canReconstructOccludedGarment({ occluded: true }, 'tops'), true);
+  assert.equal(canReconstructOccludedGarment({ occluded: true, occlusionConfidence: 'weak' }, 'tops'), true);
+  assert.equal(canReconstructOccludedGarment({ occluded: true, occlusionConfidence: 'weak' }, 'outwear'), false);
+  assert.equal(canReconstructOccludedGarment({ occluded: true }, 'bottoms'), false);
+  assert.equal(canReconstructOccludedGarment({ occluded: true, occlusionConfidence: 'strong' }, 'bottoms'), true);
+  assert.equal(canReconstructOccludedGarment({ occlusionConfidence: 'strong' }, 'tops'), false);
+  assert.equal(canReconstructOccludedGarment(undefined, 'outwear'), false);
 });
 
 test('garment detail appends fit attributes when present', () => {
@@ -150,6 +227,23 @@ test('garment layer capability parses, defaults and normalizes compatibly', () =
   );
   // 没有层次字段时保留品类默认语义，不主动注入 layer。
   assert.deepEqual(normalizeGarmentLayerAttributes({ fit: 'loose' }, 'tops'), { fit: 'loose' });
+  // 袜类只保留筒长 / 透感 / 款式；其他品类的袜类字段和配饰的版型字段都会被丢掉。
+  assert.deepEqual(
+    normalizeGarmentLayerAttributes(
+      { sockLength: 'waist', sockSheerness: 'sheer', sockStyle: 'plain', fit: 'loose', layer: 0 },
+      'socks',
+    ),
+    { sockLength: 'waist', sockSheerness: 'sheer', sockStyle: 'plain' },
+  );
+  assert.deepEqual(normalizeGarmentLayerAttributes({ fit: 'loose', sockLength: 'ankle' }, 'bottoms'), { fit: 'loose' });
+  assert.equal(normalizeGarmentLayerAttributes({ fit: 'loose', sockLength: 'ankle' }, 'hats'), undefined);
+  assert.deepEqual(
+    normalizeWardrobeInput({
+      subcategory: 'tights',
+      garmentAttributes: { sockLength: 'waist', sockSheerness: 'sheer', fit: 'loose' },
+    }).garmentAttributes,
+    { sockLength: 'waist', sockSheerness: 'sheer' },
+  );
 
   // 层次不进入版型描述，不会改变单品图/正面版型文本。
   assert.equal(describeGarmentAttributesEn({ layer: 2, layers: [1, 2] }), '');
@@ -173,6 +267,14 @@ test('front shape text tracks whether the front image matches edited attributes'
   const lines = describeGarmentShapeInstructionsEn({ fit: 'oversized', silhouette: 'boxy', hemLandmark: 'hip' });
   assert.ok(lines.some((line) => /deliberately oversized/.test(line)));
   assert.ok(lines.some((line) => /hip bone/.test(line)));
+  const sockLines = describeGarmentShapeInstructionsEn({
+    sockLength: 'waist',
+    sockSheerness: 'sheer',
+    sockStyle: 'fishnet',
+  });
+  assert.ok(sockLines.some((line) => /from the waist down to the toes/.test(line)));
+  assert.ok(sockLines.some((line) => /sheer and translucent/.test(line)));
+  assert.ok(sockLines.some((line) => /fishnet/.test(line)));
 
   const dir = mkdtempSync(join(tmpdir(), 'm0-wardrobe-shape-'));
   try {
@@ -213,6 +315,12 @@ test('garment detail produces English prompt fragments', () => {
   assert.equal(describeGarmentDetail('sunglasses', 'black'), 'a black pair of sunglasses');
   assert.equal(describeGarmentDetail('earrings', '黑色'), 'a pair of earrings in "黑色"');
   assert.equal(describeGarmentDetail('socks'), 'a pair of socks');
+  assert.equal(describeGarmentDetail('stockings'), 'a pair of stockings');
+  assert.equal(describeGarmentDetail('tights'), 'a pair of tights');
+  assert.equal(
+    describeGarmentDetail('tights', '肉色', { sockLength: 'waist', sockSheerness: 'sheer', sockStyle: 'plain' }),
+    'a pair of tights in "肉色", worn from the waist to the toes, sheer and translucent, with the skin showing through, plain solid colour',
+  );
 });
 
 test('wardrobe display name prefers brand and model', () => {

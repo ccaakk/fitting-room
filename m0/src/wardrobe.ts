@@ -143,12 +143,21 @@ export const GARMENT_TAXONOMY: GarmentGroup[] = [
     ],
   },
   {
+    id: 'ties',
+    name: '领带',
+    accessory: true,
+    subcategories: [{ id: 'tie', name: '领带', en: 'tie', category: 'ties' }],
+  },
+  {
     id: 'socks',
     name: '袜子',
     accessory: true,
     subcategories: [
-      { id: 'socks', name: '袜子', en: 'socks', category: 'socks' },
+      { id: 'socks', name: '短袜', en: 'socks', category: 'socks' },
+      { id: 'crew-socks', name: '中筒袜', en: 'crew socks', category: 'socks' },
+      { id: 'knee-high-socks', name: '长筒袜', en: 'knee-high socks', category: 'socks' },
       { id: 'stockings', name: '丝袜', en: 'stockings', category: 'socks' },
+      { id: 'tights', name: '连裤袜', en: 'tights', category: 'socks' },
     ],
   },
   {
@@ -197,7 +206,16 @@ export function categoryOfSubcategory(id: string): Category {
   return found.category;
 }
 
-const PLURAL_NOUNS = new Set(['earrings', 'socks', 'sunglasses', 'eyeglasses']);
+const PLURAL_NOUNS = new Set([
+  'earrings',
+  'socks',
+  'crew socks',
+  'knee-high socks',
+  'stockings',
+  'tights',
+  'sunglasses',
+  'eyeglasses',
+]);
 
 /**
  * 生成 “a black T-shirt” 这类英文描述，写进试衣提示词；有版型属性时追加短语，例如

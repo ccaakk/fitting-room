@@ -9,7 +9,12 @@ import {
   GARMENT_HEM_LANDMARK_VALUES,
   GARMENT_SILHOUETTE_VALUES,
   GARMENT_SLEEVE_LENGTH_VALUES,
+  GARMENT_SOCK_LENGTH_VALUES,
+  GARMENT_SOCK_SHEERNESS_VALUES,
+  GARMENT_SOCK_STYLE_VALUES,
   GARMENT_VISIBLE_PART_VALUES,
+  canReconstructOccludedGarment,
+  filterGarmentAttributesByCategory,
   parseGarmentAttributes,
   type GarmentAttributes,
 } from './garment-attributes.ts';
@@ -60,34 +65,47 @@ export function buildVisionPrompt(): string {
     return `- ${group.name}: ${subs}`;
   });
   const single = (values: readonly (string | number)[]): string => values.map((value) => `"${value}"`).join(', ');
+  // 外套和下装是「大件」：被遮挡时必须有清晰证据才允许列出，提示词和 planVisionCandidates 共用这一份判断。
+  const strictSubcategories = GARMENT_TAXONOMY.flatMap((group) =>
+    group.subcategories.filter((sub) => sub.category === 'outwear' || sub.category === 'bottoms'),
+  );
+  const strictList = strictSubcategories.map((sub) => `${sub.id} (${sub.name})`).join(', ');
   return [
     'You are analyzing a photo to build a personal wardrobe. List every wearable garment and accessory visible in the photo, and describe the pose of the main person if a person is visible.',
     'If the photo shows multiple people, describe only the main person in the foreground.',
-    'Only include clothing, shoes, bags, hats, glasses, scarves, socks and jewelry. Do NOT include the person, body, hair, background, furniture or any other non-wearable object.',
+    'Only include clothing, shoes, bags, hats, glasses, scarves, ties, socks and jewelry. Do NOT include the person, body, hair, background, furniture or any other non-wearable object.',
+    'Legwear and hosiery: sheer, nude or skin-toned stockings, pantyhose and tights (肉色丝袜, 裸色丝袜, 连裤袜) can look like bare legs and are easy to miss. Look for a slight sheen, a colour that is more even or different from the surrounding skin, a waistband at the waist, a reinforced toe seam or an edge above the shoe. When you see them, list them as separate items with color (for example 肉色) and sock attributes: use "tights" for waist-to-toe pantyhose and "stockings" for sheer legwear ending on the thigh. Never omit them as body. Bare legs with no sheen, seam, waistband or colour difference are skin and must NOT be listed as legwear.',
+    'Socks and stockings worn under shoes or trousers are still separate items when any part of them is visible at the ankle, above the shoe, or between a hem and the shoe.',
+    'Layered legwear: socks can be worn over stockings, pantyhose or tights. When you see socks over hosiery, list BOTH as separate items in the 袜子 group — the inner hosiery (for example tights or stockings) and the outer socks — each with its own subcategory, color and sockLength / sockSheerness / sockStyle. Never merge them into one item, and never omit the inner hosiery just because the feet are covered by the outer socks: the inner hosiery visible above or around the outer socks (for example sheer tights on the legs above short socks) must still be listed. Example: 肉色连裤袜 with 白色短袜 worn over them → two items, one "tights" (color 肉色) and one "socks" (color 白色).',
     'Layered outfits: an inner garment that is mostly covered by another garment is still a separate item when it shows at the collar, neckline, cuffs, hem or waist. List it separately; never merge it into the garment covering it.',
+    'Accessories over clothes: a scarf, shawl, tie, bag strap or long hair can cover parts of an upper-body or lower-body garment. Never assume a hidden jacket, coat, trousers or skirt is there just because an accessory covers the area.',
+    `Outerwear and bottoms are large items — ${strictList} — and they must never be guessed: list one with "occluded": true only when you clearly see its own construction — for outerwear a collar or lapel, shoulder seam, front opening or zip, sleeve, cuff or hem; for bottoms a waistband, fly or closure, pocket, leg or hem. If you can see no such evidence of that garment, do not list it at all.`,
     'For each item choose exactly one subcategory id from this list:',
     ...taxonomyLines,
-    'Classify an occluded item only from its own visible evidence (its collar, cuffs, hem, fabric, buttons, pattern). Never give it the subcategory of the garment covering it. If the evidence is weak, choose the closest subcategory and still mark it occluded.',
+    'Classify an occluded item only from its own visible evidence (its collar, cuffs, hem, fabric, buttons, pattern). Never give it the subcategory of the garment covering it. For an inner top hidden under another garment, if the evidence is weak, choose the closest subcategory and still mark it occluded with "occlusionConfidence":"weak". Never do this for outerwear or bottoms: list them only with "occlusionConfidence":"strong", otherwise leave them out.',
     'Also give a short color name in Chinese (for example 白色, 黑色, 牛仔蓝), at most 20 characters.',
     'Also give a bounding box around that item in the original photo: [x0, y0, x1, y1], where (x0, y0) is the top-left corner and (x1, y1) is the bottom-right corner, normalized to 0-1000 by the full image width and height (0 = left/top edge, 1000 = right/bottom edge).',
     'For an occluded item, draw the box tight around the visible parts that identify it (for example only the collar and cuffs), not around the whole hidden area and never around the garment covering it. Boxes of layered garments may overlap.',
     'List each item once. If the photo shows a single garment on its own, return that one item with a box covering the garment.',
     'At most 10 items. If there are no wearable items, return an empty items array.',
     'For each item also give a "garmentAttributes" object describing the garment as it really is, not an idealized version:',
-    `- "layer": 0 for an inner/base layer, 1 for a middle layer, 2 for an outer layer, judged by how the garment is actually worn in this photo. Omit it when the photo gives no layering evidence.`,
+    `- "layer": only for tops and outerwear: 0 for an inner/base layer, 1 for a middle layer, 2 for an outer layer, judged by how the garment is actually worn in this photo. Omit it when the photo gives no layering evidence.`,
     `- "layers": an editable suggestion of every layer this garment could plausibly be worn in, judged by garment type, thickness, front opening and construction, not just this photo. Use a sorted array of values from 0, 1, 2 (0 inner, 1 middle, 2 outer); include the observed layer if you gave one. Only output "layers" for tops and outerwear. Examples: cardigan, overshirt, shirt-jacket or lightweight jacket [1, 2]; thin knit or shirt [0, 1]; heavy coat usually [2]; a plain T-shirt [0]. If unsure, return a single layer.`,
-    `- "occluded": true if part of this garment is hidden under another garment. "visibleParts": the parts you can actually see, any of ${single(GARMENT_VISIBLE_PART_VALUES)}.`,
-    `- "fit": one of ${single(GARMENT_FIT_VALUES)}; "silhouette": one of ${single(GARMENT_SILHOUETTE_VALUES)}.`,
-    `- "hemLandmark": where the hem ends on the body, one of ${single(GARMENT_HEM_LANDMARK_VALUES)}.`,
-    `- "sleeveLength": one of ${single(GARMENT_SLEEVE_LENGTH_VALUES)}; "cuffLandmark": where the cuff ends on the arm, one of ${single(GARMENT_CUFF_LANDMARK_VALUES)}.`,
-    `- "drape": how the fabric hangs, one of ${single(GARMENT_DRAPE_VALUES)}.`,
-    'Only include fit, silhouette, hemLandmark, sleeveLength, cuffLandmark and drape when that part of the garment is clearly visible enough to judge. Omit any attribute you cannot see; never guess typical proportions from the category. "layers" is the exception: it is an editable capability suggestion based on garment type, so still suggest it for tops and outerwear when the garment type is clear. An occluded inner garment usually has only layer/layers, occluded and visibleParts.',
+    `- "occluded": true if part of this garment is hidden behind or covered by another garment or accessory. "visibleParts": the parts you can actually see, any of ${single(GARMENT_VISIBLE_PART_VALUES)}. When "occluded" is true also give "occlusionConfidence": "strong" or "weak" ("strong" only when the visible parts you can name clearly establish this garment and its type; "weak" when you are partly guessing), and "occludedBy": the subcategory id of the item covering it (for example "scarf", "tie", "outerwear"); omit "occludedBy" when a body part, hair or an object outside the list covers it.`,
+    `- For tops, outerwear, dresses and bottoms only: "fit": one of ${single(GARMENT_FIT_VALUES)}; "silhouette": one of ${single(GARMENT_SILHOUETTE_VALUES)}.`,
+    `- For tops, outerwear, dresses and bottoms only: "hemLandmark": where the hem ends on the body, one of ${single(GARMENT_HEM_LANDMARK_VALUES)}.`,
+    `- For tops, outerwear and dresses only: "sleeveLength": one of ${single(GARMENT_SLEEVE_LENGTH_VALUES)}; "cuffLandmark": where the cuff ends on the arm, one of ${single(GARMENT_CUFF_LANDMARK_VALUES)}.`,
+    `- For tops, outerwear, dresses and bottoms only: "drape": how the fabric hangs, one of ${single(GARMENT_DRAPE_VALUES)}.`,
+    `- For items in the 袜子 group only: "sockLength" (where the sock or stocking top ends on the leg), one of ${single(GARMENT_SOCK_LENGTH_VALUES)}; "sockSheerness" (how much skin shows through), one of ${single(GARMENT_SOCK_SHEERNESS_VALUES)}; "sockStyle", one of ${single(GARMENT_SOCK_STYLE_VALUES)}.`,
+    'Never output fit, silhouette, hemLandmark, sleeveLength, cuffLandmark or drape for items in the 袜子 group, and never output sockLength, sockSheerness or sockStyle for any other group. Shoes, hats, bags, glasses, scarves, ties and jewelry have no shape attributes: output only occluded / visibleParts when relevant.',
+    'Only include fit, silhouette, hemLandmark, sleeveLength, cuffLandmark, drape, sockLength, sockSheerness and sockStyle when that part of the garment is clearly visible enough to judge. Omit any attribute you cannot see; never guess typical proportions from the category. "layers" is the exception: it is an editable capability suggestion based on garment type, so still suggest it for tops and outerwear when the garment type is clear. An occluded inner garment usually has only layer/layers, occluded and visibleParts.',
+    'Example legwear item, only when sheer hosiery is actually visible: {"subcategory":"tights","color":"肉色","bbox":[320,420,680,920],"garmentAttributes":{"sockLength":"waist","sockSheerness":"sheer","sockStyle":"plain"}}.',
     'Also describe the main person\'s body pose/action in an "action" object:',
     '- "label": a short Chinese label for the pose, at most 12 characters (for example 侧身叉腰, 正面站立).',
     '- "prompt": one English pose instruction for an image editing model, under 30 words. Describe only the body posture: body orientation, arm and hand positions, leg stance, and head or gaze direction. Do NOT mention clothing, background, lighting, camera type, lens or framing, and do not describe actions that need furniture or props that are not visible in the photo.',
     '- If no person is visible in the photo, set both "label" and "prompt" to empty strings.',
     'Reply with JSON only, no markdown, no explanation, in exactly this shape:',
-    '{"action":{"label":"侧身叉腰","prompt":"standing with the body angled 45 degrees to the left, right hand on hip, left arm relaxed, weight on the right leg, looking toward the camera"},"items":[{"subcategory":"knit","color":"米色","bbox":[100,180,900,640],"garmentAttributes":{"layer":2,"layers":[1,2],"fit":"loose","silhouette":"boxy","hemLandmark":"hip","sleeveLength":"long","cuffLandmark":"wrist","drape":"medium"}},{"subcategory":"shirt","color":"白色","bbox":[360,180,640,280],"garmentAttributes":{"layer":0,"occluded":true,"visibleParts":["collar","cuff"]}}]}',
+    '{"action":{"label":"侧身叉腰","prompt":"standing with the body angled 45 degrees to the left, right hand on hip, left arm relaxed, weight on the right leg, looking toward the camera"},"items":[{"subcategory":"knit","color":"米色","bbox":[100,180,900,640],"garmentAttributes":{"layer":2,"layers":[1,2],"fit":"loose","silhouette":"boxy","hemLandmark":"hip","sleeveLength":"long","cuffLandmark":"wrist","drape":"medium"}},{"subcategory":"shirt","color":"白色","bbox":[360,180,640,280],"garmentAttributes":{"layer":0,"occluded":true,"visibleParts":["collar","cuff"],"occlusionConfidence":"weak","occludedBy":"outerwear"}},{"subcategory":"outerwear","color":"藏青","bbox":[120,260,880,560],"garmentAttributes":{"layer":2,"layers":[1,2],"occluded":true,"occlusionConfidence":"strong","occludedBy":"scarf","visibleParts":["collar","sleeve","hem"],"silhouette":"boxy","hemLandmark":"hip"}}]}',
   ].join('\n');
 }
 
@@ -210,12 +228,24 @@ export interface VisionPlanResult {
   cropped: boolean;
 }
 
-/** 识别阶段的属性：不保留 reconstructed（只有单品图重生成成功后才会由前端置位）。 */
-function parseVisionAttributes(raw: unknown): GarmentAttributes | undefined {
+/**
+ * 识别阶段的属性：不保留 reconstructed（只有单品图重生成成功后才会由前端置位），
+ * 丢掉不属于该品类的字段，并校验遮挡物确实是品类表里的细分（也不能是它自己）。
+ */
+function parseVisionAttributes(
+  raw: unknown,
+  category: Category | undefined,
+  subcategoryId: string | undefined,
+): GarmentAttributes | undefined {
   const parsed = parseGarmentAttributes(raw);
   if (!parsed) return undefined;
   delete parsed.reconstructed;
-  return Object.keys(parsed).length > 0 ? parsed : undefined;
+  if (parsed.occludedBy !== undefined) {
+    const occluder = findSubcategory(parsed.occludedBy);
+    if (!occluder || occluder.id === subcategoryId) delete parsed.occludedBy;
+  }
+  const filtered = filterGarmentAttributesByCategory(parsed, category);
+  return filtered && Object.keys(filtered).length > 0 ? filtered : undefined;
 }
 
 /** 归一化原始 bbox（只做反序交换和 clamp），用于叠穿重叠判断，不受裁剪外扩影响。 */
@@ -302,16 +332,32 @@ export function planVisionCandidates(rawItems: unknown[], imageWidth: number, im
       subcategory: sub?.id ?? null,
       category: sub?.category ?? null,
       color: colorRaw.slice(0, VISION_COLOR_MAX_LENGTH),
-      garmentAttributes: parseVisionAttributes(record.garmentAttributes),
+      garmentAttributes: parseVisionAttributes(record.garmentAttributes, sub?.category, sub?.id),
       rect,
       bbox: rect ? normalizedBbox(record.bbox) : undefined,
     };
   });
 
-  if (parsed.length === 0) return { candidates: [], warnings, cropped: false };
+  // 被遮挡的外套/下装没有强证据时直接不列候选：不靠补全提示词凭空生成一整件。
+  const kept: ParsedVisionItem[] = [];
+  for (const item of parsed) {
+    if (
+      item.garmentAttributes?.occluded === true &&
+      !canReconstructOccludedGarment(item.garmentAttributes, item.category ?? undefined)
+    ) {
+      const name = findSubcategory(item.subcategory ?? '')?.name ?? '单品';
+      warnings.push(
+        `已跳过一件被遮挡的${item.color ? `${item.color}` : ''}${name}：可见特征不足，无法确认款式；如确有这件单品请手动添加`,
+      );
+      continue;
+    }
+    kept.push(item);
+  }
+
+  if (kept.length === 0) return { candidates: [], warnings, cropped: false };
   // 单件照片：整张原图就是这件单品的正面图，不裁剪。
-  if (parsed.length === 1) {
-    const only = parsed[0]!;
+  if (kept.length === 1) {
+    const only = kept[0]!;
     return {
       candidates: [
         {
@@ -327,8 +373,8 @@ export function planVisionCandidates(rawItems: unknown[], imageWidth: number, im
     };
   }
 
-  const valid = parsed.filter((item) => item.rect !== undefined);
-  const invalidCount = parsed.length - valid.length;
+  const valid = kept.filter((item) => item.rect !== undefined);
+  const invalidCount = kept.length - valid.length;
   if (invalidCount > 0) warnings.push(`${invalidCount} 件单品的裁剪区域无效，已跳过`);
   if (valid.length === 0) {
     warnings.push('没有识别到有效的单品位置');

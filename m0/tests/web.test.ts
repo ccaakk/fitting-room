@@ -1257,6 +1257,34 @@ test('preview server serves bootstrap, media whitelist and tryon', async () => {
     assert.equal(bootstrap.status, 200);
     assert.equal(bootstrap.json.catalog.persons.length, 2);
     assert.equal(bootstrap.json.catalog.garments.length, 4);
+    // 前端按品类收起版型字段：袜类有自己的三项，配饰没有。
+    assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.socks, [
+      'sockLength',
+      'sockSheerness',
+      'sockStyle',
+    ]);
+    assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.hats, []);
+    assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.ties, []);
+    assert.ok(bootstrap.json.catalog.attributeFieldsByCategory.tops.includes('sleeveLength'));
+    // 前端用同一份筒长配置推断袜子叠穿顺序。
+    assert.deepEqual(bootstrap.json.catalog.sockLayering, {
+      lengths: ['no-show', 'ankle', 'mid-calf', 'knee', 'over-knee', 'waist'],
+      defaultLengths: {
+        tights: 'waist',
+        stockings: 'over-knee',
+        'knee-high-socks': 'knee',
+        'crew-socks': 'mid-calf',
+        socks: 'ankle',
+      },
+    });
+    const taxonomyCategories: string[] = bootstrap.json.catalog.taxonomy.flatMap(
+      (group: { subcategories: Array<{ category: string }> }) =>
+        group.subcategories.map((sub: { category: string }) => sub.category),
+    );
+    assert.ok(
+      taxonomyCategories.every((category: string) => category in bootstrap.json.catalog.attributeFieldsByCategory),
+      '品类表里每个大类都要有 attributeFieldsByCategory 条目',
+    );
     assert.equal(bootstrap.json.relay.keyConfigured, true);
     assert.equal(typeof bootstrap.json.budget.reservedCny, 'number');
     assert.equal(bootstrap.json.history.length, 1);
@@ -3027,5 +3055,75 @@ test('pose import still works while an AI pose job is running for the same model
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('layered socks: allows two, rejects a third, orders inner (longer) first, and keeps layerAssignments upper-only', async () => {
+  const dir = mkdtempSync(join(ROOT, '.tmp-sock-layers-'));
+  const uploadsDir = mkdtempSync(join(tmpdir(), 'm0-sock-layers-uploads-'));
+  try {
+    writeFileSync(join(dir, 'front.jpg'), await tinyJpeg());
+    const sock = (
+      id: string,
+      name: string,
+      subcategory: string,
+      color: string,
+      garmentAttributes: Record<string, unknown>,
+    ) => ({
+      id,
+      name,
+      category: 'socks',
+      subcategory,
+      color,
+      garmentAttributes,
+      images: { front: `${basename(dir)}/front.jpg` },
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+    writeFileSync(join(dir, 'items.json'), JSON.stringify([
+      sock('wd-socks', '白色短袜', 'socks', '白色', { sockLength: 'ankle' }),
+      sock('wd-tights', '肉色连裤袜', 'tights', '肉色', { sockLength: 'waist', sockSheerness: 'sheer' }),
+      sock('wd-crew', '黑色中筒袜', 'crew-socks', '黑色', {}),
+    ]), 'utf8');
+    const store = new WardrobeStore(dir);
+
+    // 先选短袜、再选连裤袜：允许两件，且服务端按筒长把连裤袜排到内层（前面）。
+    const selection = parseTryonSelection({
+      personId: 'modelFemale',
+      wardrobeIds: ['wd-socks', 'wd-tights'],
+    }, store);
+    const built = await buildTryonCase(selection, ASSETS, store, undefined, uploadsDir);
+    assert.equal(built.testCase.garmentImages.length, 2);
+    assert.equal(built.testCase.garmentImages[0]!.subcategory, 'tights');
+    assert.equal(built.testCase.garmentImages[1]!.subcategory, 'socks');
+
+    // 未显式写筒长的中筒袜按细分缺省排在短袜之前（内层）。
+    const crewSelection = parseTryonSelection({
+      personId: 'modelFemale',
+      wardrobeIds: ['wd-socks', 'wd-crew'],
+    }, store);
+    const builtCrew = await buildTryonCase(crewSelection, ASSETS, store, undefined, uploadsDir);
+    assert.equal(builtCrew.testCase.garmentImages[0]!.subcategory, 'crew-socks');
+    assert.equal(builtCrew.testCase.garmentImages[1]!.subcategory, 'socks');
+
+    // 第三件袜子被拒。
+    assert.throws(
+      () => parseTryonSelection({
+        personId: 'modelFemale',
+        wardrobeIds: ['wd-socks', 'wd-tights', 'wd-crew'],
+      }, store),
+      /袜子最多叠穿 2 件/,
+    );
+    // 袜子仍不参与上装层次分配。
+    assert.throws(
+      () => parseTryonSelection({
+        personId: 'modelFemale',
+        wardrobeIds: ['wd-socks', 'wd-tights'],
+        layerAssignments: [{ source: 'wardrobe', id: 'wd-tights', layer: 0 }],
+      }, store),
+      /只有上装或外套/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(uploadsDir, { recursive: true, force: true });
   }
 });

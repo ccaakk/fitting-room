@@ -51,6 +51,82 @@ export type GarmentCuffLandmark = (typeof GARMENT_CUFF_LANDMARK_VALUES)[number];
 export const GARMENT_DRAPE_VALUES = ['structured', 'medium', 'fluid'] as const;
 export type GarmentDrape = (typeof GARMENT_DRAPE_VALUES)[number];
 
+/** 袜类筒长：袜口上沿落在腿上的位置。 */
+export const GARMENT_SOCK_LENGTH_VALUES = ['no-show', 'ankle', 'mid-calf', 'knee', 'over-knee', 'waist'] as const;
+export type GarmentSockLength = (typeof GARMENT_SOCK_LENGTH_VALUES)[number];
+
+/** 袜类透感：薄透 / 半透 / 不透。 */
+export const GARMENT_SOCK_SHEERNESS_VALUES = ['sheer', 'semi-sheer', 'opaque'] as const;
+export type GarmentSockSheerness = (typeof GARMENT_SOCK_SHEERNESS_VALUES)[number];
+
+/** 袜类款式 / 纹理。 */
+export const GARMENT_SOCK_STYLE_VALUES = ['plain', 'fishnet', 'lace', 'ribbed', 'slouch'] as const;
+export type GarmentSockStyle = (typeof GARMENT_SOCK_STYLE_VALUES)[number];
+
+/** 细分缺省筒长：只用于推断袜类叠穿顺序，不会写进衣柜属性。 */
+export const SOCK_LENGTH_DEFAULTS: Readonly<Record<string, GarmentSockLength>> = {
+  tights: 'waist',
+  stockings: 'over-knee',
+  'knee-high-socks': 'knee',
+  'crew-socks': 'mid-calf',
+  socks: 'ankle',
+};
+
+export function defaultSockLengthOf(subcategory: string | undefined): GarmentSockLength | undefined {
+  return subcategory ? SOCK_LENGTH_DEFAULTS[subcategory] : undefined;
+}
+
+/**
+ * 袜类叠穿排名：覆盖越大排名越高（连裤袜在内、短袜/船袜在外）。
+ * 优先用衣柜里显式设置的 sockLength，缺省按细分推断；未知返回 -1，排在可选的最外层。
+ */
+export function sockLayerRankOf(subcategory: string | undefined, attributes?: GarmentAttributes): number {
+  const length = attributes?.sockLength ?? defaultSockLengthOf(subcategory);
+  if (!length) return -1;
+  return GARMENT_SOCK_LENGTH_VALUES.indexOf(length);
+}
+
+/** 会按品类裁剪的版型 / 袜类属性字段（不含层次和通用元信息）。 */
+export const GARMENT_ATTRIBUTE_FIELD_KEYS = [
+  'fit',
+  'silhouette',
+  'hemLandmark',
+  'sleeveLength',
+  'cuffLandmark',
+  'drape',
+  'sockLength',
+  'sockSheerness',
+  'sockStyle',
+] as const;
+export type GarmentAttributeField = (typeof GARMENT_ATTRIBUTE_FIELD_KEYS)[number];
+
+const UPPER_BODY_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = [
+  'fit',
+  'silhouette',
+  'hemLandmark',
+  'sleeveLength',
+  'cuffLandmark',
+  'drape',
+];
+const BOTTOM_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = ['fit', 'silhouette', 'hemLandmark', 'drape'];
+const SOCK_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = ['sockLength', 'sockSheerness', 'sockStyle'];
+
+/** 各品类可用的版型属性字段；鞋、帽、包、眼镜、围巾、首饰没有版型字段。 */
+export function applicableGarmentAttributeFields(category: Category | undefined): readonly GarmentAttributeField[] {
+  if (!category) return [];
+  if (
+    category === 'tops' ||
+    category === 'outwear' ||
+    category === 'dresses' ||
+    category === 'tops_and_bottoms'
+  ) {
+    return UPPER_BODY_ATTRIBUTE_FIELDS;
+  }
+  if (category === 'bottoms') return BOTTOM_ATTRIBUTE_FIELDS;
+  if (category === 'socks') return SOCK_ATTRIBUTE_FIELDS;
+  return [];
+}
+
 /** 穿着层次：0 内搭，1 中间层，2 外层。 */
 export const GARMENT_LAYER_VALUES = [0, 1, 2] as const;
 export type GarmentLayer = (typeof GARMENT_LAYER_VALUES)[number];
@@ -107,6 +183,12 @@ export type GarmentVisiblePart = (typeof GARMENT_VISIBLE_PART_VALUES)[number];
 
 export const MAX_VISIBLE_PARTS = 8;
 export const MAX_RECONSTRUCTION_HINT_LENGTH = 200;
+/** 遮挡物细分 id 的最大长度。 */
+export const MAX_OCCLUDED_BY_LENGTH = 40;
+
+/** 识别时对「被遮挡」判断的强度：strong = 能看到这件衣服自己的结构证据，weak = 只是推测。 */
+export const OCCLUSION_CONFIDENCE_VALUES = ['strong', 'weak'] as const;
+export type OcclusionConfidence = (typeof OCCLUSION_CONFIDENCE_VALUES)[number];
 
 export interface GarmentAttributes {
   fit?: GarmentFit;
@@ -115,12 +197,20 @@ export interface GarmentAttributes {
   sleeveLength?: GarmentSleeveLength;
   cuffLandmark?: GarmentCuffLandmark;
   drape?: GarmentDrape;
+  /** 袜类专属：筒长、透感、款式；其他品类不保存。 */
+  sockLength?: GarmentSockLength;
+  sockSheerness?: GarmentSockSheerness;
+  sockStyle?: GarmentSockStyle;
   /** 识别时看到的层次 / 默认优先层次。 */
   layer?: GarmentLayer;
   /** 可穿层次能力；只有多个层次时才保存，缺省时按 layer 或品类默认单层处理。 */
   layers?: GarmentLayer[];
-  /** 在照片里被其他衣服部分挡住。 */
+  /** 在照片里被其他衣服或配饰部分挡住。 */
   occluded?: boolean;
+  /** 遮挡物的细分 id，例如 scarf、tie、outerwear；只在 occluded 时有效。 */
+  occludedBy?: string;
+  /** 识别时对遮挡判断的强度；外套/下装的遮挡补全只认 strong。 */
+  occlusionConfidence?: OcclusionConfidence;
   /** 被遮挡时能看到的部位；不被遮挡时通常为空。 */
   visibleParts?: GarmentVisiblePart[];
   /** 用户对被遮挡部分补全的单行补充说明，只用于单品图重生成，不写进试衣提示词。 */
@@ -162,6 +252,12 @@ export function parseGarmentAttributes(raw: unknown): GarmentAttributes | undefi
   if (cuffLandmark !== undefined) attrs.cuffLandmark = cuffLandmark;
   const drape = pickEnum(record.drape, GARMENT_DRAPE_VALUES);
   if (drape !== undefined) attrs.drape = drape;
+  const sockLength = pickEnum(record.sockLength, GARMENT_SOCK_LENGTH_VALUES);
+  if (sockLength !== undefined) attrs.sockLength = sockLength;
+  const sockSheerness = pickEnum(record.sockSheerness, GARMENT_SOCK_SHEERNESS_VALUES);
+  if (sockSheerness !== undefined) attrs.sockSheerness = sockSheerness;
+  const sockStyle = pickEnum(record.sockStyle, GARMENT_SOCK_STYLE_VALUES);
+  if (sockStyle !== undefined) attrs.sockStyle = sockStyle;
   const layer = pickEnum(record.layer, GARMENT_LAYER_VALUES);
   if (layer !== undefined) attrs.layer = layer;
 
@@ -190,6 +286,15 @@ export function parseGarmentAttributes(raw: unknown): GarmentAttributes | undefi
   }
 
   if (typeof record.occluded === 'boolean') attrs.occluded = record.occluded;
+  // 遮挡物和置信强度只在确实被遮挡时有意义，避免清掉 occluded 后残留脏字段。
+  if (attrs.occluded === true) {
+    if (typeof record.occludedBy === 'string') {
+      const occludedBy = record.occludedBy.trim().replace(/\s+/g, ' ').slice(0, MAX_OCCLUDED_BY_LENGTH).trim();
+      if (occludedBy) attrs.occludedBy = occludedBy;
+    }
+    const occlusionConfidence = pickEnum(record.occlusionConfidence, OCCLUSION_CONFIDENCE_VALUES);
+    if (occlusionConfidence !== undefined) attrs.occlusionConfidence = occlusionConfidence;
+  }
   if (typeof record.reconstructed === 'boolean') attrs.reconstructed = record.reconstructed;
 
   if (Array.isArray(record.visibleParts)) {
@@ -238,16 +343,57 @@ export function effectiveLayer(attrs: GarmentAttributes | undefined, category: C
   return resolveLayerProfile(attrs, category)?.preferred;
 }
 
+/** 被遮挡时必须有清晰可见证据才允许补全的大件：外套和下装（裤/裙）。 */
+export function requiresStrongOcclusionEvidence(category: Category | undefined): boolean {
+  return category === 'outwear' || category === 'bottoms';
+}
+
+/**
+ * 这件单品是否按「被遮挡、按可见部分补全」处理：没标遮挡就不补全；
+ * 外套和下装只在识别给出 strong 证据时补全，其他品类（如被外套遮住的内搭）照旧。
+ */
+export function canReconstructOccludedGarment(
+  attrs: GarmentAttributes | undefined,
+  category: Category | undefined,
+): boolean {
+  if (attrs?.occluded !== true) return false;
+  if (!requiresStrongOcclusionEvidence(category)) return true;
+  return attrs.occlusionConfidence === 'strong';
+}
+
+/**
+ * 只保留该品类适用的版型 / 袜类字段，层次字段只留给上装/外套；
+ * 遮挡、可见部位、补全说明等通用元信息不裁剪。
+ */
+export function filterGarmentAttributesByCategory(
+  attrs: GarmentAttributes | undefined,
+  category: Category | undefined,
+): GarmentAttributes | undefined {
+  if (!attrs) return undefined;
+  const allowed = new Set<string>(applicableGarmentAttributeFields(category));
+  const next: GarmentAttributes = { ...attrs };
+  for (const field of GARMENT_ATTRIBUTE_FIELD_KEYS) {
+    if (!allowed.has(field)) delete next[field];
+  }
+  if (!isUpperBodyCategory(category)) {
+    delete next.layer;
+    delete next.layers;
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
 /**
  * 保存前规范化层次字段：只保留上装/外套的层次，去重排序；
  * 单层只写 layer，多层写 layers 并让 layer 保持在允许集合里。
+ * 同时丢掉不属于该品类的版型 / 袜类字段。
  */
 export function normalizeGarmentLayerAttributes(
   attrs: GarmentAttributes | undefined,
   category: Category | undefined,
 ): GarmentAttributes | undefined {
   if (!attrs) return undefined;
-  const next: GarmentAttributes = { ...attrs };
+  const filtered = filterGarmentAttributesByCategory(attrs, category) ?? ({} as GarmentAttributes);
+  const next: GarmentAttributes = { ...filtered };
   const hadLayer = attrs.layer !== undefined || attrs.layers !== undefined;
   delete next.layer;
   delete next.layers;
@@ -317,6 +463,29 @@ const DRAPE_PHRASES: Record<GarmentDrape, string> = {
   fluid: 'fluid drape',
 };
 
+const SOCK_LENGTH_PHRASES: Record<GarmentSockLength, string> = {
+  'no-show': 'no-show, hidden below the ankle',
+  ankle: 'ankle-length',
+  'mid-calf': 'mid-calf length',
+  knee: 'knee-high',
+  'over-knee': 'over-the-knee',
+  waist: 'worn from the waist to the toes',
+};
+
+const SOCK_SHEERNESS_PHRASES: Record<GarmentSockSheerness, string> = {
+  sheer: 'sheer and translucent, with the skin showing through',
+  'semi-sheer': 'semi-sheer, partly showing the skin',
+  opaque: 'opaque, not see-through',
+};
+
+const SOCK_STYLE_PHRASES: Record<GarmentSockStyle, string> = {
+  plain: 'plain solid colour',
+  fishnet: 'fishnet',
+  lace: 'lace',
+  ribbed: 'ribbed knit',
+  slouch: 'slouchy, bunched at the ankle',
+};
+
 /** 英文版型短语，供单品图重生成和试衣提示词共用；没有可描述字段时返回空串。 */
 export function describeGarmentAttributesEn(attrs: GarmentAttributes | undefined): string {
   if (!attrs) return '';
@@ -327,6 +496,9 @@ export function describeGarmentAttributesEn(attrs: GarmentAttributes | undefined
   if (attrs.sleeveLength) phrases.push(SLEEVE_PHRASES[attrs.sleeveLength]);
   if (attrs.cuffLandmark) phrases.push(CUFF_PHRASES[attrs.cuffLandmark]);
   if (attrs.drape) phrases.push(DRAPE_PHRASES[attrs.drape]);
+  if (attrs.sockLength) phrases.push(SOCK_LENGTH_PHRASES[attrs.sockLength]);
+  if (attrs.sockSheerness) phrases.push(SOCK_SHEERNESS_PHRASES[attrs.sockSheerness]);
+  if (attrs.sockStyle) phrases.push(SOCK_STYLE_PHRASES[attrs.sockStyle]);
   return phrases.join(', ');
 }
 
@@ -383,6 +555,29 @@ const DRAPE_INSTRUCTIONS: Record<GarmentDrape, string> = {
   fluid: 'The fabric is fluid and drapes softly, following gravity.',
 };
 
+const SOCK_LENGTH_INSTRUCTIONS: Record<GarmentSockLength, string> = {
+  'no-show': 'The sock edge stays hidden inside the shoe, below the ankle.',
+  ankle: 'The sock top must end exactly at the ankle, not higher and not lower.',
+  'mid-calf': 'The sock top must end at mid-calf, halfway between the knee and the ankle.',
+  knee: 'The sock top must end exactly at the knee, not lower and not higher.',
+  'over-knee': 'The sock top must end above the knee on the lower thigh.',
+  waist: 'The tights must cover the legs from the waist down to the toes.',
+};
+
+const SOCK_SHEERNESS_INSTRUCTIONS: Record<GarmentSockSheerness, string> = {
+  sheer: 'The hosiery is sheer and translucent: the skin tone shows through evenly, and it must not be drawn as opaque fabric.',
+  'semi-sheer': 'The hosiery is semi-sheer: the leg is partly visible through the fabric.',
+  opaque: 'The hosiery is opaque and must not be drawn see-through.',
+};
+
+const SOCK_STYLE_INSTRUCTIONS: Record<GarmentSockStyle, string> = {
+  plain: 'It is plain, solid-coloured hosiery with no pattern.',
+  fishnet: 'It is fishnet hosiery with an open diamond mesh.',
+  lace: 'It has a lace pattern.',
+  ribbed: 'It is ribbed knit.',
+  slouch: 'It is worn slouchy, bunched in folds around the ankle and lower leg.',
+};
+
 /**
  * 具体到画面几何的版型要求（试衣和单品图重生共用）。相比 "boxy cut" 这类标签，
  * 逐条写清宽度、肩线、下摆落点，图生图模型才更可能按文字而不是参考图像素走。
@@ -396,6 +591,9 @@ export function describeGarmentShapeInstructionsEn(attrs: GarmentAttributes | un
   if (attrs.sleeveLength) lines.push(SLEEVE_INSTRUCTIONS[attrs.sleeveLength]);
   if (attrs.cuffLandmark) lines.push(CUFF_INSTRUCTIONS[attrs.cuffLandmark]);
   if (attrs.drape) lines.push(DRAPE_INSTRUCTIONS[attrs.drape]);
+  if (attrs.sockLength) lines.push(SOCK_LENGTH_INSTRUCTIONS[attrs.sockLength]);
+  if (attrs.sockSheerness) lines.push(SOCK_SHEERNESS_INSTRUCTIONS[attrs.sockSheerness]);
+  if (attrs.sockStyle) lines.push(SOCK_STYLE_INSTRUCTIONS[attrs.sockStyle]);
   return lines;
 }
 

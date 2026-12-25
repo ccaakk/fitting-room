@@ -14,8 +14,9 @@ import {
 } from './providers/relay-media.ts';
 import { RunBlockedError } from './run-service.ts';
 import type { RunRecorder } from './run-store.ts';
-import type { ProviderRunResult, WardrobeRunRecord } from './types.ts';
+import type { Category, ProviderRunResult, WardrobeRunRecord } from './types.ts';
 import {
+  canReconstructOccludedGarment,
   describeGarmentShapeInstructionsEn,
   describeSilhouetteOverrideEn,
   describeVisiblePartsEn,
@@ -48,6 +49,34 @@ export interface GarmentPromptOptions {
   blueprint?: boolean;
 }
 
+const JACKET_STRUCTURE =
+  'a jacket or coat: a collar or neckline, a full-length front opening (buttons, a zip or a placket), a body, two sleeves with cuffs, and a hem';
+const TROUSERS_STRUCTURE =
+  'a pair of trousers: a waistband, a front fly or closure, two legs with pockets, and two hems';
+const SKIRT_STRUCTURE = 'a skirt: a waistband and one continuous skirt body ending at the hem';
+
+/** 遮挡补全时的品类结构模板：按细分给（裤子和裙子不同），缺细分时按大类兜底。 */
+function garmentStructureTemplateEn(subcategory: string, category: Category | undefined): string | undefined {
+  if (subcategory === 'outerwear') return JACKET_STRUCTURE;
+  if (subcategory === 'jeans' || subcategory === 'casual-pants' || subcategory === 'slacks') return TROUSERS_STRUCTURE;
+  if (subcategory === 'skirt') return SKIRT_STRUCTURE;
+  if (category === 'outwear') return JACKET_STRUCTURE;
+  if (category === 'bottoms') return TROUSERS_STRUCTURE;
+  return undefined;
+}
+
+/** 遮挡物的英文名词（如 "a scarf"），来自品类表；未知时返回空串，走通用措辞。 */
+function occluderReferenceEn(attributes: GarmentAttributes | undefined): string {
+  const id = attributes?.occludedBy?.trim();
+  if (!id || !findSubcategory(id)) return '';
+  return describeGarmentDetail(id);
+}
+
+/** 遮挡补全时追加在「按可见部分补全」之后的品类结构模板。 */
+function garmentStructureTemplateLine(template: string): string {
+  return `STRUCTURE OF THE COMPLETE GARMENT — fill the hidden parts with the standard construction of this garment type: ${template}. Keep the same colour, fabric, weave or knit, trims and construction as the visible parts. Where a visible part clearly differs (for example a short sleeve or a cropped hem), follow the visible part and the garment attributes above.`;
+}
+
 /**
  * 有版型蓝图时的提示词：蓝图负责形状，原照只负责颜色、面料和设计细节。
  * 不再让模型"推翻参考照片的剪裁"——参考图换成蓝图本身，模型照它画即可。
@@ -59,8 +88,11 @@ function buildBlueprintGarmentPrompt(
   detailCount: number,
 ): string {
   const detail = describeGarmentDetail(subcategory, color);
-  const occluded = attributes?.occluded === true;
+  const category = findSubcategory(subcategory)?.category;
+  const occluded = canReconstructOccludedGarment(attributes, category);
   const visibleParts = describeVisiblePartsEn(attributes?.visibleParts);
+  const occluder = occluded ? occluderReferenceEn(attributes) : '';
+  const template = occluded ? garmentStructureTemplateEn(subcategory, category) : undefined;
   const hint = occluded ? attributes?.reconstructionHint?.replace(/\s+/g, ' ').trim() : '';
   const shapeInstructions = describeGarmentShapeInstructionsEn(attributes);
   const shapeOverride = describeSilhouetteOverrideEn(attributes);
@@ -73,11 +105,12 @@ function buildBlueprintGarmentPrompt(
     `Draw ${detail} as a clean standalone white-background product photo, using the silhouette blueprint in Image 1 as its exact shape.`,
     'Image 1 is a geometry guide only: a flat, outline-only line diagram that shows the target width, length, shoulder seam position, sleeve length and where the hem and cuffs land on a simple body diagram. It has no colour, fabric, texture, shading or folds and is not the garment. Copy only its outer silhouette proportions from Image 1; do not reproduce the body diagram, guide lines, labels, caption or any text from Image 1 in the output, and do not render the garment as a flat or vector-like shape.',
     occluded
-      ? `Image 2 shows only the visible parts of this garment${visibleParts ? ` (${visibleParts})` : ''}, with other clothing or the wearer covering the rest.`
+      ? `Image 2 shows only the visible parts of this garment${visibleParts ? ` (${visibleParts})` : ''}, with ${occluder || 'other clothing or the wearer'} covering the rest.`
       : 'Image 2 shows the garment itself; if a person is wearing or holding it, remove the person, hands, body, other clothing and the background completely.',
     occluded
       ? 'Reconstruct a complete, coherent garment, inferring the hidden portions only from the material, colour, construction and design shown in the visible parts of Image 2.'
       : 'Keep only this single garment.',
+    ...(template ? [garmentStructureTemplateLine(template)] : []),
     ...(hint
       ? [
           `USER NOTES FOR THE HIDDEN PARTS — the user knows this garment and may be adding their own judgment: "${hint}". Apply these notes to the portions covered in Image 2 and treat them as authoritative over guesses from the visible parts. They do not override clear evidence in Image 2: keep every visible colour and design detail exactly as shown, and do not add features the notes do not ask for.`,
@@ -96,7 +129,7 @@ function buildBlueprintGarmentPrompt(
     'Show it flat-laid or naturally standing upright, front view, centered, filling about 80% of the frame, with realistic fabric weight and natural folds.',
     ...(occluded
       ? [
-          'The garment covering it is NOT part of this garment. Never copy the covering garment\'s colour, knit or fabric texture, collar, cuffs or category; the result must be the inner garment itself, not the covering garment or a hybrid.',
+          'The garment covering it is NOT part of this garment. Never copy the covering garment\'s colour, knit or fabric texture, collar, cuffs or shape; the result must be this garment itself, not the covering garment or a hybrid.',
           'Do not add decoration, logos or design features that the visible parts do not support. If the visible evidence does not establish the full outline, use the simplest continuous garment consistent with it.',
         ]
       : []),
@@ -122,17 +155,21 @@ export function buildGarmentPrompt(
   if (options.blueprint) return buildBlueprintGarmentPrompt(subcategory, color, attributes, detailCount);
   const detail = describeGarmentDetail(subcategory, color);
   const shape = describeGarmentShapeInstructionsEn(attributes);
-  const occluded = attributes?.occluded === true;
+  const category = findSubcategory(subcategory)?.category;
+  const occluded = canReconstructOccludedGarment(attributes, category);
   const visibleParts = describeVisiblePartsEn(attributes?.visibleParts);
+  const occluder = occluded ? occluderReferenceEn(attributes) : '';
+  const template = occluded ? garmentStructureTemplateEn(subcategory, category) : undefined;
   const hint = occluded ? attributes?.reconstructionHint?.replace(/\s+/g, ' ').trim() : '';
   const lines = [
     `Extract the garment from Image 1 and turn it into a clean standalone product photo of ${detail}.`,
     occluded
-      ? `Image 1 shows only the visible parts of this garment${visibleParts ? ` (${visibleParts})` : ''}, with other clothing or the wearer covering the rest.`
+      ? `Image 1 shows only the visible parts of this garment${visibleParts ? ` (${visibleParts})` : ''}, with ${occluder || 'other clothing or the wearer'} covering the rest.`
       : 'If a person is wearing or holding the garment, remove the person, hands, body, other clothing and the background completely.',
     occluded
       ? 'Reconstruct a complete, coherent garment, inferring the hidden portions only from the material, colour, construction and design shown in the visible parts.'
       : 'Keep only this single garment.',
+    ...(template ? [garmentStructureTemplateLine(template)] : []),
     ...(hint
       ? [
           `USER NOTES FOR THE HIDDEN PARTS — the user knows this garment and may be adding their own judgment: "${hint}". Apply these notes to the portions covered in Image 1 and treat them as authoritative over guesses from the visible parts. They do not override clear evidence in Image 1: keep every visible color and design detail exactly as shown, and do not add features the notes do not ask for or invent hidden details the notes rule out.`,
@@ -154,7 +191,7 @@ export function buildGarmentPrompt(
       : 'Preserve the real cut and proportions seen in Image 1: the same width, length, shoulder seam position, sleeve length, cuff position and hem landing. Do not slim, taper, lengthen, shorten, crop, flare or reshape it into a more standard or flattering product silhouette. A garment that looks loose, boxy, short or asymmetric must stay that way.',
     ...(occluded
       ? [
-          'The garment covering it is NOT part of this garment. Never copy the covering garment\'s colour, knit or fabric texture, collar, cuffs or category; the result must be the inner garment itself, not the covering garment or a hybrid.',
+          'The garment covering it is NOT part of this garment. Never copy the covering garment\'s colour, knit or fabric texture, collar, cuffs or shape; the result must be this garment itself, not the covering garment or a hybrid.',
           'Do not add decoration, logos or design features that the visible parts do not support. If the visible evidence does not establish the full outline, use the simplest continuous garment consistent with it.',
         ]
       : []),

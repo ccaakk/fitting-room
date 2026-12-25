@@ -389,8 +389,30 @@ test('relay prompt describes accessories and coexists with a dress', () => {
   assert.match(promptFor(['necklaces'], 'a silver necklace'), /around the neck/);
   assert.match(promptFor(['earrings'], 'a pair of earrings'), /on the ears/);
   assert.match(promptFor(['scarves'], 'a scarf'), /around the person's neck/);
+  const tie = promptFor(['ties'], 'a tie');
+  assert.match(tie, /Image 2: a tie\./);
+  assert.match(tie, /knot at the shirt collar/);
+  assert.match(tie, /blade hanging down the front/);
   assert.match(promptFor(['bags'], 'a tote bag'), /carry this bag/);
   assert.match(promptFor(['socks'], 'a pair of socks'), /on the person's feet/);
+
+  // 袜类细分：丝袜/连裤袜穿在腿上，普通袜子仍穿在脚上。
+  const socksPrompt = (garment: Partial<TestCase['garmentImages'][number]>) =>
+    buildRelayPrompt(makeCase({
+      garmentImages: [{ asset: { url: 'https://example.com/socks.jpg' }, categories: ['socks'], ...garment }],
+    }));
+  const stockings = socksPrompt({ subcategory: 'stockings', detail: 'a pair of stockings' });
+  assert.match(stockings, /Put this legwear on the person's legs/);
+  const tights = socksPrompt({
+    subcategory: 'tights',
+    detail: 'a pair of tights, worn from the waist to the toes, sheer and translucent, with the skin showing through',
+    garmentAttributes: { sockLength: 'waist', sockSheerness: 'sheer' },
+  });
+  assert.match(tights, /Put this legwear on the person's legs from the waist to the toes/);
+  assert.match(tights, /The tights must cover the legs from the waist down to the toes/);
+  assert.match(tights, /The hosiery is sheer and translucent/);
+  const kneeHigh = socksPrompt({ subcategory: 'socks', detail: 'a pair of socks', garmentAttributes: { sockLength: 'knee' } });
+  assert.match(kneeHigh, /Put this legwear on the person's legs/);
 
   // 连衣裙 + 配饰：两条说明都在，配饰不会被连衣裙分支吞掉。
   const dressAndHat = buildRelayPrompt(makeCase({
@@ -1012,4 +1034,43 @@ test('buildRelayRequest includes the per-garment blueprint image at the layout p
     () => buildRelayRequest(testCase, { ...RELAY, protocol: 'gemini' }, images.slice(0, 2), shape),
     /期望 3 张图/,
   );
+});
+
+test('layered socks: prompt locks inner tights under outer socks and keeps inner visible', () => {
+  const layered = buildRelayPrompt(makeCase({
+    mode: 'outfit',
+    garmentImages: [
+      {
+        asset: { url: 'https://example.com/tights.jpg' },
+        categories: ['socks'],
+        subcategory: 'tights',
+        detail: 'a pair of tights',
+        garmentAttributes: { sockLength: 'waist', sockSheerness: 'sheer' },
+      },
+      {
+        asset: { url: 'https://example.com/socks.jpg' },
+        categories: ['socks'],
+        subcategory: 'socks',
+        detail: 'a pair of socks',
+        garmentAttributes: { sockLength: 'ankle' },
+      },
+    ],
+  }));
+  assert.match(layered, /LEGWEAR LAYERING LOCK — HIGHEST PRIORITY/);
+  assert.match(layered, /Image 2 \(inner\) → Image 3 \(outer\)/);
+  assert.match(layered, /Image 3 is worn over Image 2/);
+  assert.match(layered, /keep the inner legwear visible wherever the outer legwear does not cover it/);
+  assert.match(layered, /This is the inner legwear; Image 3 is worn over it/);
+  assert.match(layered, /put it on over the inner legwear in Image 2/);
+
+  const single = buildRelayPrompt(makeCase({
+    garmentImages: [{
+      asset: { url: 'https://example.com/tights.jpg' },
+      categories: ['socks'],
+      subcategory: 'tights',
+      detail: 'a pair of tights',
+      garmentAttributes: { sockLength: 'waist' },
+    }],
+  }));
+  assert.doesNotMatch(single, /LEGWEAR LAYERING LOCK/);
 });

@@ -212,12 +212,210 @@ test('vision prompt asks for occluded inner layers and real fit attributes', () 
   assert.match(prompt, /"occluded":true/);
   assert.match(prompt, /"visibleParts":\["collar","cuff"\]/);
   // AI 给出当前观察层，以及可编辑的“可穿层次”能力建议（含示例）。
-  assert.match(prompt, /"layer": 0 for an inner\/base layer/);
+  assert.match(prompt, /"layer": only for tops and outerwear: 0 for an inner\/base layer/);
   assert.match(prompt, /"layers": an editable suggestion of every layer this garment could plausibly be worn in/);
   assert.match(prompt, /cardigan, overshirt, shirt-jacket or lightweight jacket \[1, 2\]/);
   assert.match(prompt, /Only output "layers" for tops and outerwear/);
   assert.match(prompt, /"layer":2,"layers":\[1,2\]/);
   assert.match(prompt, /include the observed layer if you gave one/);
+  // 肉色丝袜识别规则、袜类细分、袜类专属属性和示例。
+  assert.match(prompt, /sheer, nude or skin-toned stockings, pantyhose and tights \(肉色丝袜, 裸色丝袜, 连裤袜\)/);
+  assert.match(prompt, /Never omit them as body/);
+  assert.match(prompt, /Bare legs with no sheen, seam, waistband or colour difference are skin and must NOT be listed as legwear/);
+  assert.match(prompt, /stockings \(丝袜 \/ stockings\), tights \(连裤袜 \/ tights\)/);
+  assert.match(prompt, /"sockLength".*"sockSheerness".*"sockStyle"/);
+  assert.match(prompt, /"sockLength":"waist","sockSheerness":"sheer","sockStyle":"plain"/);
+  assert.match(prompt, /Shoes, hats, bags, glasses, scarves, ties and jewelry have no shape attributes/);
+});
+
+test('vision prompt requires strong evidence for occluded outerwear and bottoms and records the occluder', () => {
+  const prompt = buildVisionPrompt();
+  // 外套/下装的严格品类列表从品类表动态生成。
+  assert.match(
+    prompt,
+    /Outerwear and bottoms are large items — outerwear \(外套\), jeans \(牛仔裤\), casual-pants \(休闲裤\), slacks \(西裤\), skirt \(半身裙\)/,
+  );
+  assert.match(prompt, /a scarf, shawl, tie, bag strap or long hair can cover parts of an upper-body or lower-body garment/);
+  assert.match(prompt, /Never assume a hidden jacket, coat, trousers or skirt is there just because an accessory covers the area/);
+  assert.match(prompt, /list one with "occluded": true only when you clearly see its own construction/);
+  assert.match(prompt, /If you can see no such evidence of that garment, do not list it at all/);
+  assert.match(prompt, /Never do this for outerwear or bottoms: list them only with "occlusionConfidence":"strong", otherwise leave them out/);
+  assert.match(prompt, /"occlusionConfidence": "strong" or "weak"/);
+  assert.match(prompt, /"occludedBy": the subcategory id of the item covering it/);
+  assert.match(prompt, /tie \(领带 \/ tie\)/);
+  assert.match(prompt, /"occlusionConfidence":"strong","occludedBy":"scarf"/);
+  assert.match(prompt, /"occlusionConfidence":"weak","occludedBy":"outerwear"/);
+});
+
+test('planVisionCandidates drops weakly occluded outerwear and bottoms and keeps strong evidence', () => {
+  const dropped = planVisionCandidates(
+    [
+      {
+        subcategory: 'outerwear',
+        color: '黑色',
+        bbox: [100, 100, 900, 700],
+        garmentAttributes: { occluded: true, occludedBy: 'scarf', occlusionConfidence: 'weak' },
+      },
+      {
+        subcategory: 'jeans',
+        color: '蓝色',
+        bbox: [100, 500, 900, 900],
+        garmentAttributes: { occluded: true, occludedBy: 'tie' },
+      },
+    ],
+    1000,
+    1000,
+  );
+  assert.deepEqual(dropped.candidates, []);
+  assert.match(dropped.warnings.join('\n'), /已跳过一件被遮挡的黑色外套：可见特征不足，无法确认款式/);
+  assert.match(dropped.warnings.join('\n'), /已跳过一件被遮挡的蓝色牛仔裤：可见特征不足，无法确认款式/);
+
+  const kept = planVisionCandidates(
+    [
+      {
+        subcategory: 'outerwear',
+        color: '藏青',
+        bbox: [100, 100, 900, 700],
+        garmentAttributes: {
+          occluded: true,
+          occludedBy: 'scarf',
+          occlusionConfidence: 'strong',
+          visibleParts: ['collar', 'sleeve'],
+        },
+      },
+      {
+        subcategory: 'shirt',
+        color: '白色',
+        bbox: [300, 150, 500, 250],
+        garmentAttributes: { occluded: true, occlusionConfidence: 'weak', visibleParts: ['collar'] },
+      },
+    ],
+    1000,
+    1000,
+  );
+  assert.equal(kept.candidates.length, 2);
+  assert.deepEqual(kept.candidates[0]!.garmentAttributes, {
+    occluded: true,
+    occludedBy: 'scarf',
+    occlusionConfidence: 'strong',
+    visibleParts: ['collar', 'sleeve'],
+  });
+  assert.equal(kept.candidates[1]!.garmentAttributes?.occluded, true);
+
+  // 未标遮挡的外套不受影响；未知或指向自己的遮挡物被清掉。
+  const clean = planVisionCandidates(
+    [
+      {
+        subcategory: 'outerwear',
+        color: '黑色',
+        bbox: [100, 100, 900, 700],
+        garmentAttributes: { occluded: true, occlusionConfidence: 'strong', occludedBy: 'unicorn' },
+      },
+    ],
+    1000,
+    1000,
+  );
+  assert.equal(clean.candidates.length, 1);
+  assert.equal(clean.candidates[0]!.garmentAttributes?.occludedBy, undefined);
+
+  const selfRef = planVisionCandidates(
+    [
+      {
+        subcategory: 'jeans',
+        color: '蓝色',
+        bbox: [100, 500, 900, 900],
+        garmentAttributes: { occluded: true, occlusionConfidence: 'strong', occludedBy: 'jeans' },
+      },
+    ],
+    1000,
+    1000,
+  );
+  assert.equal(selfRef.candidates[0]!.garmentAttributes?.occludedBy, undefined);
+
+  const visible = planVisionCandidates(
+    [
+      {
+        subcategory: 'jeans',
+        color: '蓝色',
+        bbox: [100, 500, 900, 900],
+        garmentAttributes: { fit: 'straight' },
+      },
+    ],
+    1000,
+    1000,
+  );
+  assert.equal(visible.candidates.length, 1);
+});
+
+test('planVisionCandidates keeps candidate numbering after dropping weak occluded outerwear', () => {
+  const remaining = planVisionCandidates(
+    [
+      {
+        subcategory: 'outerwear',
+        color: '黑色',
+        bbox: [100, 100, 900, 700],
+        garmentAttributes: { occluded: true, occlusionConfidence: 'weak' },
+      },
+      { subcategory: 'knit', color: '米色', bbox: [100, 100, 900, 700] },
+    ],
+    1000,
+    1000,
+  );
+  assert.equal(remaining.candidates.length, 1);
+  assert.equal(remaining.candidates[0]!.rect, null);
+  assert.equal(remaining.cropped, false);
+
+  const numbered = planVisionCandidates(
+    [
+      {
+        subcategory: 'outerwear',
+        color: '黑色',
+        bbox: [100, 100, 900, 700],
+        garmentAttributes: { occluded: true, occlusionConfidence: 'weak' },
+      },
+      { subcategory: 'knit', color: '米色', bbox: [100, 100, 900, 700], garmentAttributes: { layer: 2 } },
+      { subcategory: 'shirt', color: '白色', bbox: [300, 150, 500, 250], garmentAttributes: { layer: 2 } },
+    ],
+    1000,
+    1000,
+  );
+  assert.equal(numbered.candidates.length, 2);
+  assert.match(numbered.warnings.join('\n'), /第 1 件和第 2 件区域重叠但都没有标记被遮挡/);
+});
+
+test('planVisionCandidates filters attributes by the resolved category', () => {
+  const plan = planVisionCandidates(
+    [
+      {
+        subcategory: 'tights',
+        color: '肉色',
+        bbox: [300, 400, 700, 900],
+        garmentAttributes: {
+          sockLength: 'waist',
+          sockSheerness: 'sheer',
+          sockStyle: 'plain',
+          fit: 'loose',
+          sleeveLength: 'long',
+        },
+      },
+      {
+        subcategory: 'cap',
+        color: '黑色',
+        bbox: [100, 50, 300, 200],
+        garmentAttributes: { fit: 'loose', sockLength: 'ankle' },
+      },
+    ],
+    1000,
+    1000,
+  );
+  assert.equal(plan.candidates.length, 2);
+  assert.deepEqual(plan.candidates[0]!.garmentAttributes, {
+    sockLength: 'waist',
+    sockSheerness: 'sheer',
+    sockStyle: 'plain',
+  });
+  // 帽子没有版型字段：不适用字段全部丢掉，属性变空。
+  assert.equal(plan.candidates[1]!.garmentAttributes, undefined);
 });
 
 test('planVisionCandidates keeps suggested layer capability', () => {
@@ -517,4 +715,36 @@ test('vision parse retries once without response_format when the relay rejects i
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('vision prompt handles socks layered over hosiery and keeps both candidates', () => {
+  const prompt = buildVisionPrompt();
+  assert.match(prompt, /socks can be worn over stockings, pantyhose or tights/);
+  assert.match(prompt, /list BOTH as separate items in the 袜子 group/);
+  assert.match(prompt, /Never merge them into one item, and never omit the inner hosiery/);
+  assert.match(prompt, /肉色连裤袜 with 白色短袜 worn over them/);
+
+  // 丝袜 + 外套短袜的候选即使 bbox 重叠也都保留。
+  const planned = planVisionCandidates(
+    [
+      {
+        subcategory: 'tights',
+        color: '肉色',
+        bbox: [300, 400, 700, 900],
+        garmentAttributes: { sockLength: 'waist', sockSheerness: 'sheer', sockStyle: 'plain' },
+      },
+      {
+        subcategory: 'socks',
+        color: '白色',
+        bbox: [330, 780, 670, 920],
+        garmentAttributes: { sockLength: 'ankle', sockSheerness: 'opaque', sockStyle: 'plain' },
+      },
+    ],
+    1000,
+    1000,
+  );
+  assert.equal(planned.candidates.length, 2);
+  assert.deepEqual(planned.candidates.map((candidate) => candidate.subcategory), ['tights', 'socks']);
+  assert.equal(planned.candidates[0]!.category, 'socks');
+  assert.equal(planned.candidates[1]!.category, 'socks');
 });

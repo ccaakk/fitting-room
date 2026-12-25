@@ -31,10 +31,14 @@ import {
 import { assertPoseReady, runPoseGeneration } from './pose-gen.ts';
 import {
   BAG_CARRY_VALUES,
+  GARMENT_SOCK_LENGTH_VALUES,
   OUTERWEAR_WEAR_VALUES,
+  SOCK_LENGTH_DEFAULTS,
+  applicableGarmentAttributeFields,
   isUpperBodyCategory,
   parseGarmentAttributes,
   resolveLayerProfile,
+  sockLayerRankOf,
   type BagCarryStyle,
   type GarmentLayerProfile,
   type OuterwearWearStyle,
@@ -159,6 +163,8 @@ export const UPLOADS_DIR = join(RUNS_DIR, 'uploads');
 const MAX_BODY_BYTES = 30 * 1024 * 1024;
 /** 单品图（内置 + 衣柜 + 上传）合计最多 9 件，不包含姿势人物图、版型蓝图和身份原图。 */
 const MAX_TRYON_GARMENTS = 9;
+/** 袜子叠穿最多 2 件（例如连裤丝袜 + 短袜），按筒长自动决定内外层。 */
+const MAX_LAYERED_SOCKS = 2;
 /** 历史结果分页：默认每页条数、单页上限与模特关键词长度上限。 */
 const HISTORY_PAGE_SIZE = 20;
 const HISTORY_MAX_LIMIT = 100;
@@ -393,6 +399,10 @@ export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, mod
   const nonAccessoryCount = categories.filter((category) => !isAccessoryCategory(category)).length;
   if (dressCount > 0 && nonAccessoryCount > 1) {
     throw new WebError('连衣裙只能搭配配饰，不能和其他衣服一起选');
+  }
+  const sockCount = categories.filter((category) => category === 'socks').length;
+  if (sockCount > MAX_LAYERED_SOCKS) {
+    throw new WebError(`袜子最多叠穿 ${MAX_LAYERED_SOCKS} 件`);
   }
 
   // 本次上装/外套层次：前端会发送完整分配；旧客户端省略时按可穿层次自动求解。
@@ -700,6 +710,7 @@ export async function buildTryonCase(
     garments.push({
       asset: id,
       categories: [garment.category],
+      ...(garment.subcategory ? { subcategory: garment.subcategory } : {}),
       label: `${garment.name}（${garment.note}）${styleLabel ? ` · ${styleLabel}` : ''}`,
       detail: garment.subcategory ? describeGarmentDetail(garment.subcategory) : undefined,
       ...(wearStyle ? { wearStyle } : {}),
@@ -741,6 +752,7 @@ export async function buildTryonCase(
     garments.push({
       asset: assetId,
       categories: [item.category],
+      subcategory: item.subcategory,
       label: `${name}（${findSubcategory(item.subcategory)?.name ?? '衣服'} · ${colorway}）${styleLabel ? ` · ${styleLabel}` : ''}`,
       detail: wardrobeDetail(item, variant),
       garmentAttributes: item.garmentAttributes,
@@ -792,6 +804,7 @@ export async function buildTryonCase(
     garments.push({
       asset: assetId,
       categories: [subcategory.category],
+      subcategory: subcategory.id,
       label: `上传图片（${subcategory.name}）${styleLabel ? ` · ${styleLabel}` : ''}`,
       detail: describeGarmentDetail(selection.upload.subcategory),
       ...(wearStyle ? { wearStyle } : {}),
@@ -854,6 +867,20 @@ export async function buildTryonCase(
       .sort((a, b) => a.layer - b.layer || a.slot.index - b.slot.index);
     upperSlots.forEach((slot, position) => {
       orderedGarments[slot.index] = garments[sortedSlots[position]!.slot.index]!;
+    });
+  }
+  // 袜子叠穿：按筒长自动从内到外排列（覆盖多的在内，同筒长保持选择顺序），只在袜子原位置之间重排。
+  const sockSlots = garments
+    .map((garment, index) => ({
+      index,
+      garment,
+      rank: sockLayerRankOf(garment.subcategory, garment.garmentAttributes),
+    }))
+    .filter((slot) => slot.garment.categories.includes('socks'));
+  if (sockSlots.length > 1) {
+    const sortedSocks = [...sockSlots].sort((a, b) => b.rank - a.rank || a.index - b.index);
+    sockSlots.forEach((slot, position) => {
+      orderedGarments[slot.index] = garments[sortedSocks[position]!.index]!;
     });
   }
   const testCase: TestCase = {
@@ -1350,6 +1377,23 @@ function historyItem(record: StoredRunRecord): Record<string, unknown> {
   };
 }
 
+const ATTRIBUTE_FIELD_CATEGORIES: Category[] = [
+  'tops',
+  'outwear',
+  'bottoms',
+  'dresses',
+  'tops_and_bottoms',
+  'socks',
+  'shoes',
+  'hats',
+  'bags',
+  'glasses',
+  'scarves',
+  'ties',
+  'necklaces',
+  'earrings',
+];
+
 function catalogPayload(assets: AssetMap, models?: ModelStore): Record<string, unknown> {
   return {
     models: (models?.list() ?? []).map(modelPayload),
@@ -1364,6 +1408,15 @@ function catalogPayload(assets: AssetMap, models?: ModelStore): Record<string, u
       mediaUrl: `/media/fixture/${encodeURIComponent(garment.id)}`,
     })),
     taxonomy: GARMENT_TAXONOMY,
+    // 各品类可编辑的版型 / 袜类字段，前端按它收起无关字段。
+    attributeFieldsByCategory: Object.fromEntries(
+      ATTRIBUTE_FIELD_CATEGORIES.map((category) => [category, applicableGarmentAttributeFields(category)]),
+    ),
+    // 袜子叠穿排序：筒长取值顺序（越小越靠外）+ 各细分缺省筒长，前后端共用。
+    sockLayering: {
+      lengths: GARMENT_SOCK_LENGTH_VALUES,
+      defaultLengths: SOCK_LENGTH_DEFAULTS,
+    },
     maxGarments: MAX_TRYON_GARMENTS,
     // 只给前端展示用；assets 里没有的资源会被标成不可用。
     assetReady: Object.fromEntries(

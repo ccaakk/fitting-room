@@ -93,6 +93,87 @@ test('garment prompt preserves real proportions and reconstructs occluded inner 
   assert.doesNotMatch(shaped, /Preserve the real cut and proportions/);
 });
 
+test('garment prompt completes strongly confirmed occluded outerwear and bottoms with an occluder and a structure template', () => {
+  const jacket = buildGarmentPrompt('outerwear', '藏青', {
+    occluded: true,
+    occludedBy: 'scarf',
+    occlusionConfidence: 'strong',
+    visibleParts: ['collar', 'sleeve'],
+  });
+  assert.match(jacket, /with a scarf covering the rest/);
+  assert.match(jacket, /Reconstruct a complete/);
+  assert.match(jacket, /STRUCTURE OF THE COMPLETE GARMENT/);
+  assert.match(jacket, /a jacket or coat: a collar or neckline, a full-length front opening/);
+  assert.match(jacket, /Never copy the covering garment/);
+
+  const trousers = buildGarmentPrompt('slacks', '灰色', {
+    occluded: true,
+    occludedBy: 'tie',
+    occlusionConfidence: 'strong',
+  });
+  assert.match(trousers, /with a tie covering the rest/);
+  assert.match(trousers, /a pair of trousers: a waistband, a front fly or closure, two legs/);
+
+  const skirt = buildGarmentPrompt('skirt', '黑色', {
+    occluded: true,
+    occludedBy: 'outerwear',
+    occlusionConfidence: 'strong',
+  });
+  assert.match(skirt, /with a jacket covering the rest/);
+  assert.match(skirt, /a skirt: a waistband and one continuous skirt body/);
+
+  // 蓝图分支同样带遮挡物和结构模板。
+  const blueprint = buildGarmentPrompt(
+    'outerwear',
+    '藏青',
+    { occluded: true, occludedBy: 'scarf', occlusionConfidence: 'strong', hemLandmark: 'hip' },
+    0,
+    { blueprint: true },
+  );
+  assert.match(blueprint, /with a scarf covering the rest/);
+  assert.match(blueprint, /STRUCTURE OF THE COMPLETE GARMENT/);
+  assert.match(blueprint, /a jacket or coat: a collar or neckline/);
+
+  // 未知遮挡物回落通用措辞，不把未知 id 拼进提示词。
+  const unknown = buildGarmentPrompt('outerwear', '藏青', {
+    occluded: true,
+    occludedBy: 'unicorn',
+    occlusionConfidence: 'strong',
+  });
+  assert.match(unknown, /with other clothing or the wearer covering the rest/);
+  assert.doesNotMatch(unknown, /unicorn/);
+});
+
+test('garment prompt does not complete weakly confirmed occluded outerwear or bottoms', () => {
+  const weak = buildGarmentPrompt('outerwear', '黑色', {
+    occluded: true,
+    occludedBy: 'scarf',
+    occlusionConfidence: 'weak',
+    reconstructionHint: '带毛领',
+  });
+  assert.doesNotMatch(weak, /Reconstruct a complete/);
+  assert.doesNotMatch(weak, /STRUCTURE OF THE COMPLETE GARMENT/);
+  assert.doesNotMatch(weak, /USER NOTES FOR THE HIDDEN PARTS/);
+  assert.doesNotMatch(weak, /with a scarf covering/);
+  assert.match(weak, /remove the person/i);
+
+  // 缺少置信度的旧数据同样不按遮挡补全。
+  const legacy = buildGarmentPrompt('jeans', '蓝色', { occluded: true, visibleParts: ['waistband'] });
+  assert.doesNotMatch(legacy, /Reconstruct a complete/);
+  assert.match(legacy, /remove the person/i);
+
+  // 内搭上装仍按原规则补全（即使弱证据），并点名遮挡物。
+  const inner = buildGarmentPrompt('shirt', '白色', {
+    occluded: true,
+    occlusionConfidence: 'weak',
+    occludedBy: 'outerwear',
+    visibleParts: ['collar'],
+  });
+  assert.match(inner, /with a jacket covering the rest/);
+  assert.match(inner, /Reconstruct a complete/);
+  assert.doesNotMatch(inner, /STRUCTURE OF THE COMPLETE GARMENT/);
+});
+
 test('garment prompt references detail photos as Images 2..N only when present', () => {
   const plain = buildGarmentPrompt('shirt', '白色');
   assert.doesNotMatch(plain, /close-up detail photo/i);

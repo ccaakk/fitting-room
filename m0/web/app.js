@@ -19,6 +19,10 @@
     poseByModel: {},
     garments: [],
     taxonomy: [],
+    /** category → 可编辑的版型 / 袜类字段 key 列表，由服务端 catalogue 下发。 */
+    attributeFieldsByCategory: {},
+    /** 袜类叠穿顺序配置：筒长取值顺序 + 各细分缺省筒长，由服务端下发。 */
+    sockLayering: { lengths: [], defaultLengths: {} },
     /** 配饰大类的试衣 category（由 taxonomy 里 accessory 组推导）。 */
     accessoryCategories: new Set(),
     maxGarments: 3,
@@ -548,13 +552,75 @@
       label: '垂坠感',
       options: [['structured', '挺括'], ['medium', '中等'], ['fluid', '垂顺']],
     },
+    {
+      key: 'sockLength',
+      label: '筒长',
+      options: [
+        ['no-show', '船袜'], ['ankle', '短袜'], ['mid-calf', '中筒袜'],
+        ['knee', '及膝袜'], ['over-knee', '过膝袜'], ['waist', '连裤袜'],
+      ],
+    },
+    {
+      key: 'sockSheerness',
+      label: '透感',
+      options: [['sheer', '薄透'], ['semi-sheer', '半透'], ['opaque', '不透']],
+    },
+    {
+      key: 'sockStyle',
+      label: '款式',
+      options: [['plain', '纯色'], ['fishnet', '网袜'], ['lace', '蕾丝'], ['ribbed', '罗纹'], ['slouch', '堆堆']],
+    },
   ];
+
+  const GARMENT_ATTRIBUTE_FIELD_KEYS = GARMENT_ATTRIBUTE_FIELDS.map((field) => field.key);
+
+  /** 当前品类可编辑的版型 / 袜类字段；服务端没下发时退回旧行为（全部字段）。 */
+  function attributeFieldsForCategory(category) {
+    let resolved = typeof category === 'string' ? category : '';
+    if (resolved && !state.attributeFieldsByCategory[resolved]) {
+      const group = state.taxonomy.find((entry) => entry.id === resolved);
+      if (group?.subcategories?.[0]) resolved = group.subcategories[0].category;
+    }
+    if (!resolved) return [];
+    const fields = state.attributeFieldsByCategory[resolved];
+    return Array.isArray(fields) ? fields : GARMENT_ATTRIBUTE_FIELD_KEYS;
+  }
 
   const GARMENT_LAYER_LABELS = { 0: '内搭', 1: '中间层', 2: '外层' };
   const GARMENT_LAYER_OPTIONS = [[0, '内搭'], [1, '中间层'], [2, '外层']];
 
   function isUpperBodyCategory(category) {
     return category === 'tops' || category === 'outwear';
+  }
+
+  /** 与后端一致：外套和下装被遮挡时必须有强证据才允许补全，其他品类照旧。 */
+  function requiresStrongOcclusionEvidence(category) {
+    return category === 'outwear' || category === 'bottoms';
+  }
+
+  function canReconstructOccluded(attributes, category) {
+    if (attributes?.occluded !== true) return false;
+    if (!requiresStrongOcclusionEvidence(category)) return true;
+    return attributes.occlusionConfidence === 'strong';
+  }
+
+  /** 遮挡物的中文名（来自品类表）；未知时返回空串。 */
+  function occluderName(attributes) {
+    const id = typeof attributes?.occludedBy === 'string' ? attributes.occludedBy : '';
+    return id ? subcategoryOf(id)?.name ?? '' : '';
+  }
+
+  /** 改成外套/下装后，证据不强的遮挡字段不再可信：清掉遮挡补全相关字段（原地修改）。 */
+  function dropUnsupportedOcclusion(attributes, category) {
+    if (!attributes || attributes.occluded !== true) return;
+    if (!requiresStrongOcclusionEvidence(category)) return;
+    if (attributes.occlusionConfidence === 'strong') return;
+    delete attributes.occluded;
+    delete attributes.occludedBy;
+    delete attributes.occlusionConfidence;
+    delete attributes.visibleParts;
+    delete attributes.reconstructionHint;
+    delete attributes.reconstructed;
   }
 
   function defaultLayerOf(category) {
@@ -635,21 +701,37 @@
 
   /**
    * 生成「版型与叠穿」控件，直接修改传入的 attributes 对象；
-   * 上装/外套显示可多选的“可穿层次”，其他品类隐藏并清掉层次字段。
+   * 按品类只显示适用的版型 / 袜类字段，并清掉不适用的字段；
+   * 上装/外套额外显示可多选的“可穿层次”，没有可编辑项的品类隐藏整个编辑区。
    */
   function fillGarmentAttributeControls(container, attributes, options = {}) {
     container.textContent = '';
     const category = typeof options.category === 'string' ? options.category : '';
     const upper = isUpperBodyCategory(category);
+    const allowedKeys = attributeFieldsForCategory(category);
     if (category && !upper) {
       delete attributes.layer;
       delete attributes.layers;
     }
+    if (category) {
+      for (const key of GARMENT_ATTRIBUTE_FIELD_KEYS) {
+        if (!allowedKeys.includes(key)) delete attributes[key];
+      }
+    }
+    if (!upper && allowedKeys.length === 0 && attributes?.occluded !== true) {
+      container.hidden = true;
+      return;
+    }
+    container.hidden = false;
     const details = document.createElement('details');
     details.className = 'garment-attributes-editor';
     if (options.open || hasGarmentAttributes(attributes)) details.open = true;
     const summary = document.createElement('summary');
-    summary.textContent = '版型与叠穿';
+    summary.textContent = allowedKeys.some((key) => key.startsWith('sock'))
+      ? '袜类属性'
+      : upper
+        ? '版型与叠穿'
+        : '版型属性';
     details.append(summary);
 
     if (upper) {
@@ -691,6 +773,7 @@
 
     const grid = el('div', 'garment-attr-grid');
     for (const field of GARMENT_ATTRIBUTE_FIELDS) {
+      if (!allowedKeys.includes(field.key)) continue;
       const label = document.createElement('label');
       label.append(field.label);
       const select = document.createElement('select');
@@ -716,7 +799,7 @@
       label.append(select);
       grid.append(label);
     }
-    details.append(grid);
+    if (grid.childElementCount > 0) details.append(grid);
     if (attributes?.occluded) {
       const hintLabel = document.createElement('label');
       hintLabel.className = 'garment-reconstruction-hint';
@@ -742,7 +825,10 @@
   function appendGarmentAttributeBadges(container, attributes) {
     if (!attributes) return;
     const badges = [];
-    if (attributes.occluded) badges.push('被遮挡');
+    if (attributes.occluded) {
+      const occluder = occluderName(attributes);
+      badges.push(occluder ? `被${occluder}遮挡` : '被遮挡');
+    }
     const layers = garmentLayerText(attributes);
     if (layers) badges.push(layers);
     if (attributes.reconstructed) badges.push('含推断部分');
@@ -763,7 +849,10 @@
     }
     const layers = garmentLayerText(attributes);
     if (layers) parts.unshift(layers);
-    if (attributes.occluded) parts.push('被遮挡');
+    if (attributes.occluded) {
+      const occluder = occluderName(attributes);
+      parts.push(occluder ? `被${occluder}遮挡` : '被遮挡');
+    }
     if (attributes.visibleParts?.length) parts.push(`可见部位 ${attributes.visibleParts.join(', ')}`);
     if (attributes.reconstructionHint) parts.push(`补全说明 ${attributes.reconstructionHint}`);
     if (attributes.reconstructed) parts.push('含推断部分');
@@ -1125,6 +1214,8 @@
   }
 
   const layerPlanner = window.FittingRoomLayerPlan;
+  const SOCKS_LAYERING_LIMIT = 2;
+  const SOCKS_LAYERING_LIMIT_MESSAGE = `袜子最多叠穿 ${SOCKS_LAYERING_LIMIT} 件，请先取消一件`;
 
   /** 非上装品类的槽位：配饰按品类各占一个，其余按品类；上装层次由层次求解器处理。 */
   function slotOfCategory(category) {
@@ -1153,6 +1244,7 @@
           kind: 'builtin',
           id,
           category: garment.category,
+          subcategory: garment.subcategory,
           attributes: garment.garmentAttributes,
         };
         entry.key = selectionEntryKey(entry);
@@ -1166,6 +1258,7 @@
           kind: 'wardrobe',
           id,
           category: categoryOfWardrobeItem(item),
+          subcategory: item.subcategory,
           attributes: item.garmentAttributes,
         };
         entry.key = selectionEntryKey(entry);
@@ -1179,6 +1272,7 @@
           kind: 'upload',
           id: undefined,
           category: sub.category,
+          subcategory: sub.id,
           attributes: state.upload.garmentAttributes,
         };
         entry.key = selectionEntryKey(entry);
@@ -1192,6 +1286,26 @@
     return selectionEntries().filter((entry) => isUpperBodyCategory(entry.category));
   }
 
+  /** 袜类叠穿排名：覆盖越大排名越高（连裤袜在内、短袜在外）；未知排最外。 */
+  function sockLayerRankOf(entry) {
+    const lengths = Array.isArray(state.sockLayering?.lengths) ? state.sockLayering.lengths : [];
+    const defaults = state.sockLayering?.defaultLengths ?? {};
+    const length = entry.attributes?.sockLength ?? defaults[entry.subcategory];
+    return typeof length === 'string' ? lengths.indexOf(length) : -1;
+  }
+
+  function selectedSockEntries() {
+    return selectionEntries().filter((entry) => entry.category === 'socks');
+  }
+
+  /** 已选袜子从内到外排序；同筒长保持选择顺序。 */
+  function orderedSockEntries() {
+    return selectedSockEntries()
+      .map((entry, index) => ({ entry, index, rank: sockLayerRankOf(entry) }))
+      .sort((a, b) => b.rank - a.rank || a.index - b.index)
+      .map((item) => item.entry);
+  }
+
   function selectedCategories() {
     return selectionEntries().map((entry) => entry.category);
   }
@@ -1200,12 +1314,14 @@
     return state.garmentIds.size + state.wardrobeIds.size + (state.upload ? 1 : 0);
   }
 
-  /** 非上装/连衣裙与现有选择的基础冲突；上装之间的层次冲突交给求解器。 */
+  /** 非上装/连衣裙与现有选择的基础冲突；上装之间的层次冲突交给求解器，袜子之间允许叠穿。 */
   function baseConflictEntries(category, exclude) {
     const targetUpper = isUpperBodyCategory(category);
     const targetSlot = slotOfCategory(category);
     return selectionEntries().filter((entry) => {
       if (exclude && exclude(entry)) return false;
+      // 袜子之间不互斥，最多 2 件由 planSelectionAddition 统一限制。
+      if (category === 'socks' && entry.category === 'socks') return false;
       if (targetUpper) return entry.category === 'dresses';
       if (category === 'dresses') {
         return isUpperBodyCategory(entry.category) || slotsConflict(targetSlot, slotOfCategory(entry.category));
@@ -1306,6 +1422,12 @@
   function planSelectionAddition(category, attributes, incomingKey, options = {}) {
     const excludeKey = options.excludeKey;
     const exclude = excludeKey ? (entry) => entry.key === excludeKey : undefined;
+    if (category === 'socks') {
+      const existingSocks = selectionEntries().filter(
+        (entry) => entry.category === 'socks' && !(exclude && exclude(entry)),
+      );
+      if (existingSocks.length >= SOCKS_LAYERING_LIMIT) return { victims: [], blocked: 'socks-limit' };
+    }
     const baseVictims = baseConflictEntries(category, exclude);
     let plannedDropped = [];
     let placement;
@@ -1358,6 +1480,10 @@
       showError('无法安排这件衣服的穿着层次');
       return false;
     }
+    if (plan.blocked === 'socks-limit') {
+      showError(SOCKS_LAYERING_LIMIT_MESSAGE);
+      return false;
+    }
     if (totalGarments() - plan.victims.length >= state.maxGarments) {
       showError(`最多同时选择 ${state.maxGarments} 件衣服`);
       return false;
@@ -1384,7 +1510,7 @@
       if (previous !== undefined) options.previous = previous;
     }
     const plan = planSelectionAddition(entry.category, entry.attributes, entry.key, options);
-    if (!plan) return;
+    if (!plan || plan.blocked) return;
     if (!confirmSelectionReplacement(`调整「${selectionEntryLabel(entry)}」的品类或层次`, plan.victims)) return;
     if (plan.victims.length > 0) dropSelectionEntries(plan.victims);
     if (isUpperBodyCategory(entry.category)) {
@@ -1403,6 +1529,10 @@
     const key = `wardrobe:${item.id}`;
     const plan = planSelectionAddition(category, item.garmentAttributes, key);
     if (!plan) return false;
+    if (plan.blocked === 'socks-limit') {
+      showError(SOCKS_LAYERING_LIMIT_MESSAGE);
+      return false;
+    }
     if (totalGarments() - plan.victims.length >= state.maxGarments) {
       showError(`最多同时选择 ${state.maxGarments} 件衣服，新衣服未自动选中`);
       return false;
@@ -2118,6 +2248,10 @@
       showError('无法安排这件衣服的穿着层次');
       return false;
     }
+    if (plan.blocked === 'socks-limit') {
+      showError(SOCKS_LAYERING_LIMIT_MESSAGE);
+      return false;
+    }
     const remaining = totalGarments() - (isReplacing ? 1 : 0) - plan.victims.length;
     if (remaining >= state.maxGarments) {
       showError(`最多同时选择 ${state.maxGarments} 件衣服`);
@@ -2573,9 +2707,11 @@
       const profile = resolveLayerProfile(entry.category, entry.attributes);
       return profile && profile.allowed.length > 1;
     });
+    // 两件袜子时只读显示自动排好的内外层顺序（按筒长，覆盖多的在内）。
+    const socks = orderedSockEntries();
     list.textContent = '';
-    wrap.hidden = flexible.length === 0;
-    if (flexible.length === 0) return;
+    wrap.hidden = flexible.length === 0 && socks.length < 2;
+    if (wrap.hidden) return;
 
     for (const entry of flexible) {
       const profile = resolveLayerProfile(entry.category, entry.attributes);
@@ -2605,6 +2741,15 @@
       }
       row.append(options);
       list.append(row);
+    }
+
+    if (socks.length === 2) {
+      socks.forEach((entry, position) => {
+        const row = el('div', 'outerwear-wear-row');
+        row.append(el('span', 'outerwear-wear-name', selectionEntryLabel(entry)));
+        row.append(el('span', 'tag tag-attr', position === 0 ? '袜子·内层' : '袜子·外层'));
+        list.append(row);
+      });
     }
   }
 
@@ -3428,9 +3573,11 @@
 
   importGroup.addEventListener('change', () => {
     fillImportSubcategories();
+    dropUnsupportedOcclusion(importAttributeDraft, importAttributeCategory());
     renderImportAttributeControls({ open: true });
   });
   importSubcategory.addEventListener('change', () => {
+    dropUnsupportedOcclusion(importAttributeDraft, importAttributeCategory());
     renderImportAttributeControls({ open: true });
   });
 
@@ -4057,7 +4204,8 @@
     const draft = photoImportState();
     photoImportCandidatesEl.textContent = '';
     const hasCandidates = draft.candidates.length > 0;
-    photoImportCandidatesEl.hidden = !hasCandidates;
+    // 没有候选但有警告（例如被遮挡的外套/下装证据不足被跳过）时也要显示，否则用户看不到跳过提示。
+    photoImportCandidatesEl.hidden = !hasCandidates && draft.warnings.length === 0;
     photoImportFoot.hidden = !hasCandidates;
     if (hasCandidates) {
       const target = draft.scope === 'temporary' ? '临时衣柜（7 天后自动清理）' : '我的衣柜';
@@ -4189,10 +4337,16 @@
       }
       body.append(attributesBox);
       if (candidate.garmentAttributes?.occluded) {
+        const occluder = occluderName(candidate.garmentAttributes);
+        const category = candidate.category || subcategoryOf(candidate.subcategory)?.category || '';
+        const prefix = occluder ? `被${occluder}遮挡` : '有一部分被遮挡';
+        const reconstruct = canReconstructOccluded(candidate.garmentAttributes, category);
         body.append(el(
           'p',
           'hint',
-          '内搭有一部分被遮挡：重新生成单品图时会按可见部分补全，结果标为「含推断部分」，请核对款式。',
+          reconstruct
+            ? `${prefix}：重新生成单品图时会${requiresStrongOcclusionEvidence(category) ? '按该类单品的标准结构' : '按可见部分'}补全，结果标为「含推断部分」，请核对款式。`
+            : `${prefix}，可见特征不足：不会按遮挡补全，请手动核对款式。`,
         ));
       }
 
@@ -4356,7 +4510,11 @@
       draft.action = action;
       state.recognizedAction = action ?? undefined;
       setPhotoImportStatus(
-        draft.candidates.length === 0 ? '没有识别到可穿戴的单品，换一张更清晰的照片再试试。' : '',
+        draft.candidates.length === 0
+          ? draft.warnings.length > 0
+            ? '没有识别到可保存的单品；被遮挡且证据不足的单品已跳过，详见下方提示。'
+            : '没有识别到可穿戴的单品，换一张更清晰的照片再试试。'
+          : '',
       );
     } catch (error) {
       if (state.photoImport === draft) {
@@ -4378,12 +4536,18 @@
 
   /** 改品类后，按旧品类补全过的单品图和说明不再可信：回到原始裁剪图并去掉推断标记。 */
   function invalidateReconstructedCandidate(candidate) {
-    const reconstructed = Boolean(candidate.garmentAttributes?.reconstructed);
-    const hasHint = Boolean(candidate.garmentAttributes?.reconstructionHint);
-    if (!reconstructed && !hasHint) return;
-    candidate.garmentAttributes = { ...candidate.garmentAttributes };
+    const attrs = candidate.garmentAttributes;
+    if (!attrs) return;
+    const category = candidate.category || subcategoryOf(candidate.subcategory)?.category || '';
+    const reconstructed = Boolean(attrs.reconstructed);
+    const hasHint = Boolean(attrs.reconstructionHint);
+    const occlusionUnsupported =
+      attrs.occluded === true && requiresStrongOcclusionEvidence(category) && attrs.occlusionConfidence !== 'strong';
+    if (!reconstructed && !hasHint && !occlusionUnsupported) return;
+    candidate.garmentAttributes = { ...attrs };
     delete candidate.garmentAttributes.reconstructed;
     delete candidate.garmentAttributes.reconstructionHint;
+    if (occlusionUnsupported) dropUnsupportedOcclusion(candidate.garmentAttributes, category);
     if (reconstructed) candidate.image = candidate.sourceImage;
   }
 
@@ -6998,7 +7162,7 @@
           ...(savedPrev === 0 || savedPrev === 1 || savedPrev === 2 ? { previous: savedPrev } : {}),
           ...(savedFixed === 0 || savedFixed === 1 || savedFixed === 2 ? { fixed: savedFixed } : {}),
         });
-        if (!plan || plan.victims.length > 0) continue;
+        if (!plan || plan.blocked || plan.victims.length > 0) continue;
         if (totalGarments() >= state.maxGarments) continue;
         if (entry.kind === 'builtin') state.garmentIds.add(entry.id);
         else state.wardrobeIds.add(entry.id);
@@ -7050,6 +7214,8 @@
       state.presets = data.catalog.presets ?? [];
       state.garments = data.catalog.garments;
       state.taxonomy = data.catalog.taxonomy;
+      state.attributeFieldsByCategory = data.catalog.attributeFieldsByCategory ?? {};
+      state.sockLayering = data.catalog.sockLayering ?? { lengths: [], defaultLengths: {} };
       state.accessoryCategories = new Set(
         state.taxonomy
           .filter((group) => group.accessory)

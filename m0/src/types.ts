@@ -14,6 +14,7 @@ export type Category =
   | 'earrings'
   | 'necklaces'
   | 'scarves'
+  | 'ties'
   | 'bags'
   | 'glasses';
 
@@ -35,6 +36,8 @@ export type AssetMap = Record<string, AssetDefinition>;
 export interface GarmentImageSpec {
   asset: AssetRef;
   categories: Category[];
+  /** 衣柜细分 id，例如 socks / stockings / tights；内置与上传条目有细分时也会带上。 */
+  subcategory?: string;
   label?: string;
   /** 试衣提示词里的英文描述，例如 "a black T-shirt"；目前只有 relay 使用。 */
   detail?: string;

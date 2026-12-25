@@ -193,6 +193,13 @@ interface UpperLayerContext {
   innerVisibleParts?: GarmentVisiblePart[];
 }
 
+/** 袜类叠穿时，这件袜子在整组袜类里的位置（0 内层 / 1 外层）和另一件的图片编号。 */
+interface LegwearLayerContext {
+  position: number;
+  total: number;
+  otherImageNo: number;
+}
+
 function imageList(imageNos: number[]): string {
   if (imageNos.length === 1) return `Image ${imageNos[0]}`;
   if (imageNos.length === 2) return `Images ${imageNos[0]} and ${imageNos[1]}`;
@@ -312,10 +319,42 @@ function layeredGarmentLine(
   return undefined;
 }
 
+/** 袜类单品：连裤袜/丝袜穿在腿上，普通袜子穿在脚上。 */
+function socksLine(
+  garment: TestCase['garmentImages'][number],
+  imageNo: number,
+  detail: string | undefined,
+  legwearLayer?: LegwearLayerContext,
+): string {
+  const attrs = garment.garmentAttributes;
+  const length = attrs?.sockLength;
+  const isTights = garment.subcategory === 'tights' || length === 'waist';
+  const isLegLength =
+    isTights ||
+    garment.subcategory === 'stockings' ||
+    garment.subcategory === 'knee-high-socks' ||
+    length === 'knee' ||
+    length === 'over-knee';
+  let base: string;
+  if (isTights) {
+    base = `Image ${imageNo}: ${detail ?? 'tights'}. Put this legwear on the person's legs from the waist to the toes, matching their color, sheerness and details. Keep the person's shoes and the rest of the outfit unchanged.`;
+  } else if (isLegLength) {
+    base = `Image ${imageNo}: ${detail ?? 'stockings'}. Put this legwear on the person's legs, matching the length (where the top edge ends), color and details described above. Keep the person's shoes and the rest of the outfit unchanged.`;
+  } else {
+    base = `Image ${imageNo}: ${detail ?? 'socks'}. Put these socks on the person's feet, matching their color and details. Keep the person's shoes and the rest of the outfit unchanged.`;
+  }
+  if (!legwearLayer) return base;
+  if (legwearLayer.position === 0) {
+    return `${base} This is the inner legwear; Image ${legwearLayer.otherImageNo} is worn over it. Keep this legwear visible wherever Image ${legwearLayer.otherImageNo} does not cover it.`;
+  }
+  return `${base} This is the outer legwear: put it on over the inner legwear in Image ${legwearLayer.otherImageNo}; keep the inner legwear visible wherever the outer legwear does not cover it.`;
+}
+
 function describeGarmentBase(
   garment: TestCase['garmentImages'][number],
   index: number,
   layer?: UpperLayerContext,
+  legwearLayer?: LegwearLayerContext,
 ): string {
   const imageNo = index + 2; // image 1 is the person
   const categories = garment.categories;
@@ -365,12 +404,15 @@ function describeGarmentBase(
   if (has('scarves')) {
     return `Image ${imageNo}: ${detail ?? 'a scarf'}. Put this scarf around the person's neck over the existing clothing, matching its color, pattern and details. Keep the rest of the outfit unchanged.`;
   }
+  if (has('ties')) {
+    return `Image ${imageNo}: ${detail ?? 'a tie'}. Put this tie around the person's neck with the knot at the shirt collar and the blade hanging down the front over the existing top, matching its color, pattern and width. Keep the rest of the outfit unchanged.`;
+  }
   if (has('bags')) {
     if (garment.carryStyle) return bagCarryLine(imageNo, detail, garment.carryStyle);
     return `Image ${imageNo}: ${detail ?? 'a bag'}. Have the person carry this bag naturally (on the shoulder, across the body or in hand as the pose allows), matching its color, shape and details. Do not change the pose, clothing or hands otherwise.`;
   }
   if (has('socks')) {
-    return `Image ${imageNo}: ${detail ?? 'socks'}. Put these socks on the person's feet, matching their color and details. Keep the person's shoes and the rest of the outfit unchanged.`;
+    return socksLine(garment, imageNo, detail, legwearLayer);
   }
   return `Image ${imageNo}: ${detail ?? 'an item to wear'}. Put this item on the person, matching its color, pattern and details. Keep the person's other clothing unchanged.`;
 }
@@ -447,8 +489,24 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
       innerVisibleParts: testCase.garmentImages[inner]!.garmentAttributes?.visibleParts,
     });
   }
+  // 袜类叠穿按数组顺序从内到外排列（buildTryonCase 已按筒长排序）；两件时互相引用图片编号。
+  const sockIndices = testCase.garmentImages
+    .map((garment, index) => ({ garment, index }))
+    .filter(({ garment }) => garment.categories.includes('socks'))
+    .map(({ index }) => index);
+  const legwearByIndex = new Map<number, LegwearLayerContext>();
+  if (sockIndices.length >= 2) {
+    sockIndices.forEach((index, position) => {
+      const other = position === 0 ? sockIndices[1]! : sockIndices[0]!;
+      legwearByIndex.set(index, {
+        position,
+        total: sockIndices.length,
+        otherImageNo: other + 2,
+      });
+    });
+  }
   const garments = testCase.garmentImages.map((garment, index) =>
-    describeGarmentBase(garment, index, layerByIndex.get(index)),
+    describeGarmentBase(garment, index, layerByIndex.get(index), legwearByIndex.get(index)),
   );
   // 有蓝图时：形状目标来自每件蓝图图的红色虚线轮廓（纯标注，不含布料外观），
   // 颜色、面料、纹理和自然褶皱仍来自单品照 + 属性文字。没有蓝图时保留旧的纯文字版型区块。
@@ -522,6 +580,27 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
       })()
     : [];
 
+  const legwearLock = sockIndices.length >= 2
+    ? (() => {
+        const order = sockIndices
+          .map((index, position) => {
+            const role = position === 0
+              ? sockIndices.length === 2 ? 'inner' : 'innermost'
+              : position === sockIndices.length - 1
+                ? sockIndices.length === 2 ? 'outer' : 'outermost'
+                : 'middle';
+            return `Image ${index + 2} (${role})`;
+          })
+          .join(' → ');
+        const innermostImageNo = sockIndices[0]! + 2;
+        const outermostImageNo = sockIndices[sockIndices.length - 1]! + 2;
+        return [
+          `LEGWEAR LAYERING LOCK — HIGHEST PRIORITY. Wear all ${sockIndices.length} legwear items together, from inner to outer: ${order}.`,
+          `Every legwear item must appear on the person. Do not omit, replace, swap or merge them into one garment. Image ${outermostImageNo} is worn over Image ${innermostImageNo}; keep the inner legwear visible wherever the outer legwear does not cover it (for example sheer tights above short socks). Put the person's shoes on over all legwear.`,
+        ];
+      })()
+    : [];
+
   const preservePrompt = testCase.options?.preservePrompt?.trim() ?? '';
   // 选中的姿势不是原图时，最后一张是同一人的原始全身照，只用来锁身份；服装图编号不变。
   const identityImageNo = layout.identityImageNo;
@@ -584,6 +663,7 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
         ]
       : []),
     ...layeringLock,
+    ...legwearLock,
     ...carryBlock,
     TRYON_SMALL_FACE_LINE,
     bodyLine,
