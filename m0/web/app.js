@@ -139,10 +139,15 @@
   const comboClearBtn = $('combo-clear');
   const comboOptionsPanel = $('combo-options');
   const comboOptionsToggle = $('combo-options-toggle');
+  const comboFullPanel = $('combo-full');
+  const comboExpandToggle = $('combo-expand-toggle');
+  const comboOverflowCount = $('combo-overflow-count');
   const startBtn = $('start');
   const costHint = $('cost-hint');
   const progressEl = $('progress');
   const progressText = $('progress-text');
+  const progressTrack = $('progress-track');
+  const progressSteps = $('progress-steps');
   const errorEl = $('error');
   const resultEl = $('result');
   const resultImg = $('result-img');
@@ -2637,6 +2642,7 @@
     if (wardrobeLocked()) return;
     // 清空后整栏会隐藏，先收起浮层，避免下次再出现时莫名处于展开态
     comboOptionsOpen = false;
+    comboFullOpen = false;
     if (selectionEntries().length > 0) dropSelectionEntries(selectionEntries());
     state.garmentIds.clear();
     state.wardrobeIds.clear();
@@ -3095,6 +3101,13 @@
     'bag-carry',
   ];
   let comboOptionsOpen = false;
+  /** 展开全部浮层：与搭配选项互斥，点栏外或 Esc 一起收起。 */
+  let comboFullOpen = false;
+  /** 最近一次底栏渲染的条目（模特姿势 + 已选单品），展开浮层和溢出测量都复用它。 */
+  let comboEntries = [];
+  /** 上一次渲染的条目 key，用来识别新加入的缩略图（只有新增的才滚动 + 淡入）。 */
+  let comboEntryKeys = null;
+  let comboOverflowFrame = 0;
 
   /** 按四组选项的显隐更新底栏按钮与面板：不自动展开，全部消失自动收起。 */
   function syncComboOptions() {
@@ -3111,16 +3124,136 @@
     if (comboOptionsPanel) comboOptionsPanel.hidden = !(comboOptionsOpen && count > 0);
   }
 
-  function closeComboOptions() {
-    if (!comboOptionsOpen) return;
-    comboOptionsOpen = false;
-    syncComboOptions();
+  /** 展开全部按钮与浮层的显隐/文案。是否出现由 measureComboOverflow 决定，这里只管开关状态。 */
+  function syncComboFull() {
+    if (comboFullPanel) comboFullPanel.hidden = !comboFullOpen;
+    if (!comboExpandToggle) return;
+    comboExpandToggle.classList.toggle('active', comboFullOpen);
+    comboExpandToggle.setAttribute('aria-expanded', String(comboFullOpen));
+    comboExpandToggle.textContent = comboFullOpen ? '收起' : `展开全部（${comboEntries.length}）`;
+  }
+
+  /** 底栏的两个浮层（搭配选项 / 展开全部）点栏外或 Esc 时一起收起。 */
+  function closeComboPopovers() {
+    let changed = false;
+    if (comboOptionsOpen) {
+      comboOptionsOpen = false;
+      syncComboOptions();
+      changed = true;
+    }
+    if (comboFullOpen) {
+      comboFullOpen = false;
+      syncComboFull();
+      changed = true;
+    }
+    if (changed) scheduleComboOverflowMeasure();
+  }
+
+  /** 量一下底栏缩略图有没有被横向滚出可视区：显示 +N，并决定「展开全部」是否出现。 */
+  function measureComboOverflow() {
+    comboOverflowFrame = 0;
+    const strip = comboEl.querySelector('.combo-strip');
+    if (!strip || !comboExpandToggle) {
+      if (comboExpandToggle) comboExpandToggle.hidden = true;
+      if (comboOverflowCount) comboOverflowCount.hidden = true;
+      return;
+    }
+    const stripRect = strip.getBoundingClientRect();
+    let hiddenCount = 0;
+    for (const item of strip.children) {
+      const rect = item.getBoundingClientRect();
+      if (rect.left < stripRect.left - 1 || rect.right > stripRect.right + 1) hiddenCount += 1;
+    }
+    const total = strip.children.length;
+    const overflowing = hiddenCount > 0 || strip.scrollWidth > strip.clientWidth + 1;
+    comboExpandToggle.hidden = !(comboFullOpen || overflowing || total > 4);
+    comboExpandToggle.disabled = wardrobeLocked();
+    if (comboOverflowCount) {
+      comboOverflowCount.hidden = hiddenCount === 0;
+      comboOverflowCount.textContent = hiddenCount > 0 ? `+${hiddenCount}` : '';
+      comboOverflowCount.title = hiddenCount > 0 ? `还有 ${hiddenCount} 件没显示，点「展开全部」查看` : '';
+    }
+  }
+
+  function scheduleComboOverflowMeasure() {
+    if (comboOverflowFrame) return;
+    const schedule = typeof requestAnimationFrame === 'function'
+      ? requestAnimationFrame
+      : (fn) => setTimeout(fn, 0);
+    comboOverflowFrame = schedule(measureComboOverflow);
+  }
+
+  /** 展开全部浮层的内容：网格列出所有已选单品、名称和移除按钮，不用横向拖。 */
+  function renderComboFull(entries) {
+    if (!comboFullPanel) return;
+    comboFullPanel.textContent = '';
+    if (!comboFullOpen || entries.length === 0) return;
+    const head = el('div', 'combo-full-head');
+    head.append(el('span', 'combo-full-title', `已选单品（${entries.length}）`));
+    const close = el('button', 'ghost small', '收起');
+    close.type = 'button';
+    close.addEventListener('click', () => {
+      comboFullOpen = false;
+      renderComboFull(comboEntries);
+      syncComboFull();
+      scheduleComboOverflowMeasure();
+    });
+    head.append(close);
+    comboFullPanel.append(head);
+    const grid = el('div', 'combo-full-grid');
+    for (const entry of entries) {
+      const card = el('div', 'combo-full-item');
+      if (entry.onRemove) card.classList.add('combo-full-item-removable');
+      const thumb = el('div', 'combo-full-thumb');
+      const img = el('img');
+      img.src = entry.src;
+      img.alt = entry.alt;
+      thumb.append(img);
+      card.append(thumb);
+      const name = el('div', 'combo-full-name', entry.name);
+      name.title = entry.alt;
+      card.append(name);
+      if (entry.sub) {
+        const sub = el('div', 'combo-full-sub', entry.sub);
+        sub.title = entry.sub;
+        card.append(sub);
+      }
+      if (entry.onRemove) {
+        const remove = el('button', 'combo-remove combo-full-remove', '×');
+        remove.type = 'button';
+        remove.title = `移除 ${entry.alt}`;
+        remove.setAttribute('aria-label', `移除 ${entry.alt}`);
+        remove.disabled = wardrobeLocked();
+        remove.addEventListener('click', entry.onRemove);
+        card.append(remove);
+      }
+      grid.append(card);
+    }
+    comboFullPanel.append(grid);
   }
 
   if (comboOptionsToggle && comboOptionsPanel) {
     comboOptionsToggle.addEventListener('click', () => {
       comboOptionsOpen = !comboOptionsOpen;
+      if (comboOptionsOpen && comboFullOpen) {
+        comboFullOpen = false;
+        syncComboFull();
+      }
       syncComboOptions();
+      scheduleComboOverflowMeasure();
+    });
+  }
+
+  if (comboExpandToggle) {
+    comboExpandToggle.addEventListener('click', () => {
+      comboFullOpen = !comboFullOpen;
+      if (comboFullOpen && comboOptionsOpen) {
+        comboOptionsOpen = false;
+        syncComboOptions();
+      }
+      renderComboFull(comboEntries);
+      syncComboFull();
+      scheduleComboOverflowMeasure();
     });
   }
 
@@ -3130,11 +3263,12 @@
       // 选项被点击后 renderCombo 会换掉节点，event.target 已脱离文档；composedPath 保留点击时的路径
       const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
       if (path.includes(comboDock) || comboDock.contains(event.target)) return;
-      closeComboOptions();
+      closeComboPopovers();
     });
     document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape') closeComboOptions();
+      if (event.key === 'Escape') closeComboPopovers();
     });
+    window.addEventListener('resize', scheduleComboOverflowMeasure);
   }
 
   function renderCombo() {
@@ -3152,18 +3286,34 @@
     // 桌面端没选齐（模特 + 姿势 + 至少一件单品）时整栏隐藏，把底部空间让给选衣服
     if (comboDock) comboDock.classList.toggle('is-empty', !(model && pose && totalGarments() > 0));
     if (!model || !pose) {
+      comboEntries = [];
+      comboEntryKeys = null;
+      comboFullOpen = false;
+      renderComboFull([]);
+      syncComboFull();
+      scheduleComboOverflowMeasure();
       comboEl.append(el('span', 'muted combo-empty', '选择模特和衣服后显示组合预览'));
       return;
     }
-    const strip = el('div', 'combo-strip');
-    strip.append(comboThumb(pose.mediaUrl, `${model.name} · ${pose.label}`));
-
-    const names = [];
+    const entries = [];
+    entries.push({
+      key: `pose:${pose.mediaUrl}`,
+      src: pose.mediaUrl,
+      name: `${model.name}（${pose.label}）`,
+      sub: '模特 · 姿势',
+      alt: `${model.name} · ${pose.label}`,
+    });
     for (const id of state.garmentIds) {
       const garment = state.garments.find((item) => item.id === id);
       if (!garment) continue;
-      strip.append(comboThumb(garment.mediaUrl, garment.name, () => removeSelection('builtin', id)));
-      names.push(garment.name);
+      entries.push({
+        key: `builtin:${id}`,
+        src: garment.mediaUrl,
+        name: garment.name,
+        sub: '内置单品',
+        alt: garment.name,
+        onRemove: () => removeSelection('builtin', id),
+      });
     }
     for (const id of state.wardrobeIds) {
       const item = wardrobeItemById(id);
@@ -3171,18 +3321,45 @@
       const variants = variantsOfItem(item);
       const variant = chosenVariantOf(item);
       const label = variantLabelOf(variant, variants.indexOf(variant));
-      strip.append(comboThumb(thumbUrl(variant.images.front), `${item.name} · ${label}`, () => removeSelection('wardrobe', id)));
-      names.push(`${item.name}（${label}）`);
+      entries.push({
+        key: `wardrobe:${id}`,
+        src: thumbUrl(variant.images.front),
+        name: item.name,
+        sub: label,
+        alt: `${item.name} · ${label}`,
+        onRemove: () => removeSelection('wardrobe', id),
+      });
     }
     if (state.upload) {
-      strip.append(comboThumb(
-        state.upload.previewUrl || state.upload.dataUrl,
-        '上传图',
-        () => removeSelection('upload'),
-      ));
-      names.push(`上传图（${subcategoryOf(state.upload.subcategory)?.name ?? ''}）`);
+      const uploadLabel = subcategoryOf(state.upload.subcategory)?.name ?? '';
+      entries.push({
+        key: 'upload',
+        src: state.upload.previewUrl || state.upload.dataUrl,
+        name: '上传图',
+        sub: uploadLabel ? `上传 · ${uploadLabel}` : '上传',
+        alt: '上传图',
+        onRemove: () => removeSelection('upload'),
+      });
+    }
+    const keys = new Set(entries.map((entry) => entry.key));
+    const added = new Set();
+    const hadPreviousKeys = comboEntryKeys !== null;
+    if (hadPreviousKeys) for (const key of keys) if (!comboEntryKeys.has(key)) added.add(key);
+    comboEntryKeys = keys;
+    comboEntries = entries;
+
+    const strip = el('div', 'combo-strip');
+    strip.addEventListener('scroll', scheduleComboOverflowMeasure, { passive: true });
+    for (const entry of entries) {
+      const thumb = comboThumb(entry.src, entry.alt, entry.onRemove);
+      if (hadPreviousKeys && added.has(entry.key)) {
+        thumb.classList.add('combo-item-new');
+        thumb.addEventListener('animationend', () => thumb.classList.remove('combo-item-new'), { once: true });
+      }
+      strip.append(thumb);
     }
     comboEl.append(strip);
+    const names = entries.slice(1).map((entry) => entry.alt);
     const caption = el('span', 'muted combo-caption');
     caption.textContent = `${model.name}（${pose.label}）${names.length > 0 ? ` + ${names.join(' + ')}` : ' · 还没选衣服'}`;
     caption.title = caption.textContent;
@@ -3201,6 +3378,17 @@
         el('span', 'hint is-warn', `${staleNames.join('、')} 的单品图版型未同步，试衣可能仍按旧单品图的版型`),
       );
     }
+    renderComboFull(entries);
+    syncComboFull();
+    scheduleComboOverflowMeasure();
+    // 新选的衣服加在末尾：平滑滚到最右让它可见（换模特/姿势不算）
+    if ([...added].some((key) => !key.startsWith('pose:')) && typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        if (strip.isConnected && typeof strip.scrollTo === 'function') {
+          strip.scrollTo({ left: strip.scrollWidth, behavior: 'smooth' });
+        }
+      });
+    }
   }
 
   function updateStart() {
@@ -3208,6 +3396,7 @@
     const generating = Boolean(state.busy || activeTryonJob());
     startBtn.disabled = !ready || generating;
     startBtn.textContent = generating ? '试衣中…' : '开始试衣';
+    startBtn.classList.toggle('is-loading', generating);
     if (comboClearBtn) comboClearBtn.disabled = wardrobeLocked();
     renderBatchBar();
   }
@@ -3643,6 +3832,7 @@
     frontRow.textContent = '';
     backRow.textContent = '';
     detailsRow.textContent = '';
+    frontRow.classList.remove('is-scanning');
     if (!draft) return;
     const locked = wardrobeLocked();
     frontRow.append(
@@ -3680,10 +3870,13 @@
     const addDetail = $('edit-add-detail');
     addDetail.disabled = locked || count >= 4;
     addDetail.textContent = count >= 4 ? '细节图已满（4/4）' : `+ 添加细节图（${count}/4）`;
+    // 重新生成正面单品图期间：正面图区域显示扫描光带
+    frontRow.classList.toggle('is-scanning', Boolean(state.editRegenerating));
     const regenBtn = $('edit-regenerate-front');
     if (regenBtn) {
       regenBtn.disabled = locked || Boolean(state.editRegenerating);
       regenBtn.textContent = state.editRegenerating ? '生成中…' : '按当前版型重新生成';
+      regenBtn.classList.toggle('is-loading', Boolean(state.editRegenerating));
     }
     updateEditShapeHint();
   }
@@ -4326,9 +4519,43 @@
     photoImportError.hidden = !message;
   }
 
-  function setPhotoImportStatus(message) {
-    photoImportStatusEl.textContent = message || '';
-    photoImportStatusEl.hidden = !message;
+  function setPhotoImportStatus(message, options = {}) {
+    photoImportStatusEl.textContent = '';
+    if (!message) {
+      photoImportStatusEl.hidden = true;
+      return;
+    }
+    if (options.busy) {
+      const spinner = el('span', 'spinner inline');
+      spinner.setAttribute('aria-hidden', 'true');
+      photoImportStatusEl.append(spinner);
+    }
+    photoImportStatusEl.append(el('span', null, message));
+    photoImportStatusEl.hidden = false;
+  }
+
+  /** 识别等待计时：后台没有阶段回报，只如实显示已等待秒数，避免“干等”。 */
+  let photoImportTicker = null;
+
+  function stopPhotoImportTicker() {
+    if (photoImportTicker) clearInterval(photoImportTicker);
+    photoImportTicker = null;
+  }
+
+  function photoImportBusyText(seconds) {
+    if (seconds < 60) return `正在识别照片里的单品，已等待 ${seconds} 秒…`;
+    return `正在识别照片里的单品，已等待 ${seconds} 秒…照片里单品较多时会更久`;
+  }
+
+  function startPhotoImportTicker() {
+    stopPhotoImportTicker();
+    const startedAt = Date.now();
+    const tick = () => {
+      const seconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+      setPhotoImportStatus(photoImportBusyText(seconds), { busy: true });
+    };
+    tick();
+    photoImportTicker = setInterval(tick, 1000);
   }
 
   /** 衣柜工具栏“从照片导入”按钮：视觉模型未配置或衣柜锁定时禁用并提示。 */
@@ -4356,8 +4583,10 @@
     const selectedCount = draft.candidates.filter((candidate) => candidate.selected && !candidate.saved).length;
     photoImportParseBtn.disabled = busy || !draft.source;
     photoImportParseBtn.textContent = draft.parsing ? '识别中…' : '开始识别';
+    photoImportParseBtn.classList.toggle('is-loading', draft.parsing);
     photoImportFile.disabled = busy;
     photoImportSaveBtn.disabled = busy || selectedCount === 0;
+    photoImportSaveBtn.classList.toggle('is-loading', draft.saving);
     photoImportSaveBtn.textContent = draft.saving
       ? '保存中…'
       : selectedCount > 0 ? `保存所选 (${selectedCount})` : '保存所选';
@@ -4391,13 +4620,32 @@
       : '会把动作提示词填入“生成新姿势”弹窗的自定义动作输入框，确认后再点“生成自定义动作”。';
   }
 
+  /** 识别中使用：先给占位骨架卡，结果回来前布局不塌陷，用户也知道在出结果。 */
+  function appendPhotoImportSkeletons(target) {
+    for (let i = 0; i < 3; i += 1) {
+      const card = el('div', 'photo-candidate is-skeleton');
+      card.setAttribute('aria-hidden', 'true');
+      card.append(el('span', 'skeleton-block skeleton-thumb'));
+      const body = el('div', 'photo-candidate-body');
+      body.append(
+        el('span', 'skeleton-block skeleton-line is-wide'),
+        el('span', 'skeleton-block skeleton-line'),
+        el('span', 'skeleton-block skeleton-line is-short'),
+      );
+      card.append(body);
+      target.append(card);
+    }
+  }
+
   function renderPhotoImportCandidates() {
     const draft = photoImportState();
     photoImportCandidatesEl.textContent = '';
+    const parsing = draft.parsing;
+    photoImportCandidatesEl.setAttribute('aria-busy', parsing ? 'true' : 'false');
     const hasCandidates = draft.candidates.length > 0;
     // 没有候选但有警告（例如被遮挡的外套/下装证据不足被跳过）时也要显示，否则用户看不到跳过提示。
-    photoImportCandidatesEl.hidden = !hasCandidates && draft.warnings.length === 0;
-    photoImportFoot.hidden = !hasCandidates;
+    photoImportCandidatesEl.hidden = !hasCandidates && draft.warnings.length === 0 && !parsing;
+    photoImportFoot.hidden = parsing || !hasCandidates;
     if (hasCandidates) {
       const target = draft.scope === 'temporary' ? '临时衣柜（7 天后自动清理）' : '我的衣柜';
       photoImportCandidatesEl.append(
@@ -4406,6 +4654,11 @@
     }
     for (const warning of draft.warnings) {
       photoImportCandidatesEl.append(el('p', 'hint warning', warning));
+    }
+    if (parsing) {
+      appendPhotoImportSkeletons(photoImportCandidatesEl);
+      renderPhotoImportAction();
+      return;
     }
     const draftLocked = photoImportDraftLocked(draft);
     for (const candidate of draft.candidates) {
@@ -4424,7 +4677,7 @@
         syncPhotoImportControls();
       });
 
-      const thumb = el('button', 'photo-candidate-thumb');
+      const thumb = el('button', `photo-candidate-thumb${candidate.regenerating ? ' is-scanning' : ''}`);
       thumb.type = 'button';
       thumb.title = '查看大图';
       thumb.setAttribute('aria-label', `查看第 ${candidate.index + 1} 件单品大图`);
@@ -4545,7 +4798,7 @@
       if (candidate.saved) actions.append(el('span', 'tag', '已保存'));
       const regenBtn = el(
         'button',
-        'ghost small',
+        `ghost small${candidate.regenerating ? ' is-loading' : ''}`,
         candidate.regenerating ? '生成中…' : '重新生成单品图',
       );
       regenBtn.type = 'button';
@@ -4572,7 +4825,9 @@
     photoImportFile.value = '';
     photoImportFileName.textContent = '';
     photoImportPreview.textContent = '';
+    photoImportPreview.classList.remove('is-scanning');
     photoImportPreview.hidden = true;
+    stopPhotoImportTicker();
     showPhotoImportError('');
     setPhotoImportStatus('');
     renderPhotoImportCandidates();
@@ -4584,11 +4839,13 @@
     const draft = state.photoImport;
     if (draft && !force && photoImportBusy(draft)) return;
     closeModalEl(photoImportModal);
+    stopPhotoImportTicker();
     state.photoImport = undefined;
     renderPhotoImportAction();
     photoImportFile.value = '';
     photoImportFileName.textContent = '';
     photoImportPreview.textContent = '';
+    photoImportPreview.classList.remove('is-scanning');
     photoImportPreview.hidden = true;
     photoImportCandidatesEl.textContent = '';
     photoImportCandidatesEl.hidden = true;
@@ -4631,6 +4888,7 @@
     state.recognizedAction = undefined;
     photoImportFileName.textContent = draft.fileName;
     photoImportPreview.textContent = '';
+    photoImportPreview.classList.remove('is-scanning');
     photoImportPreview.hidden = true;
     renderPhotoImportCandidates();
     syncPhotoImportControls();
@@ -4661,7 +4919,8 @@
     draft.warnings = [];
     draft.action = null;
     state.recognizedAction = undefined;
-    setPhotoImportStatus('正在识别照片里的单品，可能需要几十秒…');
+    photoImportPreview.classList.add('is-scanning');
+    startPhotoImportTicker();
     renderPhotoImportCandidates();
     syncPhotoImportControls();
     try {
@@ -4713,6 +4972,8 @@
       }
     } finally {
       draft.parsing = false;
+      stopPhotoImportTicker();
+      photoImportPreview.classList.remove('is-scanning');
       if (state.photoImport === draft && !photoImportModal.hidden) {
         renderPhotoImportCandidates();
         syncPhotoImportControls();
@@ -5298,6 +5559,15 @@
       poseWarn = unit !== undefined && remaining !== undefined && remaining < unit * selected.length;
     }
     poseCost.classList.toggle('is-warn', poseWarn);
+    const poseProgressTrack = $('pose-progress-track');
+    const poseProgressLoad = $('pose-progress-load');
+    if (poseProgressTrack && poseProgressLoad) {
+      poseProgressTrack.hidden = !job;
+      const total = job ? job.items.length : 0;
+      poseProgressLoad.style.width = job && total > 0
+        ? `${Math.round((poseJobDone(job) / total) * 100)}%`
+        : '0%';
+    }
     const button = $('pose-generate');
     button.disabled = Boolean(job) || selected.length === 0;
     const hasFailed = selected.some((preset) => jobItemForPreset(poseJobFor(model.id), preset.id)?.status === 'failed');
@@ -5306,6 +5576,7 @@
       : selected.length > 0
         ? `${hasFailed ? '重试失败' : '开始生成'}（${selected.length} 张）`
         : '开始生成';
+    button.classList.toggle('is-loading', Boolean(job));
   }
 
   function renderPresetList() {
@@ -5686,12 +5957,32 @@
     return `${stepPrefix}仍在生成，已等待 ${seconds} 秒（通常 30–90 秒，最长约 7 分钟）`;
   }
 
+  /** 多步试衣：有真实步骤数时用分段指示当前第几步，单步则用不定量进度条。 */
+  function syncProgressSteps() {
+    const progress = activeTryonJob()?.progress;
+    const total = progress && progress.total > 1 ? progress.total : 0;
+    progressTrack.hidden = total > 0;
+    progressSteps.hidden = total === 0;
+    if (!total) return;
+    if (progressSteps.childElementCount !== total) {
+      progressSteps.textContent = '';
+      for (let i = 0; i < total; i += 1) progressSteps.append(el('span', 'progress-step'));
+    }
+    const current = progress.current;
+    [...progressSteps.children].forEach((node, index) => {
+      const step = index + 1;
+      node.classList.toggle('is-done', step < current);
+      node.classList.toggle('is-current', step === current);
+    });
+  }
+
   /** 显示进度并每秒更新；startedAtMs 用任务的服务端开始时间，刷新后恢复时等待秒数也连续。 */
   function startProgress(startedAtMs = Date.now()) {
     const startedAt = Number.isFinite(startedAtMs) ? startedAtMs : Date.now();
     // 同一个任务轮询刷新时只更新时间文案，不重置计时、不重复滚动。
     if (timer && progressStartedAtMs === startedAt) {
       progressText.textContent = progressLabel(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+      syncProgressSteps();
       return;
     }
     progressStartedAtMs = startedAt;
@@ -5700,6 +5991,7 @@
     const tick = () => {
       const seconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
       progressText.textContent = progressLabel(seconds);
+      syncProgressSteps();
     };
     tick();
     timer = setInterval(tick, 1000);

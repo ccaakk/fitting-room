@@ -151,6 +151,16 @@
           <span class="muted combo-empty">选择模特和衣服后显示组合预览</span>
         </div>
         <button type="button" class="ghost small combo-clear" id="combo-clear" title="清空当前搭配里已选的所有单品">清空</button>
+        <span class="combo-overflow-count" id="combo-overflow-count" title="" hidden aria-hidden="true"></span>
+        <button
+          type="button"
+          class="ghost small combo-expand-toggle"
+          id="combo-expand-toggle"
+          aria-expanded="false"
+          aria-controls="combo-full"
+          hidden
+        >展开全部</button>
+        <div class="combo-full" id="combo-full" aria-label="已选单品" hidden></div>
         <div class="combo-options" id="combo-options" aria-label="本次搭配选项" hidden>
           <div class="outerwear-wear" id="combo-variants" hidden>
             <span class="outerwear-wear-title">本次配色 / 图案</span>
@@ -193,9 +203,13 @@
       <h2>试衣结果</h2>
       <div id="progress" class="progress" hidden>
         <div class="spinner"></div>
-        <div>
+        <div class="progress-body">
           <div id="progress-text">正在提交…</div>
           <div class="muted" id="progress-sub">通常 30–90 秒，最长约 7 分钟；刷新或关闭页面也会在后台继续生成。</div>
+          <div class="progress-track is-indeterminate" id="progress-track" aria-hidden="true">
+            <span class="progress-load"></span>
+          </div>
+          <div class="progress-steps" id="progress-steps" hidden aria-hidden="true"></div>
         </div>
       </div>
       <div id="error" class="error" hidden></div>
@@ -467,6 +481,9 @@
       </section>
       <div id="pose-error" class="error" hidden></div>
       <div class="pose-modal-foot">
+        <div class="progress-track pose-progress-track" id="pose-progress-track" hidden aria-hidden="true">
+          <span class="progress-load" id="pose-progress-load"></span>
+        </div>
         <span id="pose-cost" class="muted"></span>
         <button type="button" class="primary small" id="pose-generate">开始生成</button>
       </div>

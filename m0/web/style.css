@@ -600,7 +600,7 @@ button.ghost:hover {
 }
 
 .combo .hint.is-warn {
-  order: 6;
+  order: 8;
   flex-basis: 100%;
 }
 
@@ -615,8 +615,37 @@ button.ghost:hover {
   white-space: nowrap;
 }
 
-#combo-options-toggle {
+.combo-overflow-count {
   order: 4;
+  flex: none;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--paper);
+  font-family: var(--latin);
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+#combo-expand-toggle {
+  order: 5;
+  white-space: nowrap;
+}
+
+#combo-expand-toggle.active {
+  border-color: var(--ink);
+  color: var(--ink);
+  background: var(--paper-deep);
+}
+
+#combo-options-toggle {
+  order: 6;
+}
+
+/* 新加入底栏的缩略图轻微放大淡入，已有项不重播 */
+.combo-item-new {
+  animation: pop-in 0.28s ease-out both;
 }
 
 /* 搭配选项：浮在底栏上方，不推高页面、不占选衣服的空间 */
@@ -642,9 +671,122 @@ button.ghost:hover {
   margin-top: 0;
 }
 
+/* 已选单品全展开：和搭配选项一样浮在底栏上方，用网格一次看全，不用横向拖 */
+.combo-full {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 22;
+  display: grid;
+  gap: 10px;
+  max-height: min(60vh, 420px);
+  overflow-y: auto;
+  padding: 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--paper);
+  scrollbar-width: thin;
+  box-shadow: 0 12px 32px rgba(20, 19, 16, 0.16);
+}
+
+.combo-full-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.combo-full-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  gap: 10px;
+  counter-reset: combo-garment;
+}
+
+.combo-full-item {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* 序号与底栏缩略图、搭配选项里的单品编号一致 */
+.combo-full-item-removable {
+  counter-increment: combo-garment;
+}
+
+.combo-full-item-removable::before {
+  content: counter(combo-garment);
+  position: absolute;
+  top: -4px;
+  left: -4px;
+  z-index: 1;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--paper);
+  font-family: var(--latin);
+  font-size: 10px;
+  line-height: 1;
+  pointer-events: none;
+}
+
+.combo-full-thumb {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 84px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  background: var(--card);
+}
+
+.combo-full-thumb img {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+
+.combo-full-remove {
+  top: -5px;
+  right: -5px;
+  width: 18px;
+  height: 18px;
+  font-size: 12px;
+}
+
+.combo-full-name {
+  font-size: 12px;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.combo-full-sub {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* 余额 / 扣费说明顶栏已有；只有警告（未配置 Key、余额不足）才占第二行 */
 .combo-dock-foot #cost-hint {
-  order: 7;
+  order: 9;
   display: none;
   margin: 0;
   font-size: 12px;
@@ -657,7 +799,7 @@ button.ghost:hover {
 }
 
 .combo-dock-foot #start {
-  order: 5;
+  order: 7;
   width: auto;
   min-width: 120px;
   margin: 0;
@@ -735,10 +877,183 @@ button.primary:disabled {
   flex: none;
 }
 
+.progress-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.progress-steps {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.progress-step {
+  flex: 1 1 0;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--line);
+}
+
+.progress-step.is-done {
+  background: var(--accent);
+}
+
+.progress-step.is-current {
+  background: var(--accent);
+  opacity: 0.55;
+  animation: pulse-soft 1.2s ease-in-out infinite;
+}
+
 @keyframes spin {
   to {
     transform: rotate(360deg);
   }
+}
+
+/* ---------- 等待 / 生成动画（各 AI 等待处共用） ---------- */
+
+@keyframes scan-sweep {
+  0% {
+    top: -30%;
+  }
+  100% {
+    top: 104%;
+  }
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes pulse-soft {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes pop-in {
+  from {
+    transform: scale(0.72);
+    opacity: 0;
+  }
+  to {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes progress-slide {
+  0% {
+    left: -40%;
+  }
+  100% {
+    left: 102%;
+  }
+}
+
+/* 图片扫描：给包着图片的容器加这个类，光带自上而下扫过；重新生成中的旧结果图同样适用 */
+.is-scanning,
+.result.is-stale #result-link {
+  position: relative;
+  overflow: hidden;
+}
+
+.result.is-stale #result-link {
+  display: inline-block;
+  line-height: 0;
+}
+
+.is-scanning::after,
+.result.is-stale #result-link::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -30%;
+  height: 30%;
+  background: linear-gradient(
+    to bottom,
+    rgba(200, 64, 42, 0) 0%,
+    rgba(200, 64, 42, 0.16) 55%,
+    rgba(200, 64, 42, 0.42) 92%,
+    rgba(200, 64, 42, 0.95) 100%
+  );
+  border-bottom: 1px solid rgba(255, 253, 248, 0.9);
+  box-shadow: 0 0 14px rgba(200, 64, 42, 0.55);
+  animation: scan-sweep 1.8s ease-in-out infinite;
+  pointer-events: none;
+}
+
+/* 按钮忙碌态：文案仍由 JS 写 textContent，这里只补一个内联转圈 */
+.is-loading {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.is-loading::before {
+  content: '';
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  opacity: 0.85;
+  animation: spin 0.8s linear infinite;
+}
+
+/* 进度条：加 .is-indeterminate 表示不知道进度，否则内部 .progress-load 用内联 width 定量 */
+.progress-track {
+  position: relative;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--well);
+  overflow: hidden;
+}
+
+.progress-track .progress-load {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.3s ease;
+}
+
+.progress-track.is-indeterminate .progress-load {
+  width: 38%;
+  transition: none;
+  animation: progress-slide 1.5s ease-in-out infinite;
+}
+
+.spinner.inline {
+  width: 13px;
+  height: 13px;
+  border-width: 2px;
+  flex: none;
+}
+
+.skeleton-block {
+  display: block;
+  border-radius: 2px;
+  background: linear-gradient(90deg, var(--well) 25%, var(--paper-deep) 37%, var(--well) 63%);
+  background-size: 200% 100%;
+  animation: shimmer 1.4s linear infinite;
 }
 
 .error {
@@ -2237,6 +2552,15 @@ button.ghost:disabled {
 
 .preset-row.running {
   border-color: var(--ink);
+  background: linear-gradient(90deg, var(--paper) 25%, var(--paper-deep) 37%, var(--paper) 63%);
+  background-size: 200% 100%;
+  animation: shimmer 1.8s linear infinite;
+}
+
+.preset-row.running .preset-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 
 .preset-row.failed {
@@ -2276,6 +2600,17 @@ button.ghost:disabled {
 .preset-row.running .preset-status,
 .preset-row.failed .preset-status {
   color: var(--danger);
+}
+
+.preset-row.running .preset-status::before {
+  content: '';
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  animation: spin 0.8s linear infinite;
 }
 
 .preset-row.checked .preset-status {
@@ -2421,6 +2756,11 @@ button.ghost:disabled {
 
 #pose-cost {
   font-size: 13px;
+}
+
+.pose-progress-track {
+  flex-basis: 100%;
+  order: -1;
 }
 
 /* 顶栏模型设置 */
@@ -3172,7 +3512,11 @@ body.auth-locked .layout {
 }
 
 .photo-import-preview {
+  display: inline-block;
+  position: relative;
+  max-width: 100%;
   margin-bottom: 12px;
+  vertical-align: top;
 }
 
 .photo-import-preview img {
@@ -3185,6 +3529,9 @@ body.auth-locked .layout {
 }
 
 .photo-import-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   margin: 8px 0;
 }
 
@@ -3207,6 +3554,36 @@ body.auth-locked .layout {
 
 .photo-candidate.saved {
   opacity: 0.65;
+}
+
+/* 识别中的占位骨架卡：形状和真实候选卡一致，结果回来前不塌陷 */
+.photo-candidate.is-skeleton {
+  align-items: stretch;
+  pointer-events: none;
+}
+
+.photo-candidate.is-skeleton .photo-candidate-body {
+  justify-content: center;
+  gap: 10px;
+}
+
+.skeleton-thumb {
+  flex: none;
+  width: 84px;
+  height: 112px;
+}
+
+.skeleton-line {
+  height: 12px;
+  width: 80%;
+}
+
+.skeleton-line.is-wide {
+  width: 100%;
+}
+
+.skeleton-line.is-short {
+  width: 45%;
 }
 
 .photo-candidate-check {
@@ -3292,6 +3669,11 @@ body.auth-locked .layout {
   }
 
   .photo-candidate-thumb img {
+    width: 64px;
+    height: 86px;
+  }
+
+  .skeleton-thumb {
     width: 64px;
     height: 86px;
   }
@@ -3613,4 +3995,27 @@ body.auth-locked .layout {
 
 .form-grid > .variant-bar {
   grid-column: 1 / -1;
+}
+
+/* 系统开启“减少动态效果”时：停掉扫描 / 微光 / 呼吸 / 弹入，转圈放慢 */
+@media (prefers-reduced-motion: reduce) {
+  .is-scanning::after,
+  .result.is-stale #result-link::after,
+  .skeleton-block,
+  .progress-track.is-indeterminate .progress-load,
+  .progress-step.is-current,
+  .preset-row.running,
+  .combo-item-new {
+    animation: none;
+  }
+
+  .progress-track.is-indeterminate .progress-load {
+    left: 30%;
+  }
+
+  .preset-row.running .preset-status::before,
+  .is-loading::before,
+  .spinner {
+    animation-duration: 2.4s;
+  }
 }
