@@ -141,6 +141,27 @@ test('buildStageCase keeps identity, options and only the stage garments', () =>
   assert.equal(stageCase.mode, 'single');
 });
 
+test('buildStageCase carries the whole-selection socks-without-shoes decision into every stage', () => {
+  const socksCase = makeCase([{ category: 'socks' }]);
+  const socksChain = planRelayStages(socksCase);
+  const socksStage = buildStageCase(socksCase, socksChain.stages[0]!);
+  assert.equal(socksStage.options?.socksWithoutShoes, true);
+  // 不修改完整用例本身的 options。
+  assert.equal(socksCase.options?.socksWithoutShoes, undefined);
+
+  // 整单同时选了袜子 + 鞋：只含袜子的那一步看不到鞋，也不能当成「没选鞋」脱鞋。
+  const socksAndShoes = makeCase([{ category: 'socks' }, { category: 'shoes' }]);
+  const chain = planRelayStages(socksAndShoes);
+  const socksOnlyStage = buildStageCase(socksAndShoes, {
+    ...chain.stages[0]!,
+    garmentIndexes: [0],
+    blueprintIndexes: [],
+    imageCount: 3,
+  });
+  assert.equal(socksOnlyStage.options?.socksWithoutShoes, false);
+  assert.equal(socksOnlyStage.options?.preservePrompt, 'keep me');
+});
+
 test('continuationContext describes what previous stages already put on the person', () => {
   const testCase = makeCase([
     { category: 'shoes' },

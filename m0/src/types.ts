@@ -77,6 +77,11 @@ export interface CaseOptions {
   relayResolution?: '1K' | '2K' | '4K';
   /** 模特的保真补充关键词（导入模特时填写），试衣时与姿势生成一样附在锁脸后缀之前。 */
   preservePrompt?: string;
+  /**
+   * 多步试衣时把完整选择的判断带到每一步：整单选了袜子且没有鞋 / 整套造型 / 整套搭配，
+   * 默认不穿鞋（脱掉 Image 1 的鞋）。未写时按本步单品推断。
+   */
+  socksWithoutShoes?: boolean;
 }
 
 export interface TestCase {

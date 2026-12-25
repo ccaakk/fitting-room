@@ -440,11 +440,100 @@ test('dress with shoes and socks applies the shoes separately instead of keeping
   assert.match(prompt, /Keep the rest of the outfit unchanged; the shoes are applied from their own reference image\./);
   assert.doesNotMatch(prompt, /Keep the person's shoes and the rest of the outfit unchanged/);
 
-  // 只有袜子没有鞋时，袜子行仍保留原来的鞋。
+  // 只有袜子没有鞋时默认不穿鞋：脱掉 Image 1 的鞋，脚上只剩袜子。
   const socksOnly = buildRelayPrompt(makeCase({
     garmentImages: [{ asset: { url: 'https://example.com/socks.jpg' }, categories: ['socks'], detail: 'a pair of socks' }],
   }));
-  assert.match(socksOnly, /Keep the person's shoes and the rest of the outfit unchanged\./);
+  assert.match(
+    socksOnly,
+    /Remove the shoes from Image 1: the person wears only these socks on bare feet, with no shoes\./,
+  );
+  assert.match(socksOnly, /NO SHOES — HIGHEST PRIORITY\./);
+  assert.doesNotMatch(socksOnly, /Keep the person's shoes and the rest of the outfit unchanged/);
+});
+
+test('footwear rule: socks without shoes means no shoes, otherwise keep the model photo shoes', () => {
+  const socksPrompt = (garment: Partial<TestCase['garmentImages'][number]> = {}) =>
+    buildRelayPrompt(makeCase({
+      garmentImages: [{
+        asset: { url: 'https://example.com/socks.jpg' },
+        categories: ['socks'],
+        detail: 'a pair of socks',
+        ...garment,
+      }],
+    }));
+
+  const socks = socksPrompt();
+  assert.match(socks, /NO SHOES — HIGHEST PRIORITY/);
+  assert.match(socks, /remove the shoes shown in Image 1 completely/i);
+  assert.match(socks, /except that the shoes from Image 1 are removed as described below/);
+  assert.match(socks, /except the shoes from Image 1, which are removed as described below/);
+  assert.doesNotMatch(socks, /KEEP FOOTWEAR/);
+
+  const tights = socksPrompt({
+    subcategory: 'tights',
+    detail: 'a pair of tights',
+    garmentAttributes: { sockLength: 'waist' },
+  });
+  assert.match(tights, /Remove the shoes from Image 1: the person wears these tights on the feet, with no shoes\./);
+
+  // 两层袜子叠穿且没选鞋：不再要求把鞋穿在袜子上。
+  const layered = buildRelayPrompt(makeCase({
+    mode: 'outfit',
+    garmentImages: [
+      { asset: { url: 'https://example.com/tights.jpg' }, categories: ['socks'], subcategory: 'tights', detail: 'a pair of tights', garmentAttributes: { sockLength: 'waist' } },
+      { asset: { url: 'https://example.com/socks.jpg' }, categories: ['socks'], subcategory: 'socks', detail: 'a pair of socks', garmentAttributes: { sockLength: 'ankle' } },
+    ],
+  }));
+  assert.match(layered, /Do not put shoes on: the person wears only this legwear on the feet, with no shoes\./);
+  assert.doesNotMatch(layered, /Put the person's shoes on over all legwear\./);
+
+  // 连衣裙 + 袜子、没有鞋：连衣裙行也不能再要求保留原来的鞋。
+  const dressAndSocks = buildRelayPrompt(makeCase({
+    mode: 'outfit',
+    garmentImages: [
+      { asset: { url: 'https://example.com/dress.jpg' }, categories: ['dresses'], detail: 'a navy dress' },
+      { asset: { url: 'https://example.com/socks.jpg' }, categories: ['socks'], subcategory: 'socks', detail: 'a pair of socks' },
+    ],
+  }));
+  assert.match(
+    dressAndSocks,
+    /Replace the person's entire outfit with this dress, keeping the person's legs visible and natural; the person wears no shoes\./,
+  );
+  assert.match(dressAndSocks, /NO SHOES — HIGHEST PRIORITY/);
+
+  // 没选袜子也没选鞋：保留模特照里的鞋。
+  const topOnly = buildRelayPrompt(makeCase());
+  assert.match(topOnly, /KEEP FOOTWEAR — the person keeps the shoes from Image 1 exactly as they are/);
+  assert.doesNotMatch(topOnly, /NO SHOES/);
+  assert.doesNotMatch(topOnly, /Remove the shoes/);
+
+  // 选了鞋：按所选鞋替换，不出现不穿鞋的约束。
+  const socksAndShoes = buildRelayPrompt(makeCase({
+    mode: 'outfit',
+    garmentImages: [
+      { asset: { url: 'https://example.com/socks.jpg' }, categories: ['socks'], subcategory: 'socks', detail: 'a pair of socks' },
+      { asset: { url: 'https://example.com/shoes.jpg' }, categories: ['shoes'], detail: 'black boots' },
+    ],
+  }));
+  assert.match(socksAndShoes, /the shoes are applied from their own reference image/);
+  assert.doesNotMatch(socksAndShoes, /NO SHOES/);
+  assert.doesNotMatch(socksAndShoes, /KEEP FOOTWEAR/);
+
+  // 整套造型自带鞋：不额外要求保留原鞋，也不触发脱鞋。
+  const costume = buildRelayPrompt(makeCase({
+    garmentImages: [{ asset: { url: 'https://example.com/costume.jpg' }, categories: ['costume'], subcategory: 'costume', detail: 'a costume' }],
+  }));
+  assert.doesNotMatch(costume, /KEEP FOOTWEAR/);
+  assert.doesNotMatch(costume, /NO SHOES/);
+
+  // 多步拆分里袜子这一步看不到后面的鞋时，由 options.socksWithoutShoes=false 保留原鞋。
+  const laterShoes = buildRelayPrompt(makeCase({
+    options: { socksWithoutShoes: false },
+    garmentImages: [{ asset: { url: 'https://example.com/socks.jpg' }, categories: ['socks'], detail: 'a pair of socks' }],
+  }));
+  assert.match(laterShoes, /Keep the person's shoes and the rest of the outfit unchanged\./);
+  assert.doesNotMatch(laterShoes, /NO SHOES/);
 });
 
 test('costume replaces the outfit and hair with costume wording and releases the original hairstyle', () => {

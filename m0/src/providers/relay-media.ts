@@ -14,7 +14,7 @@ import {
   type TieWearStyle,
 } from '../garment-attributes.ts';
 import { asRecord, describeError, errorSnippet, HttpError, requestJson, sleep } from '../http.ts';
-import type { ProviderRunResult, TestCase } from '../types.ts';
+import type { Category, ProviderRunResult, TestCase } from '../types.ts';
 import { buildShapeBlueprint, buildShapeBlueprintSheet } from '../garment-shape-spec.ts';
 import { BAG_CARRY_RULES, collectCarryExceptions, renderCarryExceptions } from './carry-exceptions.ts';
 import { RELAY_MAX_GARMENTS, RELAY_MAX_IMAGES, type RelayContinuationContext } from './relay-stages.ts';
@@ -406,13 +406,57 @@ function layeredGarmentLine(
   return undefined;
 }
 
+/** 鞋的三种处理方式：本步选了鞋 / 整单选了袜子但没选鞋 / 其余保留模特照里的鞋。 */
+type FootwearMode = 'selected' | 'barefoot' | 'keep';
+
+/** 整单选了袜子，但没有自带鞋的品类（鞋 / 整套造型 / 整套搭配）时默认不穿鞋。 */
+function socksWithoutShoesIn(garments: TestCase['garmentImages']): boolean {
+  const has = (category: Category): boolean =>
+    garments.some((garment) => garment.categories.includes(category));
+  return has('socks') && !(has('shoes') || has('costume') || has('tops_and_bottoms'));
+}
+
+/**
+ * 鞋的处理方式：本步选了鞋（或自带鞋的整套造型 / 整套搭配）按参考图替换；
+ * 整单选了袜子但没选鞋时默认不穿鞋；其余情况保留模特照里的鞋。
+ * 多步拆分时由 CaseOptions.socksWithoutShoes 带上完整选择的判断。
+ */
+function footwearModeOf(testCase: TestCase): FootwearMode {
+  const has = (category: Category): boolean =>
+    testCase.garmentImages.some((garment) => garment.categories.includes(category));
+  if (has('shoes') || has('costume') || has('tops_and_bottoms')) return 'selected';
+  return (testCase.options?.socksWithoutShoes ?? socksWithoutShoesIn(testCase.garmentImages))
+    ? 'barefoot'
+    : 'keep';
+}
+
+/** 鞋的最终约束：不穿鞋时明确脱鞋 / 保持不穿鞋；保留原鞋时明确不能换鞋。 */
+function footwearLockLines(
+  footwear: FootwearMode,
+  options: { socksInStep: boolean; costumeOrSetSelected: boolean },
+): string[] {
+  if (footwear === 'barefoot') {
+    return [
+      options.socksInStep
+        ? 'NO SHOES — HIGHEST PRIORITY. The person wears no shoes: remove the shoes shown in Image 1 completely — no part of them may remain — and do not draw, keep or add any shoes, sandals, slippers or other footwear. Keep the selected legwear visible on the feet.'
+        : 'NO SHOES — HIGHEST PRIORITY. The person wears no shoes: keep the feet without shoes and do not draw, keep or add any shoes, sandals, slippers or other footwear.',
+    ];
+  }
+  if (footwear === 'keep' && !options.costumeOrSetSelected) {
+    return [
+      'KEEP FOOTWEAR — the person keeps the shoes from Image 1 exactly as they are; do not remove, replace or restyle them.',
+    ];
+  }
+  return [];
+}
+
 /** 袜类单品：连裤袜/丝袜穿在腿上，普通袜子穿在脚上。 */
 function socksLine(
   garment: TestCase['garmentImages'][number],
   imageNo: number,
   detail: string | undefined,
   legwearLayer?: LegwearLayerContext,
-  shoesSelected = false,
+  footwear: FootwearMode = 'keep',
 ): string {
   const attrs = garment.garmentAttributes;
   const length = attrs?.sockLength;
@@ -423,10 +467,18 @@ function socksLine(
     garment.subcategory === 'knee-high-socks' ||
     length === 'knee' ||
     length === 'over-knee';
-  // 本次同时选了鞋时，鞋由自己的参考图替换，这里不能再说「保留原来的鞋」。
-  const keepRest = shoesSelected
+  // 同时选了鞋时，鞋由自己的参考图替换；选了袜子但没选鞋时不穿鞋，把原来的鞋脱掉。
+  const keepRest = footwear === 'selected'
     ? 'Keep the rest of the outfit unchanged; the shoes are applied from their own reference image.'
-    : "Keep the person's shoes and the rest of the outfit unchanged.";
+    : footwear === 'barefoot'
+      ? `${
+          isTights
+            ? 'Remove the shoes from Image 1: the person wears these tights on the feet, with no shoes.'
+            : isLegLength
+              ? 'Remove the shoes from Image 1: the person wears this legwear on the feet, with no shoes.'
+              : 'Remove the shoes from Image 1: the person wears only these socks on bare feet, with no shoes.'
+        } Keep the rest of the outfit unchanged.`
+      : "Keep the person's shoes and the rest of the outfit unchanged.";
   let base: string;
   if (isTights) {
     base = `Image ${imageNo}: ${detail ?? 'tights'}. Put this legwear on the person's legs from the waist to the toes, matching their color, sheerness and details. ${keepRest}`;
@@ -454,7 +506,7 @@ function describeGarmentBase(
   index: number,
   layer?: UpperLayerContext,
   legwearLayer?: LegwearLayerContext,
-  shoesSelected = false,
+  footwear: FootwearMode = 'keep',
   separateAccessoriesSelected = false,
 ): string {
   const imageNo = index + 2; // image 1 is the person
@@ -471,10 +523,12 @@ function describeGarmentBase(
     return `Image ${imageNo}: ${detail ?? 'a costume'}. Replace the person's outfit and hair with this costume — clothing, footwear, socks, headwear, jewelry, scarf, tie and the wig/hairstyle shown in its reference image. Keep the person's body natural and unchanged. Keep every part of the look shown in its reference image — do not drop its lower-body garments, legwear, shoes, headwear or hair.${keepAccessories}`;
   }
   if (has('dresses')) {
-    // 同时选了鞋时，鞋由自己的参考图应用，连衣裙这一行不能再要求保留原来的鞋。
-    const keepLegs = shoesSelected
+    // 同时选了鞋时，鞋由自己的参考图应用；选了袜子但没选鞋时不穿鞋，不能再要求保留原来的鞋。
+    const keepLegs = footwear === 'selected'
       ? "keeping the person's legs visible and natural; the shoes are applied separately from their own reference image"
-      : "keeping the person's legs and footwear visible and natural";
+      : footwear === 'barefoot'
+        ? "keeping the person's legs visible and natural; the person wears no shoes"
+        : "keeping the person's legs and footwear visible and natural";
     return `Image ${imageNo}: ${detail ?? 'a dress'}. Replace the person's entire outfit with this dress, ${keepLegs}.`;
   }
   if (has('tops') && (has('bottoms') || has('shoes'))) {
@@ -524,7 +578,7 @@ function describeGarmentBase(
     return `Image ${imageNo}: ${detail ?? 'a bag'}. Have the person carry this bag naturally (on the shoulder, across the body or in hand as the pose allows), matching its color, shape and details. Do not change the pose, clothing or hands otherwise.`;
   }
   if (has('socks')) {
-    return socksLine(garment, imageNo, detail, legwearLayer, shoesSelected);
+    return socksLine(garment, imageNo, detail, legwearLayer, footwear);
   }
   return `Image ${imageNo}: ${detail ?? 'an item to wear'}. Put this item on the person, matching its color, pattern and details. Keep the person's other clothing unchanged.`;
 }
@@ -634,8 +688,12 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
       });
     });
   }
-  // 本步是否含鞋：连衣裙和袜子的文案据此决定是否保留原来的鞋。
-  const shoesSelected = testCase.garmentImages.some((garment) => garment.categories.includes('shoes'));
+  // 鞋的处理：本步有鞋按参考图替换；整单选了袜子但没选鞋时不穿鞋；其余保留模特照里的鞋。
+  const footwear = footwearModeOf(testCase);
+  const barefoot = footwear === 'barefoot';
+  const socksSelected = testCase.garmentImages.some((garment) => garment.categories.includes('socks'));
+  const costumeSelected = testCase.garmentImages.some((garment) => garment.categories.includes('costume'));
+  const wholeSetSelected = testCase.garmentImages.some((garment) => garment.categories.includes('tops_and_bottoms'));
   // 整套造型会和包、眼镜同选；这两条由各自参考图应用，整套造型行不能说把配饰全部替换掉。
   const separateAccessoriesSelected = testCase.garmentImages.some(
     (garment) => garment.categories.includes('bags') || garment.categories.includes('glasses'),
@@ -646,7 +704,7 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
       index,
       layerByIndex.get(index),
       legwearByIndex.get(index),
-      shoesSelected,
+      footwear,
       separateAccessoriesSelected,
     ),
   );
@@ -758,7 +816,7 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
         const outermostImageNo = sockIndices[sockIndices.length - 1]! + 2;
         return [
           `LEGWEAR LAYERING LOCK — HIGHEST PRIORITY. Wear all ${sockIndices.length} legwear items together, from inner to outer: ${order}.`,
-          `Every legwear item must appear on the person. Do not omit, replace, swap or merge them into one garment. Image ${outermostImageNo} is worn over Image ${innermostImageNo}; keep the inner legwear visible wherever the outer legwear does not cover it (for example sheer tights above short socks). Put the person's shoes on over all legwear.`,
+          `Every legwear item must appear on the person. Do not omit, replace, swap or merge them into one garment. Image ${outermostImageNo} is worn over Image ${innermostImageNo}; keep the inner legwear visible wherever the outer legwear does not cover it (for example sheer tights above short socks). ${barefoot ? 'Do not put shoes on: the person wears only this legwear on the feet, with no shoes.' : "Put the person's shoes on over all legwear."}`,
         ];
       })()
     : [];
@@ -779,7 +837,10 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
   const introLine = identityImageNo
     ? `You are editing a fashion photo. Image 1 is the person in the chosen pose and the only source for the scene, background, lighting, camera angle, framing and pose${poseAuthorityNote}; ${garmentRange};${blueprintSentence ? ` ${blueprintSentence}` : ''} ${blueprintSentence ? 'The last image' : 'the last image'} (Image ${identityImageNo}) is the original photo of the same person and is used only as an identity reference, not as a second scene, pose or outfit.`
     : `You are editing a fashion photo. Image 1 is the person and the only source for the scene, background, lighting, camera angle, framing and pose${poseAuthorityNote}; ${blueprintSentence ? `${garmentRange}; ${blueprintSentence}` : 'the other images are garment reference photos.'}`;
-  const costumeSelected = testCase.garmentImages.some((garment) => garment.categories.includes('costume'));
+  const footwearLock = footwearLockLines(footwear, {
+    socksInStep: socksSelected,
+    costumeOrSetSelected: costumeSelected || wholeSetSelected,
+  });
   const identityBlock = identityImageNo
     ? [
         `Image ${identityImageNo} is the original photo of the same person, supplied as the identity reference. Use it only to copy the person's identity — ${
@@ -813,7 +874,7 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
   return [
     introLine,
     ...(costumeSelected ? [TRYON_EDIT_SCOPE_COSTUME_LINE] : [TRYON_EDIT_SCOPE_LINE]),
-    `Keep the same pose, viewing angle, hands, feet and background as Image 1${poseAuthorityNote}.`,
+    `Keep the same pose, viewing angle, hands, feet and background as Image 1${poseAuthorityNote}${barefoot ? ', except that the shoes from Image 1 are removed as described below' : ''}.`,
     ...identityBlock,
     'Make it look like an unedited real photo straight out of a camera, not AI-generated: natural skin with visible pores, fine texture and small imperfections, slight natural asymmetry, individual hair strands.',
     'No beauty filter, no airbrushed or plastic or waxy skin, no glowing complexion, no over-sharpening, no HDR, no oversaturated colors, no perfectly symmetrical face or exaggeratedly perfect features.',
@@ -821,7 +882,7 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
     'Where a garment replaces what the person is wearing in image 1, remove the original clothing completely, including collar, sleeves, cuffs and hem; do not let the original color, pattern or logo show through or blend into the new garment.',
     'Apply each garment image independently; never copy or swap colors, patterns or logos between different garment images.',
     ...(blueprintBlock.length > 0 ? TRYON_BLUEPRINT_FIT_LINES : TRYON_FIT_LINES),
-    'Apply only the changes described below; keep the person\'s other clothing and accessories unchanged:',
+    `Apply only the changes described below; keep the person's other clothing and accessories unchanged${barefoot ? ', except the shoes from Image 1, which are removed as described below' : ''}:`,
     ...garments.map((line) => `- ${line}`),
     `The final image must show exactly one person, full body, keeping the pose and viewing angle from image 1${poseAuthorityNote}, photorealistic and unretouched like a real photograph taken with a real camera.`,
     'No text, no logo, no watermark, no extra people, no duplicated limbs or hands.',
@@ -835,6 +896,7 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
       : []),
     ...layeringLock,
     ...legwearLock,
+    ...footwearLock,
     ...carryBlock,
     TRYON_SMALL_FACE_LINE,
     bodyLine,
@@ -883,7 +945,7 @@ function continuationGarmentLine(
   continuation: RelayContinuationContext,
   upperIndices: number[],
   sockIndices: number[],
-  shoesSelected = false,
+  footwear: FootwearMode = 'keep',
   separateAccessoriesSelected = false,
 ): string {
   const imageNo = index + 2;
@@ -898,9 +960,11 @@ function continuationGarmentLine(
     return `Image ${imageNo}: ${detail ?? 'a costume'}. Replace the clothing, accessories and hair currently worn in Image 1 with this costume — including its footwear, headwear, jewelry and wig/hairstyle — and do not keep the previously worn accessories. Keep every part of the look shown in its reference image — do not drop its lower-body garments, legwear, shoes, headwear or hair.${keepAccessories}`;
   }
   if (has('dresses')) {
-    const keepLegs = shoesSelected
+    const keepLegs = footwear === 'selected'
       ? "keeping the person's legs visible and natural; the shoes are applied separately from their own reference image"
-      : "keeping the person's legs and footwear visible and natural";
+      : footwear === 'barefoot'
+        ? "keeping the person's legs visible and natural; the person wears no shoes"
+        : "keeping the person's legs and footwear visible and natural";
     return `Image ${imageNo}: ${detail ?? 'a dress'}. Replace the clothing currently worn in Image 1 with this dress, ${keepLegs}. Keep any accessories already worn in Image 1.`;
   }
   if (has('tops') && (has('bottoms') || has('shoes'))) {
@@ -936,7 +1000,7 @@ function continuationGarmentLine(
     return `Image ${imageNo}: ${detail ?? 'shoes'}. Replace the footwear currently worn in Image 1 with these shoes, matching their color and details.`;
   }
   if (has('socks')) {
-    const base = socksLine(garment, imageNo, detail, undefined, shoesSelected);
+    const base = socksLine(garment, imageNo, detail, undefined, footwear);
     const inner = continuationLegwearInnerRef(sockIndices, index, continuation.priorLegwearCount);
     if (inner) {
       return `${base} This legwear is worn over ${inner}; keep the inner legwear visible wherever this legwear does not cover it.`;
@@ -948,7 +1012,7 @@ function continuationGarmentLine(
     return base;
   }
 
-  return `${describeGarmentBase(garment, index, undefined, undefined, shoesSelected)} Keep the clothing already worn in Image 1 unchanged.`;
+  return `${describeGarmentBase(garment, index, undefined, undefined, footwear)} Keep the clothing already worn in Image 1 unchanged.`;
 }
 
 function continuationShapeBlock(
@@ -1034,8 +1098,12 @@ export function buildRelayContinuationPrompt(
     .filter(({ garment }) => garment.categories.includes('socks'))
     .map(({ index }) => index);
 
-  // 本步是否含鞋：连衣裙和袜子的文案据此决定是否保留原来的鞋。
-  const shoesSelected = testCase.garmentImages.some((garment) => garment.categories.includes('shoes'));
+  // 鞋的处理：本步有鞋按参考图替换；整单选了袜子但没选鞋时不穿鞋；其余保留模特照里的鞋。
+  const footwear = footwearModeOf(testCase);
+  const barefoot = footwear === 'barefoot';
+  const socksSelected = sockIndices.length > 0;
+  const costumeSelected = testCase.garmentImages.some((garment) => garment.categories.includes('costume'));
+  const wholeSetSelected = testCase.garmentImages.some((garment) => garment.categories.includes('tops_and_bottoms'));
   const separateAccessoriesSelected = testCase.garmentImages.some(
     (garment) => garment.categories.includes('bags') || garment.categories.includes('glasses'),
   );
@@ -1046,7 +1114,7 @@ export function buildRelayContinuationPrompt(
       continuation,
       upperIndices,
       sockIndices,
-      shoesSelected,
+      footwear,
       separateAccessoriesSelected,
     ));
 
@@ -1065,7 +1133,10 @@ export function buildRelayContinuationPrompt(
     : '';
   const introLine = `You are editing a fashion photo. Image 1 is the current try-on result from the previous step and the only source for the person, pose, scene, background, lighting, camera angle, framing and every garment already worn in Image 1${poseAuthorityNote}; ${garmentRange};${blueprintSentence ? ` ${blueprintSentence}` : ''}${identitySentence}`;
 
-  const costumeSelected = testCase.garmentImages.some((garment) => garment.categories.includes('costume'));
+  const footwearLock = footwearLockLines(footwear, {
+    socksInStep: socksSelected,
+    costumeOrSetSelected: costumeSelected || wholeSetSelected,
+  });
   const identityBlock = identityImageNo
     ? [
         `Image ${identityImageNo} is the original photo of the same person, supplied as the identity reference. Use it only to copy the person's identity — ${
@@ -1121,9 +1192,9 @@ export function buildRelayContinuationPrompt(
   const preservePrompt = testCase.options?.preservePrompt?.trim() ?? '';
   return [
     introLine,
-    'KEEP THE EXISTING OUTFIT. Keep the person, face, body, pose, hands, feet, framing and every garment already worn in Image 1 exactly as they are. Do not remove, replace, recolor, restyle or regenerate existing clothing except where a new garment line below explicitly says it replaces that item. Apply only the new garments described below.',
+    `KEEP THE EXISTING OUTFIT. Keep the person, face, body, pose, hands, feet, framing and every garment already worn in Image 1 exactly as they are. Do not remove, replace, recolor, restyle or regenerate existing clothing except where a new garment line below explicitly says it ${barefoot ? 'replaces or removes' : 'replaces'} that item. Apply only the new garments described below.${barefoot ? ' The shoes from Image 1 are removed as described in the legwear line below.' : ''}`,
     ...(costumeSelected ? [TRYON_EDIT_SCOPE_COSTUME_LINE] : [TRYON_EDIT_SCOPE_LINE]),
-    `Keep the same pose, viewing angle, hands, feet and background as Image 1${poseAuthorityNote}.`,
+    `Keep the same pose, viewing angle, hands, feet and background as Image 1${poseAuthorityNote}${barefoot ? ', except that the shoes from Image 1 are removed as described below' : ''}.`,
     ...identityBlock,
     'Make it look like an unedited real photo straight out of a camera, not AI-generated: natural skin with visible pores, fine texture and small imperfections, slight natural asymmetry, individual hair strands.',
     'No beauty filter, no airbrushed or plastic or waxy skin, no glowing complexion, no over-sharpening, no HDR, no oversaturated colors, no perfectly symmetrical face or exaggeratedly perfect features.',
@@ -1131,7 +1202,7 @@ export function buildRelayContinuationPrompt(
     'Where a new garment line says it replaces an item in Image 1, remove only that item completely, including collar, sleeves, cuffs and hem; do not let the replaced item show through or blend into the new garment. Where a new garment is layered over an item in Image 1, keep the inner item and do not remove it.',
     'Apply each new garment image independently; never copy or swap colors, patterns or logos between different garment images or onto the existing outfit.',
     ...(shape && shape.panels.length > 0 ? TRYON_BLUEPRINT_FIT_LINES : TRYON_FIT_LINES),
-    'Apply only the changes described below; keep every garment already worn in Image 1 unchanged except where a new garment line explicitly replaces that item:',
+    `Apply only the changes described below; keep every garment already worn in Image 1 unchanged except where a new garment line explicitly ${barefoot ? 'replaces or removes' : 'replaces'} that item:`,
     ...garments.map((line) => `- ${line}`),
     `The final image must show exactly one person, full body, keeping the pose and viewing angle from image 1${poseAuthorityNote}, photorealistic and unretouched like a real photograph taken with a real camera.`,
     'No text, no logo, no watermark, no extra people, no duplicated limbs or hands.',
@@ -1145,13 +1216,14 @@ export function buildRelayContinuationPrompt(
       : []),
     ...layeringLock,
     ...legwearLock,
+    ...footwearLock,
     ...carryBlock,
     TRYON_SMALL_FACE_LINE,
     bodyLine,
     faceLine,
     [
       'SCENE, POSE AND EXISTING OUTFIT LOCK — HIGHEST PRIORITY.',
-      `Image 1 is the only source for the background, setting, lighting, camera angle, framing, pose and clothing already worn; keep all of them exactly as in Image 1${poseAuthorityNote}.`,
+      `Image 1 is the only source for the background, setting, lighting, camera angle, framing, pose and clothing already worn; keep all of them exactly as in Image 1${poseAuthorityNote}${barefoot ? ', except that the shoes from Image 1 are removed as described above' : ''}.`,
       ...(identityImageNo
         ? [`Image ${identityImageNo} supplies only facial identity and body proportions; never copy, blend, extend or infer its background, setting, pose, framing or lighting.`]
         : []),

@@ -134,10 +134,23 @@ export function planRelayStages(testCase: TestCase): RelayStageChain {
 
 export function buildStageCase(testCase: TestCase, stage: RelayStagePlan): TestCase {
   const garmentImages = stage.garmentIndexes.map((index) => testCase.garmentImages[index]!);
+  // 多步拆分后袜子所在的一步可能看不到排在后面的鞋，所以按完整选择判断是否默认不穿鞋。
+  // 整套造型 / 整套搭配自带鞋，不算「没选鞋」。
+  const hasCategory = (category: Category): boolean =>
+    testCase.garmentImages.some((garment) => garment.categories.includes(category));
+  const hasSocks = hasCategory('socks');
+  const hasFootwear = hasCategory('shoes') || hasCategory('costume') || hasCategory('tops_and_bottoms');
+  const socksWithoutShoes = testCase.options?.socksWithoutShoes ?? (hasSocks && !hasFootwear);
+  // 没有袜子的用例保持原 options 引用，避免改变既有用例和快照。
+  const options =
+    hasSocks || testCase.options?.socksWithoutShoes !== undefined
+      ? { ...testCase.options, socksWithoutShoes }
+      : testCase.options;
   return {
     ...testCase,
     mode: garmentImages.length === 1 ? 'single' : 'outfit',
     garmentImages,
+    ...(options ? { options } : {}),
   };
 }
 

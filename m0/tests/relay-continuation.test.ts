@@ -15,7 +15,7 @@ function garment(category: Category, detail: string, blueprint = true) {
   };
 }
 
-function makeCase(garments: TestCase['garmentImages'], identity = true): TestCase {
+function makeCase(garments: TestCase['garmentImages'], identity = true, socksWithoutShoes?: boolean): TestCase {
   return {
     id: 'continuation-test',
     provider: 'relay',
@@ -23,7 +23,11 @@ function makeCase(garments: TestCase['garmentImages'], identity = true): TestCas
     person: { url: 'https://example.com/person.jpg' },
     ...(identity ? { identityReference: { url: 'https://example.com/identity.jpg' } } : {}),
     garmentImages: garments,
-    options: { relayAspectRatio: '2:3', relayResolution: '2K' },
+    options: {
+      relayAspectRatio: '2:3',
+      relayResolution: '2K',
+      ...(socksWithoutShoes !== undefined ? { socksWithoutShoes } : {}),
+    },
   };
 }
 
@@ -122,6 +126,58 @@ test('continuation prompt applies shoes separately when a dress and shoes arrive
   );
   assert.doesNotMatch(prompt, /legs and footwear visible/);
   assert.match(prompt, /Image 3: black boots\. Put these shoes on over the legwear already worn in Image 1/);
+});
+
+test('continuation prompt removes the shoes when socks arrive without shoes', () => {
+  const prompt = buildRelayContinuationPrompt(
+    makeCase([garment('socks', 'a pair of socks', false)]),
+    undefined,
+    {
+      priorGarmentCount: 1,
+      priorUpperCount: 0,
+      priorLegwearCount: 0,
+      priorShoeCount: 0,
+      priorCategories: ['tops'],
+    },
+  );
+  assert.match(prompt, /Remove the shoes from Image 1: the person wears only these socks on bare feet, with no shoes\./);
+  assert.match(prompt, /NO SHOES — HIGHEST PRIORITY/);
+  assert.match(prompt, /replaces or removes that item/);
+  assert.match(prompt, /The shoes from Image 1 are removed as described in the legwear line below\./);
+  assert.match(prompt, /except that the shoes from Image 1 are removed as described above/);
+  assert.doesNotMatch(prompt, /Keep the person's shoes and the rest of the outfit unchanged/);
+});
+
+test('continuation prompt keeps the original shoes when the whole selection has shoes in a later step', () => {
+  const prompt = buildRelayContinuationPrompt(
+    makeCase([garment('socks', 'a pair of socks', false)], true, false),
+    undefined,
+    {
+      priorGarmentCount: 1,
+      priorUpperCount: 0,
+      priorLegwearCount: 0,
+      priorShoeCount: 0,
+      priorCategories: ['tops'],
+    },
+  );
+  assert.match(prompt, /Keep the person's shoes and the rest of the outfit unchanged\./);
+  assert.doesNotMatch(prompt, /NO SHOES/);
+  assert.doesNotMatch(prompt, /Remove the shoes/);
+  assert.doesNotMatch(prompt, /replaces or removes that item/);
+
+  // 续接步骤没有袜子也没有鞋时保留模特照里的鞋。
+  const topOnly = buildRelayContinuationPrompt(
+    makeCase([garment('tops', 'a white shirt')]),
+    undefined,
+    {
+      priorGarmentCount: 1,
+      priorUpperCount: 0,
+      priorLegwearCount: 0,
+      priorShoeCount: 0,
+      priorCategories: ['bottoms'],
+    },
+  );
+  assert.match(topOnly, /KEEP FOOTWEAR — the person keeps the shoes from Image 1 exactly as they are/);
 });
 
 test('continuation prompt replaces the outfit and hair with a costume using costume wording', () => {
