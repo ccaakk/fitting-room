@@ -769,6 +769,92 @@ test('vision parse succeeds, crops candidates, records the run and sanitizes the
   }
 });
 
+test('vision parse exposes a cropped pose reference photo for person actions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-vision-pose-ref-'));
+  try {
+    const withSubject = await runWardrobeVisionParse({
+      image: await flatJpeg(1200, 1600),
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (): Promise<ChatCompletionResult> => ({
+        status: 'succeeded',
+        totalLatencyMs: 5,
+        content: JSON.stringify({
+          subject: { type: 'person', description: 'woman in a dress', bbox: [200, 100, 800, 1000] },
+          action: { label: '侧身叉腰', prompt: 'Angle the body 45 degrees, right hand on hip, soft smile.' },
+          items: [{ subcategory: 'dress', color: '红色', bbox: [250, 150, 750, 900] }],
+        }),
+      }),
+    });
+    assert.equal(withSubject.record.status, 'succeeded');
+    assert.deepEqual(withSubject.action, {
+      label: '侧身叉腰',
+      prompt: 'Angle the body 45 degrees, right hand on hip, soft smile.',
+    });
+    assert.ok(withSubject.poseReference && withSubject.poseReference.length > 0);
+    const cropped = await sharp(withSubject.poseReference).metadata();
+    assert.equal(cropped.format, 'jpeg');
+    assert.ok((cropped.height ?? 0) <= 1024);
+    // 按主体 bbox（含 6% 留边）裁剪，明显窄于整张 1200 宽的图。
+    assert.ok((cropped.width ?? 0) < 900, `expected cropped width < 900, got ${cropped.width}`);
+
+    // 没有 subject 时退回整张图，长边压到 1024。
+    const whole = await runWardrobeVisionParse({
+      image: await flatJpeg(1200, 1600),
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (): Promise<ChatCompletionResult> => ({
+        status: 'succeeded',
+        totalLatencyMs: 5,
+        content: JSON.stringify({
+          action: { label: '叉腰', prompt: 'hand on hip' },
+          items: [{ subcategory: 'dress', color: '红色', bbox: [250, 150, 750, 900] }],
+        }),
+      }),
+    });
+    assert.ok(whole.poseReference);
+    const wholeMeta = await sharp(whole.poseReference).metadata();
+    assert.equal(wholeMeta.height, 1024);
+
+    // 非人物主体和解析失败都没有参考图。
+    const garment = await runWardrobeVisionParse({
+      image: await flatJpeg(1200, 1600),
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (): Promise<ChatCompletionResult> => ({
+        status: 'succeeded',
+        totalLatencyMs: 5,
+        content: JSON.stringify({
+          subject: { type: 'garment', description: 'dress on hanger', bbox: [200, 100, 800, 1000] },
+          action: { label: '侧身叉腰', prompt: 'hand on hip' },
+          items: [{ subcategory: 'dress', color: '红色', bbox: [250, 150, 750, 900] }],
+        }),
+      }),
+    });
+    assert.equal(garment.action, null);
+    assert.equal(garment.poseReference, undefined);
+
+    const failed = await runWardrobeVisionParse({
+      image: await flatJpeg(1200, 1600),
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (): Promise<ChatCompletionResult> => ({
+        status: 'succeeded',
+        totalLatencyMs: 5,
+        content: 'not json',
+      }),
+    });
+    assert.equal(failed.record.status, 'failed');
+    assert.equal(failed.poseReference, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('vision parse uses the whole photo for a single item and records invalid model output as failed', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'm0-vision-single-'));
   try {

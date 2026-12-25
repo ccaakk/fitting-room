@@ -661,6 +661,8 @@ export interface VisionParseOutcome {
   warnings: string[];
   /** 照片里主体的动作；没有人物或解析失败时为 null。 */
   action: VisionAction | null;
+  /** 照片主体人物的裁剪图（长边 ≤1024 的 JPEG），作为自定义姿势生成时的 Image 2 姿势参考；无动作或裁剪失败时为 undefined。 */
+  poseReference?: Buffer;
 }
 
 function writeJson(path: string, value: unknown): void {
@@ -727,6 +729,7 @@ export async function runWardrobeVisionParse(input: VisionParseInput): Promise<V
   let candidates: VisionCandidate[] = [];
   let warnings: string[] = [];
   let action: VisionAction | null = null;
+  let poseReference: Buffer | undefined;
 
   try {
     let body = buildVisionChatBody({ model: visionModel, prompt, imageDataUrl });
@@ -747,6 +750,20 @@ export async function runWardrobeVisionParse(input: VisionParseInput): Promise<V
         const plan = planVisionCandidates(parsed.items, width, height, parsed.subject);
         warnings = [...plan.warnings, ...legwearAuditWarnings(parsed.legwearCheck, plan.candidates, parsed.subject)];
         action = parsed.subject && parsed.subject.type !== 'person' ? null : parsed.action;
+        // 动作参考图：按主体人物 bbox 裁剪（没有 bbox 时用整张图），同样压到长边 1024 控制响应体积。
+        if (action) {
+          try {
+            const rect = parsed.subject?.bbox
+              ? resolveBbox(parsed.subject.bbox, width, height)
+              : undefined;
+            poseReference = await cropCandidate(
+              normalized,
+              rect ?? { left: 0, top: 0, width, height },
+            );
+          } catch {
+            poseReference = undefined;
+          }
+        }
         for (const candidate of plan.candidates) {
           try {
             const image = candidate.rect ? await cropCandidate(normalized, candidate.rect) : normalized;
@@ -774,6 +791,7 @@ export async function runWardrobeVisionParse(input: VisionParseInput): Promise<V
   if (result.status !== 'succeeded') {
     candidates = [];
     action = null;
+    poseReference = undefined;
   }
   const error = result.error ? redactUrlsInText(result.error) : undefined;
   writeJson(
@@ -807,5 +825,5 @@ export async function runWardrobeVisionParse(input: VisionParseInput): Promise<V
   writeJson(join(runDir, 'summary.json'), record);
   if (input.recorder) input.recorder.settle(record);
   else (input.recordLedger ?? appendLedger)(record);
-  return { record, candidates, warnings, action };
+  return { record, candidates, warnings, action, ...(poseReference ? { poseReference } : {}) };
 }

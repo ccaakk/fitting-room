@@ -225,6 +225,75 @@ test('custom pose prompt keeps identity lock and adds a Chinese-instruction hint
   assert.match(builtin, /Change only the pose:/);
 });
 
+test('custom pose with a photo reference sends Image 2 pose guidance without copying its identity or outfit', () => {
+  const preset = makeCustomPosePreset('Angle the body 45 degrees, right hand on hip, soft closed-mouth smile.');
+  for (const mode of ['original', 'studio'] as const) {
+    const withRef = buildPosePrompt(preset, mode, '', true);
+    assert.match(withRef, /Image 2 is the pose reference photo/i);
+    assert.match(withRef, /copy ONLY the person's body pose and facial expression from Image 2/i);
+    assert.match(withRef, /Do not copy the face, identity, hair, clothes, accessories, background, lighting, props or objects from Image 2/i);
+    assert.match(withRef, /Image 2 wins for the pose and expression/i);
+    assert.ok(withRef.endsWith(faceIdentitySuffixForExpression()));
+    // 没有参考图时完全不带 Image 2。
+    assert.doesNotMatch(buildPosePrompt(preset, mode), /Image 2/);
+  }
+  const builtin = buildPosePrompt(findPosePreset('walking')!, 'original', '', true);
+  assert.match(builtin, /Image 2 is the pose reference photo/i);
+  assert.ok(builtin.endsWith(FACE_IDENTITY_SUFFIX));
+});
+
+test('pose request attaches the photo reference as a second image for both protocols', async () => {
+  const preset = makeCustomPosePreset('Angle the body 45 degrees, right hand on hip, soft closed-mouth smile.');
+  const source = { bytes: await tinyJpeg(), mime: 'image/jpeg' };
+  const reference = { bytes: await tinyJpeg(), mime: 'image/jpeg' };
+  const body = buildPoseRequest(preset, source, makeConfig().relay, 'original', '', reference) as any;
+  assert.equal(body.params.images.length, 2);
+  assert.match(body.prompt, /Image 2 is the pose reference photo/i);
+
+  const geminiConfig = makeConfig({ relay: { ...makeConfig().relay, protocol: 'gemini' } });
+  const gemini = buildPoseRequest(preset, source, geminiConfig.relay, 'original', '', reference) as any;
+  const parts = gemini.contents[0].parts as Array<Record<string, unknown>>;
+  assert.equal(parts.filter((part) => part.inlineData).length, 2);
+  assert.match(String(parts[parts.length - 1]!.text), /Image 2 is the pose reference photo/i);
+
+  const plain = buildPoseRequest(preset, source, makeConfig().relay) as any;
+  assert.equal(plain.params.images.length, 1);
+  assert.doesNotMatch(plain.prompt, /Image 2/);
+});
+
+test('pose generation with a photo reference sends two images and redacts both in request.json', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-pose-ref-'));
+  try {
+    const bodies: Record<string, unknown>[] = [];
+    const outcome = await runPoseGeneration({
+      modelId: 'md-ref',
+      preset: makeCustomPosePreset('Angle the body 45 degrees, right hand on hip, soft closed-mouth smile.'),
+      source: { bytes: await tinyJpeg(), mime: 'image/jpeg' },
+      poseReference: { bytes: await tinyJpeg(), mime: 'image/jpeg' },
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (_config, body): Promise<ProviderRunResult> => {
+        bodies.push(body);
+        return {
+          status: 'succeeded',
+          providerTaskId: 'task-ref',
+          resultUrl: `data:image/jpeg;base64,${(await tinyJpeg()).toString('base64')}`,
+          totalLatencyMs: 10,
+        };
+      },
+    });
+    assert.equal(outcome.record.status, 'succeeded');
+    assert.equal((bodies[0]!.params as { images: string[] }).images.length, 2);
+    assert.match(String(bodies[0]!.prompt), /Image 2 is the pose reference photo/i);
+    const request = JSON.parse(readFileSync(join(dir, outcome.record.runId, 'request.json'), 'utf8'));
+    assert.equal((request.params.images as string[]).length, 2);
+    assert.ok((request.params.images as string[]).every((item) => /<.* bytes>/.test(item)));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('pose generation writes sanitized artifacts, returns JPEG, and records ledger on success', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'm0-pose-runs-'));
   try {

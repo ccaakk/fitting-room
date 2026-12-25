@@ -10,6 +10,8 @@ export interface PoseJobItemSpec {
   customPrompt?: string;
   /** 自定义动作的展示标签（如照片识别出的中文动作名）。 */
   customLabel?: string;
+  /** 照片参考图（Image 2）：只在内存任务里传给生成器，不随任务快照回传前端。 */
+  poseReference?: Buffer;
 }
 
 /** 运行中的任务条目：成功后带上可回传前端的姿势对象。 */
@@ -103,6 +105,7 @@ export class PoseJobRegistry {
         label: spec.label,
         ...(spec.customPrompt ? { customPrompt: spec.customPrompt } : {}),
         ...(spec.customLabel ? { customLabel: spec.customLabel } : {}),
+        ...(spec.poseReference ? { poseReference: spec.poseReference } : {}),
         status: 'waiting',
       })),
     };
@@ -185,6 +188,13 @@ export class PoseJobRegistry {
   }
 }
 
+/** 任务快照：回传前端前剥掉参考图 Buffer，避免 base64 字节被序列化进每次轮询响应。 */
 function snapshot(job: PoseJob): PoseJob {
-  return structuredClone(job);
+  return structuredClone({
+    ...job,
+    items: job.items.map((item) => {
+      const { poseReference: _poseReference, ...rest } = item;
+      return rest;
+    }),
+  });
 }

@@ -1786,7 +1786,7 @@ test('preview server serves cached thumbnails for list images with ?w=', async (
   const runId = `web-test-thumb-${process.pid}`;
   const dir = join(RUNS_DIR, runId);
   mkdirSync(dir, { recursive: true });
-  const originalBytes = await sharp({ create: { width: 800, height: 600, channels: 3, background: '#336699' } })
+  const originalBytes = await sharp({ create: { width: 1600, height: 1200, channels: 3, background: '#336699' } })
     .jpeg({ quality: 95 })
     .toBuffer();
   writeFileSync(join(dir, 'result.jpg'), originalBytes);
@@ -1827,6 +1827,22 @@ test('preview server serves cached thumbnails for list images with ?w=', async (
     // 重复请求复用磁盘缓存，内容一致。
     const again = await fetch(`${base}/media/run/${runId}/result?w=320`);
     assert.deepEqual(Buffer.from(await again.arrayBuffer()), thumbBytes);
+
+    // 灯箱用的 1024 档同样按需生成并缓存。
+    const lightboxThumb = await fetch(`${base}/media/run/${runId}/result?w=1024`);
+    assert.equal(lightboxThumb.status, 200);
+    assert.equal(lightboxThumb.headers.get('content-type'), 'image/jpeg');
+    assert.equal(lightboxThumb.headers.get('cache-control'), 'private, max-age=2592000, immutable');
+    const lightboxBytes = Buffer.from(await lightboxThumb.arrayBuffer());
+    assert.ok(lightboxBytes.length < originalBytes.length);
+    assert.equal((await sharp(lightboxBytes).metadata()).width, 1024);
+    assert.equal(existsSync(join(dir, 'result.jpg.thumb-1024.jpg')), true);
+
+    // 下载带 w=1024 时也必须给原图。
+    const download1024 = await fetch(`${base}/media/run/${runId}/result?download=1&w=1024`);
+    assert.equal(download1024.status, 200);
+    assert.match(String(download1024.headers.get('content-disposition')), /attachment/);
+    assert.deepEqual(Buffer.from(await download1024.arrayBuffer()), originalBytes);
 
     // 原图仍然 no-store，下载带 w 时也必须给原图。
     const original = await fetch(`${base}/media/run/${runId}/result`);
@@ -2597,14 +2613,16 @@ test('custom pose jobs keep the Chinese label for photo-recognized actions', asy
   const dir = mkdtempSync(join(RUNS_DIR, 'test-pose-custom-label-'));
   const models = new ModelStore(dir, ASSETS, null);
   const presets: Array<{ name: string; prompt: string }> = [];
+  const poseReferences: Array<Buffer | undefined> = [];
   const server = createPreviewServer({
     config: makeConfig(),
     assets: ASSETS,
     models,
     listRuns: () => [],
     refreshReport: () => undefined,
-    generatePose: async ({ modelId, preset }) => {
+    generatePose: async ({ modelId, preset, poseReference }) => {
       presets.push({ name: preset.name, prompt: preset.prompt });
+      poseReferences.push(poseReference);
       const record: PoseRunRecord = {
         kind: 'pose',
         runId: `pose-label-${presets.length}`,
@@ -2637,30 +2655,55 @@ test('custom pose jobs keep the Chinese label for photo-recognized actions', asy
   try {
     const created = await jsonRequest(port, 'POST', '/api/models', { name: '动作模特', dataUrl: await jpegDataUrl() });
     const model = created.json.model;
+    const referenceDataUrl = await jpegDataUrl();
 
     const started = await jsonRequest(port, 'POST', `/api/models/${model.id}/pose-jobs`, {
       customPrompt: 'standing with right hand on hip, looking toward the camera',
       customLabel: '侧身叉腰',
+      poseReference: referenceDataUrl,
     });
     assert.equal(started.status, 200, JSON.stringify(started.json));
+    assert.equal('poseReference' in started.json.job.items[0], false);
     const job = await waitLastJob();
     assert.equal(job.items[0].status, 'succeeded');
     assert.equal(job.items[0].pose.label, '自定义：侧身叉腰');
     assert.equal(job.items[0].pose.customPrompt, 'standing with right hand on hip, looking toward the camera');
+    assert.equal('poseReference' in job.items[0], false);
+    assert.doesNotMatch(JSON.stringify(job), /poseReference/);
+    assert.ok(Buffer.isBuffer(poseReferences[0]) && poseReferences[0]!.length > 0);
     // 任务执行时重建的预设也保留了中文标签。
     assert.deepEqual(presets[0], {
       name: '自定义：侧身叉腰',
       prompt: 'standing with right hand on hip, looking toward the camera',
     });
 
-    // 同步接口同样支持 customLabel。
+    // 同步接口同样支持 customLabel 和照片参考图。
     const sync = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, {
       customPrompt: 'hand on hip',
       customLabel: '  叉腰  ',
+      poseReference: referenceDataUrl,
     });
     assert.equal(sync.status, 200, JSON.stringify(sync.json));
     assert.equal(sync.json.pose.label, '自定义：叉腰');
     assert.equal(sync.json.pose.customPrompt, 'hand on hip');
+    assert.ok(Buffer.isBuffer(poseReferences[1]) && poseReferences[1]!.length > 0);
+
+    // 参考图只能配自定义动作，且必须是合法图片。
+    const presetWithReference = await jsonRequest(port, 'POST', `/api/models/${model.id}/pose-jobs`, {
+      presetIds: ['weight-shift'],
+      poseReference: referenceDataUrl,
+    });
+    assert.equal(presetWithReference.status, 400);
+    const syncPresetWithReference = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, {
+      presetId: 'relaxed-front',
+      poseReference: referenceDataUrl,
+    });
+    assert.equal(syncPresetWithReference.status, 400);
+    const badReference = await jsonRequest(port, 'POST', `/api/models/${model.id}/pose-jobs`, {
+      customPrompt: 'hand on hip',
+      poseReference: 'data:text/plain;base64,AAAA',
+    });
+    assert.equal(badReference.status, 400);
 
     // 预设任务带 customLabel 时忽略，不影响标签。
     const presetJob = await jsonRequest(port, 'POST', `/api/models/${model.id}/pose-jobs`, {
@@ -2904,6 +2947,7 @@ test('preview server parses a photo into wardrobe candidates and regenerates a g
   const config = { ...base, relay: { ...base.relay, visionModel: 'gemini-2.5-flash' } };
   const seenVisionModels: Array<string | undefined> = [];
   const seenRegenerate: Array<{ subcategory: string; color?: string; pattern?: string; detailCount: number }> = [];
+  let includeReference = true;
   const server = createPreviewServer({
     config,
     assets: ASSETS,
@@ -2937,6 +2981,7 @@ test('preview server parses a photo into wardrobe candidates and regenerates a g
         ],
         warnings: ['提示'],
         action: { label: '侧身叉腰', prompt: 'standing with right hand on hip' },
+        ...(includeReference ? { poseReference: await tinyJpeg('#ff0000') } : {}),
       };
     },
     generateGarmentImage: async (input) => {
@@ -2978,8 +3023,16 @@ test('preview server parses a photo into wardrobe candidates and regenerates a g
     assert.equal(parsed.json.candidates[0].color, '白色');
     assert.equal(parsed.json.candidates[0].cropped, false);
     assert.match(parsed.json.candidates[0].image, /^data:image\/jpeg;base64,/);
-    assert.deepEqual(parsed.json.action, { label: '侧身叉腰', prompt: 'standing with right hand on hip' });
-    assert.deepEqual(seenVisionModels, ['gemini-2.5-flash']);
+    assert.equal(parsed.json.action.label, '侧身叉腰');
+    assert.equal(parsed.json.action.prompt, 'standing with right hand on hip');
+    assert.match(parsed.json.action.referenceImage, /^data:image\/jpeg;base64,/);
+
+    // 没有参考图时 action 保持 { label, prompt } 原样。
+    includeReference = false;
+    const parsedWithout = await jsonRequest(port, 'POST', '/api/wardrobe/parse-photo', { image: await jpegDataUrl() });
+    assert.equal(parsedWithout.status, 200);
+    assert.deepEqual(parsedWithout.json.action, { label: '侧身叉腰', prompt: 'standing with right hand on hip' });
+    assert.deepEqual(seenVisionModels, ['gemini-2.5-flash', 'gemini-2.5-flash']);
 
     assert.equal((await jsonRequest(port, 'POST', '/api/wardrobe/parse-photo', {})).status, 400);
     assert.equal(

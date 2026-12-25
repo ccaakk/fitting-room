@@ -170,10 +170,26 @@
     return node;
   }
 
-  /** 列表小图统一走服务端 320px 缩略图；点大图/下载仍用原图。 */
-  function thumbUrl(url) {
+  /** 列表小图走服务端 320px 缩略图，灯箱大图走 1024px 缩略图；下载原图仍用原图。 */
+  function withImageWidth(url, width) {
     if (!url) return url;
-    return `${url}${url.includes('?') ? '&' : '?'}w=320`;
+    // blob:/data: 是本地图片（新选文件、识别候选图），不需要也不该加 w=。
+    if (!/^(?:https?:)?\//.test(url)) return url;
+    const hashIndex = url.indexOf('#');
+    const hash = hashIndex >= 0 ? url.slice(hashIndex) : '';
+    const base = hashIndex >= 0 ? url.slice(0, hashIndex) : url;
+    const queryIndex = base.indexOf('?');
+    const params = new URLSearchParams(queryIndex >= 0 ? base.slice(queryIndex + 1) : '');
+    params.set('w', String(width));
+    return `${queryIndex >= 0 ? base.slice(0, queryIndex) : base}?${params}${hash}`;
+  }
+
+  function thumbUrl(url) {
+    return withImageWidth(url, 320);
+  }
+
+  function lightboxUrl(url) {
+    return withImageWidth(url, 1024);
   }
 
   function money(value) {
@@ -234,7 +250,7 @@
   }
 
   function openLightbox(src) {
-    lightboxImg.src = src;
+    lightboxImg.src = lightboxUrl(src);
     lightboxReturnFocus = document.activeElement;
     lightbox.hidden = false;
     lightboxClose.focus?.();
@@ -4617,7 +4633,7 @@
     photoImportActionUse.disabled = models.length === 0 || photoImportBusy(draft);
     photoImportActionHint.textContent = models.length === 0
       ? '还没有自己的模特：先点右上角“+ 导入模特”添加一个模特，再回来把动作填入姿势弹窗。'
-      : '会把动作提示词填入“生成新姿势”弹窗的自定义动作输入框，确认后再点“生成自定义动作”。';
+      : '会把动作提示词填入“生成新姿势”弹窗的自定义动作输入框，并在生成时参考照片中人物的姿势和表情；确认后再点“生成自定义动作”。';
   }
 
   /** 识别中使用：先给占位骨架卡，结果回来前布局不塌陷，用户也知道在出结果。 */
@@ -4953,8 +4969,16 @@
       draft.warnings = Array.isArray(data.warnings) ? data.warnings.filter((w) => typeof w === 'string') : [];
       const rawAction = data.action && typeof data.action === 'object' ? data.action : null;
       const actionPrompt = normalizePoseActionText(rawAction?.prompt);
+      const actionReference = typeof rawAction?.referenceImage === 'string'
+        && rawAction.referenceImage.startsWith('data:image/')
+        ? rawAction.referenceImage
+        : undefined;
       const action = actionPrompt
-        ? { label: normalizePoseActionText(rawAction?.label) || '照片动作', prompt: actionPrompt }
+        ? {
+            label: normalizePoseActionText(rawAction?.label) || '照片动作',
+            prompt: actionPrompt,
+            ...(actionReference ? { referenceImage: actionReference } : {}),
+          }
         : null;
       draft.action = action;
       state.recognizedAction = action ?? undefined;
@@ -5367,7 +5391,9 @@
     const matchesAction = Boolean(action && normalizePoseActionText(poseCustomInput.value) === action.prompt);
     if (poseCustomSource) {
       poseCustomSource.hidden = !matchesAction;
-      poseCustomSource.textContent = matchesAction ? `已填入照片识别的动作：${action.label}，可修改` : '';
+      poseCustomSource.textContent = matchesAction
+        ? `已填入照片识别的动作：${action.label}，${action.referenceImage ? '生成时会参考照片中的姿势和表情，改动文字后只按文字生成' : '可修改'}`
+        : '';
     }
   }
 
@@ -5747,8 +5773,13 @@
     poseError.hidden = true;
     poseError.textContent = '';
     const action = state.recognizedAction;
+    const matchesAction = Boolean(action && normalizePoseActionText(customPrompt) === action.prompt);
     const body = { customPrompt };
-    if (action && normalizePoseActionText(customPrompt) === action.prompt) body.customLabel = action.label;
+    if (action && matchesAction) {
+      body.customLabel = action.label;
+      // 动作提示词没被改动时，把识别照片的主体裁图作为姿势参考图一起发给生图模型。
+      if (action.referenceImage) body.poseReference = action.referenceImage;
+    }
     try {
       await startPoseJob(model, body);
       if (poseCustomInput) poseCustomInput.value = '';

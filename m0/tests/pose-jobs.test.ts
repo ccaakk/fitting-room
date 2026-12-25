@@ -163,15 +163,31 @@ test('finished jobs are pruned after the retention window', async () => {
 
 test('custom prompt items keep their prompt and label on the item', async () => {
   const registry = new PoseJobRegistry();
-  registry.start(
+  const reference = Buffer.from([1, 2, 3]);
+  let seenReference: Buffer | undefined;
+  const started = registry.start(
     'local',
     'md-1',
-    [{ presetId: 'custom', label: '自定义：侧身叉腰', customPrompt: 'hand on hip', customLabel: '侧身叉腰' }],
-    async () => ({ pose: { id: 'p-custom' } }),
+    [{
+      presetId: 'custom',
+      label: '自定义：侧身叉腰',
+      customPrompt: 'hand on hip',
+      customLabel: '侧身叉腰',
+      poseReference: reference,
+    }],
+    async (item) => {
+      seenReference = item.poseReference;
+      return { pose: { id: 'p-custom' } };
+    },
   );
+  // 参考图只在内存任务里传给生成器，启动响应和轮询快照都不回传。
+  assert.equal('poseReference' in started.items[0]!, false);
   await tick();
+  assert.deepEqual(seenReference, reference);
   const job = registry.list('local')[0]!;
   assert.equal(job.items[0]!.customPrompt, 'hand on hip');
   assert.equal(job.items[0]!.customLabel, '侧身叉腰');
   assert.equal(job.items[0]!.status, 'succeeded');
+  assert.equal('poseReference' in job.items[0]!, false);
+  assert.doesNotMatch(JSON.stringify(job), /poseReference/);
 });

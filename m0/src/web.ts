@@ -1108,6 +1108,8 @@ export type PoseGenerateFn = (input: {
   source: Buffer;
   style: ModelStyle;
   preservePrompt: string;
+  /** 照片参考图（Image 2）：自定义动作时跟随识别照片一起传给生图模型。 */
+  poseReference?: Buffer;
   /** 当前请求的生效配置（托管普通用户会带上其选择的模型与协议）。 */
   config: AppConfig;
 }) => Promise<{ record: PoseRunRecord; image?: Buffer }>;
@@ -1919,7 +1921,14 @@ async function handleWardrobePhotoParse(req: IncomingMessage, res: ServerRespons
       image: `data:image/jpeg;base64,${candidate.image.toString('base64')}`,
     })),
     warnings: outcome.warnings,
-    action: outcome.action ?? null,
+    action: outcome.action
+      ? {
+          ...outcome.action,
+          ...(outcome.poseReference
+            ? { referenceImage: `data:image/jpeg;base64,${outcome.poseReference.toString('base64')}` }
+            : {}),
+        }
+      : null,
   });
 }
 
@@ -2233,13 +2242,35 @@ function resolveCustomPose(raw: string, label?: string): PosePreset {
   }
 }
 
+/** 解码并规范化自定义姿势的照片参考图（data URL）；只有自定义动作可以使用。 */
+async function decodePoseReference(value: unknown): Promise<Buffer | undefined> {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string' || !value.trim()) throw new WebError('姿势参考图格式不正确');
+  let bytes: Buffer;
+  try {
+    bytes = decodeUploadDataUrl(value);
+  } catch (error) {
+    throw new WebError(`姿势参考图：${error instanceof Error ? error.message : '格式不正确'}`, 400);
+  }
+  try {
+    return await normalizeUploadImage(bytes);
+  } catch (error) {
+    throw new WebError(`姿势参考图：${error instanceof Error ? error.message : '无法识别'}`, 400);
+  }
+}
+
 interface GeneratedPose {
   pose: ModelPose;
   record: PoseRunRecord;
 }
 
 /** 生成一张姿势并写入模特库；同步接口和后台任务共用，失败抛中文错误。 */
-async function generatePoseForPreset(deps: ServerDeps, model: ModelProfile, preset: PosePreset): Promise<GeneratedPose> {
+async function generatePoseForPreset(
+  deps: ServerDeps,
+  model: ModelProfile,
+  preset: PosePreset,
+  poseReference?: Buffer,
+): Promise<GeneratedPose> {
   const models = requireModels(deps);
   // 棚拍模特保存后还没有任何姿势，生成依据始终是私有原图，不是某个可见姿势。
   const sourcePath = models.resolveReference(model.id);
@@ -2255,6 +2286,7 @@ async function generatePoseForPreset(deps: ServerDeps, model: ModelProfile, pres
     style: input.style,
     preservePrompt: input.preservePrompt,
     config: input.config,
+    ...(input.poseReference ? { poseReference: { bytes: input.poseReference, mime: 'image/jpeg' } } : {}),
   }));
   const outcome = await generate({
     modelId: model.id,
@@ -2263,6 +2295,7 @@ async function generatePoseForPreset(deps: ServerDeps, model: ModelProfile, pres
     style: model.style,
     preservePrompt: model.preservePrompt,
     config: deps.config,
+    ...(poseReference ? { poseReference } : {}),
   });
   if (outcome.record.status !== 'succeeded' || !outcome.image) {
     throw new WebError(`生成失败：${outcome.record.error ?? '没有返回图片'}`, 502);
@@ -2289,21 +2322,26 @@ async function handlePoseGenerate(
   const presetId = typeof root.presetId === 'string' ? root.presetId.trim() : '';
   const customRaw = typeof root.customPrompt === 'string' ? root.customPrompt : '';
   const customLabel = typeof root.customLabel === 'string' ? root.customLabel : undefined;
+  const hasPoseReference = root.poseReference !== undefined && root.poseReference !== null;
   if (presetId && customRaw.trim()) {
     throw new WebError('预设和自定义动作只能二选一');
   }
 
   let preset: PosePreset;
+  let poseReference: Buffer | undefined;
   if (presetId) {
+    if (hasPoseReference) throw new WebError('只有自定义动作可以使用姿势参考图');
     preset = resolvePosePreset(models, model, modelId, presetId);
   } else if (customRaw.trim()) {
     preset = resolveCustomPose(customRaw, customLabel);
+    poseReference = await decodePoseReference(root.poseReference);
     // 自定义动作允许重复生成，不做去重。
   } else {
+    if (hasPoseReference) throw new WebError('只有自定义动作可以使用姿势参考图');
     throw new WebError('请选择姿势预设或填写自定义动作');
   }
 
-  const outcome = await generatePoseForPreset(deps, model, preset);
+  const outcome = await generatePoseForPreset(deps, model, preset, poseReference);
   const updated = models.get(modelId);
   sendJson(res, 200, {
     pose: posePayload(modelId, outcome.pose),
@@ -2356,6 +2394,7 @@ async function handlePoseJobStart(
   const root = asObject(await readBody(req));
   const customRaw = typeof root.customPrompt === 'string' ? root.customPrompt : '';
   const customLabel = typeof root.customLabel === 'string' ? root.customLabel : undefined;
+  const hasPoseReference = root.poseReference !== undefined && root.poseReference !== null;
   let presetIds: string[] = [];
   if (root.presetIds !== undefined) {
     if (!Array.isArray(root.presetIds)) throw new WebError('presetIds 必须是数组');
@@ -2369,20 +2408,25 @@ async function handlePoseJobStart(
   if (presetIds.length > 0 && customRaw.trim()) throw new WebError('预设和自定义动作只能二选一');
 
   const specs: PoseJobItemSpec[] = [];
+  let poseReference: Buffer | undefined;
   if (presetIds.length > 0) {
+    if (hasPoseReference) throw new WebError('只有自定义动作可以使用姿势参考图');
     for (const presetId of presetIds) {
       const preset = resolvePosePreset(models, model, modelId, presetId);
       specs.push({ presetId: preset.id, label: preset.name });
     }
   } else if (customRaw.trim()) {
     const preset = resolveCustomPose(customRaw, customLabel);
+    poseReference = await decodePoseReference(root.poseReference);
     specs.push({
       presetId: preset.id,
       label: preset.name,
       customPrompt: preset.prompt,
       ...(preset.customLabel ? { customLabel: preset.customLabel } : {}),
+      ...(poseReference ? { poseReference } : {}),
     });
   } else {
+    if (hasPoseReference) throw new WebError('只有自定义动作可以使用姿势参考图');
     throw new WebError('请选择姿势预设或填写自定义动作');
   }
 
@@ -2399,7 +2443,7 @@ async function handlePoseJobStart(
         ? makeCustomPosePreset(item.customPrompt, item.customLabel)
         : findPosePreset(item.presetId)!;
       try {
-        const generated = await generatePoseForPreset(deps, current, preset);
+        const generated = await generatePoseForPreset(deps, current, preset, item.poseReference);
         return {
           pose: posePayload(modelId, generated.pose),
           sourcePoseId: models.get(modelId)?.sourcePoseId ?? '',
@@ -2827,6 +2871,7 @@ function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
         style: input.style,
         preservePrompt: input.preservePrompt,
         config: input.config,
+        ...(input.poseReference ? { poseReference: { bytes: input.poseReference, mime: 'image/jpeg' } } : {}),
         runsDir: paths.runsDir,
         recorder,
       });

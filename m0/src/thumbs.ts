@@ -2,8 +2,8 @@ import { existsSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import sharp from 'sharp';
 
-/** 列表缩略图允许的宽度；只认白名单，避免任意尺寸把磁盘和 CPU 打满。 */
-export const THUMB_WIDTHS = [160, 320, 480, 640] as const;
+/** 缩略图允许的宽度（列表 320、灯箱 1024）；只认白名单，避免任意尺寸把磁盘和 CPU 打满。 */
+export const THUMB_WIDTHS = [160, 320, 480, 640, 1024] as const;
 /** 缩略图压缩质量：列表小图够用。 */
 const THUMB_QUALITY = 70;
 /** 缩略图 URL 由 runId 或 ?v= 版本号区分，内容不会变，可以放心让浏览器长缓存。 */

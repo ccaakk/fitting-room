@@ -13,6 +13,7 @@ import {
   BODY_LOCK_LINE,
   FACE_IDENTITY_SUFFIX,
   faceIdentitySuffixForExpression,
+  RELAY_MAX_TOTAL_BASE64_BYTES,
   sanitizeRelayRequest,
   toDataUrl,
 } from './providers/relay-media.ts';
@@ -64,11 +65,13 @@ function composePrompt(lines: string[], extra: string, faceSuffix = FACE_IDENTIT
  * studio：保留身份，整体换成白底棚拍和统一基础装，再摆姿势。
  * preservePrompt 是导入模特时填写的保真补充关键词，附加在锁脸后缀之前。
  * 自定义动作（preset.custom）的描述可能是中文，额外补一句提示让模型按语义执行。
+ * hasPoseReference 为 true 时提示词多一张 Image 2：只作姿势/表情参考，不复制脸、服装、背景和道具。
  */
 export function buildPosePrompt(
   preset: PosePreset,
   style: ModelStyle = 'original',
   preservePrompt = '',
+  hasPoseReference = false,
 ): string {
   const extra = preservePrompt.trim();
   // 自定义动作的文字可能是中文，追加一句解释性提示，避免被忽略；自定义动作可同时描述表情。
@@ -83,10 +86,16 @@ export function buildPosePrompt(
     ? `3) Pose and any facial expression described here: ${preset.prompt}`
     : `3) Pose: ${preset.prompt}`;
   const faceSuffix = preset.custom ? faceIdentitySuffixForExpression() : FACE_IDENTITY_SUFFIX;
+  // Image 2 只提供姿势与表情：文字描述和图片冲突时以图片为准。
+  const poseReferenceCore = 'Image 2 is the pose reference photo: copy ONLY the person\'s body pose and facial expression from Image 2 — body angle and torso twist, shoulder and hip position, each arm and hand including elbow bend and fingers, leg stance, weight and foot placement, head tilt and turn, gaze direction and facial expression. Do not copy the face, identity, hair, clothes, accessories, background, lighting, props or objects from Image 2.';
+  const poseReferenceWin = 'When the text description and Image 2 differ, Image 2 wins for the pose and expression.';
 
   if (style === 'studio') {
     return composePrompt([
       'Edit Image 1 into a clean studio photo of the exact same person. Image 1 is the source photo and the only person reference.',
+      ...(hasPoseReference
+        ? [`${poseReferenceCore} Image 1 remains the only source for who the person is; the outfit and studio background follow the instructions above. ${poseReferenceWin}`]
+        : []),
       'Change ONLY these three things, and nothing else:',
       '1) Outfit: replace the entire outfit with a plain white crew-neck T-shirt, plain dark straight-leg trousers and plain white low-top sneakers. Remove the original clothing, hats, bags, jewelry and other accessories.',
       '2) Background: Remove the original background completely. Place the person in front of a seamless plain bright white studio backdrop with soft, even studio lighting and a subtle natural floor shadow.',
@@ -101,6 +110,9 @@ export function buildPosePrompt(
 
   return composePrompt([
     'Edit Image 1. Image 1 is the source photo of one person and the only person reference.',
+    ...(hasPoseReference
+      ? [`${poseReferenceCore} Image 1 remains the only source for who the person is, their outfit, the setting and lighting. ${poseReferenceWin}`]
+      : []),
     poseLine,
     ...(customLine ? [customLine] : []),
     'Keep the same outfit, shoes and accessories, with their exact colors, patterns, fit and details. Do not change the clothing.',
@@ -117,28 +129,37 @@ export function buildPoseRequest(
   config: RelayConfig,
   style: ModelStyle = 'original',
   preservePrompt = '',
+  poseReference?: PoseSource,
 ): Record<string, unknown> {
-  return buildPoseStyleRequest(buildPosePrompt(preset, style, preservePrompt), source, config, 'source');
+  const prompt = buildPosePrompt(preset, style, preservePrompt, Boolean(poseReference));
+  return buildPoseStyleRequest(prompt, [
+    { image: source, label: 'source' },
+    ...(poseReference ? [{ image: poseReference, label: 'pose-reference' }] : []),
+  ], config);
 }
 
-/** 按协议组装请求体，images 的顺序就是提示词里的 Image 1…… */
+/** 按协议组装请求体，images 的顺序就是提示词里的 Image 1、Image 2…… */
 function buildPoseStyleRequest(
   prompt: string,
-  image: PoseSource,
+  entries: Array<{ image: PoseSource; label: string }>,
   config: RelayConfig,
-  label: string,
 ): Record<string, unknown> {
-  if (image.bytes.length === 0) fail('原图为空');
-  if (image.bytes.length > RESULT_MAX_BYTES) fail('原图超过 10MB 限制');
+  for (const { image, label } of entries) {
+    const name = label === 'source' ? '原图' : '姿势参考图';
+    if (image.bytes.length === 0) fail(`${name}为空`);
+    if (image.bytes.length > RESULT_MAX_BYTES) fail(`${name}超过 10MB 限制`);
+  }
 
   const model = config.model;
   if (config.protocol === 'gemini') {
-    const images = [{ label, mime: image.mime, bytes: image.bytes }];
+    const images = entries.map(({ image, label }) => ({ label, mime: image.mime, bytes: image.bytes }));
     return buildGeminiImageBody(prompt, images, { aspectRatio: POSE_ASPECT_RATIO, imageSize: POSE_RESOLUTION });
   }
 
   const isBanana = /banana/i.test(model);
-  const dataUrls = [toDataUrl(image.bytes, image.mime)];
+  const dataUrls = entries.map(({ image }) => toDataUrl(image.bytes, image.mime));
+  const totalBase64 = dataUrls.reduce((sum, url) => sum + url.length, 0);
+  if (totalBase64 > RELAY_MAX_TOTAL_BASE64_BYTES) fail('所有内联图片合计超过 30MB 限制');
   const params: Record<string, unknown> = {
     images: dataUrls,
     ...(isBanana
@@ -183,6 +204,8 @@ export interface PoseGenerationInput {
   modelId: string;
   preset: PosePreset;
   source: PoseSource;
+  /** 照片参考图（Image 2）：自定义动作时作为姿势和表情的视觉参考一起发给生图模型。 */
+  poseReference?: PoseSource;
   config: AppConfig;
   /** 由服务端从模特记录决定，不能由网页请求直接指定。 */
   style?: ModelStyle;
@@ -240,7 +263,7 @@ export async function runPoseGeneration(input: PoseGenerationInput): Promise<Pos
   let image: Buffer | undefined;
 
   try {
-    const body = buildPoseRequest(preset, source, config.relay, style, input.preservePrompt ?? '');
+    const body = buildPoseRequest(preset, source, config.relay, style, input.preservePrompt ?? '', input.poseReference);
     requestSnapshot = sanitizeRelayRequest(body);
     writeJson(join(runDir, 'request.json'), requestSnapshot);
     const execute = input.execute ?? runRelayRequest;
