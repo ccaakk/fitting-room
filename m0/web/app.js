@@ -5001,7 +5001,7 @@
       streamError: '',
       /** 顺序保存队列，保证每件都拿到前一件之后的 counts。 */
       saveChain: Promise.resolve(),
-      /** 候选：{ id, index, subcategory, category, color, garmentAttributes, cropped, sourceImage, image, saved, saving, saveError, saveRetryable, regenerating, regenError }。 */
+      /** 候选：{ id, index, subcategory, category, color, garmentAttributes, cropped, sourceImage, image, expanded, saved, saving, saveError, saveRetryable, regenerating, regenError }。 */
       candidates: [],
       warnings: [],
       /** 识别到的主人物动作 { label, prompt }；没有人物时为 null。 */
@@ -5145,6 +5145,45 @@
       : '会把动作提示词填入“生成新姿势”弹窗的自定义动作输入框，并在生成时参考照片中人物的姿势和表情；确认后再点“生成自定义动作”。';
   }
 
+  /** 收起时的一行摘要：第 N 件 · 细分名（退回大类名） · 颜色。 */
+  function photoCandidateSummaryText(candidate) {
+    const sub = candidate.subcategory ? subcategoryOf(candidate.subcategory) : undefined;
+    const name = sub?.name
+      || state.taxonomy.find((group) => group.id === candidate.category)?.name
+      || '未选品类';
+    const color = String(candidate.color || '').trim();
+    return [`第 ${candidate.index + 1} 件`, name, color].filter(Boolean).join(' · ');
+  }
+
+  function photoCandidateNeedsCategory(candidate) {
+    return !candidate.subcategory || !subcategoryOf(candidate.subcategory);
+  }
+
+  /** 卡片头部状态：加入 / 生成进度，或需要用户处理的提示。 */
+  function photoCandidateStatusNodes(candidate) {
+    if (candidate.saved) return [el('span', 'tag', '已加入衣柜')];
+    if (candidate.saving || candidate.regenerating) {
+      const status = el('span', 'photo-candidate-saving');
+      status.append(
+        el('span', 'spinner inline'),
+        el('span', null, candidate.saving ? '正在加入衣柜…' : '正在生成单品图…'),
+      );
+      return [status];
+    }
+    if (candidate.saveError) {
+      const failed = el('span', 'tag tag-warn', '加入失败');
+      failed.title = candidate.saveError;
+      return [failed];
+    }
+    if (candidate.regenError) {
+      const regenFailed = el('span', 'tag tag-warn', '生成失败');
+      regenFailed.title = candidate.regenError;
+      return [regenFailed];
+    }
+    if (photoCandidateNeedsCategory(candidate)) return [el('span', 'tag tag-warn', '待选细分')];
+    return [el('span', 'tag', '待加入')];
+  }
+
   function renderPhotoImportCandidates() {
     const draft = photoImportState();
     photoImportCandidatesEl.textContent = '';
@@ -5159,7 +5198,7 @@
       const target = draft.scope === 'temporary' ? '临时衣柜（7 天后自动清理）' : '我的衣柜';
       const joined = draft.candidates.filter((candidate) => candidate.saved).length;
       photoImportCandidatesEl.append(
-        el('p', 'hint', `识别到 ${draft.candidates.length} 件单品，已加入 ${joined} 件到${target}；每件可单独手动加入，缺品类或保存失败的可补选、重试。`),
+        el('p', 'hint', `识别到 ${draft.candidates.length} 件单品，已加入 ${joined} 件到${target}；点每件的「展开」可修改品类、属性并加入衣柜。`),
       );
     }
     for (const warning of draft.warnings) {
@@ -5181,6 +5220,27 @@
       thumb.addEventListener('click', () => openLightbox(candidate.image));
 
       const body = el('div', 'photo-candidate-body');
+      const summary = el('span', 'photo-candidate-summary', photoCandidateSummaryText(candidate));
+      const status = el('span', 'photo-candidate-status');
+      for (const node of photoCandidateStatusNodes(candidate)) status.append(node);
+      const detailsId = `photo-candidate-details-${candidate.id}`;
+      const toggle = el('button', 'ghost small photo-candidate-toggle', candidate.expanded ? '收起' : '展开');
+      toggle.type = 'button';
+      toggle.setAttribute('aria-expanded', String(Boolean(candidate.expanded)));
+      toggle.setAttribute('aria-controls', detailsId);
+      toggle.setAttribute('aria-label', `第 ${candidate.index + 1} 件单品详情`);
+      const head = el('div', 'photo-candidate-head');
+      head.append(summary, status, toggle);
+      const detailsBox = el('div', 'photo-candidate-details');
+      detailsBox.id = detailsId;
+      detailsBox.hidden = !candidate.expanded;
+      toggle.addEventListener('click', () => {
+        candidate.expanded = !candidate.expanded;
+        detailsBox.hidden = !candidate.expanded;
+        toggle.textContent = candidate.expanded ? '收起' : '展开';
+        toggle.setAttribute('aria-expanded', String(candidate.expanded));
+      });
+      body.append(head, detailsBox);
       const fields = el('div', 'photo-candidate-fields');
 
       const groupLabel = document.createElement('label');
@@ -5252,15 +5312,16 @@
       });
       colorField.addEventListener('input', () => {
         candidate.color = colorField.value;
+        summary.textContent = photoCandidateSummaryText(candidate);
       });
 
       fields.append(groupLabel, subLabel, colorLabel);
-      body.append(fields);
+      detailsBox.append(fields);
 
       if (hasGarmentAttributes(candidate.garmentAttributes)) {
         const badges = el('div', 'card-badges');
         appendGarmentAttributeBadges(badges, candidate.garmentAttributes);
-        if (badges.childElementCount > 0) body.append(badges);
+        if (badges.childElementCount > 0) detailsBox.append(badges);
       }
       const attributesBox = el('div', 'photo-candidate-attributes');
       fillGarmentAttributeControls(attributesBox, candidate.garmentAttributes, {
@@ -5272,13 +5333,13 @@
       if (locked) {
         for (const control of attributesBox.querySelectorAll('select, input, button')) control.disabled = true;
       }
-      body.append(attributesBox);
+      detailsBox.append(attributesBox);
       if (candidate.garmentAttributes?.occluded) {
         const occluder = occluderName(candidate.garmentAttributes);
         const category = candidate.category || subcategoryOf(candidate.subcategory)?.category || '';
         const prefix = occluder ? `被${occluder}遮挡` : '有一部分被遮挡';
         const reconstruct = canReconstructOccluded(candidate.garmentAttributes, category);
-        body.append(el(
+        detailsBox.append(el(
           'p',
           'hint',
           reconstruct
@@ -5287,20 +5348,13 @@
         ));
       }
 
-      const actions = el('div', 'photo-candidate-actions');
-      if (candidate.saved) {
-        actions.append(el('span', 'tag', '已加入衣柜'));
-      } else if (candidate.saving) {
-        const saving = el('span', 'hint photo-candidate-saving');
-        saving.append(el('span', 'spinner inline'), el('span', null, '正在加入衣柜…'));
-        actions.append(saving);
-      }
       if (!candidate.saved && !candidate.saving) {
-        const needsCategory = !candidate.subcategory || !subcategoryOf(candidate.subcategory);
+        const actions = el('div', 'photo-candidate-actions');
+        const needsCategory = photoCandidateNeedsCategory(candidate);
         if (candidate.saveError) {
-          body.append(el('p', 'hint is-warn', candidate.saveError));
+          detailsBox.append(el('p', 'hint is-warn', candidate.saveError));
         } else if (needsCategory) {
-          body.append(el('p', 'hint', '请选择细分品类后加入衣柜。'));
+          detailsBox.append(el('p', 'hint', '请选择细分品类后加入衣柜。'));
         }
         if (!candidate.saveError || candidate.saveRetryable) {
           const addBtn = el('button', 'primary small', candidate.saveError ? '重新加入' : '加入衣柜');
@@ -5318,9 +5372,9 @@
         regenBtn.disabled = locked;
         regenBtn.addEventListener('click', () => void regeneratePhotoCandidate(candidate.id));
         actions.append(regenBtn);
+        detailsBox.append(actions);
       }
-      body.append(actions);
-      if (candidate.regenError) body.append(el('p', 'hint is-warn', candidate.regenError));
+      if (candidate.regenError) detailsBox.append(el('p', 'hint is-warn', candidate.regenError));
 
       card.append(thumb, body);
       photoImportCandidatesEl.append(card);
@@ -5453,6 +5507,8 @@
       cropped: Boolean(item.cropped),
       sourceImage: image,
       image,
+      /** 卡片详情是否展开；默认收起，整表重渲染后仍保持。 */
+      expanded: false,
       saved: false,
       saving: false,
       saveError: '',

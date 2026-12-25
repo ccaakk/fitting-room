@@ -3682,6 +3682,43 @@ body.auth-locked .layout {
   gap: 8px;
 }
 
+.photo-candidate-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.photo-candidate-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.photo-candidate-status {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.photo-candidate-toggle {
+  flex: none;
+}
+
+.photo-candidate-details {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
 .photo-candidate-fields {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -3739,6 +3776,10 @@ body.auth-locked .layout {
 }
 
 @media (max-width: 640px) {
+  .photo-candidate-head {
+    flex-wrap: wrap;
+  }
+
   .photo-candidate-fields {
     grid-template-columns: 1fr;
   }
