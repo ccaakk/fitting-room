@@ -10,11 +10,11 @@ import { normalizeResultImage, normalizeUploadImage } from '../src/image-prep.ts
 import { RUNS_DIR } from '../src/ledger.ts';
 import { POSE_PRESETS } from '../src/model-presets.ts';
 import { ModelStore } from '../src/models.ts';
-import type { CasePlan } from '../src/plan.ts';
+import type { CasePlan, TryonChainPlan } from '../src/plan.ts';
 import { RunBlockedError } from '../src/run-service.ts';
 import { RelaySettingsStore } from '../src/settings.ts';
 import type { AssetMap, PoseRunRecord, RunRecord, StoredRunRecord } from '../src/types.ts';
-import { WardrobeStore } from '../src/wardrobe.ts';
+import { WardrobeStore, type WardrobeItem } from '../src/wardrobe.ts';
 import {
   buildTryonCase,
   createPreviewServer,
@@ -309,6 +309,175 @@ test('tryon selection validates per-tryon bag carry styles', async () => {
     const bag = built.testCase.garmentImages.find((garment) => garment.categories.includes('bags'));
     assert.equal(bag?.carryStyle, 'crossbody');
     assert.match(bag?.label ?? '', /斜挎/);
+  } finally {
+    if (uploadFile) rmSync(uploadFile, { force: true });
+  }
+});
+
+test('tryon selection validates per-tryon scarf and tie wear styles', async () => {
+  const upload = (subcategory: string) => ({ dataUrl: 'data:image/jpeg;base64,AAAA', subcategory });
+
+  // 上传的围巾 / 披肩：四种穿法都通过，shawl 细分不做限制。
+  for (const style of ['draped', 'looped', 'knotted', 'shawl']) {
+    for (const subcategory of ['scarf', 'shawl']) {
+      const parsed = parseTryonSelection({
+        personId: 'modelFemale',
+        upload: upload(subcategory),
+        scarfWear: [{ source: 'upload', style }],
+      });
+      assert.deepEqual(parsed.scarfWear, [{ source: 'upload', style }]);
+    }
+  }
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      upload: upload('tshirt'),
+      scarfWear: [{ source: 'upload', style: 'looped' }],
+    }),
+    /只有围巾/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      upload: upload('scarf'),
+      scarfWear: [{ source: 'upload', style: 'unknown' }],
+    }),
+    /围巾穿着方式不合法/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      scarfWear: [{ source: 'upload', style: 'looped' }],
+    }),
+    /不在本次选择中/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      upload: upload('scarf'),
+      scarfWear: [
+        { source: 'upload', style: 'looped' },
+        { source: 'upload', style: 'knotted' },
+      ],
+    }),
+    /只能设置一种/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      upload: upload('scarf'),
+      scarfWear: [{ source: 'nope', style: 'looped' }],
+    }),
+    /来源不合法/,
+  );
+
+  // 领带：标准 / 松垮两种系法。
+  for (const style of ['classic', 'loose']) {
+    const parsed = parseTryonSelection({
+      personId: 'modelFemale',
+      upload: upload('tie'),
+      tieWear: [{ source: 'upload', style }],
+    });
+    assert.deepEqual(parsed.tieWear, [{ source: 'upload', style }]);
+  }
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      upload: upload('tshirt'),
+      tieWear: [{ source: 'upload', style: 'loose' }],
+    }),
+    /只有领带/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      upload: upload('tie'),
+      tieWear: [{ source: 'upload', style: 'unknown' }],
+    }),
+    /领带穿着方式不合法/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      tieWear: [{ source: 'upload', style: 'loose' }],
+    }),
+    /不在本次选择中/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      upload: upload('tie'),
+      tieWear: [
+        { source: 'upload', style: 'loose' },
+        { source: 'upload', style: 'classic' },
+      ],
+    }),
+    /只能设置一种/,
+  );
+
+  // 衣柜围巾 + 领带：穿法挂到用例上，不改 garmentAttributes，detail 带尺寸短语。
+  const dir = mkdtempSync(join(ROOT, '.tmp-scarf-wear-'));
+  const uploadsDir = mkdtempSync(join(tmpdir(), 'm0-scarf-wear-uploads-'));
+  try {
+    writeFileSync(join(dir, 'front.jpg'), await tinyJpeg());
+    writeFileSync(join(dir, 'items.json'), JSON.stringify([
+      {
+        id: 'wd-scarf',
+        category: 'scarves',
+        subcategory: 'scarf',
+        garmentAttributes: { scarfLength: 'knee', scarfWidth: 'wide' },
+        images: { front: `${basename(dir)}/front.jpg` },
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+      {
+        id: 'wd-tie',
+        category: 'ties',
+        subcategory: 'tie',
+        garmentAttributes: { tieWidth: 'skinny', tieLength: 'long' },
+        images: { front: `${basename(dir)}/front.jpg` },
+        createdAt: '2026-01-01T00:00:00.000Z',
+      },
+    ]), 'utf8');
+    const store = new WardrobeStore(dir);
+    const selection = parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      wardrobeIds: ['wd-scarf', 'wd-tie'],
+      scarfWear: [{ source: 'wardrobe', id: 'wd-scarf', style: 'looped' }],
+      tieWear: [{ source: 'wardrobe', id: 'wd-tie', style: 'loose' }],
+    }, store);
+    const built = await buildTryonCase(selection, ASSETS, store, undefined, uploadsDir);
+    const scarf = built.testCase.garmentImages.find((garment) => garment.categories.includes('scarves'));
+    assert.equal(scarf?.scarfWear, 'looped');
+    assert.deepEqual(scarf?.garmentAttributes, { scarfLength: 'knee', scarfWidth: 'wide' });
+    assert.match(scarf?.label ?? '', /绕颈一圈/);
+    assert.match(scarf?.detail ?? '', /ends reach the knee, wide width/);
+    const tie = built.testCase.garmentImages.find((garment) => garment.categories.includes('ties'));
+    assert.equal(tie?.tieWear, 'loose');
+    assert.deepEqual(tie?.garmentAttributes, { tieWidth: 'skinny', tieLength: 'long' });
+    assert.match(tie?.label ?? '', /松开领口/);
+    assert.match(tie?.detail ?? '', /skinny width, tip ends below the waistband/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(uploadsDir, { recursive: true, force: true });
+  }
+
+  // 上传围巾的用例也挂上穿法。
+  let uploadFile: string | undefined;
+  try {
+    const selection = parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      upload: { dataUrl: await jpegDataUrl(), filename: 'scarf.png', subcategory: 'scarf' },
+      scarfWear: [{ source: 'upload', style: 'knotted' }],
+    });
+    const built = await buildTryonCase(selection, ASSETS);
+    uploadFile = built.uploadFile;
+    const scarf = built.testCase.garmentImages.find((garment) => garment.categories.includes('scarves'));
+    assert.equal(scarf?.scarfWear, 'knotted');
+    assert.match(scarf?.label ?? '', /颈前打结/);
   } finally {
     if (uploadFile) rmSync(uploadFile, { force: true });
   }
@@ -1257,14 +1426,15 @@ test('preview server serves bootstrap, media whitelist and tryon', async () => {
     assert.equal(bootstrap.status, 200);
     assert.equal(bootstrap.json.catalog.persons.length, 2);
     assert.equal(bootstrap.json.catalog.garments.length, 4);
-    // 前端按品类收起版型字段：袜类有自己的三项，配饰没有。
+    // 前端按品类收起版型字段：袜类有自己的三项，围巾 / 领带只有尺寸，帽 / 包 / 眼镜 / 首饰没有。
     assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.socks, [
       'sockLength',
       'sockSheerness',
       'sockStyle',
     ]);
     assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.hats, []);
-    assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.ties, []);
+    assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.scarves, ['scarfLength', 'scarfWidth']);
+    assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.ties, ['tieWidth', 'tieLength']);
     assert.ok(bootstrap.json.catalog.attributeFieldsByCategory.tops.includes('sleeveLength'));
     // 前端用同一份筒长配置推断袜子叠穿顺序。
     assert.deepEqual(bootstrap.json.catalog.sockLayering, {
@@ -2413,6 +2583,110 @@ test('custom pose jobs keep the Chinese label for photo-recognized actions', asy
     assert.equal(presetDone.items[0].status, 'succeeded');
     assert.equal(presetDone.items[0].label, '自然行走');
     assert.equal(presetDone.items[0].pose.label, '自然行走');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('tryon selection still caps garments at 9 and splits only the 16-image overflow into a chain', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-tryon-chain-web-'));
+  const uploadsDir = join(dir, 'uploads');
+  const store = new WardrobeStore(join(dir, 'wardrobe'));
+  const items: WardrobeItem[] = [];
+  for (let index = 0; index < 9; index += 1) {
+    items.push(await store.add(
+      { subcategory: 'tshirt', color: `颜色${index}`, garmentAttributes: { fit: 'regular' } },
+      { front: await tinyJpeg('#336699') },
+    ));
+  }
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      wardrobeSelections: items.map((item) => ({ itemId: item.id, variantId: item.variants[0]!.id })),
+      upload: { dataUrl: 'data:image/jpeg;base64,AAAA', subcategory: 'jeans' },
+    }, store),
+    /最多同时选择 9 件衣服/,
+  );
+
+  let releaseGate: (() => void) | undefined;
+  let seenChain: TryonChainPlan | undefined;
+  const progress: Array<[number, number]> = [];
+  const record: RunRecord = {
+    kind: 'tryon',
+    runId: 'chain-web-1',
+    caseId: 'web-tryon-chain',
+    provider: 'relay',
+    mode: 'outfit',
+    startedAt: '2026-12-25T04:00:00.000Z',
+    finishedAt: '2026-12-25T04:00:20.000Z',
+    durationMs: 20_000,
+    status: 'succeeded',
+    estimatedCostCny: 0.1,
+    actualCostCny: 0.08,
+    resultFile: 'runs/chain-web-1/result.jpg',
+    estimatedSummary: '链式试衣',
+    stageCount: 2,
+  };
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    wardrobe: store,
+    listRuns: () => [record],
+    refreshReport: () => undefined,
+    uploadsDir,
+    allowedRoots: [dir],
+    execute: async () => {
+      throw new Error('单步执行不应被调用');
+    },
+    executeTryonChain: async (chain, _config, options) => {
+      seenChain = chain;
+      options?.onProgress?.(1, 2);
+      progress.push([1, 2]);
+      await new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      options?.onProgress?.(2, 2);
+      progress.push([2, 2]);
+      return record;
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  const waitJob = async (): Promise<any> => {
+    const startedAt = Date.now();
+    for (;;) {
+      const response = await jsonRequest(port, 'GET', '/api/tryon-jobs');
+      const job = response.json.jobs?.[0];
+      if (job && job.status !== 'running') return job;
+      if (Date.now() - startedAt > 3000) throw new Error('等待后台试衣任务结束超时');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  try {
+    const started = await jsonRequest(port, 'POST', '/api/tryon-jobs', {
+      personId: 'modelFemale',
+      wardrobeSelections: items.map((item) => ({ itemId: item.id, variantId: item.variants[0]!.id })),
+    });
+    assert.equal(started.status, 200, JSON.stringify(started.json));
+    assert.equal(seenChain?.split, true);
+    assert.equal(seenChain?.stages.length, 2);
+    assert.equal(seenChain?.totalEstimatedCostCny, 0.1);
+    assert.deepEqual(started.json.job.progress, { current: 1, total: 2 });
+
+    const polling = await jsonRequest(port, 'GET', '/api/tryon-jobs');
+    assert.deepEqual(polling.json.jobs[0].progress, { current: 1, total: 2 });
+
+    releaseGate!();
+    const done = await waitJob();
+    assert.equal(done.status, 'succeeded');
+    assert.equal(done.result.record.stageCount, 2);
+    assert.deepEqual(progress, [[1, 2], [2, 2]]);
+
+    const boot = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.equal(boot.json.history.length, 1);
+    assert.equal(boot.json.history[0].stageCount, 2);
+    assert.equal(boot.json.history[0].estimatedCostCny, 0.1);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });

@@ -33,7 +33,9 @@ import {
   BAG_CARRY_VALUES,
   GARMENT_SOCK_LENGTH_VALUES,
   OUTERWEAR_WEAR_VALUES,
+  SCARF_WEAR_VALUES,
   SOCK_LENGTH_DEFAULTS,
+  TIE_WEAR_VALUES,
   applicableGarmentAttributeFields,
   isUpperBodyCategory,
   parseGarmentAttributes,
@@ -42,6 +44,8 @@ import {
   type BagCarryStyle,
   type GarmentLayerProfile,
   type OuterwearWearStyle,
+  type ScarfWearStyle,
+  type TieWearStyle,
 } from './garment-attributes.ts';
 import { isGarmentLayer, solveUpperLayerPlacement } from './tryon-layers.ts';
 import {
@@ -59,7 +63,8 @@ import {
   type PoseJobItemSpec,
 } from './pose-jobs.ts';
 import { budgetSnapshot, checkRunPrerequisites, RunBlockedError, runCaseChecked } from './run-service.ts';
-import { planCase, type CasePlan } from './plan.ts';
+import { planTryonChain, type CasePlan, type TryonChainPlan } from './plan.ts';
+import { executeTryonChain, type ExecuteTryonChainOptions } from './relay-chain.ts';
 import { ProductImportError } from './product-import/errors.ts';
 import { ProductImportService, type ProductImportServiceLike } from './product-import/service.ts';
 import { ProductImportStore } from './product-import/store.ts';
@@ -224,6 +229,18 @@ export interface BagCarrySelection {
   style: BagCarryStyle;
 }
 
+export interface ScarfWearSelection {
+  source: 'builtin' | 'wardrobe' | 'upload';
+  id?: string;
+  style: ScarfWearStyle;
+}
+
+export interface TieWearSelection {
+  source: 'builtin' | 'wardrobe' | 'upload';
+  id?: string;
+  style: TieWearStyle;
+}
+
 export interface LayerAssignment {
   source: 'builtin' | 'wardrobe' | 'upload';
   id?: string;
@@ -246,6 +263,8 @@ export interface TryonSelection {
   layerAssignments?: LayerAssignment[];
   outerwearWear?: OuterwearWearSelection[];
   bagCarry?: BagCarrySelection[];
+  scarfWear?: ScarfWearSelection[];
+  tieWear?: TieWearSelection[];
 }
 
 interface SelectedUpperEntry {
@@ -597,6 +616,100 @@ export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, mod
     }
   }
 
+  const scarfWear: ScarfWearSelection[] = [];
+  if (root.scarfWear !== undefined && root.scarfWear !== null) {
+    if (!Array.isArray(root.scarfWear)) throw new WebError('scarfWear 必须是数组');
+    const seen = new Set<string>();
+    for (const rawEntry of root.scarfWear) {
+      const entry = asObject(rawEntry);
+      const source = entry.source;
+      if (source !== 'builtin' && source !== 'wardrobe' && source !== 'upload') {
+        throw new WebError('围巾穿着方式的来源不合法');
+      }
+      const style = entry.style;
+      if (typeof style !== 'string' || !(SCARF_WEAR_VALUES as readonly string[]).includes(style)) {
+        throw new WebError('围巾穿着方式不合法');
+      }
+
+      let id: string | undefined;
+      let category: Category | undefined;
+      let key: string;
+      if (source === 'upload') {
+        if (!upload) throw new WebError('穿着方式对应的围巾不在本次选择中');
+        category = categoryOfSubcategory(upload.subcategory);
+        key = 'upload';
+      } else {
+        if (typeof entry.id !== 'string' || !entry.id) {
+          throw new WebError('围巾穿着方式缺少单品 id');
+        }
+        id = entry.id;
+        if (source === 'builtin') {
+          if (!garmentIds.includes(id)) throw new WebError('穿着方式对应的围巾不在本次选择中');
+          category = WEB_GARMENTS.find((garment) => garment.id === id)?.category;
+        } else {
+          if (!wardrobeIds.includes(id)) throw new WebError('穿着方式对应的围巾不在本次选择中');
+          category = wardrobe!.get(id)?.category;
+        }
+        key = `${source}:${id}`;
+      }
+      if (category !== 'scarves') throw new WebError('只有围巾或披肩可以设置穿着方式');
+      if (seen.has(key)) throw new WebError('同一件围巾只能设置一种穿着方式');
+      seen.add(key);
+      scarfWear.push({
+        source,
+        ...(id !== undefined ? { id } : {}),
+        style: style as ScarfWearStyle,
+      });
+    }
+  }
+
+  const tieWear: TieWearSelection[] = [];
+  if (root.tieWear !== undefined && root.tieWear !== null) {
+    if (!Array.isArray(root.tieWear)) throw new WebError('tieWear 必须是数组');
+    const seen = new Set<string>();
+    for (const rawEntry of root.tieWear) {
+      const entry = asObject(rawEntry);
+      const source = entry.source;
+      if (source !== 'builtin' && source !== 'wardrobe' && source !== 'upload') {
+        throw new WebError('领带穿着方式的来源不合法');
+      }
+      const style = entry.style;
+      if (typeof style !== 'string' || !(TIE_WEAR_VALUES as readonly string[]).includes(style)) {
+        throw new WebError('领带穿着方式不合法');
+      }
+
+      let id: string | undefined;
+      let category: Category | undefined;
+      let key: string;
+      if (source === 'upload') {
+        if (!upload) throw new WebError('穿着方式对应的领带不在本次选择中');
+        category = categoryOfSubcategory(upload.subcategory);
+        key = 'upload';
+      } else {
+        if (typeof entry.id !== 'string' || !entry.id) {
+          throw new WebError('领带穿着方式缺少单品 id');
+        }
+        id = entry.id;
+        if (source === 'builtin') {
+          if (!garmentIds.includes(id)) throw new WebError('穿着方式对应的领带不在本次选择中');
+          category = WEB_GARMENTS.find((garment) => garment.id === id)?.category;
+        } else {
+          if (!wardrobeIds.includes(id)) throw new WebError('穿着方式对应的领带不在本次选择中');
+          category = wardrobe!.get(id)?.category;
+        }
+        key = `${source}:${id}`;
+      }
+      if (category !== 'ties') throw new WebError('只有领带可以设置穿着方式');
+      if (seen.has(key)) throw new WebError('同一件领带只能设置一种穿着方式');
+      seen.add(key);
+      tieWear.push({
+        source,
+        ...(id !== undefined ? { id } : {}),
+        style: style as TieWearStyle,
+      });
+    }
+  }
+
   return {
     personId,
     poseId,
@@ -607,6 +720,8 @@ export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, mod
     layerAssignments,
     outerwearWear,
     bagCarry,
+    scarfWear,
+    tieWear,
   };
 }
 
@@ -682,6 +797,53 @@ function bagCarryStyleOf(
   )?.style;
 }
 
+const SCARF_WEAR_LABELS: Record<ScarfWearStyle, string> = {
+  draped: '搭在颈后',
+  looped: '绕颈一圈',
+  knotted: '颈前打结',
+  shawl: '当披肩披',
+};
+
+/** 查找某件选中围巾 / 披肩的临时穿法；未指定时返回 undefined，提示词保持通用摆法。 */
+function scarfWearStyleOf(
+  selection: TryonSelection,
+  source: ScarfWearSelection['source'],
+  id?: string,
+): ScarfWearStyle | undefined {
+  return (selection.scarfWear ?? []).find(
+    (entry) => entry.source === source && (source === 'upload' || entry.id === id),
+  )?.style;
+}
+
+const TIE_WEAR_LABELS: Record<TieWearStyle, string> = {
+  classic: '标准系法',
+  loose: '松开领口',
+};
+
+/** 查找某件选中领带的临时系法；未指定时返回 undefined，提示词保持通用系法。 */
+function tieWearStyleOf(
+  selection: TryonSelection,
+  source: TieWearSelection['source'],
+  id?: string,
+): TieWearStyle | undefined {
+  return (selection.tieWear ?? []).find(
+    (entry) => entry.source === source && (source === 'upload' || entry.id === id),
+  )?.style;
+}
+
+/** 本次试衣给某件单品设置的穿法 / 携带方式中文标签；没有设置时返回空串。 */
+function styleLabelOf(selection: TryonSelection, source: 'builtin' | 'wardrobe' | 'upload', id?: string): string {
+  const wearStyle = outerwearWearStyleOf(selection, source, id);
+  if (wearStyle) return OUTERWEAR_WEAR_LABELS[wearStyle];
+  const carryStyle = bagCarryStyleOf(selection, source, id);
+  if (carryStyle) return BAG_CARRY_LABELS[carryStyle];
+  const scarfWear = scarfWearStyleOf(selection, source, id);
+  if (scarfWear) return SCARF_WEAR_LABELS[scarfWear];
+  const tieWear = tieWearStyleOf(selection, source, id);
+  if (tieWear) return TIE_WEAR_LABELS[tieWear];
+  return '';
+}
+
 /**
  * 把网页选择转换成标准 TestCase：固定模特 + 内置衣服 + 衣柜条目 + 可选上传图。
  * 上传图会先规范成 JPEG 写到 runs/uploads/；衣柜只用正面图，再以相对路径注册进 assets 副本。
@@ -705,7 +867,9 @@ export async function buildTryonCase(
     const garment = WEB_GARMENTS.find((item) => item.id === id)!;
     const wearStyle = outerwearWearStyleOf(selection, 'builtin', id);
     const carryStyle = bagCarryStyleOf(selection, 'builtin', id);
-    const styleLabel = wearStyle ? OUTERWEAR_WEAR_LABELS[wearStyle] : carryStyle ? BAG_CARRY_LABELS[carryStyle] : '';
+    const scarfWear = scarfWearStyleOf(selection, 'builtin', id);
+    const tieWear = tieWearStyleOf(selection, 'builtin', id);
+    const styleLabel = styleLabelOf(selection, 'builtin', id);
     const garmentIndex = garments.length;
     garments.push({
       asset: id,
@@ -715,6 +879,8 @@ export async function buildTryonCase(
       detail: garment.subcategory ? describeGarmentDetail(garment.subcategory) : undefined,
       ...(wearStyle ? { wearStyle } : {}),
       ...(carryStyle ? { carryStyle } : {}),
+      ...(scarfWear ? { scarfWear } : {}),
+      ...(tieWear ? { tieWear } : {}),
     });
     const profile = resolveLayerProfile(undefined, garment.category);
     if (profile) upperSlots.push({ index: garmentIndex, key: `builtin:${id}`, profile });
@@ -746,7 +912,9 @@ export async function buildTryonCase(
     const name = wardrobeDisplayName(item);
     const wearStyle = outerwearWearStyleOf(selection, 'wardrobe', id);
     const carryStyle = bagCarryStyleOf(selection, 'wardrobe', id);
-    const styleLabel = wearStyle ? OUTERWEAR_WEAR_LABELS[wearStyle] : carryStyle ? BAG_CARRY_LABELS[carryStyle] : '';
+    const scarfWear = scarfWearStyleOf(selection, 'wardrobe', id);
+    const tieWear = tieWearStyleOf(selection, 'wardrobe', id);
+    const styleLabel = styleLabelOf(selection, 'wardrobe', id);
     const garmentIndex = garments.length;
     const colorway = wardrobeVariantLabel(variant, item.variants.indexOf(variant));
     garments.push({
@@ -758,6 +926,8 @@ export async function buildTryonCase(
       garmentAttributes: item.garmentAttributes,
       ...(wearStyle ? { wearStyle } : {}),
       ...(carryStyle ? { carryStyle } : {}),
+      ...(scarfWear ? { scarfWear } : {}),
+      ...(tieWear ? { tieWear } : {}),
     });
     const profile = resolveLayerProfile(item.garmentAttributes, item.category);
     if (profile) upperSlots.push({ index: garmentIndex, key: `wardrobe:${id}`, profile });
@@ -799,7 +969,9 @@ export async function buildTryonCase(
     const subcategory = findSubcategory(selection.upload.subcategory)!;
     const wearStyle = outerwearWearStyleOf(selection, 'upload');
     const carryStyle = bagCarryStyleOf(selection, 'upload');
-    const styleLabel = wearStyle ? OUTERWEAR_WEAR_LABELS[wearStyle] : carryStyle ? BAG_CARRY_LABELS[carryStyle] : '';
+    const scarfWear = scarfWearStyleOf(selection, 'upload');
+    const tieWear = tieWearStyleOf(selection, 'upload');
+    const styleLabel = styleLabelOf(selection, 'upload');
     const garmentIndex = garments.length;
     garments.push({
       asset: assetId,
@@ -809,6 +981,8 @@ export async function buildTryonCase(
       detail: describeGarmentDetail(selection.upload.subcategory),
       ...(wearStyle ? { wearStyle } : {}),
       ...(carryStyle ? { carryStyle } : {}),
+      ...(scarfWear ? { scarfWear } : {}),
+      ...(tieWear ? { tieWear } : {}),
     });
     const profile = resolveLayerProfile(undefined, subcategory.category);
     if (profile) upperSlots.push({ index: garmentIndex, key: 'upload', profile });
@@ -966,6 +1140,12 @@ interface ServerDeps {
   getRun?: (runId: string) => StoredRunRecord | undefined;
   /** 测试时注入假执行函数，默认走真实中转调用。 */
   execute?: (plan: CasePlan, config: AppConfig, assets: AssetMap) => Promise<RunRecord>;
+  /** 测试时注入假多步执行函数，默认走真实 relay 链式调用。 */
+  executeTryonChain?: (
+    chain: TryonChainPlan,
+    config: AppConfig,
+    options?: ExecuteTryonChainOptions,
+  ) => Promise<RunRecord>;
   /** 测试时注入假姿势生成函数，默认走真实中转调用。 */
   generatePose?: PoseGenerateFn;
   /** 测试时注入假照片解析函数，默认走真实视觉模型调用。 */
@@ -1371,6 +1551,7 @@ function historyItem(record: StoredRunRecord): Record<string, unknown> {
     downloadUrl: record.resultFile ? `/media/run/${encodeURIComponent(record.runId)}/result?download=1` : undefined,
     error: record.error,
     notes: record.notes,
+    ...('stageCount' in record ? { stageCount: record.stageCount } : {}),
     ...('blueprintUsed' in record ? { blueprintUsed: record.blueprintUsed } : {}),
     ...('shapeCheck' in record ? { shapeCheck: record.shapeCheck } : {}),
     ...('shapeRepair' in record ? { shapeRepair: record.shapeRepair } : {}),
@@ -2266,7 +2447,8 @@ function handleProductImportImage(
 }
 
 interface PreparedTryon {
-  plan: CasePlan;
+  plan?: CasePlan;
+  chain?: TryonChainPlan;
   assets: AssetMap;
 }
 
@@ -2287,24 +2469,41 @@ async function prepareTryon(req: IncomingMessage, deps: ServerDeps): Promise<Pre
     productImportOwner(deps),
   );
 
-  const plan = planCase(built.testCase, built.assets, deps.config, { allowedRoots: deps.allowedRoots });
-  if (plan.errors.length > 0) {
-    throw new WebError(`用例未就绪：${plan.errors.join('；')}`);
+  const chain = planTryonChain(built.testCase, built.assets, deps.config, { allowedRoots: deps.allowedRoots });
+  const errors = chain.stages.flatMap((stage) => stage.plan.errors);
+  if (errors.length > 0) {
+    throw new WebError(`用例未就绪：${errors.join('；')}`);
   }
-  checkRunPrerequisites([plan], deps.config, built.assets);
-  // 托管模式入队前先按当前已用额度预检，超限立即 403；后台真正执行时 reserveRun 还会再查一次。
+  checkRunPrerequisites(chain.stages.map((stage) => stage.plan), deps.config, built.assets);
+  // 托管模式入队前按总预估额度预检；多步按全部步骤之和判断，后台 reserve 还会再查一次。
   if (deps.currentUser && deps.budget) {
-    assertQuotaAvailable(deps.budget().reservedCny, plan.estimatedCostCny, deps.currentUser.monthlyCapCny);
+    assertQuotaAvailable(
+      deps.budget().reservedCny,
+      chain.totalEstimatedCostCny,
+      deps.currentUser.monthlyCapCny,
+    );
   }
-  return { plan, assets: built.assets };
+  if (chain.split) return { chain, assets: built.assets };
+  return { plan: chain.stages[0]!.plan, assets: built.assets };
 }
 
 /** 把准备好的试衣入队到后台执行；同一用户已有进行中的任务时转成 409。 */
 function startTryonJob(deps: ServerDeps, prepared: PreparedTryon): TryonJob {
   try {
-    return tryonJobsOf(deps).start(ownerKeyOf(deps), async () => {
-      const execute = deps.execute ?? runCaseChecked;
-      const record = await execute(prepared.plan, deps.config, prepared.assets);
+    return tryonJobsOf(deps).start(ownerKeyOf(deps), async (reportProgress) => {
+      let record: RunRecord;
+      if (prepared.chain) {
+        const executeChain = deps.executeTryonChain ?? executeTryonChain;
+        record = await executeChain(prepared.chain, deps.config, {
+          ...(deps.runsDir ? { runsDir: deps.runsDir } : {}),
+          ...(deps.recorder ? { recorder: deps.recorder } : {}),
+          ...(deps.allowedRoots ? { allowedRoots: deps.allowedRoots } : {}),
+          onProgress: reportProgress,
+        });
+      } else {
+        const execute = deps.execute ?? runCaseChecked;
+        record = await execute(prepared.plan!, deps.config, prepared.assets);
+      }
       (deps.refreshReport ?? writeReport)();
       return {
         record,

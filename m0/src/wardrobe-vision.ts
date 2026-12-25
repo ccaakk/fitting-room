@@ -9,9 +9,13 @@ import {
   GARMENT_HEM_LANDMARK_VALUES,
   GARMENT_SILHOUETTE_VALUES,
   GARMENT_SLEEVE_LENGTH_VALUES,
+  GARMENT_SCARF_LENGTH_VALUES,
+  GARMENT_SCARF_WIDTH_VALUES,
   GARMENT_SOCK_LENGTH_VALUES,
   GARMENT_SOCK_SHEERNESS_VALUES,
   GARMENT_SOCK_STYLE_VALUES,
+  GARMENT_TIE_LENGTH_VALUES,
+  GARMENT_TIE_WIDTH_VALUES,
   GARMENT_VISIBLE_PART_VALUES,
   canReconstructOccludedGarment,
   filterGarmentAttributesByCategory,
@@ -74,6 +78,7 @@ export function buildVisionPrompt(): string {
     'You are analyzing a photo to build a personal wardrobe. List every wearable garment and accessory visible in the photo, and describe the pose of the main person if a person is visible.',
     'If the photo shows multiple people, describe only the main person in the foreground.',
     'Only include clothing, shoes, bags, hats, glasses, scarves, ties, socks and jewelry. Do NOT include the person, body, hair, background, furniture or any other non-wearable object.',
+    'LEGWEAR AUDIT — required before you answer. Look at the main person\'s legs and feet, from the hem down to the shoes and toes, and decide whether they are bare skin or covered by legwear. Report this in a top-level "legwearCheck" object: {"legsVisible": true or false, "hosiery": "none" or the subcategory id of the legwear you see, "evidence": a few words on what you saw}. "hosiery" is "none" or one of the 袜子 group ids (for example "tights", "stockings", "knee-high-socks", "crew-socks", "socks"). Set "legsVisible" to false when the legs are hidden by trousers, a long skirt, the frame edge, or no person is visible. Nude, flesh-toned hosiery (肉色丝袜, 裸色丝袜) is the easiest case to miss because it is close to the skin colour: judge by sheen, evenness of tone, a waistband, a reinforced toe seam or a fabric edge above the shoe, not by colour contrast alone. If any of those signs is present, "hosiery" must not be "none" and the legwear must also be listed as an item in "items". Only when the legs clearly show bare skin with none of those signs, set "hosiery" to "none" and do not add a legwear item.',
     'Legwear and hosiery: sheer, nude or skin-toned stockings, pantyhose and tights (肉色丝袜, 裸色丝袜, 连裤袜) can look like bare legs and are easy to miss. Look for a slight sheen, a colour that is more even or different from the surrounding skin, a waistband at the waist, a reinforced toe seam or an edge above the shoe. When you see them, list them as separate items with color (for example 肉色) and sock attributes: use "tights" for waist-to-toe pantyhose and "stockings" for sheer legwear ending on the thigh. Never omit them as body. Bare legs with no sheen, seam, waistband or colour difference are skin and must NOT be listed as legwear.',
     'Socks and stockings worn under shoes or trousers are still separate items when any part of them is visible at the ankle, above the shoe, or between a hem and the shoe.',
     'Layered legwear: socks can be worn over stockings, pantyhose or tights. When you see socks over hosiery, list BOTH as separate items in the 袜子 group — the inner hosiery (for example tights or stockings) and the outer socks — each with its own subcategory, color and sockLength / sockSheerness / sockStyle. Never merge them into one item, and never omit the inner hosiery just because the feet are covered by the outer socks: the inner hosiery visible above or around the outer socks (for example sheer tights on the legs above short socks) must still be listed. Example: 肉色连裤袜 with 白色短袜 worn over them → two items, one "tights" (color 肉色) and one "socks" (color 白色).',
@@ -83,7 +88,7 @@ export function buildVisionPrompt(): string {
     'For each item choose exactly one subcategory id from this list:',
     ...taxonomyLines,
     'Classify an occluded item only from its own visible evidence (its collar, cuffs, hem, fabric, buttons, pattern). Never give it the subcategory of the garment covering it. For an inner top hidden under another garment, if the evidence is weak, choose the closest subcategory and still mark it occluded with "occlusionConfidence":"weak". Never do this for outerwear or bottoms: list them only with "occlusionConfidence":"strong", otherwise leave them out.',
-    'Also give a short color name in Chinese (for example 白色, 黑色, 牛仔蓝), at most 20 characters.',
+    'Also give a short color name in Chinese (for example 白色, 黑色, 牛仔蓝; use 肉色 or 裸色 for skin-toned hosiery), at most 20 characters.',
     'Also give a bounding box around that item in the original photo: [x0, y0, x1, y1], where (x0, y0) is the top-left corner and (x1, y1) is the bottom-right corner, normalized to 0-1000 by the full image width and height (0 = left/top edge, 1000 = right/bottom edge).',
     'For an occluded item, draw the box tight around the visible parts that identify it (for example only the collar and cuffs), not around the whole hidden area and never around the garment covering it. Boxes of layered garments may overlap.',
     'List each item once. If the photo shows a single garment on its own, return that one item with a box covering the garment.',
@@ -97,20 +102,48 @@ export function buildVisionPrompt(): string {
     `- For tops, outerwear and dresses only: "sleeveLength": one of ${single(GARMENT_SLEEVE_LENGTH_VALUES)}; "cuffLandmark": where the cuff ends on the arm, one of ${single(GARMENT_CUFF_LANDMARK_VALUES)}.`,
     `- For tops, outerwear, dresses and bottoms only: "drape": how the fabric hangs, one of ${single(GARMENT_DRAPE_VALUES)}.`,
     `- For items in the 袜子 group only: "sockLength" (where the sock or stocking top ends on the leg), one of ${single(GARMENT_SOCK_LENGTH_VALUES)}; "sockSheerness" (how much skin shows through), one of ${single(GARMENT_SOCK_SHEERNESS_VALUES)}; "sockStyle", one of ${single(GARMENT_SOCK_STYLE_VALUES)}.`,
-    'Never output fit, silhouette, hemLandmark, sleeveLength, cuffLandmark or drape for items in the 袜子 group, and never output sockLength, sockSheerness or sockStyle for any other group. Shoes, hats, bags, glasses, scarves, ties and jewelry have no shape attributes: output only occluded / visibleParts when relevant.',
-    'Only include fit, silhouette, hemLandmark, sleeveLength, cuffLandmark, drape, sockLength, sockSheerness and sockStyle when that part of the garment is clearly visible enough to judge. Omit any attribute you cannot see; never guess typical proportions from the category. "layers" is the exception: it is an editable capability suggestion based on garment type, so still suggest it for tops and outerwear when the garment type is clear. An occluded inner garment usually has only layer/layers, occluded and visibleParts.',
+    `- For items in the 围巾 group only: "scarfLength" (where the hanging ends reach when the scarf hangs freely around the neck), one of ${single(GARMENT_SCARF_LENGTH_VALUES)}; "scarfWidth" (the width of the fabric), one of ${single(GARMENT_SCARF_WIDTH_VALUES)}.`,
+    `- For items in the 领带 group only: "tieWidth" (the width of the blade), one of ${single(GARMENT_TIE_WIDTH_VALUES)}; "tieLength" (where the tip ends when the knot sits at the collar), one of ${single(GARMENT_TIE_LENGTH_VALUES)}.`,
+    'Never output fit, silhouette, hemLandmark, sleeveLength, cuffLandmark or drape for items in the 袜子 group, and never output sockLength, sockSheerness or sockStyle for any other group. Never output scarfLength or scarfWidth for items outside the 围巾 group, and never output tieWidth or tieLength for items outside the 领带 group. Shoes, hats, bags, glasses and jewelry have no shape attributes: output only occluded / visibleParts when relevant.',
+    'Only include fit, silhouette, hemLandmark, sleeveLength, cuffLandmark, drape, sockLength, sockSheerness, sockStyle, scarfLength, scarfWidth, tieWidth and tieLength when that part of the garment is clearly visible enough to judge. Omit any attribute you cannot see; never guess typical proportions from the category. "layers" is the exception: it is an editable capability suggestion based on garment type, so still suggest it for tops and outerwear when the garment type is clear. An occluded inner garment usually has only layer/layers, occluded and visibleParts.',
+    'For a scarf or tie, give a length only when the hanging ends or the tie tip are visible enough to judge where they land: if the scarf is knotted, tucked, covered or cut off by the frame, omit "scarfLength"; if the tie tip is hidden or cut off by the frame, omit "tieLength". Width can be given whenever the fabric or blade is clearly visible.',
     'Example legwear item, only when sheer hosiery is actually visible: {"subcategory":"tights","color":"肉色","bbox":[320,420,680,920],"garmentAttributes":{"sockLength":"waist","sockSheerness":"sheer","sockStyle":"plain"}}.',
     'Also describe the main person\'s body pose/action in an "action" object:',
     '- "label": a short Chinese label for the pose, at most 12 characters (for example 侧身叉腰, 正面站立).',
     '- "prompt": one English pose instruction for an image editing model, under 30 words. Describe only the body posture: body orientation, arm and hand positions, leg stance, and head or gaze direction. Do NOT mention clothing, background, lighting, camera type, lens or framing, and do not describe actions that need furniture or props that are not visible in the photo.',
     '- If no person is visible in the photo, set both "label" and "prompt" to empty strings.',
+    'FINAL CHECK before writing the JSON: (1) if "legwearCheck"."hosiery" is not "none", "items" must contain that legwear item with its own bbox and sock attributes (sockLength, sockSheerness, sockStyle); (2) if the legs show any sheen, waistband, toe seam or fabric edge above the shoe, "legwearCheck"."hosiery" must not be "none"; (3) a legwear item\'s bbox covers the legs or feet it occupies.',
     'Reply with JSON only, no markdown, no explanation, in exactly this shape:',
-    '{"action":{"label":"侧身叉腰","prompt":"standing with the body angled 45 degrees to the left, right hand on hip, left arm relaxed, weight on the right leg, looking toward the camera"},"items":[{"subcategory":"knit","color":"米色","bbox":[100,180,900,640],"garmentAttributes":{"layer":2,"layers":[1,2],"fit":"loose","silhouette":"boxy","hemLandmark":"hip","sleeveLength":"long","cuffLandmark":"wrist","drape":"medium"}},{"subcategory":"shirt","color":"白色","bbox":[360,180,640,280],"garmentAttributes":{"layer":0,"occluded":true,"visibleParts":["collar","cuff"],"occlusionConfidence":"weak","occludedBy":"outerwear"}},{"subcategory":"outerwear","color":"藏青","bbox":[120,260,880,560],"garmentAttributes":{"layer":2,"layers":[1,2],"occluded":true,"occlusionConfidence":"strong","occludedBy":"scarf","visibleParts":["collar","sleeve","hem"],"silhouette":"boxy","hemLandmark":"hip"}}]}',
+    '{"action":{"label":"侧身叉腰","prompt":"standing with the body angled 45 degrees to the left, right hand on hip, left arm relaxed, weight on the right leg, looking toward the camera"},"legwearCheck":{"legsVisible":true,"hosiery":"tights","evidence":"even sheen and a waistband above the hem"},"items":[{"subcategory":"knit","color":"米色","bbox":[100,180,900,640],"garmentAttributes":{"layer":2,"layers":[1,2],"fit":"loose","silhouette":"boxy","hemLandmark":"hip","sleeveLength":"long","cuffLandmark":"wrist","drape":"medium"}},{"subcategory":"shirt","color":"白色","bbox":[360,180,640,280],"garmentAttributes":{"layer":0,"occluded":true,"visibleParts":["collar","cuff"],"occlusionConfidence":"weak","occludedBy":"outerwear"}},{"subcategory":"outerwear","color":"藏青","bbox":[120,260,880,560],"garmentAttributes":{"layer":2,"layers":[1,2],"occluded":true,"occlusionConfidence":"strong","occludedBy":"scarf","visibleParts":["collar","sleeve","hem"],"silhouette":"boxy","hemLandmark":"hip"}},{"subcategory":"tights","color":"肉色","bbox":[320,600,680,960],"garmentAttributes":{"sockLength":"waist","sockSheerness":"sheer","sockStyle":"plain"}}]}',
   ].join('\n');
 }
 
+/** 模型在输出顶层给出的腿部核查结果：腿上是否露出、看到什么袜类、依据。 */
+export interface VisionLegwearCheck {
+  legsVisible?: boolean;
+  hosiery?: string;
+  evidence?: string;
+}
+
+/** 宽松解析 legwearCheck：只保留类型正确的字段；没有任何有效字段时返回 undefined。 */
+export function parseLegwearCheck(raw: unknown): VisionLegwearCheck | undefined {
+  const record = asRecord(raw);
+  if (!record) return undefined;
+  const check: VisionLegwearCheck = {};
+  if (typeof record.legsVisible === 'boolean') check.legsVisible = record.legsVisible;
+  if (typeof record.hosiery === 'string') {
+    const hosiery = record.hosiery.trim().toLowerCase();
+    if (hosiery) check.hosiery = hosiery;
+  }
+  if (typeof record.evidence === 'string') {
+    const evidence = record.evidence.trim();
+    if (evidence) check.evidence = evidence.slice(0, 120);
+  }
+  return Object.keys(check).length > 0 ? check : undefined;
+}
+
 export type VisionOutputParse =
-  | { ok: true; items: unknown[]; action: VisionAction | null }
+  | { ok: true; items: unknown[]; action: VisionAction | null; legwearCheck?: VisionLegwearCheck }
   | { ok: false; error: string };
 
 function normalizeActionText(value: unknown): string {
@@ -146,7 +179,28 @@ export function parseVisionOutput(text: string): VisionOutputParse {
   if (!record || !Array.isArray(record.items)) {
     return { ok: false, error: '视觉模型返回的 JSON 缺少 items 数组' };
   }
-  return { ok: true, items: record.items, action: parseVisionAction(record.action) };
+  const legwearCheck = parseLegwearCheck(record.legwearCheck);
+  return {
+    ok: true,
+    items: record.items,
+    action: parseVisionAction(record.action),
+    ...(legwearCheck ? { legwearCheck } : {}),
+  };
+}
+
+/**
+ * 模型在 legwearCheck 里判断腿上有袜类、却没把它列进 items 时给一条核对提示；
+ * 已列出袜类、判断为 none、腿没露出来或 hosiery 不是袜类细分时不给提示。
+ */
+export function legwearAuditWarnings(
+  check: VisionLegwearCheck | undefined,
+  candidates: ReadonlyArray<{ category: Category | null }>,
+): string[] {
+  if (!check || check.legsVisible === false || !check.hosiery || check.hosiery === 'none') return [];
+  const legwear = findSubcategory(check.hosiery);
+  if (!legwear || legwear.category !== 'socks') return [];
+  if (candidates.some((candidate) => candidate.category === 'socks')) return [];
+  return [`识别提示：模型判断腿部穿着${legwear.name}，但没有列为单品，请核对是否漏了袜类`];
 }
 
 /**
@@ -543,7 +597,7 @@ export async function runWardrobeVisionParse(input: VisionParseInput): Promise<V
         result = { ...result, status: 'failed', error: parsed.error };
       } else {
         const plan = planVisionCandidates(parsed.items, width, height);
-        warnings = [...plan.warnings];
+        warnings = [...plan.warnings, ...legwearAuditWarnings(parsed.legwearCheck, plan.candidates)];
         action = parsed.action;
         for (const candidate of plan.candidates) {
           try {

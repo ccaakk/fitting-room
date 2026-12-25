@@ -21,7 +21,7 @@ test('buildVisionChatBody sends prompt and image data URL as OpenAI-compatible c
   assert.equal(body.model, 'gemini-2.5-flash');
   assert.deepEqual(body.response_format, { type: 'json_object' });
   assert.equal(body.temperature, 0);
-  assert.equal(body.max_tokens, 1500);
+  assert.equal(body.max_tokens, 3000);
   const messages = body.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
   assert.equal(messages.length, 1);
   assert.equal(messages[0]!.role, 'user');

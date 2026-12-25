@@ -17,12 +17,17 @@ export interface TryonJob {
   status: TryonJobStatus;
   startedAt: string;
   finishedAt?: string;
+  /** 多步试衣的当前步骤（1-based）；单步或尚未开始时没有。 */
+  progress?: { current: number; total: number };
   result?: TryonJobResult;
   error?: string;
 }
 
+/** 每步开始前上报进度。 */
+export type TryonJobProgress = (current: number, total: number) => void;
+
 /** 执行一次试衣；抛出的错误会被记到任务上（快照脱敏，原始错误留给同步接口重抛）。 */
-export type TryonJobRunner = () => Promise<TryonJobResult>;
+export type TryonJobRunner = (reportProgress: TryonJobProgress) => Promise<TryonJobResult>;
 
 /** 完成后的任务保留多久供前端拉取最终结果。 */
 export const TRYON_JOB_RETENTION_MS = 10 * 60_000;
@@ -90,7 +95,9 @@ export class TryonJobRegistry {
     done.catch(() => {});
     const entry: TryonJobEntry = { job, done, resolveDone, rejectDone };
     this.entries.set(ownerKey, entry);
-    void this.run(entry, runner);
+    void this.run(entry, runner, (current, total) => {
+      job.progress = { current, total };
+    });
     return snapshot(job);
   }
 
@@ -119,10 +126,14 @@ export class TryonJobRegistry {
     }
   }
 
-  private async run(entry: TryonJobEntry, runner: TryonJobRunner): Promise<void> {
+  private async run(
+    entry: TryonJobEntry,
+    runner: TryonJobRunner,
+    reportProgress: TryonJobProgress,
+  ): Promise<void> {
     const { job } = entry;
     try {
-      const result = await runner();
+      const result = await runner(reportProgress);
       job.result = result;
       job.status = 'succeeded';
       job.finishedAt = new Date(this.now()).toISOString();

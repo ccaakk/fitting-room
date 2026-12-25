@@ -27,7 +27,7 @@ import {
 } from '../src/providers/relay-media.ts';
 import type { TestCase } from '../src/types.ts';
 import type { AppConfig, RelayConfig } from '../src/config.ts';
-import { BAG_CARRY_VALUES, type BagCarryStyle } from '../src/garment-attributes.ts';
+import { BAG_CARRY_VALUES, SCARF_WEAR_VALUES, TIE_WEAR_VALUES, type BagCarryStyle, type GarmentAttributes, type ScarfWearStyle, type TieWearStyle } from '../src/garment-attributes.ts';
 import { BAG_CARRY_RULES, CARRY_EXCEPTIONS_MARKER } from '../src/providers/carry-exceptions.ts';
 
 const RELAY: RelayConfig = {
@@ -923,7 +923,7 @@ test('relay prompt replaces prose overrides with a blueprint sheet block', () =>
   assert.match(prompt, /the body diagram, guide lines or any text/);
   assert.match(prompt, /Image 3 is the outline guide for Image 2 \(a beige knitwear\)/);
   assert.match(prompt, /Image 3 is a shape blueprint, not a garment\./);
-  assert.match(prompt, /fit each garment to the silhouette in its blueprint image/i);
+  assert.match(prompt, /fit each garment that has a blueprint image to the silhouette in its blueprint image/i);
   assert.match(prompt, /Natural gathering, folds, wrinkles/);
   // 蓝图模式下仍保留逐字段的版型/垂坠文字，不只剩属性短语。
   assert.match(prompt, /GARMENT SHAPE AND DRAPE/);
@@ -960,6 +960,111 @@ test('relay prompt forces an unusually long blueprint hem (mid-calf hoodie) over
   assert.ok(fitIndex > 0 && garmentListIndex > fitIndex);
   assert.doesNotMatch(prompt, /overrides the reference photo/);
   assert.doesNotMatch(prompt, /GARMENT FIT AND SHAPE — HIGHEST PRIORITY/);
+});
+
+test('relay prompt follows the selected scarf and tie wear styles', () => {
+  const scarfCase = (scarfWear?: ScarfWearStyle, options: { subcategory?: string; attributes?: GarmentAttributes } = {}) =>
+    buildRelayPrompt(makeCase({
+      garmentImages: [{
+        asset: { url: 'https://example.com/scarf.jpg' },
+        categories: ['scarves'],
+        ...(options.subcategory ? { subcategory: options.subcategory } : {}),
+        detail: 'a grey scarf',
+        ...(options.attributes ? { garmentAttributes: options.attributes } : {}),
+        ...(scarfWear ? { scarfWear } : {}),
+      }],
+    }));
+
+  const scarfSentences: Record<ScarfWearStyle, RegExp> = {
+    draped: /around the back of the person's neck with both ends hanging naturally down the front of the chest, one on each side/,
+    looped: /Wrap this scarf once around the person's neck so it forms a single loop, with both ends hanging down the front of the chest/,
+    knotted: /tie the two ends together in one simple knot at the front of the neck near the collarbone, with both ends hanging down from the knot/,
+    shawl: /Drape this scarf over the person's shoulders so it covers both shoulders and the upper back, with the two ends hanging down at the sides of the body/,
+  };
+  const naturalScarf = scarfCase();
+  assert.match(naturalScarf, /around the person's neck over the existing clothing/);
+  assert.doesNotMatch(naturalScarf, /It sits on top of all clothing/);
+  for (const style of SCARF_WEAR_VALUES) {
+    const prompt = scarfCase(style);
+    assert.match(prompt, scarfSentences[style], style);
+    assert.match(prompt, /It sits on top of all clothing, including any coat or outerwear, with its ends lying over the outer layer/);
+    assert.match(prompt, /keep the person's pose, arms, hands and the rest of the outfit unchanged/);
+    assert.doesNotMatch(prompt, new RegExp(CARRY_EXCEPTIONS_MARKER));
+  }
+  // 披肩细分用 shawl 名词；穿法选项不做细分限制。
+  assert.match(scarfCase('shawl', { subcategory: 'shawl' }), /Drape this shawl over the person's shoulders/);
+  // 尺寸短语和形状句同时进入提示词。
+  const sizedScarf = scarfCase('looped', { attributes: { scarfLength: 'knee', scarfWidth: 'wide' } });
+  assert.match(sizedScarf, /GARMENT FIT AND SHAPE — HIGHEST PRIORITY/);
+  assert.match(sizedScarf, /worn hanging freely from the neck, its ends reach the knee/);
+  assert.match(sizedScarf, /It is a wide scarf, clearly wider than an open hand/);
+
+  const tieCase = (tieWear?: TieWearStyle, attributes?: GarmentAttributes) =>
+    buildRelayPrompt(makeCase({
+      garmentImages: [{
+        asset: { url: 'https://example.com/tie.jpg' },
+        categories: ['ties'],
+        detail: 'a navy tie',
+        ...(attributes ? { garmentAttributes: attributes } : {}),
+        ...(tieWear ? { tieWear } : {}),
+      }],
+    }));
+  const naturalTie = tieCase();
+  assert.match(naturalTie, /knot at the shirt collar/);
+  assert.doesNotMatch(naturalTie, /worn under any coat, jacket or scarf/);
+  const tieSentences: Record<TieWearStyle, RegExp> = {
+    classic: /shirt collar fully buttoned at the top and the knot snug against the collar, centred/,
+    loose: /top shirt button undone and the collar open; slide the knot about 2-3 cm down from the collar/,
+  };
+  for (const style of TIE_WEAR_VALUES) {
+    const prompt = tieCase(style);
+    assert.match(prompt, tieSentences[style], style);
+    assert.match(prompt, /It is worn under any coat, jacket or scarf; never draw the tie over an outer layer\. If an outer layer is closed, the tie stays hidden underneath it/);
+    assert.doesNotMatch(prompt, new RegExp(CARRY_EXCEPTIONS_MARKER));
+  }
+  const looseLongTie = tieCase('loose', { tieWidth: 'skinny', tieLength: 'long' });
+  assert.match(looseLongTie, /2-3 cm lower/);
+  assert.match(looseLongTie, /tip ends below the waistband/);
+  assert.match(looseLongTie, /a skinny tie: a narrow blade/);
+});
+
+test('relay prompt separates text-only shape requirements from blueprint garments', () => {
+  const testCase = makeCase({
+    mode: 'outfit',
+    garmentImages: [
+      {
+        asset: { url: 'https://example.com/coat.jpg' },
+        categories: ['outwear'],
+        detail: 'a black coat',
+        garmentAttributes: { fit: 'loose', hemLandmark: 'hip' },
+      },
+      {
+        asset: { url: 'https://example.com/scarf.jpg' },
+        categories: ['scarves'],
+        subcategory: 'scarf',
+        detail: 'a grey scarf, ends reach the knee, wide width',
+        garmentAttributes: { scarfLength: 'knee', scarfWidth: 'wide' },
+        scarfWear: 'draped',
+      },
+    ],
+  });
+  const prompt = buildRelayPrompt(testCase, makeShapeContext([0]));
+  assert.match(prompt, /GARMENT SHAPE AND DRAPE/);
+  assert.match(
+    prompt,
+    /ADDITIONAL SHAPE REQUIREMENTS — text-only, for items without a blueprint\. These override the width, length and proportions visible in their reference photos:/,
+  );
+  assert.match(prompt, /Items without a blueprint image \(accessories such as scarves and ties, and legwear\) have no blueprint to follow/);
+  assert.doesNotMatch(prompt, /GARMENT FIT AND SHAPE — HIGHEST PRIORITY/);
+  const drapeStart = prompt.indexOf('GARMENT SHAPE AND DRAPE');
+  const additionalStart = prompt.indexOf('ADDITIONAL SHAPE REQUIREMENTS');
+  assert.ok(drapeStart > 0 && additionalStart > drapeStart);
+  const drapeBlock = prompt.slice(drapeStart, additionalStart);
+  assert.match(drapeBlock, /Image 2 \(a black coat\)/);
+  assert.doesNotMatch(drapeBlock, /Image 3/);
+  const additionalBlock = prompt.slice(additionalStart);
+  assert.match(additionalBlock, /Image 3 \(a grey scarf, ends reach the knee, wide width\): .*ends reach the knee/);
+  assert.doesNotMatch(additionalBlock, /Image 2 \(a black coat\)/);
 });
 
 

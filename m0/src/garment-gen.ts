@@ -156,6 +156,8 @@ export function buildGarmentPrompt(
   const detail = describeGarmentDetail(subcategory, color);
   const shape = describeGarmentShapeInstructionsEn(attributes);
   const category = findSubcategory(subcategory)?.category;
+  // 围巾 / 领带只谈尺寸与宽度，不提肩缝、袖长、下摆这类上衣措辞。
+  const accessoryShape = category === 'scarves' || category === 'ties';
   const occluded = canReconstructOccludedGarment(attributes, category);
   const visibleParts = describeVisiblePartsEn(attributes?.visibleParts);
   const occluder = occluded ? occluderReferenceEn(attributes) : '';
@@ -183,12 +185,20 @@ export function buildGarmentPrompt(
         ]
       : []),
     shape.length > 0
-      ? [
-          "GARMENT FIT AND SHAPE — HIGHEST PRIORITY. This description is authoritative and overrides the cut visible in Image 1: reshape the garment's silhouette, width, length, shoulder seam position, sleeve length, cuff position and hem landing to match it, even where the photo shows a different cut.",
-          ...shape,
-          'The resulting shape must be clearly visible in the product photo.',
-        ].join(' ')
-      : 'Preserve the real cut and proportions seen in Image 1: the same width, length, shoulder seam position, sleeve length, cuff position and hem landing. Do not slim, taper, lengthen, shorten, crop, flare or reshape it into a more standard or flattering product silhouette. A garment that looks loose, boxy, short or asymmetric must stay that way.',
+      ? accessoryShape
+        ? [
+            'GARMENT SIZE AND PROPORTIONS — HIGHEST PRIORITY. This description is authoritative and overrides the width and length visible in Image 1: draw the item at the width and length described below, even where the photo appears different.',
+            ...shape,
+            'The resulting width and length must be clearly visible in the product photo.',
+          ].join(' ')
+        : [
+            "GARMENT FIT AND SHAPE — HIGHEST PRIORITY. This description is authoritative and overrides the cut visible in Image 1: reshape the garment's silhouette, width, length, shoulder seam position, sleeve length, cuff position and hem landing to match it, even where the photo shows a different cut.",
+            ...shape,
+            'The resulting shape must be clearly visible in the product photo.',
+          ].join(' ')
+      : accessoryShape
+        ? 'Preserve the real size and proportions seen in Image 1: the same width and length. Do not shorten, lengthen, widen or reshape it into a more standard or flattering product silhouette.'
+        : 'Preserve the real cut and proportions seen in Image 1: the same width, length, shoulder seam position, sleeve length, cuff position and hem landing. Do not slim, taper, lengthen, shorten, crop, flare or reshape it into a more standard or flattering product silhouette. A garment that looks loose, boxy, short or asymmetric must stay that way.',
     ...(occluded
       ? [
           'The garment covering it is NOT part of this garment. Never copy the covering garment\'s colour, knit or fabric texture, collar, cuffs or shape; the result must be this garment itself, not the covering garment or a hybrid.',

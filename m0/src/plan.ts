@@ -2,7 +2,15 @@ import { preflightAssets, type AssetSourceOptions } from './assets.ts';
 import type { AppConfig } from './config.ts';
 import { estimateAidgeCost, planAidge } from './providers/aidge.ts';
 import { estimateBailianCost, planBailian } from './providers/bailian.ts';
-import { estimateRelayCost, planRelay } from './providers/relay-media.ts';
+import { buildRelayImageLayout, estimateRelayCost, planRelay } from './providers/relay-media.ts';
+import {
+  buildStageCase,
+  continuationContext,
+  planRelayStages,
+  type RelayContinuationContext,
+  type RelayStageChain,
+  type RelayStagePlan,
+} from './providers/relay-stages.ts';
 import type { AssetMap, TestCase } from './types.ts';
 
 export interface CasePlan {
@@ -48,6 +56,56 @@ export function planCase(
   }
 
   return { testCase, estimatedCostCny, summary, errors };
+}
+
+export interface TryonChainStagePlan {
+  stage: RelayStagePlan;
+  plan: CasePlan;
+  continuation?: RelayContinuationContext;
+}
+
+export interface TryonChainPlan {
+  testCase: TestCase;
+  assets: AssetMap;
+  stages: TryonChainStagePlan[];
+  totalEstimatedCostCny: number;
+  split: boolean;
+  chain: RelayStageChain;
+}
+
+/**
+ * 规划一次网页试衣：完整参考图 <=16 时就是单步；超过时按依赖顺序拆成多步，
+ * 每一步单独做凭证/用例预检，费用按步数累加。
+ */
+export function planTryonChain(
+  testCase: TestCase,
+  assets: AssetMap,
+  config: AppConfig,
+  assetOptions: AssetSourceOptions = {},
+): TryonChainPlan {
+  const chain = planRelayStages(testCase);
+  const stages = chain.stages.map((stage, index): TryonChainStagePlan => {
+    const stageCase = buildStageCase(testCase, stage);
+    const plan = planCase(stageCase, assets, config, assetOptions);
+    try {
+      buildRelayImageLayout(stageCase, stage.blueprintIndexes);
+    } catch (error) {
+      plan.errors.push((error as Error).message);
+    }
+    return {
+      stage,
+      plan,
+      ...(index > 0 ? { continuation: continuationContext(testCase, chain, index) } : {}),
+    };
+  });
+  return {
+    testCase,
+    assets,
+    stages,
+    totalEstimatedCostCny: stages.reduce((sum, stage) => sum + stage.plan.estimatedCostCny, 0),
+    split: chain.split,
+    chain,
+  };
 }
 
 export function formatCaseLine(plan: CasePlan): string {

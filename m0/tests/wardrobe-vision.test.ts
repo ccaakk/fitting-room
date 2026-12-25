@@ -12,6 +12,8 @@ import type { PoseRunRecord, RunRecord, WardrobeRunRecord } from '../src/types.t
 import {
   buildVisionPrompt,
   cropCandidate,
+  legwearAuditWarnings,
+  parseLegwearCheck,
   parseVisionOutput,
   planVisionCandidates,
   resolveBbox,
@@ -112,6 +114,42 @@ test('parseVisionOutput extracts a normalized pose action and tolerates missing 
   assert.equal(long.ok, true);
   assert.equal(long.ok && long.action?.label.length, 20);
   assert.equal(long.ok && long.action?.prompt.length, 200);
+});
+
+test('parseVisionOutput extracts the legwear check and tolerates missing or malformed values', () => {
+  const parsed = parseVisionOutput(
+    JSON.stringify({
+      legwearCheck: { legsVisible: true, hosiery: ' Tights ', evidence: ' even sheen ' },
+      items: [],
+    }),
+  );
+  assert.equal(parsed.ok, true);
+  assert.deepEqual(parsed.ok && parsed.legwearCheck, {
+    legsVisible: true,
+    hosiery: 'tights',
+    evidence: 'even sheen',
+  });
+
+  const missing = parseVisionOutput('{"items":[]}');
+  assert.equal(missing.ok && missing.legwearCheck, undefined);
+
+  const malformed = parseVisionOutput('{"legwearCheck":"tights","items":[]}');
+  assert.equal(malformed.ok && malformed.legwearCheck, undefined);
+
+  assert.deepEqual(parseLegwearCheck({ legsVisible: false, hosiery: 7 }), { legsVisible: false });
+  assert.equal(parseLegwearCheck(null), undefined);
+});
+
+test('legwearAuditWarnings warns only when hosiery is judged present but no legwear candidate exists', () => {
+  const candidates = [{ category: 'bottoms' as const }];
+  assert.deepEqual(legwearAuditWarnings({ legsVisible: true, hosiery: 'tights' }, candidates), [
+    '识别提示：模型判断腿部穿着连裤袜，但没有列为单品，请核对是否漏了袜类',
+  ]);
+  assert.deepEqual(legwearAuditWarnings({ legsVisible: true, hosiery: 'tights' }, [{ category: 'socks' }]), []);
+  assert.deepEqual(legwearAuditWarnings({ legsVisible: true, hosiery: 'none' }, candidates), []);
+  assert.deepEqual(legwearAuditWarnings({ legsVisible: false, hosiery: 'tights' }, candidates), []);
+  assert.deepEqual(legwearAuditWarnings({ legsVisible: true, hosiery: 'not-a-subcategory' }, candidates), []);
+  assert.deepEqual(legwearAuditWarnings(undefined, candidates), []);
 });
 
 test('resolveBbox converts normalized coordinates to pixels with padding and bounds', () => {
@@ -225,7 +263,46 @@ test('vision prompt asks for occluded inner layers and real fit attributes', () 
   assert.match(prompt, /stockings \(丝袜 \/ stockings\), tights \(连裤袜 \/ tights\)/);
   assert.match(prompt, /"sockLength".*"sockSheerness".*"sockStyle"/);
   assert.match(prompt, /"sockLength":"waist","sockSheerness":"sheer","sockStyle":"plain"/);
-  assert.match(prompt, /Shoes, hats, bags, glasses, scarves, ties and jewelry have no shape attributes/);
+  assert.match(prompt, /Shoes, hats, bags, glasses and jewelry have no shape attributes/);
+});
+
+test('vision prompt requires a legwear audit and shows legwear in the output example', () => {
+  const prompt = buildVisionPrompt();
+  assert.match(prompt, /LEGWEAR AUDIT — required before you answer/);
+  assert.match(
+    prompt,
+    /top-level "legwearCheck" object: \{"legsVisible": true or false, "hosiery": "none" or the subcategory id of the legwear you see/,
+  );
+  assert.match(
+    prompt,
+    /judge by sheen, evenness of tone, a waistband, a reinforced toe seam or a fabric edge above the shoe, not by colour contrast alone/,
+  );
+  assert.match(prompt, /use 肉色 or 裸色 for skin-toned hosiery/);
+  assert.match(prompt, /FINAL CHECK before writing the JSON/);
+  assert.match(prompt, /"legwearCheck":\{"legsVisible":true,"hosiery":"tights"/);
+  assert.match(
+    prompt,
+    /"subcategory":"tights","color":"肉色","bbox":\[320,600,680,960\],"garmentAttributes":\{"sockLength":"waist","sockSheerness":"sheer","sockStyle":"plain"\}/,
+  );
+});
+
+test('vision prompt asks for scarf and tie size attributes only within their groups', () => {
+  const prompt = buildVisionPrompt();
+  assert.match(
+    prompt,
+    /For items in the 围巾 group only: "scarfLength" \(where the hanging ends reach when the scarf hangs freely around the neck\), one of "neck", "chest", "waist", "hip", "knee", "ankle", "floor"; "scarfWidth" \(the width of the fabric\), one of "narrow", "medium", "wide", "oversized"/,
+  );
+  assert.match(
+    prompt,
+    /For items in the 领带 group only: "tieWidth" \(the width of the blade\), one of "skinny", "standard", "wide"; "tieLength" \(where the tip ends when the knot sits at the collar\), one of "short", "standard", "long"/,
+  );
+  assert.match(prompt, /Never output scarfLength or scarfWidth for items outside the 围巾 group, and never output tieWidth or tieLength for items outside the 领带 group/);
+  assert.match(prompt, /sockStyle, scarfLength, scarfWidth, tieWidth and tieLength when that part of the garment is clearly visible enough to judge/);
+  assert.match(
+    prompt,
+    /if the scarf is knotted, tucked, covered or cut off by the frame, omit "scarfLength"; if the tie tip is hidden or cut off by the frame, omit "tieLength"/,
+  );
+  assert.match(prompt, /Width can be given whenever the fabric or blade is clearly visible/);
 });
 
 test('vision prompt requires strong evidence for occluded outerwear and bottoms and records the occluder', () => {
@@ -404,11 +481,23 @@ test('planVisionCandidates filters attributes by the resolved category', () => {
         bbox: [100, 50, 300, 200],
         garmentAttributes: { fit: 'loose', sockLength: 'ankle' },
       },
+      {
+        subcategory: 'scarf',
+        color: '灰色',
+        bbox: [300, 100, 700, 500],
+        garmentAttributes: { scarfLength: 'knee', scarfWidth: 'wide', fit: 'loose', tieWidth: 'wide' },
+      },
+      {
+        subcategory: 'tie',
+        color: '藏青',
+        bbox: [400, 100, 600, 400],
+        garmentAttributes: { tieWidth: 'skinny', tieLength: 'long', sockLength: 'ankle', scarfLength: 'hip' },
+      },
     ],
     1000,
     1000,
   );
-  assert.equal(plan.candidates.length, 2);
+  assert.equal(plan.candidates.length, 4);
   assert.deepEqual(plan.candidates[0]!.garmentAttributes, {
     sockLength: 'waist',
     sockSheerness: 'sheer',
@@ -416,6 +505,9 @@ test('planVisionCandidates filters attributes by the resolved category', () => {
   });
   // 帽子没有版型字段：不适用字段全部丢掉，属性变空。
   assert.equal(plan.candidates[1]!.garmentAttributes, undefined);
+  // 围巾只保留围巾尺寸，领带只保留领带尺寸。
+  assert.deepEqual(plan.candidates[2]!.garmentAttributes, { scarfLength: 'knee', scarfWidth: 'wide' });
+  assert.deepEqual(plan.candidates[3]!.garmentAttributes, { tieWidth: 'skinny', tieLength: 'long' });
 });
 
 test('planVisionCandidates keeps suggested layer capability', () => {
@@ -747,4 +839,51 @@ test('vision prompt handles socks layered over hosiery and keeps both candidates
   assert.deepEqual(planned.candidates.map((candidate) => candidate.subcategory), ['tights', 'socks']);
   assert.equal(planned.candidates[0]!.category, 'socks');
   assert.equal(planned.candidates[1]!.category, 'socks');
+});
+
+test('vision parse warns when the legwear check reports hosiery that was not listed as an item', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-vision-legwear-'));
+  try {
+    const run = async (payload: unknown) =>
+      runWardrobeVisionParse({
+        image: await flatJpeg(600, 800),
+        config: makeConfig(),
+        runsDir: dir,
+        recordLedger: () => {},
+        execute: async (): Promise<ChatCompletionResult> => ({
+          status: 'succeeded',
+          totalLatencyMs: 5,
+          content: JSON.stringify(payload),
+        }),
+      });
+
+    const missed = await run({
+      legwearCheck: { legsVisible: true, hosiery: 'tights', evidence: 'even sheen above the shoes' },
+      items: [{ subcategory: 'dress', color: '黑色', bbox: [100, 100, 900, 900] }],
+    });
+    assert.equal(missed.record.status, 'succeeded');
+    assert.match(missed.warnings.join('\n'), /模型判断腿部穿着连裤袜，但没有列为单品/);
+
+    const listed = await run({
+      legwearCheck: { legsVisible: true, hosiery: 'tights', evidence: 'even sheen above the shoes' },
+      items: [
+        { subcategory: 'dress', color: '黑色', bbox: [100, 100, 900, 600] },
+        {
+          subcategory: 'tights',
+          color: '肉色',
+          bbox: [200, 600, 800, 950],
+          garmentAttributes: { sockLength: 'waist', sockSheerness: 'sheer', sockStyle: 'plain' },
+        },
+      ],
+    });
+    assert.doesNotMatch(listed.warnings.join('\n'), /模型判断腿部穿着/);
+
+    const bare = await run({
+      legwearCheck: { legsVisible: true, hosiery: 'none' },
+      items: [{ subcategory: 'dress', color: '黑色', bbox: [100, 100, 900, 900] }],
+    });
+    assert.doesNotMatch(bare.warnings.join('\n'), /模型判断腿部穿着/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -43,6 +43,34 @@ export async function normalizeUploadImage(input: Buffer): Promise<Buffer> {
   return normalizeToJpeg(input, UPLOAD_MAX_EDGE);
 }
 
+/**
+ * 多步试衣的中间结果作为下一步 Image 1 前的规范化：不限制输入大小（生成结果可能是大 PNG），
+ * 统一成 2048 长边 JPEG，保证下一步满足单张 10MB 和总 Base64 限制。
+ */
+export async function normalizeChainBaseImage(input: Buffer): Promise<Buffer> {
+  if (input.length === 0) throw new Error('上一步生成结果为空');
+  let output: Buffer;
+  try {
+    output = await sharp(input)
+      .rotate()
+      .resize({
+        width: UPLOAD_MAX_EDGE,
+        height: UPLOAD_MAX_EDGE,
+        fit: 'inside',
+        withoutEnlargement: true,
+      })
+      .flatten({ background: '#ffffff' })
+      .jpeg({ quality: 90, mozjpeg: true })
+      .toBuffer();
+  } catch {
+    throw new Error('上一步生成结果不是可识别的图片');
+  }
+  if (output.length > UPLOAD_MAX_BYTES) {
+    throw new Error('上一步生成结果规范化后仍超过 10MB');
+  }
+  return output;
+}
+
 /** 生成结果图规范化：与上传图相同流程，但长边上限放到 4096，避免把 2K 结果压回 2048。 */
 export async function normalizeResultImage(input: Buffer): Promise<Buffer> {
   return normalizeToJpeg(input, RESULT_MAX_EDGE);

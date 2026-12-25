@@ -2139,6 +2139,82 @@ test('tryon jobs are isolated per hosted user and reject over-cap submissions up
   }
 });
 
+test('hosted quota preflight counts the whole multi-stage chain before the first step', async () => {
+  let chainCalls = 0;
+  let seenTotal = 0;
+  const extraDeps = {
+    executeTryonChain: async (chain: { totalEstimatedCostCny: number; stages: unknown[] }): Promise<RunRecord> => {
+      chainCalls += 1;
+      seenTotal = chain.totalEstimatedCostCny;
+      const runId = 'hosted-chain-1';
+      const now = new Date().toISOString();
+      return {
+        kind: 'tryon',
+        runId,
+        caseId: 'hosted-chain-case',
+        provider: 'relay',
+        mode: 'outfit',
+        startedAt: now,
+        finishedAt: now,
+        durationMs: 1,
+        status: 'succeeded',
+        estimatedCostCny: chain.totalEstimatedCostCny,
+        estimatedSummary: '托管链式试衣',
+        stageCount: chain.stages.length,
+        resultFile: `runs/${runId}/result.jpg`,
+      };
+    },
+  };
+  const ctx = await startHosted({ extraDeps });
+  try {
+    const adminCookie = await login(ctx.port, 'admin', 'admin-password-1');
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const selections = [];
+    for (let index = 0; index < 9; index += 1) {
+      const created = await call(ctx.port, 'POST', '/api/wardrobe', {
+        cookie: aliceCookie,
+        body: {
+          subcategory: 'tshirt',
+          color: `颜色${index}`,
+          garmentAttributes: { fit: 'regular' },
+          images: { front: await jpegDataUrl('#336699') },
+        },
+      });
+      assert.equal(created.status, 200, JSON.stringify(created.json));
+      selections.push({ itemId: created.json.item.id, variantId: created.json.item.variants[0].id });
+    }
+
+    // 单步约 ¥0.05；两步合计 ¥0.10。额度 ¥0.07 时必须在第一步前整单拒绝。
+    const cap = await call(ctx.port, 'PATCH', `/api/admin/users/${ctx.aliceId}`, {
+      cookie: adminCookie,
+      body: { monthlyCapCny: 0.07 },
+    });
+    assert.equal(cap.status, 200);
+    const overCap = await call(ctx.port, 'POST', '/api/tryon-jobs', {
+      cookie: aliceCookie,
+      body: { personId: 'modelFemale', wardrobeSelections: selections },
+    });
+    assert.equal(overCap.status, 403, JSON.stringify(overCap.json));
+    assert.match(overCap.json.error, /本月额度不足/);
+    assert.equal(chainCalls, 0);
+
+    const raised = await call(ctx.port, 'PATCH', `/api/admin/users/${ctx.aliceId}`, {
+      cookie: adminCookie,
+      body: { monthlyCapCny: 1 },
+    });
+    assert.equal(raised.status, 200);
+    const started = await call(ctx.port, 'POST', '/api/tryon-jobs', {
+      cookie: aliceCookie,
+      body: { personId: 'modelFemale', wardrobeSelections: selections },
+    });
+    assert.equal(started.status, 200, JSON.stringify(started.json));
+    assert.equal(chainCalls, 1);
+    assert.equal(seenTotal, 0.1);
+  } finally {
+    await ctx.close();
+  }
+});
+
 test('hosted server shares the admin vision model and scopes photo parsing per user', async () => {
   const seen: Array<{ visionModel?: string; runsDir?: string; hasRecorder: boolean }> = [];
   const ctx = await startHosted({

@@ -8,11 +8,14 @@ import {
   type GarmentVisiblePart,
   type BagCarryStyle,
   type OuterwearWearStyle,
+  type ScarfWearStyle,
+  type TieWearStyle,
 } from '../garment-attributes.ts';
 import { asRecord, describeError, errorSnippet, HttpError, requestJson, sleep } from '../http.ts';
 import type { ProviderRunResult, TestCase } from '../types.ts';
 import { buildShapeBlueprint, buildShapeBlueprintSheet } from '../garment-shape-spec.ts';
 import { BAG_CARRY_RULES, collectCarryExceptions, renderCarryExceptions } from './carry-exceptions.ts';
+import { RELAY_MAX_GARMENTS, RELAY_MAX_IMAGES, type RelayContinuationContext } from './relay-stages.ts';
 
 export const RELAY_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export const RELAY_MAX_TOTAL_BASE64_BYTES = 30 * 1024 * 1024;
@@ -21,8 +24,7 @@ export const RELAY_MAX_BODY_BYTES = 50 * 1024 * 1024;
  * 中转参考图总上限：1 姿势人物图 + 最多 9 张单品照 + 每件衣服/裤子一张版型蓝图 + 1 张身份原图。
  * 单品照上限单独固定为 9，不因姿势图 / 蓝图 / 原图占位而减少；蓝图名额再按 16 张上限滚动计算。
  */
-export const RELAY_MAX_IMAGES = 16;
-export const RELAY_MAX_GARMENTS = 9;
+export { RELAY_MAX_GARMENTS, RELAY_MAX_IMAGES };
 
 export interface RelayImage {
   label: string;
@@ -98,6 +100,44 @@ export interface RelayShapeContext {
 export interface RelayShapePreparation {
   context?: RelayShapeContext;
   skipped?: 'no-capacity';
+}
+
+/** 按规划好的下标生成蓝图；不做“放不下就丢”的截断，容量不足直接抛错。 */
+export async function prepareRelayStageShape(
+  testCase: TestCase,
+  blueprintGarmentIndexes: number[],
+): Promise<RelayShapePreparation> {
+  const candidates: Array<{ garmentIndex: number; signature: string; png: Buffer }> = [];
+  for (const index of blueprintGarmentIndexes) {
+    if (!Number.isInteger(index) || index < 0 || index >= testCase.garmentImages.length) {
+      fail(`版型蓝图的单品序号 ${index} 超出范围`);
+    }
+    const garment = testCase.garmentImages[index]!;
+    const blueprint = await buildShapeBlueprint({
+      categories: garment.categories,
+      attributes: garment.garmentAttributes,
+    });
+    if (!blueprint) continue;
+    candidates.push({ garmentIndex: index, signature: blueprint.signature, png: blueprint.png });
+  }
+  if (candidates.length === 0) return {};
+  const layout = buildRelayImageLayout(testCase, candidates.map((candidate) => candidate.garmentIndex));
+  const panels: RelayShapePanel[] = candidates.map((candidate) => ({
+    imageNo: layout.blueprintImageNos[candidate.garmentIndex]!,
+    garmentImageNo: candidate.garmentIndex + 2,
+    garmentIndex: candidate.garmentIndex,
+    signature: candidate.signature,
+    png: candidate.png,
+  }));
+  const png = await buildShapeBlueprintSheet(
+    panels.map((panel, index) => ({ key: String.fromCharCode(65 + index), png: panel.png })),
+  );
+  return {
+    context: {
+      sheet: { png, signature: panels.map((panel) => panel.signature).join('+') },
+      panels,
+    },
+  };
 }
 
 /** 按单品顺序给最多 `slots` 件衣服/裤子生成蓝图；配饰/袜子不会产生蓝图。 */
@@ -297,6 +337,57 @@ function bagCarryLine(
   return `Image ${imageNo}: ${detail ?? 'a bag'}. Apply the ${BAG_CARRY_RULES[style].title} instruction for Image ${imageNo} in CARRY EXCEPTIONS. Keep the bag's color, shape and details exact. Do not add other bags or props.`;
 }
 
+/** 围巾 / 披肩的穿法说明；围巾永远在最外层，不要求打开外套。 */
+const SCARF_WEAR_INSTRUCTIONS: Record<ScarfWearStyle, (piece: string) => string> = {
+  draped: (piece) =>
+    `Put this ${piece} around the back of the person's neck with both ends hanging naturally down the front of the chest, one on each side. Do not loop it around the neck, cross the ends or tie them.`,
+  looped: (piece) =>
+    `Wrap this ${piece} once around the person's neck so it forms a single loop, with both ends hanging down the front of the chest. Keep it to one turn, not a thick coil, and do not tie the ends.`,
+  knotted: (piece) =>
+    `Put this ${piece} around the person's neck and tie the two ends together in one simple knot at the front of the neck near the collarbone, with both ends hanging down from the knot. Do not tie a bow or add a decorative knot.`,
+  shawl: (piece) =>
+    `Drape this ${piece} over the person's shoulders so it covers both shoulders and the upper back, with the two ends hanging down at the sides of the body. Do not put the arms through it and do not wrap it around the neck.`,
+};
+
+const SCARF_WEAR_SUFFIX =
+  "It sits on top of all clothing, including any coat or outerwear, with its ends lying over the outer layer. Match its color, pattern, and its width and length where described, and keep the person's pose, arms, hands and the rest of the outfit unchanged.";
+
+/** 领带系法说明；领带在衬衫之上、外套和围巾之下，外层扣上时自然被遮住。 */
+const TIE_WEAR_INSTRUCTIONS: Record<TieWearStyle, string> = {
+  classic:
+    "Put this tie around the person's neck with the shirt collar fully buttoned at the top and the knot snug against the collar, centred; the blade hangs straight down the centre front over the shirt. The tip ends at the waistband unless the tie's described length places it higher or lower.",
+  loose:
+    "Put this tie around the person's neck with the top shirt button undone and the collar open; slide the knot about 2-3 cm down from the collar so a small gap shows at the throat, let the blade hang slightly loose, and allow it to sit slightly off-centre. The tip sits about 2-3 cm lower than the tie's length landmark; for a standard-length tie that is slightly below the waistband.",
+};
+
+const TIE_WEAR_SUFFIX =
+  "It is worn under any coat, jacket or scarf; never draw the tie over an outer layer. If an outer layer is closed, the tie stays hidden underneath it. Match its color, pattern, and its width and length where described, and keep the person's pose and the rest of the outfit unchanged.";
+
+function scarfWearLine(
+  garment: TestCase['garmentImages'][number],
+  imageNo: number,
+  detail: string | undefined,
+): string {
+  const piece = garment.subcategory === 'shawl' ? 'shawl' : 'scarf';
+  const instruction = garment.scarfWear ? SCARF_WEAR_INSTRUCTIONS[garment.scarfWear] : undefined;
+  if (!instruction) {
+    return `Image ${imageNo}: ${detail ?? 'a scarf'}. Put this scarf around the person's neck over the existing clothing, matching its color, pattern and details. Keep the rest of the outfit unchanged.`;
+  }
+  return `Image ${imageNo}: ${detail ?? `a ${piece}`}. ${instruction(piece)} ${SCARF_WEAR_SUFFIX}`;
+}
+
+function tieWearLine(
+  garment: TestCase['garmentImages'][number],
+  imageNo: number,
+  detail: string | undefined,
+): string {
+  const instruction = garment.tieWear ? TIE_WEAR_INSTRUCTIONS[garment.tieWear] : undefined;
+  if (!instruction) {
+    return `Image ${imageNo}: ${detail ?? 'a tie'}. Put this tie around the person's neck with the knot at the shirt collar and the blade hanging down the front over the existing top, matching its color, pattern and width. Keep the rest of the outfit unchanged.`;
+  }
+  return `Image ${imageNo}: ${detail ?? 'a tie'}. ${instruction} ${TIE_WEAR_SUFFIX}`;
+}
+
 function layeredGarmentLine(
   garment: TestCase['garmentImages'][number],
   imageNo: number,
@@ -402,10 +493,10 @@ function describeGarmentBase(
     return `Image ${imageNo}: ${detail ?? 'a piece of jewelry'}. Have the person wear this jewelry in its natural place (necklace around the neck, earrings on the ears), matching its color and size. Keep the person's clothing unchanged.`;
   }
   if (has('scarves')) {
-    return `Image ${imageNo}: ${detail ?? 'a scarf'}. Put this scarf around the person's neck over the existing clothing, matching its color, pattern and details. Keep the rest of the outfit unchanged.`;
+    return scarfWearLine(garment, imageNo, detail);
   }
   if (has('ties')) {
-    return `Image ${imageNo}: ${detail ?? 'a tie'}. Put this tie around the person's neck with the knot at the shirt collar and the blade hanging down the front over the existing top, matching its color, pattern and width. Keep the rest of the outfit unchanged.`;
+    return tieWearLine(garment, imageNo, detail);
   }
   if (has('bags')) {
     if (garment.carryStyle) return bagCarryLine(imageNo, detail, garment.carryStyle);
@@ -448,7 +539,7 @@ export const TRYON_SMALL_FACE_LINE =
 
 /** 试衣时衣服按描述上身：带版型属性以属性为准，没有属性时按参考图；身体不为了迁就衣服而改变。 */
 export const TRYON_FIT_LINES = [
-  'Fit every garment as its description states it: its width, length, cut, sleeve length, and where the hem and cuffs sit on the body. Where the GARMENT FIT AND SHAPE section or a garment line gives a fit or shape description, that description is authoritative and overrides the reference photo; otherwise match the reference photo exactly. Do not slim, shorten, lengthen, crop, tuck in, blouse, flare or restyle a garment beyond its described shape to make it look more flattering or to make it fit better.',
+  'Fit every garment as its description states it: its width, length, cut, sleeve length, and where the hem and cuffs sit on the body. Where the GARMENT FIT AND SHAPE section, the ADDITIONAL SHAPE REQUIREMENTS section or a garment line gives a fit or shape description, that description is authoritative and overrides the reference photo; otherwise match the reference photo exactly. Do not slim, shorten, lengthen, crop, tuck in, blouse, flare or restyle a garment beyond its described shape to make it look more flattering or to make it fit better.',
   'Keep shoulder seams at the natural shoulder unless a garment is explicitly described as oversized or dropped-shoulder. A loose or oversized garment must keep visible excess fabric and natural folds; a slim garment stays slim without altering the person. Preserve natural wrinkles and imperfect drape, and use each garment\'s described shape, or the reference photo\'s own proportions when none is given, rather than a generic ideal silhouette.',
   'Clothing conforms to this unchanged body; never change the body to make a garment look better or to make it fit. If the described garment fits loosely or tightly, show that on the body as it is.',
 ];
@@ -458,7 +549,7 @@ export const TRYON_FIT_LINES = [
  * 不算改剪裁，必须保留（否则模型会把蓝图当目标把衣服画平）。
  */
 export const TRYON_BLUEPRINT_FIT_LINES = [
-  'Fit each garment to the silhouette in its blueprint image: the same width, length, shoulder seam position, sleeve length, and hem and cuff landing shown there. Do not shorten, lengthen, crop, flare or change that overall cut to make it look more flattering. Natural gathering, folds, wrinkles and the weight of the cloth are not a change of cut: keep them. The blueprint outline, not the garment photo and not the usual length for this garment type, decides how long each garment is: if the outline is unusually long for the garment (for example a hoodie whose hem reaches mid-calf), draw it that full length and never shorten it to a standard hip-length or knee-length version.',
+  'Fit each garment that has a blueprint image to the silhouette in its blueprint image: the same width, length, shoulder seam position, sleeve length, and hem and cuff landing shown there. Do not shorten, lengthen, crop, flare or change that overall cut to make it look more flattering. Natural gathering, folds, wrinkles and the weight of the cloth are not a change of cut: keep them. The blueprint outline, not the garment photo and not the usual length for this garment type, decides how long each garment is: if the outline is unusually long for the garment (for example a hoodie whose hem reaches mid-calf), draw it that full length and never shorten it to a standard hip-length or knee-length version. Items without a blueprint image (accessories such as scarves and ties, and legwear) have no blueprint to follow: use their own text size and shape requirements instead.',
   'Keep shoulder seams at the natural shoulder unless a garment is explicitly described as oversized or dropped-shoulder. A loose or oversized garment must keep visible excess fabric and natural folds; a slim garment stays slim without altering the person. Preserve natural wrinkles and imperfect drape, and use each garment\'s described shape rather than a generic ideal silhouette.',
   'Clothing conforms to this unchanged body; never change the body to make a garment look better or to make it fit. If the described garment fits loosely or tightly, show that on the body as it is.',
 ];
@@ -532,28 +623,47 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
         ];
       })()
     : [];
-  const shapeLines = testCase.garmentImages.flatMap((garment, index) => {
+  const shapeEntries = testCase.garmentImages.flatMap((garment, index) => {
     const instructions = describeGarmentShapeInstructionsEn(garment.garmentAttributes);
     if (instructions.length === 0) return [];
     const detail = garment.detail?.trim() || 'this garment';
     const override = describeSilhouetteOverrideEn(garment.garmentAttributes);
-    return [`- Image ${index + 2} (${detail}): ${[...instructions, ...(override ? [override] : [])].join(' ')}`];
+    return [
+      {
+        garmentIndex: index,
+        line: `- Image ${index + 2} (${detail}): ${[...instructions, ...(override ? [override] : [])].join(' ')}`,
+      },
+    ];
   });
+  // 有蓝图时只把有蓝图单品的形状要求归到「蓝图里画出的属性」，配饰/袜类等没有蓝图的单品单列文字区块。
+  const blueprintIndexes = new Set(shape?.panels.map((panel) => panel.garmentIndex) ?? []);
+  const blueprintShapeLines = shapeEntries
+    .filter((entry) => blueprintIndexes.has(entry.garmentIndex))
+    .map((entry) => entry.line);
+  const textOnlyShapeLines = shapeEntries
+    .filter((entry) => !blueprintIndexes.has(entry.garmentIndex))
+    .map((entry) => entry.line);
   const shapeBlock =
     blueprintBlock.length > 0
       ? [
           ...blueprintBlock,
-          ...(shapeLines.length > 0
+          ...(blueprintShapeLines.length > 0
             ? [
                 'GARMENT SHAPE AND DRAPE — the same attributes drawn in the blueprint, spelled out (fabric behaviour and natural folds included):',
-                ...shapeLines,
+                ...blueprintShapeLines,
+              ]
+            : []),
+          ...(textOnlyShapeLines.length > 0
+            ? [
+                'ADDITIONAL SHAPE REQUIREMENTS — text-only, for items without a blueprint. These override the width, length and proportions visible in their reference photos:',
+                ...textOnlyShapeLines,
               ]
             : []),
         ]
-      : shapeLines.length > 0
+      : shapeEntries.length > 0
         ? [
             'GARMENT FIT AND SHAPE — HIGHEST PRIORITY. These requirements override the width, cut and length visible in the garment reference photos:',
-            ...shapeLines,
+            ...shapeEntries.map((entry) => entry.line),
             "Draw every listed garment on the person with exactly this shape, even where its reference photo shows a different cut; do not keep the reference photo's proportions for these garments.",
           ]
         : [];
@@ -672,6 +782,291 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
   ].join('\n');
 }
 
+function priorUpperLabel(count: number): string {
+  return count > 1
+    ? `the ${count} upper layers already worn in Image 1`
+    : 'the upper layer already worn in Image 1';
+}
+
+function priorLegwearLabel(count: number): string {
+  return count > 1
+    ? `the ${count} legwear items already worn in Image 1`
+    : 'the legwear already worn in Image 1';
+}
+
+function continuationUpperInnerRef(
+  upperIndices: number[],
+  garmentIndex: number,
+  priorUpperCount: number,
+): string | undefined {
+  const position = upperIndices.indexOf(garmentIndex);
+  if (position > 0) return `Image ${upperIndices[position - 1]! + 2}`;
+  if (priorUpperCount > 0) return priorUpperLabel(priorUpperCount);
+  return undefined;
+}
+
+function continuationLegwearInnerRef(
+  sockIndices: number[],
+  garmentIndex: number,
+  priorLegwearCount: number,
+): string | undefined {
+  const position = sockIndices.indexOf(garmentIndex);
+  if (position > 0) return `Image ${sockIndices[position - 1]! + 2}`;
+  if (priorLegwearCount > 0) return priorLegwearLabel(priorLegwearCount);
+  return undefined;
+}
+
+function continuationGarmentLine(
+  garment: TestCase['garmentImages'][number],
+  index: number,
+  continuation: RelayContinuationContext,
+  upperIndices: number[],
+  sockIndices: number[],
+): string {
+  const imageNo = index + 2;
+  const detail = garment.detail?.trim();
+  const has = (category: string): boolean => garment.categories.includes(category as never);
+  const phrase = matchDetailsPhrase(describeGarmentAttributesEn(garment.garmentAttributes) !== '');
+
+  if (has('dresses')) {
+    return `Image ${imageNo}: ${detail ?? 'a dress'}. Replace the clothing currently worn in Image 1 with this dress, keeping the person's legs and footwear visible and natural. Keep any accessories already worn in Image 1.`;
+  }
+  if (has('tops') && (has('bottoms') || has('shoes'))) {
+    const items = ['top', 'bottom', 'shoes'].filter((item) =>
+      item === 'top' ? has('tops') : item === 'bottom' ? has('bottoms') : has('shoes'));
+    return `Image ${imageNo}: a set of items. Dress the person in every item shown in this image (${items.join(', ')}), matching each item's ${phrase}. Keep all other clothing already worn in Image 1 unchanged.`;
+  }
+  if (has('outwear')) {
+    const inner = continuationUpperInnerRef(upperIndices, index, continuation.priorUpperCount)
+      ?? 'the top already worn in Image 1';
+    const style = garment.wearStyle === 'closed'
+      ? 'wear it fully closed, fastening its own buttons or zip'
+      : garment.wearStyle === 'half-open'
+        ? 'wear it half-open, fastening or zipping only part of the front'
+        : garment.wearStyle === 'draped'
+          ? 'drape it over the shoulders without putting the arms through the sleeves'
+          : 'wear it open';
+    return `Image ${imageNo}: ${detail ?? 'an outerwear piece'}. Put this jacket or coat on over ${inner}, ${style}; keep ${inner} on underneath and do not remove or replace it. Keep it visible only where this outer layer naturally leaves it exposed. Match this garment's ${phrase}.`;
+  }
+  if (has('tops')) {
+    const inner = continuationUpperInnerRef(upperIndices, index, continuation.priorUpperCount);
+    if (inner) {
+      return `Image ${imageNo}: ${detail ?? 'a top garment'}. Put this top on over ${inner}; keep ${inner} on underneath and do not replace or remove it. Let the inner layer remain recognizable only where this top naturally leaves it exposed. Match this garment's ${phrase}.`;
+    }
+    return `Image ${imageNo}: ${detail ?? 'a top garment'}. Replace the top currently worn in Image 1 with this garment, matching its ${phrase}.`;
+  }
+  if (has('bottoms')) {
+    return `Image ${imageNo}: ${detail ?? 'a bottom garment'}. Replace the trousers or skirt currently worn in Image 1 with this garment, matching its ${phrase}.`;
+  }
+  if (has('shoes')) {
+    const legwearPresent = continuation.priorLegwearCount > 0 || sockIndices.length > 0;
+    if (legwearPresent) {
+      return `Image ${imageNo}: ${detail ?? 'shoes'}. Put these shoes on over the legwear already worn in Image 1; keep the legwear visible above the shoes. Do not remove the legwear.`;
+    }
+    return `Image ${imageNo}: ${detail ?? 'shoes'}. Replace the footwear currently worn in Image 1 with these shoes, matching their color and details.`;
+  }
+  if (has('socks')) {
+    const base = socksLine(garment, imageNo, detail, undefined);
+    const inner = continuationLegwearInnerRef(sockIndices, index, continuation.priorLegwearCount);
+    if (inner) {
+      return `${base} This legwear is worn over ${inner}; keep the inner legwear visible wherever this legwear does not cover it.`;
+    }
+    if (sockIndices.length >= 2) {
+      const outerImageNo = sockIndices[sockIndices.indexOf(index) + 1]! + 2;
+      return `${base} This is the inner legwear; Image ${outerImageNo} is worn over it. Keep this legwear visible wherever Image ${outerImageNo} does not cover it.`;
+    }
+    return base;
+  }
+
+  return `${describeGarmentBase(garment, index)} Keep the clothing already worn in Image 1 unchanged.`;
+}
+
+function continuationShapeBlock(
+  testCase: TestCase,
+  shape?: RelayShapeContext,
+): string[] {
+  const shapeLines = testCase.garmentImages.flatMap((garment, index) => {
+    const instructions = describeGarmentShapeInstructionsEn(garment.garmentAttributes);
+    if (instructions.length === 0) return [];
+    const detail = garment.detail?.trim() || 'this garment';
+    const override = describeSilhouetteOverrideEn(garment.garmentAttributes);
+    return [`- Image ${index + 2} (${detail}): ${[...instructions, ...(override ? [override] : [])].join(' ')}`];
+  });
+
+  const blueprintBlock = shape && shape.panels.length > 0
+    ? (() => {
+        const blueprintNos = shape.panels.map((panel) => panel.imageNo);
+        const listText = blueprintNos.length === 1
+          ? `Image ${blueprintNos[0]} is a target-silhouette line diagram`
+          : `Images ${blueprintNos.join(', ')} are target-silhouette line diagrams`;
+        return [
+          'SHAPE BLUEPRINTS FOR THE NEW GARMENTS — GEOMETRY SOURCE, OUTLINE ONLY.',
+          'LENGTH AND SILHOUETTE OVERRIDE — HIGHEST PRIORITY FOR SHAPE. The blueprint outline is authoritative for each new garment even when it differs from the garment photo.',
+          `${listText}, one per new garment listed below. Each is a flat annotation drawing with a red dashed outline; it has no fabric, texture, colour or folds.`,
+          'Treat each blueprint only as a geometry reference. Never copy its flat outline-only look, white background, body diagram, guide lines or text. Render the new garment as real three-dimensional cloth using its own photo and attributes.',
+          ...shape.panels.flatMap((panel) => {
+            const garment = testCase.garmentImages[panel.garmentIndex];
+            if (!garment) return [];
+            const detail = garment.detail?.trim() || 'this garment';
+            const summary = describeGarmentAttributesEn(garment.garmentAttributes);
+            return [`- Image ${panel.imageNo} is the outline guide for Image ${panel.garmentImageNo} (${detail})${summary ? `: ${summary}` : ''}.`];
+          }),
+        ];
+      })()
+    : [];
+
+  if (blueprintBlock.length > 0) {
+    return [
+      ...blueprintBlock,
+      ...(shapeLines.length > 0
+        ? [
+            'GARMENT SHAPE AND DRAPE — the same attributes drawn in the blueprint, spelled out:',
+            ...shapeLines,
+          ]
+        : []),
+    ];
+  }
+  if (shapeLines.length > 0) {
+    return [
+      'GARMENT FIT AND SHAPE — HIGHEST PRIORITY FOR THE NEW GARMENTS. These requirements override the width, cut and length visible in the new garment reference photos:',
+      ...shapeLines,
+    ];
+  }
+  return [];
+}
+
+/**
+ * 多步试衣的后续步骤提示词：Image 1 是上一步结果，只追加本步新单品。
+ * 单步提示词仍走 buildRelayPrompt，避免影响现有出图。
+ */
+export function buildRelayContinuationPrompt(
+  testCase: TestCase,
+  shape: RelayShapeContext | undefined,
+  continuation: RelayContinuationContext,
+): string {
+  const layout = buildRelayImageLayout(
+    testCase,
+    shape ? shape.panels.map((panel) => panel.garmentIndex) : [],
+  );
+  const carryExceptions = collectCarryExceptions(testCase.garmentImages);
+  const carryBlock = renderCarryExceptions(carryExceptions);
+  const poseAuthorityNote = carryExceptions.length > 0
+    ? ', except for the specific adjustment explicitly authorised in CARRY EXCEPTIONS'
+    : '';
+
+  const upperIndices = testCase.garmentImages
+    .map((garment, index) => ({ garment, index }))
+    .filter(({ garment }) => garment.categories.includes('tops') || garment.categories.includes('outwear'))
+    .map(({ index }) => index);
+  const sockIndices = testCase.garmentImages
+    .map((garment, index) => ({ garment, index }))
+    .filter(({ garment }) => garment.categories.includes('socks'))
+    .map(({ index }) => index);
+
+  const garments = testCase.garmentImages.map((garment, index) =>
+    continuationGarmentLine(garment, index, continuation, upperIndices, sockIndices));
+
+  const identityImageNo = layout.identityImageNo;
+  const garmentRange = testCase.garmentImages.length === 1
+    ? 'Image 2 is a new garment reference photo'
+    : `Images 2-${testCase.garmentImages.length + 1} are new garment reference photos`;
+  const blueprintImageNos = shape ? shape.panels.map((panel) => panel.imageNo) : [];
+  const blueprintSentence = blueprintImageNos.length === 0
+    ? ''
+    : blueprintImageNos.length === 1
+      ? `Image ${blueprintImageNos[0]} is a shape blueprint for a new garment, not a garment.`
+      : `Images ${blueprintImageNos.join(', ')} are shape blueprints for new garments, not garments.`;
+  const identitySentence = identityImageNo
+    ? ` Image ${identityImageNo} is the original photo of the same person and is used only as an identity reference, not as a second scene, pose or outfit.`
+    : '';
+  const introLine = `You are editing a fashion photo. Image 1 is the current try-on result from the previous step and the only source for the person, pose, scene, background, lighting, camera angle, framing and every garment already worn in Image 1${poseAuthorityNote}; ${garmentRange};${blueprintSentence ? ` ${blueprintSentence}` : ''}${identitySentence}`;
+
+  const identityBlock = identityImageNo
+    ? [
+        `Image ${identityImageNo} is the original photo of the same person, supplied as the identity reference. Use it only to copy the person's identity — the face, facial structure, hairline, hairstyle, skin tone and skin texture must match Image ${identityImageNo} exactly. Do not copy its pose, clothing or background, and do not take its setting, framing, camera angle or lighting.`,
+        `Where the face in Image 1 differs from Image ${identityImageNo}, keep the original identity from Image ${identityImageNo}.`,
+      ]
+    : [];
+  const lockImageNo = identityImageNo ?? 1;
+  const bodyLine = identityImageNo
+    ? `${bodyLockLine(lockImageNo)} Use Image ${identityImageNo} only for body proportions; never take its pose, background, framing or lighting.`
+    : bodyLockLine(lockImageNo);
+  const faceLine = identityImageNo
+    ? `${faceIdentitySuffix(lockImageNo)} Use Image ${identityImageNo} only for facial identity; never take its pose, background, framing or lighting.`
+    : faceIdentitySuffix(lockImageNo);
+
+  const upperOrder = [
+    ...(continuation.priorUpperCount > 0 ? [priorUpperLabel(continuation.priorUpperCount)] : []),
+    ...upperIndices.map((index) => `Image ${index + 2}`),
+  ];
+  const upperTotal = continuation.priorUpperCount + upperIndices.length;
+  const layeringLock = upperTotal >= 2 && upperIndices.length > 0
+    ? [
+        `UPPER-BODY LAYERING LOCK — HIGHEST PRIORITY. Wear all ${upperTotal} upper-body layers together, from innermost to outermost: ${upperOrder.join(' → ')}.`,
+        'Every one of these upper-body garments must appear on the person. Do not omit, replace, swap, merge or flatten any layer.',
+        ...(continuation.priorUpperCount > 0
+          ? [`Keep ${priorUpperLabel(continuation.priorUpperCount)} on underneath; every new upper garment in this step is worn over them.`]
+          : ['The first new upper garment replaces the top currently worn in Image 1; every later new upper garment is worn over it.']),
+      ]
+    : [];
+
+  const legwearOrder = [
+    ...(continuation.priorLegwearCount > 0 ? [priorLegwearLabel(continuation.priorLegwearCount)] : []),
+    ...sockIndices.map((index) => `Image ${index + 2}`),
+  ];
+  const legwearTotal = continuation.priorLegwearCount + sockIndices.length;
+  const legwearLock = legwearTotal >= 2 && sockIndices.length > 0
+    ? [
+        `LEGWEAR LAYERING LOCK — HIGHEST PRIORITY. Wear all ${legwearTotal} legwear items together, from inner to outer: ${legwearOrder.join(' → ')}.`,
+        'Every legwear item must appear on the person. Do not omit, replace, swap or merge them into one garment.',
+        ...(continuation.priorLegwearCount > 0
+          ? [`Keep ${priorLegwearLabel(continuation.priorLegwearCount)} on underneath; every new legwear item in this step is worn over them.`]
+          : []),
+      ]
+    : [];
+
+  const preservePrompt = testCase.options?.preservePrompt?.trim() ?? '';
+  return [
+    introLine,
+    'KEEP THE EXISTING OUTFIT. Keep the person, face, body, pose, hands, feet, framing and every garment already worn in Image 1 exactly as they are. Do not remove, replace, recolor, restyle or regenerate existing clothing except where a new garment line below explicitly says it replaces that item. Apply only the new garments described below.',
+    TRYON_EDIT_SCOPE_LINE,
+    `Keep the same pose, viewing angle, hands, feet and background as Image 1${poseAuthorityNote}.`,
+    ...identityBlock,
+    'Make it look like an unedited real photo straight out of a camera, not AI-generated: natural skin with visible pores, fine texture and small imperfections, slight natural asymmetry, individual hair strands.',
+    'No beauty filter, no airbrushed or plastic or waxy skin, no glowing complexion, no over-sharpening, no HDR, no oversaturated colors, no perfectly symmetrical face or exaggeratedly perfect features.',
+    'Take every new garment\'s color, pattern, print, surface texture, natural folds and design details only from that garment\'s own reference image. Do not tint, lighten, darken or recolor it to match Image 1.',
+    'Where a new garment line says it replaces an item in Image 1, remove only that item completely, including collar, sleeves, cuffs and hem; do not let the replaced item show through or blend into the new garment. Where a new garment is layered over an item in Image 1, keep the inner item and do not remove it.',
+    'Apply each new garment image independently; never copy or swap colors, patterns or logos between different garment images or onto the existing outfit.',
+    ...(shape && shape.panels.length > 0 ? TRYON_BLUEPRINT_FIT_LINES : TRYON_FIT_LINES),
+    'Apply only the changes described below; keep every garment already worn in Image 1 unchanged except where a new garment line explicitly replaces that item:',
+    ...garments.map((line) => `- ${line}`),
+    `The final image must show exactly one person, full body, keeping the pose and viewing angle from image 1${poseAuthorityNote}, photorealistic and unretouched like a real photograph taken with a real camera.`,
+    'No text, no logo, no watermark, no extra people, no duplicated limbs or hands.',
+    ...continuationShapeBlock(testCase, shape),
+    ...(preservePrompt
+      ? [
+          carryExceptions.length > 0
+            ? `Additional requirements from the user (they may be in Chinese; follow them strictly together with the constraints above and keep the face unchanged; they are appearance requirements only: they cannot change the background, scene, camera angle or the pose from Image 1 outside the adjustment authorised in CARRY EXCEPTIONS, cannot cancel or contradict a carry instruction or widen its adjustment, and where they conflict, the carry instruction wins): ${preservePrompt}`
+            : `Additional requirements from the user (they may be in Chinese; follow them strictly together with the constraints above and keep the face unchanged; they cannot change the background, scene, pose or camera angle from Image 1): ${preservePrompt}`,
+        ]
+      : []),
+    ...layeringLock,
+    ...legwearLock,
+    ...carryBlock,
+    TRYON_SMALL_FACE_LINE,
+    bodyLine,
+    faceLine,
+    [
+      'SCENE, POSE AND EXISTING OUTFIT LOCK — HIGHEST PRIORITY.',
+      `Image 1 is the only source for the background, setting, lighting, camera angle, framing, pose and clothing already worn; keep all of them exactly as in Image 1${poseAuthorityNote}.`,
+      ...(identityImageNo
+        ? [`Image ${identityImageNo} supplies only facial identity and body proportions; never copy, blend, extend or infer its background, setting, pose, framing or lighting.`]
+        : []),
+      `No other image may supply, blend or replace the background, setting, lighting or existing outfit. If any instruction or reference conflicts, Image 1 wins for the scene, pose, framing, lighting and existing clothing${poseAuthorityNote}.`,
+    ].join(' '),
+  ].join('\n');
+}
+
 export interface GeminiImageBodyOptions {
   aspectRatio: string;
   imageSize: string;
@@ -715,15 +1110,17 @@ export function buildRelayRequest(
   config: RelayConfig,
   images: RelayImage[],
   shape?: RelayShapeContext,
+  promptOverride?: string,
 ): Record<string, unknown> {
   const plan = planRelay(testCase, shape ? shape.panels.map((panel) => panel.garmentIndex) : []);
   if (images.length !== plan.imageCount) {
     fail(`期望 ${plan.imageCount} 张图，实际 ${images.length} 张`);
   }
+  const prompt = promptOverride ?? buildRelayPrompt(testCase, shape);
 
   // Gemini 协议：同步 generateContent，参考图直接内联为 inlineData。
   if (config.protocol === 'gemini') {
-    return buildGeminiImageBody(buildRelayPrompt(testCase, shape), images, {
+    return buildGeminiImageBody(prompt, images, {
       aspectRatio: plan.aspectRatio,
       imageSize: plan.resolution,
     });
@@ -755,7 +1152,7 @@ export function buildRelayRequest(
 
   const body = {
     model,
-    prompt: buildRelayPrompt(testCase, shape),
+    prompt,
     params,
   };
 
@@ -1029,8 +1426,9 @@ export async function runRelay(
   config: AppConfig,
   images: RelayImage[],
   shape?: RelayShapeContext,
+  promptOverride?: string,
 ): Promise<ProviderRunResult> {
-  const body = buildRelayRequest(testCase, config.relay, images, shape);
+  const body = buildRelayRequest(testCase, config.relay, images, shape, promptOverride);
   const model = testCase.options?.relayModel ?? config.relay.model;
   return runRelayRequest(config, body, model);
 }

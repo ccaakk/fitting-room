@@ -1,4 +1,10 @@
-import type { BagCarryStyle, GarmentAttributes, OuterwearWearStyle } from './garment-attributes.ts';
+import type {
+  BagCarryStyle,
+  GarmentAttributes,
+  OuterwearWearStyle,
+  ScarfWearStyle,
+  TieWearStyle,
+} from './garment-attributes.ts';
 
 export type ProviderName = 'bailian' | 'aidge' | 'relay';
 
@@ -47,6 +53,10 @@ export interface GarmentImageSpec {
   wearStyle?: OuterwearWearStyle;
   /** 本次试衣的包包携带方式；只对 bags 单品有效。 */
   carryStyle?: BagCarryStyle;
+  /** 本次试衣的围巾 / 披肩穿法；只对 scarves 单品有效。 */
+  scarfWear?: ScarfWearStyle;
+  /** 本次试衣的领带系法；只对 ties 单品有效。 */
+  tieWear?: TieWearStyle;
 }
 
 export interface CaseOptions {
@@ -109,6 +119,19 @@ export interface ProviderRunResult {
   error?: string;
 }
 
+export interface TryonStageSummary {
+  /** 1-based 步骤序号。 */
+  index: number;
+  garmentLabels: string[];
+  status: RunStatus;
+  estimatedCostCny: number;
+  actualCostCny?: number;
+  durationMs: number;
+  providerTaskId?: string;
+  error?: string;
+  blueprintUsed?: boolean;
+}
+
 export interface RunRecord {
   kind?: 'tryon';
   runId: string;
@@ -134,6 +157,10 @@ export interface RunRecord {
   blueprintUsed?: boolean;
   /** 蓝图因图片数量上限没放进去时的原因。 */
   blueprintSkipped?: string;
+  /** 多步试衣的总步数；单步记录没有该字段。 */
+  stageCount?: number;
+  /** 多步试衣每一步的费用/耗时摘要；不含图片。 */
+  stages?: TryonStageSummary[];
   /** 生成后用视觉模型核对版型的结果；未启用/无法判断时可能没有。 */
   shapeCheck?: ShapeCheckSummary;
   /** 按校验差异做的一次定向修补；没触发时没有。 */

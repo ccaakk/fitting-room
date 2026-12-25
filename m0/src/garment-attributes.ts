@@ -63,6 +63,22 @@ export type GarmentSockSheerness = (typeof GARMENT_SOCK_SHEERNESS_VALUES)[number
 export const GARMENT_SOCK_STYLE_VALUES = ['plain', 'fishnet', 'lace', 'ribbed', 'slouch'] as const;
 export type GarmentSockStyle = (typeof GARMENT_SOCK_STYLE_VALUES)[number];
 
+/** 围巾长度：自然垂挂时末端落在身体哪里。 */
+export const GARMENT_SCARF_LENGTH_VALUES = ['neck', 'chest', 'waist', 'hip', 'knee', 'ankle', 'floor'] as const;
+export type GarmentScarfLength = (typeof GARMENT_SCARF_LENGTH_VALUES)[number];
+
+/** 围巾宽度：窄丝巾 / 常规 / 宽幅 / 超大披肩式。 */
+export const GARMENT_SCARF_WIDTH_VALUES = ['narrow', 'medium', 'wide', 'oversized'] as const;
+export type GarmentScarfWidth = (typeof GARMENT_SCARF_WIDTH_VALUES)[number];
+
+/** 领带宽度：细 / 标准 / 宽。 */
+export const GARMENT_TIE_WIDTH_VALUES = ['skinny', 'standard', 'wide'] as const;
+export type GarmentTieWidth = (typeof GARMENT_TIE_WIDTH_VALUES)[number];
+
+/** 领带长度：带尖在腰上 / 到腰头 / 过腰头。 */
+export const GARMENT_TIE_LENGTH_VALUES = ['short', 'standard', 'long'] as const;
+export type GarmentTieLength = (typeof GARMENT_TIE_LENGTH_VALUES)[number];
+
 /** 细分缺省筒长：只用于推断袜类叠穿顺序，不会写进衣柜属性。 */
 export const SOCK_LENGTH_DEFAULTS: Readonly<Record<string, GarmentSockLength>> = {
   tights: 'waist',
@@ -86,7 +102,7 @@ export function sockLayerRankOf(subcategory: string | undefined, attributes?: Ga
   return GARMENT_SOCK_LENGTH_VALUES.indexOf(length);
 }
 
-/** 会按品类裁剪的版型 / 袜类属性字段（不含层次和通用元信息）。 */
+/** 会按品类裁剪的版型 / 袜类 / 围巾 / 领带属性字段（不含层次和通用元信息）。 */
 export const GARMENT_ATTRIBUTE_FIELD_KEYS = [
   'fit',
   'silhouette',
@@ -97,6 +113,10 @@ export const GARMENT_ATTRIBUTE_FIELD_KEYS = [
   'sockLength',
   'sockSheerness',
   'sockStyle',
+  'scarfLength',
+  'scarfWidth',
+  'tieWidth',
+  'tieLength',
 ] as const;
 export type GarmentAttributeField = (typeof GARMENT_ATTRIBUTE_FIELD_KEYS)[number];
 
@@ -110,8 +130,10 @@ const UPPER_BODY_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = [
 ];
 const BOTTOM_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = ['fit', 'silhouette', 'hemLandmark', 'drape'];
 const SOCK_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = ['sockLength', 'sockSheerness', 'sockStyle'];
+const SCARF_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = ['scarfLength', 'scarfWidth'];
+const TIE_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = ['tieWidth', 'tieLength'];
 
-/** 各品类可用的版型属性字段；鞋、帽、包、眼镜、围巾、首饰没有版型字段。 */
+/** 各品类可用的属性字段；鞋、帽、包、眼镜、首饰没有版型字段，围巾和领带只有尺寸字段。 */
 export function applicableGarmentAttributeFields(category: Category | undefined): readonly GarmentAttributeField[] {
   if (!category) return [];
   if (
@@ -124,6 +146,8 @@ export function applicableGarmentAttributeFields(category: Category | undefined)
   }
   if (category === 'bottoms') return BOTTOM_ATTRIBUTE_FIELDS;
   if (category === 'socks') return SOCK_ATTRIBUTE_FIELDS;
+  if (category === 'scarves') return SCARF_ATTRIBUTE_FIELDS;
+  if (category === 'ties') return TIE_ATTRIBUTE_FIELDS;
   return [];
 }
 
@@ -164,6 +188,14 @@ export const BAG_CARRY_VALUES = [
 ] as const;
 export type BagCarryStyle = (typeof BAG_CARRY_VALUES)[number];
 
+/** 围巾 / 披肩本次试衣的穿法；只随单次请求传递，不存进衣柜属性。 */
+export const SCARF_WEAR_VALUES = ['draped', 'looped', 'knotted', 'shawl'] as const;
+export type ScarfWearStyle = (typeof SCARF_WEAR_VALUES)[number];
+
+/** 领带本次试衣的系法；只随单次请求传递，不存进衣柜属性。 */
+export const TIE_WEAR_VALUES = ['classic', 'loose'] as const;
+export type TieWearStyle = (typeof TIE_WEAR_VALUES)[number];
+
 /** 被外层衣服挡住时还能看到的部分。 */
 export const GARMENT_VISIBLE_PART_VALUES = [
   'collar',
@@ -201,6 +233,12 @@ export interface GarmentAttributes {
   sockLength?: GarmentSockLength;
   sockSheerness?: GarmentSockSheerness;
   sockStyle?: GarmentSockStyle;
+  /** 围巾 / 披肩专属：垂挂时末端落点与宽度；其他品类不保存。 */
+  scarfLength?: GarmentScarfLength;
+  scarfWidth?: GarmentScarfWidth;
+  /** 领带专属：带身宽度与带尖落点；其他品类不保存。 */
+  tieWidth?: GarmentTieWidth;
+  tieLength?: GarmentTieLength;
   /** 识别时看到的层次 / 默认优先层次。 */
   layer?: GarmentLayer;
   /** 可穿层次能力；只有多个层次时才保存，缺省时按 layer 或品类默认单层处理。 */
@@ -258,6 +296,14 @@ export function parseGarmentAttributes(raw: unknown): GarmentAttributes | undefi
   if (sockSheerness !== undefined) attrs.sockSheerness = sockSheerness;
   const sockStyle = pickEnum(record.sockStyle, GARMENT_SOCK_STYLE_VALUES);
   if (sockStyle !== undefined) attrs.sockStyle = sockStyle;
+  const scarfLength = pickEnum(record.scarfLength, GARMENT_SCARF_LENGTH_VALUES);
+  if (scarfLength !== undefined) attrs.scarfLength = scarfLength;
+  const scarfWidth = pickEnum(record.scarfWidth, GARMENT_SCARF_WIDTH_VALUES);
+  if (scarfWidth !== undefined) attrs.scarfWidth = scarfWidth;
+  const tieWidth = pickEnum(record.tieWidth, GARMENT_TIE_WIDTH_VALUES);
+  if (tieWidth !== undefined) attrs.tieWidth = tieWidth;
+  const tieLength = pickEnum(record.tieLength, GARMENT_TIE_LENGTH_VALUES);
+  if (tieLength !== undefined) attrs.tieLength = tieLength;
   const layer = pickEnum(record.layer, GARMENT_LAYER_VALUES);
   if (layer !== undefined) attrs.layer = layer;
 
@@ -486,6 +532,35 @@ const SOCK_STYLE_PHRASES: Record<GarmentSockStyle, string> = {
   slouch: 'slouchy, bunched at the ankle',
 };
 
+const SCARF_LENGTH_PHRASES: Record<GarmentScarfLength, string> = {
+  neck: 'ends stop at the neck',
+  chest: 'ends stop at the chest',
+  waist: 'ends reach the waist',
+  hip: 'ends reach the hip',
+  knee: 'ends reach the knee',
+  ankle: 'ends reach the ankle',
+  floor: 'ends reach the floor',
+};
+
+const SCARF_WIDTH_PHRASES: Record<GarmentScarfWidth, string> = {
+  narrow: 'narrow width',
+  medium: 'medium width',
+  wide: 'wide width',
+  oversized: 'oversized width',
+};
+
+const TIE_WIDTH_PHRASES: Record<GarmentTieWidth, string> = {
+  skinny: 'skinny width',
+  standard: 'standard width',
+  wide: 'wide width',
+};
+
+const TIE_LENGTH_PHRASES: Record<GarmentTieLength, string> = {
+  short: 'tip ends above the waist',
+  standard: 'tip ends at the waistband',
+  long: 'tip ends below the waistband',
+};
+
 /** 英文版型短语，供单品图重生成和试衣提示词共用；没有可描述字段时返回空串。 */
 export function describeGarmentAttributesEn(attrs: GarmentAttributes | undefined): string {
   if (!attrs) return '';
@@ -499,6 +574,10 @@ export function describeGarmentAttributesEn(attrs: GarmentAttributes | undefined
   if (attrs.sockLength) phrases.push(SOCK_LENGTH_PHRASES[attrs.sockLength]);
   if (attrs.sockSheerness) phrases.push(SOCK_SHEERNESS_PHRASES[attrs.sockSheerness]);
   if (attrs.sockStyle) phrases.push(SOCK_STYLE_PHRASES[attrs.sockStyle]);
+  if (attrs.scarfLength) phrases.push(SCARF_LENGTH_PHRASES[attrs.scarfLength]);
+  if (attrs.scarfWidth) phrases.push(SCARF_WIDTH_PHRASES[attrs.scarfWidth]);
+  if (attrs.tieWidth) phrases.push(TIE_WIDTH_PHRASES[attrs.tieWidth]);
+  if (attrs.tieLength) phrases.push(TIE_LENGTH_PHRASES[attrs.tieLength]);
   return phrases.join(', ');
 }
 
@@ -578,6 +657,35 @@ const SOCK_STYLE_INSTRUCTIONS: Record<GarmentSockStyle, string> = {
   slouch: 'It is worn slouchy, bunched in folds around the ankle and lower leg.',
 };
 
+const SCARF_LENGTH_INSTRUCTIONS: Record<GarmentScarfLength, string> = {
+  neck: 'This is a short neck scarf: worn hanging freely from the neck, its ends stop at the neck and never reach the chest. A loop, knot or shawl drape only makes the visible drop shorter.',
+  chest: 'This is a short scarf: worn hanging freely from the neck, its ends stop at the chest, well above the waist. A loop, knot or shawl drape only makes the visible drop shorter.',
+  waist: 'The scarf is long enough that, worn hanging freely from the neck, its ends reach the waist, not the chest and not the hip. A loop, knot or shawl drape may shorten the visible drop, but the scarf keeps this full length.',
+  hip: 'The scarf is long enough that, worn hanging freely from the neck, its ends reach the hip, not the waist and not the knee. A loop, knot or shawl drape may shorten the visible drop, but the scarf keeps this full length.',
+  knee: 'The scarf is long enough that, worn hanging freely from the neck, its ends reach the knee, not the waist and not the hip. A loop, knot or shawl drape may shorten the visible drop, but the scarf keeps this full length.',
+  ankle: 'The scarf is long enough that, worn hanging freely from the neck, its ends reach the ankle, not the knee and not the calf. A loop, knot or shawl drape may shorten the visible drop, but the scarf keeps this full length.',
+  floor: 'The scarf is long enough that, worn hanging freely from the neck, its ends reach the floor. A loop, knot or shawl drape may shorten the visible drop, but the scarf keeps this full length.',
+};
+
+const SCARF_WIDTH_INSTRUCTIONS: Record<GarmentScarfWidth, string> = {
+  narrow: 'It is a narrow scarf: a slim strip of fabric, only a little wider than a necktie, covering a narrow strip of the neck and chest.',
+  medium: 'It is a medium-width scarf, about as wide as an open hand, covering a band across the neck and chest.',
+  wide: 'It is a wide scarf, clearly wider than an open hand, covering much of the chest when draped.',
+  oversized: 'It is an oversized scarf, very broad, wide enough to cover the shoulders and much of the chest like a shawl.',
+};
+
+const TIE_WIDTH_INSTRUCTIONS: Record<GarmentTieWidth, string> = {
+  skinny: 'It is a skinny tie: a narrow blade, clearly narrower than a standard tie, about half the width of a standard tie at its widest point.',
+  standard: 'It is a standard-width tie: neither skinny nor wide.',
+  wide: 'It is a wide tie: a broad blade, clearly wider than a standard tie.',
+};
+
+const TIE_LENGTH_INSTRUCTIONS: Record<GarmentTieLength, string> = {
+  short: 'This is a short tie: with the knot seated at the shirt collar, the tip ends above the waist; when the tie is worn loose with the knot lowered, the tip sits a little lower but still above the waistband.',
+  standard: 'With the knot seated at the shirt collar, the tie tip ends exactly at the waistband; when the tie is worn loose with the knot lowered, the tip sits slightly below the waistband.',
+  long: 'This is a long tie: with the knot seated at the shirt collar, the tip ends below the waistband, hanging over the front of the lower garment; when the tie is worn loose with the knot lowered, it sits even lower.',
+};
+
 /**
  * 具体到画面几何的版型要求（试衣和单品图重生共用）。相比 "boxy cut" 这类标签，
  * 逐条写清宽度、肩线、下摆落点，图生图模型才更可能按文字而不是参考图像素走。
@@ -594,6 +702,10 @@ export function describeGarmentShapeInstructionsEn(attrs: GarmentAttributes | un
   if (attrs.sockLength) lines.push(SOCK_LENGTH_INSTRUCTIONS[attrs.sockLength]);
   if (attrs.sockSheerness) lines.push(SOCK_SHEERNESS_INSTRUCTIONS[attrs.sockSheerness]);
   if (attrs.sockStyle) lines.push(SOCK_STYLE_INSTRUCTIONS[attrs.sockStyle]);
+  if (attrs.scarfLength) lines.push(SCARF_LENGTH_INSTRUCTIONS[attrs.scarfLength]);
+  if (attrs.scarfWidth) lines.push(SCARF_WIDTH_INSTRUCTIONS[attrs.scarfWidth]);
+  if (attrs.tieWidth) lines.push(TIE_WIDTH_INSTRUCTIONS[attrs.tieWidth]);
+  if (attrs.tieLength) lines.push(TIE_LENGTH_INSTRUCTIONS[attrs.tieLength]);
   return lines;
 }
 

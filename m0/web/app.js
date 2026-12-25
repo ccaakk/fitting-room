@@ -76,6 +76,10 @@
     outerwearWear: new Map(),
     /** 本次试衣的包包携带方式：单品身份 → 携带方式；未记录按自然携带。 */
     bagCarry: new Map(),
+    /** 本次试衣的围巾 / 披肩穿法：单品身份 → draped | looped | knotted | shawl；未记录按细分默认。 */
+    scarfWear: new Map(),
+    /** 本次试衣的领带系法：单品身份 → classic | loose；未记录按标准系法。 */
+    tieWear: new Map(),
     /** 已选文件但还没选品类时暂存，选完品类自动读取，避免丢文件。 */
     pendingUploadFile: undefined,
     /** 商品链接解析：{ loading, seq, result, error, fallback }。 */
@@ -570,6 +574,29 @@
       label: '款式',
       options: [['plain', '纯色'], ['fishnet', '网袜'], ['lace', '蕾丝'], ['ribbed', '罗纹'], ['slouch', '堆堆']],
     },
+    {
+      key: 'scarfLength',
+      label: '围巾长度',
+      options: [
+        ['neck', '到颈部'], ['chest', '到胸口'], ['waist', '到腰部'], ['hip', '到髋部'],
+        ['knee', '到膝盖'], ['ankle', '到脚踝'], ['floor', '拖地'],
+      ],
+    },
+    {
+      key: 'scarfWidth',
+      label: '围巾宽度',
+      options: [['narrow', '窄'], ['medium', '中等'], ['wide', '宽'], ['oversized', '超大']],
+    },
+    {
+      key: 'tieWidth',
+      label: '领带宽度',
+      options: [['skinny', '细（窄）'], ['standard', '标准'], ['wide', '宽']],
+    },
+    {
+      key: 'tieLength',
+      label: '领带长度',
+      options: [['short', '短（带尖在腰上）'], ['standard', '标准（到腰头）'], ['long', '长（过腰头）']],
+    },
   ];
 
   const GARMENT_ATTRIBUTE_FIELD_KEYS = GARMENT_ATTRIBUTE_FIELDS.map((field) => field.key);
@@ -729,9 +756,13 @@
     const summary = document.createElement('summary');
     summary.textContent = allowedKeys.some((key) => key.startsWith('sock'))
       ? '袜类属性'
-      : upper
-        ? '版型与叠穿'
-        : '版型属性';
+      : allowedKeys.some((key) => key.startsWith('scarf'))
+        ? '围巾属性'
+        : allowedKeys.some((key) => key.startsWith('tie'))
+          ? '领带属性'
+          : upper
+            ? '版型与叠穿'
+            : '版型属性';
     details.append(summary);
 
     if (upper) {
@@ -2874,6 +2905,129 @@
     }
   }
 
+  const SCARF_WEAR_OPTIONS = [
+    ['draped', '搭在颈后'],
+    ['looped', '绕颈一圈'],
+    ['knotted', '颈前打结'],
+    ['shawl', '当披肩披'],
+  ];
+
+  /** 围巾默认垂挂，披肩细分默认当披肩披。 */
+  function defaultScarfWearOf(entry) {
+    return entry.subcategory === 'shawl' ? 'shawl' : 'draped';
+  }
+
+  function scarfWearStyleOf(entry) {
+    return state.scarfWear.get(selectionEntryKey(entry)) ?? defaultScarfWearOf(entry);
+  }
+
+  /** 选中的围巾 / 披肩 → 本次试衣临时穿法；未选择时返回空数组。 */
+  function selectedScarfWear() {
+    return selectionEntries()
+      .filter((entry) => entry.category === 'scarves')
+      .map((entry) => ({
+        source: entry.kind,
+        ...(entry.kind === 'upload' ? {} : { id: entry.id }),
+        style: scarfWearStyleOf(entry),
+      }));
+  }
+
+  /** 只有选中围巾 / 披肩时显示；换掉后清掉旧记录，重新选中回到默认穿法。 */
+  function renderScarfWear() {
+    const wrap = $('scarf-wear');
+    const list = $('scarf-wear-list');
+    if (!wrap || !list) return;
+    const scarves = selectionEntries().filter((entry) => entry.category === 'scarves');
+    const activeKeys = new Set(scarves.map(selectionEntryKey));
+    for (const key of state.scarfWear.keys()) {
+      if (!activeKeys.has(key)) state.scarfWear.delete(key);
+    }
+    list.textContent = '';
+    wrap.hidden = scarves.length === 0;
+    if (scarves.length === 0) return;
+
+    for (const entry of scarves) {
+      const key = selectionEntryKey(entry);
+      const row = el('div', 'outerwear-wear-row');
+      row.append(el('span', 'outerwear-wear-name', selectionEntryLabel(entry)));
+      const options = el('div', 'chips');
+      const current = scarfWearStyleOf(entry);
+      for (const [value, label] of SCARF_WEAR_OPTIONS) {
+        const button = el('button', 'chip', label);
+        button.type = 'button';
+        button.classList.toggle('active', current === value);
+        button.setAttribute('aria-pressed', String(current === value));
+        button.addEventListener('click', () => {
+          if (value === defaultScarfWearOf(entry)) state.scarfWear.delete(key);
+          else state.scarfWear.set(key, value);
+          persistSelectionSnapshot();
+          renderScarfWear();
+        });
+        options.append(button);
+      }
+      row.append(options);
+      list.append(row);
+    }
+  }
+
+  const TIE_WEAR_OPTIONS = [
+    ['classic', '标准系法'],
+    ['loose', '松开领口'],
+  ];
+
+  function tieWearStyleOf(entry) {
+    return state.tieWear.get(selectionEntryKey(entry)) ?? 'classic';
+  }
+
+  /** 选中的领带 → 本次试衣临时系法；未选择时返回空数组。 */
+  function selectedTieWear() {
+    return selectionEntries()
+      .filter((entry) => entry.category === 'ties')
+      .map((entry) => ({
+        source: entry.kind,
+        ...(entry.kind === 'upload' ? {} : { id: entry.id }),
+        style: tieWearStyleOf(entry),
+      }));
+  }
+
+  /** 只有选中领带时显示；换掉后清掉旧记录，重新选中回到标准系法。 */
+  function renderTieWear() {
+    const wrap = $('tie-wear');
+    const list = $('tie-wear-list');
+    if (!wrap || !list) return;
+    const ties = selectionEntries().filter((entry) => entry.category === 'ties');
+    const activeKeys = new Set(ties.map(selectionEntryKey));
+    for (const key of state.tieWear.keys()) {
+      if (!activeKeys.has(key)) state.tieWear.delete(key);
+    }
+    list.textContent = '';
+    wrap.hidden = ties.length === 0;
+    if (ties.length === 0) return;
+
+    for (const entry of ties) {
+      const key = selectionEntryKey(entry);
+      const row = el('div', 'outerwear-wear-row');
+      row.append(el('span', 'outerwear-wear-name', selectionEntryLabel(entry)));
+      const options = el('div', 'chips');
+      const current = tieWearStyleOf(entry);
+      for (const [value, label] of TIE_WEAR_OPTIONS) {
+        const button = el('button', 'chip', label);
+        button.type = 'button';
+        button.classList.toggle('active', current === value);
+        button.setAttribute('aria-pressed', String(current === value));
+        button.addEventListener('click', () => {
+          if (value === 'classic') state.tieWear.delete(key);
+          else state.tieWear.set(key, value);
+          persistSelectionSnapshot();
+          renderTieWear();
+        });
+        options.append(button);
+      }
+      row.append(options);
+      list.append(row);
+    }
+  }
+
   /** 已选衣柜单品的配色开关；只改外观，不改选中集合、层次、外套穿法或背包方式。 */
   function renderComboVariants() {
     const wrap = $('combo-variants');
@@ -2904,8 +3058,15 @@
     }
   }
 
-  /** 底栏「搭配选项」里的四组本次设置；只在有内容时显示，点开才浮出，不占据固定高度。 */
-  const COMBO_OPTION_GROUPS = ['combo-variants', 'upper-layer', 'outerwear-wear', 'bag-carry'];
+  /** 底栏「搭配选项」里的各组本次设置；只在有内容时显示，点开才浮出，不占据固定高度。 */
+  const COMBO_OPTION_GROUPS = [
+    'combo-variants',
+    'upper-layer',
+    'outerwear-wear',
+    'scarf-wear',
+    'tie-wear',
+    'bag-carry',
+  ];
   let comboOptionsOpen = false;
 
   /** 按四组选项的显隐更新底栏按钮与面板：不自动展开，全部消失自动收起。 */
@@ -2953,6 +3114,8 @@
     renderComboVariants();
     renderUpperLayers();
     renderOuterwearWear();
+    renderScarfWear();
+    renderTieWear();
     renderBagCarry();
     syncComboOptions();
     persistSelectionSnapshot();
@@ -5487,11 +5650,13 @@
   let timer;
   let progressStartedAtMs;
 
-  /** 按等待时长给出诚实的阶段文案（拿不到真实阶段）。 */
+  /** 按等待时长给出诚实的阶段文案；多步试衣会带上当前步骤。 */
   function progressLabel(seconds) {
-    if (seconds < 5) return '正在提交…';
-    if (seconds <= 90) return `云端生成中，已等待 ${seconds} 秒`;
-    return `仍在生成，已等待 ${seconds} 秒（通常 30–90 秒，最长约 7 分钟）`;
+    const progress = activeTryonJob()?.progress;
+    const stepPrefix = progress && progress.total > 1 ? `第 ${progress.current}/${progress.total} 步，` : '';
+    if (seconds < 5) return `${stepPrefix}正在提交…`;
+    if (seconds <= 90) return `${stepPrefix}云端生成中，已等待 ${seconds} 秒`;
+    return `${stepPrefix}仍在生成，已等待 ${seconds} 秒（通常 30–90 秒，最长约 7 分钟）`;
   }
 
   /** 显示进度并每秒更新；startedAtMs 用任务的服务端开始时间，刷新后恢复时等待秒数也连续。 */
@@ -5607,6 +5772,8 @@
     const upload = buildUploadPayload();
     const outerwearWear = selectedOuterwearWear();
     const bagCarry = selectedBagCarry();
+    const scarfWear = selectedScarfWear();
+    const tieWear = selectedTieWear();
     const layerAssignments = selectedLayerAssignments();
     const wardrobeSelections = [...state.wardrobeIds]
       .map((id) => {
@@ -5623,6 +5790,8 @@
       ...(layerAssignments.length > 0 ? { layerAssignments } : {}),
       ...(outerwearWear.length > 0 ? { outerwearWear } : {}),
       ...(bagCarry.length > 0 ? { bagCarry } : {}),
+      ...(scarfWear.length > 0 ? { scarfWear } : {}),
+      ...(tieWear.length > 0 ? { tieWear } : {}),
     };
 
     try {
@@ -5713,7 +5882,8 @@
     }
     resultMeta.textContent = '';
     if (record.status === 'succeeded') {
-      resultMeta.append(el('div', null, `成功 · ${(record.durationMs / 1000).toFixed(1)} 秒 · ${costLabel(record.estimatedCostCny, record.actualCostCny)}`));
+      const stageLabel = record.stageCount > 1 ? ` · 分 ${record.stageCount} 步` : '';
+      resultMeta.append(el('div', null, `成功 · ${(record.durationMs / 1000).toFixed(1)} 秒${stageLabel} · ${costLabel(record.estimatedCostCny, record.actualCostCny)}`));
       if (record.shapeCheck) {
         const shapeLabel = record.shapeCheck.status === 'mismatch'
           ? (record.shapeRepair?.status === 'succeeded' ? '版型已校正' : record.shapeRepair?.status === 'failed' ? '版型校验有差异，修补未成功' : '版型校验有差异')
@@ -5816,7 +5986,8 @@
       const when = formatDateTime(item.startedAt);
       if (when && when !== '—') meta.append(el('div', 'history-time muted', when));
       const provider = item.provider ? ` · ${item.provider}` : '';
-      meta.append(el('div', null, ` ${(item.durationMs / 1000).toFixed(1)}s${provider} · ${costLabel(item.estimatedCostCny, item.actualCostCny)}`));
+      const stageLabel = item.stageCount > 1 ? ` · 分 ${item.stageCount} 步` : '';
+      meta.append(el('div', null, ` ${(item.durationMs / 1000).toFixed(1)}s${provider}${stageLabel} · ${costLabel(item.estimatedCostCny, item.actualCostCny)}`));
       if (!succeeded && item.error) {
         const text = String(item.error);
         const errLine = el('div', 'history-error', `失败原因：${text.length > 40 ? `${text.slice(0, 40)}…` : text}`);
@@ -7057,6 +7228,8 @@
         layerOverrides: Object.fromEntries(state.layerOverrides),
         outerwearWear: Object.fromEntries(state.outerwearWear),
         bagCarry: Object.fromEntries(state.bagCarry),
+        scarfWear: Object.fromEntries(state.scarfWear),
+        tieWear: Object.fromEntries(state.tieWear),
         resolvedLayers: Object.fromEntries(state.resolvedLayers),
       };
       window.localStorage.setItem(selectionStorageKey(), JSON.stringify(snapshot));
@@ -7191,6 +7364,16 @@
       const savedCarry = isPlainRecord(saved.bagCarry) ? saved.bagCarry : {};
       for (const [key, style] of Object.entries(savedCarry)) {
         if (typeof style === 'string' && allowedCarry.has(style)) state.bagCarry.set(key, style);
+      }
+      const allowedScarfWear = new Set(SCARF_WEAR_OPTIONS.map(([value]) => value));
+      const savedScarfWear = isPlainRecord(saved.scarfWear) ? saved.scarfWear : {};
+      for (const [key, style] of Object.entries(savedScarfWear)) {
+        if (typeof style === 'string' && allowedScarfWear.has(style)) state.scarfWear.set(key, style);
+      }
+      const allowedTieWear = new Set(TIE_WEAR_OPTIONS.map(([value]) => value));
+      const savedTieWear = isPlainRecord(saved.tieWear) ? saved.tieWear : {};
+      for (const [key, style] of Object.entries(savedTieWear)) {
+        if (typeof style === 'string' && allowedTieWear.has(style)) state.tieWear.set(key, style);
       }
 
       cleanupLayerState();

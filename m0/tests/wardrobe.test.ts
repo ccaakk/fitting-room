@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
 import {
+  applicableGarmentAttributeFields,
   canReconstructOccludedGarment,
   defaultSockLengthOf,
   describeGarmentAttributesEn,
@@ -162,6 +163,89 @@ test('garment detail appends fit attributes when present', () => {
     describeGarmentDetail('shirt', '白色', { occluded: true, reconstructionHint: '不要羊毛内衬' }),
     'a shirt in "白色"',
   );
+  // 围巾 / 领带尺寸短语追加在颜色之后。
+  assert.equal(
+    describeGarmentDetail('scarf', '灰色', { scarfLength: 'knee', scarfWidth: 'wide' }),
+    'a scarf in "灰色", ends reach the knee, wide width',
+  );
+  assert.equal(
+    describeGarmentDetail('tie', '藏青', { tieWidth: 'skinny', tieLength: 'long' }),
+    'a tie in "藏青", skinny width, tip ends below the waistband',
+  );
+});
+
+test('scarf and tie size attributes are parsed, filtered and described per category', () => {
+  assert.deepEqual(applicableGarmentAttributeFields('scarves'), ['scarfLength', 'scarfWidth']);
+  assert.deepEqual(applicableGarmentAttributeFields('ties'), ['tieWidth', 'tieLength']);
+  assert.deepEqual(applicableGarmentAttributeFields('hats'), []);
+
+  assert.deepEqual(
+    parseGarmentAttributes({ scarfLength: 'knee', scarfWidth: 'oversized', tieWidth: 'bogus', tieLength: 'long' }),
+    { scarfLength: 'knee', scarfWidth: 'oversized', tieLength: 'long' },
+  );
+  assert.deepEqual(parseGarmentAttributes({ scarfLength: 'ankle', scarfWidth: 'narrow' }), {
+    scarfLength: 'ankle',
+    scarfWidth: 'narrow',
+  });
+  assert.deepEqual(parseGarmentAttributes({ tieWidth: 'standard', tieLength: 'short' }), {
+    tieWidth: 'standard',
+    tieLength: 'short',
+  });
+
+  // 只保留对应品类的尺寸字段；围巾 / 披肩保留围巾字段，领带保留领带字段。
+  assert.deepEqual(
+    filterGarmentAttributesByCategory(
+      { scarfLength: 'hip', scarfWidth: 'medium', tieWidth: 'wide', fit: 'loose', occluded: true },
+      'scarves',
+    ),
+    { scarfLength: 'hip', scarfWidth: 'medium', occluded: true },
+  );
+  assert.deepEqual(
+    filterGarmentAttributesByCategory({ scarfLength: 'hip', tieWidth: 'skinny', tieLength: 'long' }, 'ties'),
+    { tieWidth: 'skinny', tieLength: 'long' },
+  );
+  // 其他品类不保留围巾 / 领带字段。
+  assert.deepEqual(filterGarmentAttributesByCategory({ scarfLength: 'hip', fit: 'loose' }, 'tops'), { fit: 'loose' });
+  assert.equal(filterGarmentAttributesByCategory({ scarfLength: 'hip', tieWidth: 'wide' }, 'hats'), undefined);
+
+  // 保存前规范化：围巾 / 披肩 / 领带保留各自尺寸，丢掉版型与层次字段。
+  assert.deepEqual(
+    normalizeWardrobeInput({
+      subcategory: 'scarf',
+      garmentAttributes: { scarfLength: 'knee', scarfWidth: 'wide', fit: 'loose', layer: 2 },
+    }).garmentAttributes,
+    { scarfLength: 'knee', scarfWidth: 'wide' },
+  );
+  assert.deepEqual(
+    normalizeWardrobeInput({
+      subcategory: 'shawl',
+      garmentAttributes: { scarfLength: 'floor', scarfWidth: 'oversized', drape: 'fluid' },
+    }).garmentAttributes,
+    { scarfLength: 'floor', scarfWidth: 'oversized' },
+  );
+  assert.deepEqual(
+    normalizeWardrobeInput({
+      subcategory: 'tie',
+      garmentAttributes: { tieWidth: 'wide', tieLength: 'standard', silhouette: 'straight' },
+    }).garmentAttributes,
+    { tieWidth: 'wide', tieLength: 'standard' },
+  );
+
+  // 英文短语。
+  assert.equal(describeGarmentAttributesEn({ scarfLength: 'knee', scarfWidth: 'wide' }), 'ends reach the knee, wide width');
+  assert.equal(
+    describeGarmentAttributesEn({ tieWidth: 'skinny', tieLength: 'long' }),
+    'skinny width, tip ends below the waistband',
+  );
+
+  // 形状整句：围巾长度以自然垂挂为基准；领带长度说明松垮系法的下移。
+  const scarfLines = describeGarmentShapeInstructionsEn({ scarfLength: 'knee', scarfWidth: 'narrow' });
+  assert.ok(scarfLines.some((line) => /worn hanging freely from the neck, its ends reach the knee/.test(line)));
+  assert.ok(scarfLines.some((line) => /a slim strip of fabric, only a little wider than a necktie/.test(line)));
+  const tieLines = describeGarmentShapeInstructionsEn({ tieWidth: 'skinny', tieLength: 'long' });
+  assert.ok(tieLines.some((line) => /a skinny tie: a narrow blade/.test(line)));
+  assert.ok(tieLines.some((line) => /the tip ends below the waistband/.test(line)));
+  assert.ok(tieLines.some((line) => /worn loose with the knot lowered/.test(line)));
 });
 
 test('wardrobe input keeps, omits and clears garment attributes', () => {
@@ -300,6 +384,19 @@ test('front shape text tracks whether the front image matches edited attributes'
 
     // 旧数据没有 frontShapeText 时不提示过期。
     assert.equal(isFrontShapeStale({ garmentAttributes: { fit: 'oversized' } }), false);
+
+    // 围巾只改尺寸（不改正面图）→ 过期；没有尺寸字段的旧围巾不会误报。
+    const scarf = await store.add(
+      { subcategory: 'scarf', garmentAttributes: { scarfLength: 'hip', scarfWidth: 'medium' } },
+      await imageFiles(0),
+    );
+    assert.equal(isFrontShapeStale(scarf), false);
+    assert.equal(scarf.frontShapeText, 'ends reach the hip, medium width');
+    const resized = await store.update(scarf.id, {
+      subcategory: 'scarf',
+      garmentAttributes: { scarfLength: 'knee', scarfWidth: 'medium' },
+    });
+    assert.equal(isFrontShapeStale(resized!), true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

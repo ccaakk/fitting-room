@@ -93,6 +93,33 @@ test('garment prompt preserves real proportions and reconstructs occluded inner 
   assert.doesNotMatch(shaped, /Preserve the real cut and proportions/);
 });
 
+test('garment prompt uses accessory size instructions for scarves and ties', () => {
+  const scarf = buildGarmentPrompt('scarf', '灰色', { scarfLength: 'knee', scarfWidth: 'wide' });
+  assert.match(scarf, /a scarf in "灰色"/);
+  assert.match(scarf, /GARMENT SIZE AND PROPORTIONS — HIGHEST PRIORITY/);
+  assert.match(scarf, /worn hanging freely from the neck, its ends reach the knee/);
+  assert.match(scarf, /It is a wide scarf, clearly wider than an open hand/);
+  assert.match(scarf, /The resulting width and length must be clearly visible in the product photo\./);
+  assert.doesNotMatch(scarf, /shoulder seam position/);
+  assert.doesNotMatch(scarf, /GARMENT FIT AND SHAPE — HIGHEST PRIORITY/);
+
+  const tie = buildGarmentPrompt('tie', '藏青', { tieWidth: 'skinny', tieLength: 'long' });
+  assert.match(tie, /a skinny tie: a narrow blade/);
+  assert.match(tie, /the tip ends below the waistband/);
+  assert.match(tie, /GARMENT SIZE AND PROPORTIONS — HIGHEST PRIORITY/);
+
+  const shawl = buildGarmentPrompt('shawl', '米色', { scarfLength: 'hip' });
+  assert.match(shawl, /a shawl in "米色"/);
+  assert.match(shawl, /GARMENT SIZE AND PROPORTIONS — HIGHEST PRIORITY/);
+
+  // 没有尺寸属性时走配饰的尺寸 fallback，不提肩缝 / 袖长。
+  const plainScarf = buildGarmentPrompt('scarf', '灰色');
+  assert.match(plainScarf, /Preserve the real size and proportions seen in Image 1: the same width and length\./);
+  assert.doesNotMatch(plainScarf, /shoulder seam position/);
+  const plainTie = buildGarmentPrompt('tie', '藏青');
+  assert.match(plainTie, /Preserve the real size and proportions seen in Image 1/);
+});
+
 test('garment prompt completes strongly confirmed occluded outerwear and bottoms with an occluder and a structure template', () => {
   const jacket = buildGarmentPrompt('outerwear', '藏青', {
     occluded: true,
