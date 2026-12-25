@@ -3876,3 +3876,34 @@ test('buildTryonCase reuses a saved face detail image instead of cropping the so
     rmSync(uploadsDir, { recursive: true, force: true });
   }
 });
+
+test('studio models expose their original photo only for face-detail cropping', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-face-studio-source-'));
+  const models = new ModelStore(dir, ASSETS, null);
+  const portrait = await sharp({ create: { width: 120, height: 240, channels: 3, background: '#336699' } })
+    .jpeg()
+    .toBuffer();
+  const studio = await models.add({ name: '棚拍裁剪' }, portrait, { style: 'studio' });
+  const sourceBytes = readFileSync(models.resolveReference(studio.id)!);
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const faceSource = await fetch(`http://${WEB_HOST}:${port}/media/model/${encodeURIComponent(studio.id)}/face-source`);
+    assert.equal(faceSource.status, 200);
+    assert.deepEqual(Buffer.from(await faceSource.arrayBuffer()), sourceBytes);
+    // 普通 source 路由保持原有的棚拍原图不公开行为。
+    assert.equal((await fetch(`http://${WEB_HOST}:${port}/media/model/${encodeURIComponent(studio.id)}/source`)).status, 404);
+    // 内置模特没有可裁剪的原图入口。
+    assert.equal((await fetch(`http://${WEB_HOST}:${port}/media/model/modelFemale/face-source`)).status, 404);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

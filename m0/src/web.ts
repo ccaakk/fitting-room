@@ -2340,14 +2340,16 @@ function handleWardrobeDelete(res: ServerResponse, id: string, deps: ServerDeps)
 }
 
 /**
- * 处理模特图片：只认模特库里登记过的姿势；自定义原图模特的 source 返回原始全身照供手动框选。
- * 棚拍模特的上传原图按既有约定保持私有，不通过媒体路由暴露。
+ * 处理模特图片：只认模特库里登记过的姿势。
+ * - face-source：自定义模特（含棚拍）的原始全身照，仅供“优化面部细节”弹窗框选，仍不登记为姿势。
+ * - source：自定义原图模特的原始全身照；棚拍模特走原有约定不通过该路由公开。
+ * 内置模特两者都不允许。
  */
 function serveModelImage(res: ServerResponse, modelId: string, poseId: string, deps: ServerDeps): void {
   const models = requireModels(deps);
-  if (poseId === 'source') {
+  if (poseId === 'face-source' || poseId === 'source') {
     const model = models.get(modelId);
-    if (!model || model.builtin || model.style === 'studio') {
+    if (!model || model.builtin || (poseId === 'source' && model.style === 'studio')) {
       sendText(res, 404, '图片不存在');
       return;
     }

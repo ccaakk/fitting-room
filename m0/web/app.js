@@ -1363,12 +1363,12 @@
 
     const faceDetailOpen = $('face-detail-open');
     const faceDetailHint = $('face-detail-hint');
-    const canOptimizeFace = !model.builtin && model.style !== 'studio';
+    const canOptimizeFace = !model.builtin;
     faceDetailOpen.hidden = !canOptimizeFace;
     faceDetailOpen.title = model.faceDetailReady
       ? '已保存面部细节，可再次点击重新框选调整'
       : '当前还没有自动裁好面部细节，点击手动框选头部';
-    // 旧模特或自动定位失败时，提示可以手动优化；棚拍原图按既有约定不公开，不提示。
+    // 旧模特或自动定位失败时，提示可以手动优化。
     if (faceDetailHint) {
       const needsFace = canOptimizeFace && !model.faceDetailReady;
       faceDetailHint.hidden = !needsFace || model.poses.length === 0;
@@ -1522,7 +1522,7 @@
       faceDetailSave.disabled = true;
       faceDetailBoxEl.hidden = true;
     };
-    faceDetailImg.src = `/media/model/${encodeURIComponent(model.id)}/source?t=${Date.now()}`;
+    faceDetailImg.src = `/media/model/${encodeURIComponent(model.id)}/face-source?t=${Date.now()}`;
     openModalEl(faceDetailModal);
   }
 
@@ -1615,7 +1615,7 @@
 
   faceDetailOpen.addEventListener('click', () => {
     const model = currentModel();
-    if (!model || model.builtin || model.style === 'studio') return;
+    if (!model || model.builtin) return;
     openFaceDetailModal(model);
   });
 
