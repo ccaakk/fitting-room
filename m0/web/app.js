@@ -4607,7 +4607,6 @@
     clearWardrobeError();
     closePhotoImportModal(true);
     state.photoImport = emptyPhotoImportDraft(state.wardrobeScope);
-    $('photo-import-model').textContent = state.vision?.model || '未配置';
     renderPhotoImportCandidates();
     syncPhotoImportControls();
     openModalEl(photoImportModal);
