@@ -37,11 +37,13 @@ import {
   SOCK_LENGTH_DEFAULTS,
   TIE_WEAR_VALUES,
   applicableGarmentAttributeFields,
+  filterGarmentAttributesByCategory,
   isUpperBodyCategory,
   parseGarmentAttributes,
   resolveLayerProfile,
   sockLayerRankOf,
   type BagCarryStyle,
+  type GarmentAttributes,
   type GarmentLayerProfile,
   type OuterwearWearStyle,
   type ScarfWearStyle,
@@ -762,8 +764,12 @@ export interface BuiltTryon {
 }
 
 /** 衣柜条目 + 本次所选配色 → 试衣提示词里的英文描述。 */
-function wardrobeDetail(item: WardrobeItem, variant: WardrobeVariant): string {
-  return describeGarmentDetail(item.subcategory, variant.color, item.garmentAttributes, variant.pattern);
+function wardrobeDetail(
+  item: WardrobeItem,
+  variant: WardrobeVariant,
+  attributes: GarmentAttributes | undefined,
+): string {
+  return describeGarmentDetail(item.subcategory, variant.color, attributes, variant.pattern);
 }
 
 const OUTERWEAR_WEAR_LABELS: Record<OuterwearWearStyle, string> = {
@@ -925,19 +931,22 @@ export async function buildTryonCase(
     const styleLabel = styleLabelOf(selection, 'wardrobe', id);
     const garmentIndex = garments.length;
     const colorway = wardrobeVariantLabel(variant, item.variants.indexOf(variant));
+    // 只按当前品类适用的字段使用版型属性：旧数据里整套造型可能残留单件版型字段，
+    // 不能让它进入描述或触发身材/形状约束。
+    const attributes = filterGarmentAttributesByCategory(item.garmentAttributes, item.category);
     garments.push({
       asset: assetId,
       categories: [item.category],
       subcategory: item.subcategory,
       label: `${name}（${findSubcategory(item.subcategory)?.name ?? '衣服'} · ${colorway}）${styleLabel ? ` · ${styleLabel}` : ''}`,
-      detail: wardrobeDetail(item, variant),
-      garmentAttributes: item.garmentAttributes,
+      detail: wardrobeDetail(item, variant, attributes),
+      ...(attributes ? { garmentAttributes: attributes } : {}),
       ...(wearStyle ? { wearStyle } : {}),
       ...(carryStyle ? { carryStyle } : {}),
       ...(scarfWear ? { scarfWear } : {}),
       ...(tieWear ? { tieWear } : {}),
     });
-    const profile = resolveLayerProfile(item.garmentAttributes, item.category);
+    const profile = resolveLayerProfile(attributes, item.category);
     if (profile) upperSlots.push({ index: garmentIndex, key: `wardrobe:${id}`, profile });
   }
 

@@ -199,6 +199,23 @@ test('garment detail appends fit attributes when present', () => {
   );
 });
 
+test('costume full looks have no single-garment shape attributes', () => {
+  // 整套造型是一整身 look，没有单件下摆/袖长/版型；旧数据里残留的版型字段会被过滤掉。
+  assert.deepEqual(applicableGarmentAttributeFields('costume'), []);
+  assert.equal(
+    filterGarmentAttributesByCategory(
+      { fit: 'loose', silhouette: 'a-line', hemLandmark: 'knee', sleeveLength: 'long', cuffLandmark: 'wrist', drape: 'medium' },
+      'costume',
+    ),
+    undefined,
+  );
+  // 通用元信息（遮挡、可见部位）仍然保留。
+  assert.deepEqual(
+    filterGarmentAttributesByCategory({ fit: 'loose', hemLandmark: 'knee', occluded: true }, 'costume'),
+    { occluded: true },
+  );
+});
+
 test('scarf and tie size attributes are parsed, filtered and described per category', () => {
   assert.deepEqual(applicableGarmentAttributeFields('scarves'), ['scarfLength', 'scarfWidth']);
   assert.deepEqual(applicableGarmentAttributeFields('ties'), ['tieWidth', 'tieLength']);

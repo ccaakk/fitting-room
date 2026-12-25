@@ -23,6 +23,22 @@ test('shape blueprint is only produced for shape-bearing garment categories with
   assert.ok(shapeGeometryFor(['bottoms'], { hemLandmark: 'ankle' }));
 });
 
+test('costume full looks get no single-garment shape blueprint', async () => {
+  // 整套造型含下装、鞋袜、头饰和假发，没有单件下摆/袖长/版型，不出蓝图。
+  const attributes = {
+    fit: 'loose' as const,
+    silhouette: 'a-line' as const,
+    hemLandmark: 'knee' as const,
+    sleeveLength: 'long' as const,
+    cuffLandmark: 'wrist' as const,
+    drape: 'medium' as const,
+  };
+  assert.equal(shapeGeometryFor(['costume'], attributes), undefined);
+  assert.equal(shapeSignature(['costume'], attributes), undefined);
+  assert.equal(await buildShapeBlueprint({ categories: ['costume'], attributes }), undefined);
+  assert.equal(buildShapeBlueprintSvg({ categories: ['costume'], attributes }), undefined);
+});
+
 test('shoe blueprint is drawn only from heel height and boot shaft height', async () => {
   assert.equal(shapeGeometryFor(['shoes'], { heelHeight: 'high', bootShaftHeight: 'knee' })?.family, 'shoes');
   const flat = shapeGeometryFor(['shoes'], { heelHeight: 'flat' })!;

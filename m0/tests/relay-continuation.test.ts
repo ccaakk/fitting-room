@@ -142,7 +142,7 @@ test('continuation prompt replaces the outfit and hair with a costume using cost
   });
   assert.match(
     prompt,
-    /Image 2: a costume in "红色"\. Replace the clothing, accessories and hair currently worn in Image 1 with this costume — including its footwear, headwear, jewelry and wig\/hairstyle — and do not keep the previously worn accessories\./,
+    /Image 2: a costume in "红色"\. Replace the clothing, accessories and hair currently worn in Image 1 with this costume — including its footwear, headwear, jewelry and wig\/hairstyle — and do not keep the previously worn accessories\. Keep every part of the look shown in its reference image — do not drop its lower-body garments, legwear, shoes, headwear or hair\./,
   );
   assert.doesNotMatch(prompt, /with this dress/);
   // 续接的整套造型同样放开原发型，只锁脸。

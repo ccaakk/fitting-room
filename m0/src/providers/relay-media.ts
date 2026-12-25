@@ -5,6 +5,8 @@ import {
   describeGarmentShapeInstructionsEn,
   describeSilhouetteOverrideEn,
   describeVisiblePartsEn,
+  filterGarmentAttributesByCategory,
+  type GarmentAttributes,
   type GarmentVisiblePart,
   type BagCarryStyle,
   type OuterwearWearStyle,
@@ -440,6 +442,13 @@ function socksLine(
   return `${base} This is the outer legwear: put it on over the inner legwear in Image ${legwearLayer.otherImageNo}; keep the inner legwear visible wherever the outer legwear does not cover it.`;
 }
 
+/** 整套造型是一整身 look，旧数据里残留的单件版型字段不能写进试衣提示词。 */
+function garmentShapeAttributes(garment: TestCase['garmentImages'][number]): GarmentAttributes | undefined {
+  if (!garment.categories.includes('costume')) return garment.garmentAttributes;
+  const filtered = filterGarmentAttributesByCategory(garment.garmentAttributes, 'costume');
+  return filtered && Object.keys(filtered).length > 0 ? filtered : undefined;
+}
+
 function describeGarmentBase(
   garment: TestCase['garmentImages'][number],
   index: number,
@@ -459,7 +468,7 @@ function describeGarmentBase(
     const keepAccessories = separateAccessoriesSelected
       ? ' Keep any bag or glasses that are applied from their own reference images.'
       : '';
-    return `Image ${imageNo}: ${detail ?? 'a costume'}. Replace the person's outfit and hair with this costume — clothing, footwear, socks, headwear, jewelry, scarf, tie and the wig/hairstyle shown in its reference image. Keep the person's body natural and unchanged.${keepAccessories}`;
+    return `Image ${imageNo}: ${detail ?? 'a costume'}. Replace the person's outfit and hair with this costume — clothing, footwear, socks, headwear, jewelry, scarf, tie and the wig/hairstyle shown in its reference image. Keep the person's body natural and unchanged. Keep every part of the look shown in its reference image — do not drop its lower-body garments, legwear, shoes, headwear or hair.${keepAccessories}`;
   }
   if (has('dresses')) {
     // 同时选了鞋时，鞋由自己的参考图应用，连衣裙这一行不能再要求保留原来的鞋。
@@ -651,17 +660,18 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
             const garment = testCase.garmentImages[panel.garmentIndex];
             if (!garment) return [];
             const detail = garment.detail?.trim() || 'this garment';
-            const summary = describeGarmentAttributesEn(garment.garmentAttributes);
+            const summary = describeGarmentAttributesEn(garmentShapeAttributes(garment));
             return [`- Image ${panel.imageNo} is the outline guide for Image ${panel.garmentImageNo} (${detail})${summary ? `: ${summary}` : ''}.`];
           }),
         ];
       })()
     : [];
   const shapeEntries = testCase.garmentImages.flatMap((garment, index) => {
-    const instructions = describeGarmentShapeInstructionsEn(garment.garmentAttributes);
+    const shapeAttributes = garmentShapeAttributes(garment);
+    const instructions = describeGarmentShapeInstructionsEn(shapeAttributes);
     if (instructions.length === 0) return [];
     const detail = garment.detail?.trim() || 'this garment';
-    const override = describeSilhouetteOverrideEn(garment.garmentAttributes);
+    const override = describeSilhouetteOverrideEn(shapeAttributes);
     return [
       {
         garmentIndex: index,
@@ -877,7 +887,7 @@ function continuationGarmentLine(
     const keepAccessories = separateAccessoriesSelected
       ? ' Keep any bag or glasses that are applied from their own reference images.'
       : '';
-    return `Image ${imageNo}: ${detail ?? 'a costume'}. Replace the clothing, accessories and hair currently worn in Image 1 with this costume — including its footwear, headwear, jewelry and wig/hairstyle — and do not keep the previously worn accessories.${keepAccessories}`;
+    return `Image ${imageNo}: ${detail ?? 'a costume'}. Replace the clothing, accessories and hair currently worn in Image 1 with this costume — including its footwear, headwear, jewelry and wig/hairstyle — and do not keep the previously worn accessories. Keep every part of the look shown in its reference image — do not drop its lower-body garments, legwear, shoes, headwear or hair.${keepAccessories}`;
   }
   if (has('dresses')) {
     const keepLegs = shoesSelected
@@ -938,10 +948,11 @@ function continuationShapeBlock(
   shape?: RelayShapeContext,
 ): string[] {
   const shapeLines = testCase.garmentImages.flatMap((garment, index) => {
-    const instructions = describeGarmentShapeInstructionsEn(garment.garmentAttributes);
+    const shapeAttributes = garmentShapeAttributes(garment);
+    const instructions = describeGarmentShapeInstructionsEn(shapeAttributes);
     if (instructions.length === 0) return [];
     const detail = garment.detail?.trim() || 'this garment';
-    const override = describeSilhouetteOverrideEn(garment.garmentAttributes);
+    const override = describeSilhouetteOverrideEn(shapeAttributes);
     return [`- Image ${index + 2} (${detail}): ${[...instructions, ...(override ? [override] : [])].join(' ')}`];
   });
 
@@ -960,7 +971,7 @@ function continuationShapeBlock(
             const garment = testCase.garmentImages[panel.garmentIndex];
             if (!garment) return [];
             const detail = garment.detail?.trim() || 'this garment';
-            const summary = describeGarmentAttributesEn(garment.garmentAttributes);
+            const summary = describeGarmentAttributesEn(garmentShapeAttributes(garment));
             return [`- Image ${panel.imageNo} is the outline guide for Image ${panel.garmentImageNo} (${detail})${summary ? `: ${summary}` : ''}.`];
           }),
         ];

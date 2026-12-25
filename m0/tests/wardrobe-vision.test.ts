@@ -72,6 +72,11 @@ test('vision prompt lists every taxonomy subcategory id and asks for JSON with n
   assert.match(prompt, /the wig or hairstyle shown/);
   assert.match(prompt, /never discard a wig/);
   assert.match(prompt, /Do NOT include bags or glasses in the costume/);
+  // 整套造型是整身 look：bbox 从头发/头饰到鞋底，且不输出单件版型字段。
+  assert.match(prompt, /one bbox around the whole look, from the top of the headwear or hair down to the soles of the shoes/);
+  assert.match(prompt, /Never output fit, silhouette, hemLandmark, sleeveLength, cuffLandmark or drape for a costume/);
+  assert.doesNotMatch(prompt, /For tops, outerwear, dresses, costume and bottoms only/);
+  assert.doesNotMatch(prompt, /For tops, outerwear, dresses and costume only/);
   // 鞋组优先选具体鞋型，看不清或都不符合才用兜底的 shoes。
   assert.match(prompt, /For the 鞋 group, choose the most specific shoe type/);
   assert.match(prompt, /use "shoes" only when the type is unclear or none of these fits/);
@@ -229,8 +234,18 @@ test('planVisionCandidates maps subcategories, trims colors and crops only when 
   assert.equal(single.cropped, false);
   assert.deepEqual(single.candidates, [{ subcategory: 'dress', category: 'dresses', color: '黑色', rect: null }]);
 
-  // 整套造型映射到独有的 costume 大类，试衣时整身替换、发型跟随参考图。
-  const costume = planVisionCandidates([{ subcategory: 'costume', color: '红色' }], 1000, 2000);
+  // 整套造型映射到独有的 costume 大类，试衣时整身替换、发型跟随参考图；单件版型字段会被过滤。
+  const costume = planVisionCandidates(
+    [
+      {
+        subcategory: 'costume',
+        color: '红色',
+        garmentAttributes: { fit: 'loose', silhouette: 'a-line', hemLandmark: 'knee', sleeveLength: 'long' },
+      },
+    ],
+    1000,
+    2000,
+  );
   assert.equal(costume.cropped, false);
   assert.deepEqual(costume.candidates, [{ subcategory: 'costume', category: 'costume', color: '红色', rect: null }]);
 

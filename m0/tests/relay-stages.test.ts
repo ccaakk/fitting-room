@@ -44,6 +44,14 @@ test('hasRelayBlueprint is true for shoes with shoe attributes and false otherwi
   assert.equal(hasRelayBlueprint(garment('shoes')), false);
   assert.equal(hasRelayBlueprint({ ...garment('shoes'), garmentAttributes: { fit: 'loose' as const } }), false);
   assert.equal(hasRelayBlueprint(garment('socks')), false);
+  // 整套造型是一整身 look：即使旧数据带单件版型属性也不出蓝图。
+  assert.equal(
+    hasRelayBlueprint({
+      ...garment('costume'),
+      garmentAttributes: { fit: 'loose', silhouette: 'a-line', hemLandmark: 'knee', sleeveLength: 'long' },
+    }),
+    false,
+  );
 });
 
 test('relay stage planner keeps one stage when the full reference set fits in 16 images', () => {

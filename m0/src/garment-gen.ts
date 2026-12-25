@@ -157,6 +157,39 @@ function buildBlueprintGarmentPrompt(
   ].join('\n');
 }
 
+const COSTUME_LOOK_PARTS =
+  'the upper-body garments, the lower-body garments (trousers, skirt or shorts), socks or stockings, shoes, headwear or headpiece, jewelry, scarf, tie, and the wig or hairstyle';
+
+/**
+ * 整套造型（戏服 / Cosplay）的整身单品图提示词。
+ * 整套是一整身 look，不能用单件衣服的措辞（single garment / 下摆 / 袖子 / 版型），
+ * 也不能套单件版型蓝图，否则模型会把下装、鞋袜、头饰和假发全部裁掉，只剩上半身。
+ */
+function buildCostumeGarmentPrompt(
+  color: string | undefined,
+  pattern: string | undefined,
+  detailCount: number,
+): string {
+  const detail = describeGarmentDetail('costume', color, undefined, pattern);
+  const detailBlock = detailCount === 0
+    ? []
+    : [
+        `${detailCount === 1 ? 'Image 2 is a close-up detail photo' : `Images 2-${detailCount + 1} are close-up detail photos`} of the same look. Use ${detailCount === 1 ? 'it' : 'them'} to reproduce the exact fabric texture, weave or knit, pattern, print, buttons, zipper, trims, stitching and labels ${detailCount === 1 ? 'it shows' : 'they show'}. Where a detail photo and Image 1 show the same detail differently, follow the detail photo. Do not copy the background, hands, hangers or props from the detail ${detailCount === 1 ? 'photo' : 'photos'}.`,
+      ];
+  return [
+    `Extract the complete look from Image 1 and turn it into a clean standalone white-background full-body outfit photo of ${detail}.`,
+    'Image 1 shows a complete coordinated look. Remove the person, face, hands, body and the background completely, but keep the whole look together as one outfit.',
+    `Keep every piece of the look in the output: ${COSTUME_LOOK_PARTS}. Never drop, crop, hide or replace any piece, never turn it into only the upper-body garment, and never replace it with a single dress.`,
+    'If the look has a wig or hairstyle, keep it as part of the outfit — do not remove it as hair.',
+    'Show the whole outfit from head to shoes — headwear or hair at the top and shoes at the bottom — laid out together or shown on an invisible mannequin in one full-length front view, centered, filling about 80% of the frame.',
+    'Keep the exact same color, pattern, print, fabric texture and design details as in Image 1. Do not redesign these design details.',
+    ...detailBlock,
+    'Pure plain white background with soft, even studio lighting and a subtle natural shadow. Photorealistic fabric texture.',
+    'No text, no logo, no watermark, no props, no extra items, no people.',
+    'Output a square product photo.',
+  ].join('\n');
+}
+
 /**
  * 把裁剪图/单品照还原成干净的白底商品图。
  * 带版型属性时以属性为准重塑版型（用户可在衣柜里改属性）；没有版型属性时保留 Image 1 的真实版型。
@@ -170,6 +203,10 @@ export function buildGarmentPrompt(
   detailCount = 0,
   options: GarmentPromptOptions = {},
 ): string {
+  // 整套造型是一整身 look，有自己的整身提示词；即使旧数据带了单件版型属性或蓝图也不使用。
+  if (findSubcategory(subcategory)?.category === 'costume') {
+    return buildCostumeGarmentPrompt(color, options.pattern, detailCount);
+  }
   if (options.blueprint)
     return buildBlueprintGarmentPrompt(subcategory, color, attributes, detailCount, options.pattern);
   const detail = describeGarmentDetail(subcategory, color, undefined, options.pattern);

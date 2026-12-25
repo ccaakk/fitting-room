@@ -118,7 +118,9 @@ export interface ShapeGeometry {
 }
 
 export function shapeFamilyOf(categories: Category[]): ShapeFamily | undefined {
-  if (categories.includes('dresses') || categories.includes('costume')) return 'dresses';
+  // 整套造型是一整身 look（含下装、鞋袜、头饰和假发），没有单件下摆/袖长/版型，
+  // 不画单件蓝图，形状完全由参考图决定。
+  if (categories.includes('dresses')) return 'dresses';
   if (categories.includes('tops') || categories.includes('outwear')) return 'tops';
   if (categories.includes('bottoms')) return 'bottoms';
   if (categories.includes('shoes')) return 'shoes';

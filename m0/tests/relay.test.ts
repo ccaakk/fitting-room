@@ -454,7 +454,7 @@ test('costume replaces the outfit and hair with costume wording and releases the
   }));
   assert.match(
     single,
-    /Image 2: a costume in "红色"\. Replace the person's outfit and hair with this costume — clothing, footwear, socks, headwear, jewelry, scarf, tie and the wig\/hairstyle shown in its reference image\. Keep the person's body natural and unchanged\./,
+    /Image 2: a costume in "红色"\. Replace the person's outfit and hair with this costume — clothing, footwear, socks, headwear, jewelry, scarf, tie and the wig\/hairstyle shown in its reference image\. Keep the person's body natural and unchanged\. Keep every part of the look shown in its reference image — do not drop its lower-body garments, legwear, shoes, headwear or hair\./,
   );
   assert.doesNotMatch(single, /this dress/);
   assert.doesNotMatch(single, /legs and footwear visible/);
@@ -476,7 +476,7 @@ test('costume replaces the outfit and hair with costume wording and releases the
   }));
   assert.match(
     withBag,
-    /Image 2: a costume in "红色"\. Replace the person's outfit and hair with this costume — clothing, footwear, socks, headwear, jewelry, scarf, tie and the wig\/hairstyle shown in its reference image\. Keep the person's body natural and unchanged\. Keep any bag or glasses that are applied from their own reference images\./,
+    /Image 2: a costume in "红色"\. Replace the person's outfit and hair with this costume — clothing, footwear, socks, headwear, jewelry, scarf, tie and the wig\/hairstyle shown in its reference image\. Keep the person's body natural and unchanged\. Keep every part of the look shown in its reference image — do not drop its lower-body garments, legwear, shoes, headwear or hair\. Keep any bag or glasses that are applied from their own reference images\./,
   );
   assert.doesNotMatch(withBag, /Replace the person's entire outfit with this dress/);
   assert.doesNotMatch(withBag, /this dress/);
@@ -488,6 +488,37 @@ test('costume replaces the outfit and hair with costume wording and releases the
   assert.match(dress, /Replace the person's entire outfit with this dress/);
   assert.doesNotMatch(dress, /Hairstyle and hair colour follow the costume/);
   assert.match(dress, /expression and hairstyle exactly as in Image 1/);
+});
+
+test('costume with old shape attributes gets no blueprint and no shape text in try-on', async () => {
+  const testCase = makeCase({
+    garmentImages: [{
+      asset: { url: 'https://example.com/costume.jpg' },
+      categories: ['costume'],
+      subcategory: 'costume',
+      detail: 'a costume in "红色"',
+      garmentAttributes: {
+        fit: 'loose',
+        silhouette: 'a-line',
+        hemLandmark: 'knee',
+        sleeveLength: 'long',
+        cuffLandmark: 'wrist',
+        drape: 'medium',
+      },
+    }],
+  });
+  const prepared = await prepareRelayShape(testCase);
+  assert.equal(prepared.context, undefined);
+  const prompt = buildRelayPrompt(testCase);
+  assert.doesNotMatch(prompt, /SHAPE BLUEPRINTS/);
+  // 基础提示词里固定会提到 "Where the GARMENT FIT AND SHAPE section ..."，
+  // 这里要确认的是没有真正生成版型区块（区块标题带 HIGHEST PRIORITY）。
+  assert.doesNotMatch(prompt, /GARMENT FIT AND SHAPE — HIGHEST PRIORITY/);
+  assert.doesNotMatch(prompt, /GARMENT SHAPE AND DRAPE —/);
+  assert.doesNotMatch(prompt, /ADDITIONAL SHAPE REQUIREMENTS —/);
+  assert.doesNotMatch(prompt, /hem ends at the knee/);
+  assert.match(prompt, /Replace the person's outfit and hair with this costume/);
+  assert.match(prompt, /Hairstyle and hair colour follow the costume reference image/);
 });
 
 test('relay plan enforces image counts per mode', () => {

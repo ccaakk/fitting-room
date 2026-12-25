@@ -480,6 +480,67 @@ test('shoe blueprint prompt uses side-view wording with heel and boot shaft heig
   assert.doesNotMatch(fallback, /GARMENT FIT AND SHAPE — HIGHEST PRIORITY/);
 });
 
+test('costume garment prompt keeps the whole look from headwear to shoes and ignores old shape attributes', () => {
+  const prompt = buildGarmentPrompt(
+    'costume',
+    '红色',
+    { fit: 'loose', silhouette: 'a-line', hemLandmark: 'knee', sleeveLength: 'long' },
+    0,
+    { blueprint: true },
+  );
+  assert.match(prompt, /Extract the complete look from Image 1/);
+  assert.match(prompt, /full-body outfit photo of a costume in "红色"/);
+  assert.match(prompt, /lower-body garments/);
+  assert.match(prompt, /socks or stockings/);
+  assert.match(prompt, /headwear or headpiece/);
+  assert.match(prompt, /wig or hairstyle/);
+  assert.match(
+    prompt,
+    /Never drop, crop, hide or replace any piece, never turn it into only the upper-body garment, and never replace it with a single dress\./,
+  );
+  assert.match(prompt, /from head to shoes/);
+  assert.doesNotMatch(prompt, /hem ends at the knee/);
+  assert.doesNotMatch(prompt, /Keep only this single garment/);
+  assert.doesNotMatch(prompt, /silhouette blueprint in Image 1/);
+  assert.doesNotMatch(prompt, /Image 1 is a geometry guide only/);
+});
+
+test('costume garment generation sends no blueprint even when old shape attributes are present', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-garment-costume-'));
+  try {
+    const generated = await tinyJpeg();
+    const bodies: Array<Record<string, unknown>> = [];
+    const outcome = await runGarmentImageGeneration({
+      image: await tinyJpeg(),
+      subcategory: 'costume',
+      color: '红色',
+      garmentAttributes: { fit: 'loose', silhouette: 'a-line', hemLandmark: 'knee', sleeveLength: 'long' },
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (_config, body): Promise<ProviderRunResult> => {
+        bodies.push(body);
+        return {
+          status: 'succeeded',
+          providerTaskId: 'task-costume-g1',
+          resultUrl: `data:image/jpeg;base64,${generated.toString('base64')}`,
+          totalLatencyMs: 10,
+        };
+      },
+    });
+    assert.equal(outcome.record.status, 'succeeded');
+    assert.equal(outcome.record.blueprintUsed, undefined);
+    const body = bodies[0]!;
+    const images = (body.params as { images: string[] }).images;
+    assert.equal(images.length, 1);
+    assert.equal(images[0]!.startsWith('data:image/jpeg;base64,'), true);
+    assert.match(body.prompt as string, /complete look from Image 1/);
+    assert.ok(!existsSync(join(dir, outcome.record.runId, 'shape-blueprint.png')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('garment generation builds a shoe blueprint for boots with shoe attributes', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'm0-garment-shoe-blueprint-'));
   try {

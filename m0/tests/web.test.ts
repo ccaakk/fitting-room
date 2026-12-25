@@ -1520,8 +1520,8 @@ test('preview server serves bootstrap, media whitelist and tryon', async () => {
     assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.ties, ['tieWidth', 'tieLength']);
     assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.shoes, ['heelHeight', 'bootShaftHeight']);
     assert.ok(bootstrap.json.catalog.attributeFieldsByCategory.tops.includes('sleeveLength'));
-    assert.ok(Array.isArray(bootstrap.json.catalog.attributeFieldsByCategory.costume));
-    assert.ok(bootstrap.json.catalog.attributeFieldsByCategory.costume.includes('silhouette'));
+    // 整套造型是一整身 look，没有单件版型属性。
+    assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.costume, []);
     // 前端用同一份筒长配置推断袜子叠穿顺序。
     assert.deepEqual(bootstrap.json.catalog.sockLayering, {
       lengths: ['no-show', 'ankle', 'mid-calf', 'knee', 'over-knee', 'waist'],
