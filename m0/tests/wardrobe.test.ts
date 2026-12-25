@@ -1027,3 +1027,85 @@ test('wardrobe variants share style metadata and keep images independent', async
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('high-low hems and slits keep only valid dependent attributes', () => {
+  const attrs = parseGarmentAttributes({
+    hemShape: 'high-low',
+    hemLandmark: 'upper-thigh',
+    backHemLandmark: 'ankle',
+    slit: 'both-sides',
+    slitLandmark: 'upper-thigh',
+  });
+  assert.deepEqual(attrs, {
+    hemShape: 'high-low',
+    hemLandmark: 'upper-thigh',
+    backHemLandmark: 'ankle',
+    slit: 'both-sides',
+    slitLandmark: 'upper-thigh',
+  });
+
+  // 不是前短后长时保留后摆位置没有意义；没有开衩时也不保留开衩上端。
+  const cleaned = parseGarmentAttributes({
+    hemShape: 'even',
+    hemLandmark: 'knee',
+    backHemLandmark: 'ankle',
+    slit: 'none',
+    slitLandmark: 'knee',
+  });
+  assert.deepEqual(cleaned, { hemShape: 'even', hemLandmark: 'knee', slit: 'none' });
+});
+
+test('skirt structure fields apply to dresses and bottoms but not tops', () => {
+  const dressFields = applicableGarmentAttributeFields('dresses');
+  const bottomFields = applicableGarmentAttributeFields('bottoms');
+  for (const field of ['hemShape', 'backHemLandmark', 'slit', 'slitLandmark']) {
+    assert.ok(dressFields.includes(field as never), `dresses should include ${field}`);
+    assert.ok(bottomFields.includes(field as never), `bottoms should include ${field}`);
+    assert.ok(!applicableGarmentAttributeFields('tops').includes(field as never), `tops should not include ${field}`);
+  }
+});
+
+test('high-low and slit attributes produce generation instructions that forbid collapsing them', () => {
+  const attrs = {
+    hemShape: 'high-low' as const,
+    hemLandmark: 'upper-thigh' as const,
+    backHemLandmark: 'ankle' as const,
+    slit: 'both-sides' as const,
+    slitLandmark: 'upper-thigh' as const,
+  };
+  const phrase = describeGarmentAttributesEn(attrs);
+  assert.match(phrase, /high-low hem/i);
+  assert.match(phrase, /back hem reaches the ankle/i);
+  assert.match(phrase, /slits on both sides/i);
+
+  const instructions = describeGarmentShapeInstructionsEn(attrs).join(' ');
+  assert.match(instructions, /front hem must end exactly at the upper thigh/i);
+  assert.match(instructions, /back panel.*ankle/i);
+  assert.match(instructions, /do not shorten the back/i);
+  assert.match(instructions, /do not close|do not sew/i);
+});
+
+test('skirt styles and shoe constructions exist as selectable subcategories', () => {
+  for (const [id, category] of [
+    ['qipao-dress', 'dresses'],
+    ['high-low-dress', 'dresses'],
+    ['slip-dress', 'dresses'],
+    ['shirt-dress', 'dresses'],
+    ['pinafore-dress', 'dresses'],
+    ['high-low-skirt', 'bottoms'],
+    ['a-line-skirt', 'bottoms'],
+    ['pencil-skirt', 'bottoms'],
+    ['pleated-skirt', 'bottoms'],
+    ['wrap-skirt', 'bottoms'],
+    ['pumps', 'shoes'],
+    ['flats', 'shoes'],
+    ['loafers', 'shoes'],
+    ['mary-janes', 'shoes'],
+  ] as const) {
+    assert.equal(findSubcategory(id)?.category, category, `missing subcategory ${id}`);
+  }
+  const pumps = describeGarmentDetail('pumps', '黑色', { heelHeight: 'high' });
+  assert.match(pumps, /a pair of pumps/);
+  assert.match(pumps, /high heel/);
+  assert.match(describeGarmentDetail('mary-janes', '黑色'), /a pair of Mary Jane shoes/);
+});

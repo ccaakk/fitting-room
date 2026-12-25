@@ -118,6 +118,7 @@ export async function prepareRelayStageShape(
     const blueprint = await buildShapeBlueprint({
       categories: garment.categories,
       attributes: garment.garmentAttributes,
+      subcategory: garment.subcategory,
     });
     if (!blueprint) continue;
     candidates.push({ garmentIndex: index, signature: blueprint.signature, png: blueprint.png });
@@ -149,6 +150,7 @@ export async function prepareRelayShape(testCase: TestCase): Promise<RelayShapeP
     const blueprint = await buildShapeBlueprint({
       categories: garment.categories,
       attributes: garment.garmentAttributes,
+      subcategory: garment.subcategory,
     });
     if (!blueprint) continue;
     candidates.push({ garmentIndex: index, signature: blueprint.signature, png: blueprint.png });

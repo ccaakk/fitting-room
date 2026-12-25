@@ -7,8 +7,11 @@ import {
   GARMENT_FIT_VALUES,
   GARMENT_HEEL_HEIGHT_VALUES,
   GARMENT_HEM_LANDMARK_VALUES,
+  GARMENT_HEM_SHAPE_VALUES,
   GARMENT_SILHOUETTE_VALUES,
   GARMENT_SLEEVE_LENGTH_VALUES,
+  GARMENT_SLIT_LANDMARK_VALUES,
+  GARMENT_SLIT_VALUES,
   describeGarmentAttributesEn,
   describeGarmentShapeInstructionsEn,
   describeSilhouetteOverrideEn,
@@ -43,6 +46,10 @@ export type ShapeField =
   | 'fit'
   | 'silhouette'
   | 'hemLandmark'
+  | 'hemShape'
+  | 'backHemLandmark'
+  | 'slit'
+  | 'slitLandmark'
   | 'sleeveLength'
   | 'cuffLandmark'
   | 'drape'
@@ -53,6 +60,10 @@ const FIELD_VALUES: Record<ShapeField, readonly string[]> = {
   fit: GARMENT_FIT_VALUES,
   silhouette: GARMENT_SILHOUETTE_VALUES,
   hemLandmark: GARMENT_HEM_LANDMARK_VALUES,
+  hemShape: GARMENT_HEM_SHAPE_VALUES,
+  backHemLandmark: GARMENT_HEM_LANDMARK_VALUES,
+  slit: GARMENT_SLIT_VALUES,
+  slitLandmark: GARMENT_SLIT_LANDMARK_VALUES,
   sleeveLength: GARMENT_SLEEVE_LENGTH_VALUES,
   cuffLandmark: GARMENT_CUFF_LANDMARK_VALUES,
   drape: GARMENT_DRAPE_VALUES,
@@ -64,6 +75,10 @@ const FIELD_LABELS: Record<ShapeField, string> = {
   fit: 'Fit',
   silhouette: 'Silhouette',
   hemLandmark: 'Hem length',
+  hemShape: 'Hem shape',
+  backHemLandmark: 'Back hem length',
+  slit: 'Slit',
+  slitLandmark: 'Slit top position',
   sleeveLength: 'Sleeve length',
   cuffLandmark: 'Cuff position',
   drape: 'Fabric drape',
@@ -74,8 +89,19 @@ const FIELD_LABELS: Record<ShapeField, string> = {
 /** 每个蓝图家族能画、也能核对的目标字段；鞋只看鞋跟高度和靴筒高度。 */
 const FAMILY_SHAPE_FIELDS: Record<ShapeFamily, readonly ShapeField[]> = {
   tops: ['fit', 'silhouette', 'hemLandmark', 'sleeveLength', 'cuffLandmark', 'drape'],
-  dresses: ['fit', 'silhouette', 'hemLandmark', 'sleeveLength', 'cuffLandmark', 'drape'],
-  bottoms: ['fit', 'silhouette', 'hemLandmark', 'drape'],
+  dresses: [
+    'fit',
+    'silhouette',
+    'hemLandmark',
+    'hemShape',
+    'backHemLandmark',
+    'slit',
+    'slitLandmark',
+    'sleeveLength',
+    'cuffLandmark',
+    'drape',
+  ],
+  bottoms: ['fit', 'silhouette', 'hemLandmark', 'hemShape', 'backHemLandmark', 'slit', 'slitLandmark', 'drape'],
   shoes: ['heelHeight', 'bootShaftHeight'],
 };
 
@@ -361,12 +387,23 @@ export async function checkGeneratedShapes(input: CheckGeneratedShapesInput): Pr
   return summarizeCheck(checkedFields, unverifiableFields, mismatches, costCny);
 }
 
+/** 补全依赖字段的主字段，让短语和修补指令能说明后摆 / 开衩上端，而不是回落到字段名。 */
+function attributesForShapeField(field: ShapeField, value: string): GarmentAttributes {
+  if (field === 'backHemLandmark') {
+    return { hemShape: 'high-low', [field]: value } as GarmentAttributes;
+  }
+  if (field === 'slitLandmark') {
+    return { slit: 'both-sides', [field]: value } as GarmentAttributes;
+  }
+  return { [field]: value } as GarmentAttributes;
+}
+
 function shapePhrase(field: ShapeField, value: string): string {
-  return describeGarmentAttributesEn({ [field]: value } as GarmentAttributes) || `${field} ${value}`;
+  return describeGarmentAttributesEn(attributesForShapeField(field, value)) || `${field} ${value}`;
 }
 
 function fieldInstruction(field: ShapeField, value: string): string {
-  return describeGarmentShapeInstructionsEn({ [field]: value } as GarmentAttributes)[0] ?? '';
+  return describeGarmentShapeInstructionsEn(attributesForShapeField(field, value))[0] ?? '';
 }
 
 export function buildShapeRepairPrompt(input: {
@@ -378,7 +415,7 @@ export function buildShapeRepairPrompt(input: {
     ...input.mismatches.map((mismatch) => {
       const subject = mismatch.label ? `${mismatch.label}, ` : '';
       const instruction = fieldInstruction(mismatch.field, mismatch.expected);
-      const override = describeSilhouetteOverrideEn({ [mismatch.field]: mismatch.expected } as GarmentAttributes);
+      const override = describeSilhouetteOverrideEn(attributesForShapeField(mismatch.field, mismatch.expected));
       return `- ${subject}${FIELD_LABELS[mismatch.field]}: currently ${shapePhrase(mismatch.field, mismatch.observed)}; it must be ${shapePhrase(mismatch.field, mismatch.expected)}.${instruction ? ` ${instruction}` : ''}${override ? ` ${override}` : ''}`;
     }),
     ...(input.blueprintImageNo !== undefined

@@ -382,3 +382,33 @@ test('reviewShape records nothing when no vision model is configured', async () 
   assert.equal(outcome.repaired, false);
   assert.equal(outcome.check, undefined);
 });
+
+test('targetShapeFields includes hem shape and slit structure for dresses and bottoms', () => {
+  const dress = targetShapeFields(['dresses'], {
+    hemShape: 'high-low',
+    hemLandmark: 'upper-thigh',
+    backHemLandmark: 'ankle',
+    slit: 'both-sides',
+    slitLandmark: 'upper-thigh',
+  });
+  assert.deepEqual(
+    dress.map((target) => target.field).sort(),
+    ['backHemLandmark', 'hemLandmark', 'hemShape', 'slit', 'slitLandmark'].sort(),
+  );
+  const bottom = targetShapeFields(['bottoms'], { slit: 'side', slitLandmark: 'knee' });
+  assert.deepEqual(bottom, [
+    { field: 'slit', value: 'side' },
+    { field: 'slitLandmark', value: 'knee' },
+  ]);
+});
+
+test('shape repair instructions explain dependent back-hem and slit-landmark fields', () => {
+  const prompt = buildShapeRepairPrompt({
+    mismatches: [
+      { field: 'backHemLandmark', expected: 'ankle', observed: 'knee' },
+      { field: 'slitLandmark', expected: 'upper-thigh', observed: 'knee' },
+    ],
+  });
+  assert.match(prompt, /back panel.*ankle/i);
+  assert.match(prompt, /open slit.*upper thigh/i);
+});

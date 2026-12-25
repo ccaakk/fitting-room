@@ -558,6 +558,29 @@
       ],
     },
     {
+      key: 'hemShape',
+      label: '下摆形状',
+      options: [['even', '前后同高'], ['high-low', '前短后长'], ['asymmetrical', '左右不对称']],
+    },
+    {
+      key: 'backHemLandmark',
+      label: '后摆位置',
+      options: [
+        ['waist', '腰线'], ['high-hip', '髋上'], ['hip', '髋部'], ['upper-thigh', '大腿上部'],
+        ['knee', '膝盖'], ['mid-calf', '小腿中'], ['ankle', '脚踝'], ['floor', '拖地'],
+      ],
+    },
+    {
+      key: 'slit',
+      label: '开衩',
+      options: [['none', '无开衩'], ['side', '单侧'], ['both-sides', '左右两侧'], ['front', '前中'], ['back', '后中']],
+    },
+    {
+      key: 'slitLandmark',
+      label: '开衩上端',
+      options: [['upper-thigh', '大腿上部'], ['knee', '膝盖'], ['mid-calf', '小腿中'], ['ankle', '脚踝']],
+    },
+    {
       key: 'sleeveLength',
       label: '袖长',
       options: [
@@ -855,9 +878,24 @@
       }
       const current = attributes?.[field.key];
       select.value = current === undefined ? '' : String(current);
+      if (field.key === 'backHemLandmark') select.disabled = attributes?.hemShape !== 'high-low';
+      if (field.key === 'slitLandmark') select.disabled = !attributes?.slit || attributes.slit === 'none';
       select.addEventListener('change', () => {
         if (select.value === '') delete attributes[field.key];
         else attributes[field.key] = field.numeric ? Number(select.value) : select.value;
+        // 依赖字段只在主字段成立时保留；界面同步清空，避免提交无效组合。
+        if (field.key === 'hemShape' && select.value !== 'high-low') delete attributes.backHemLandmark;
+        if (field.key === 'slit' && (!select.value || select.value === 'none')) delete attributes.slitLandmark;
+        if (field.key === 'hemShape' || field.key === 'slit') {
+          for (const dependent of grid.querySelectorAll('select[data-garment-attribute]')) {
+            const key = dependent.getAttribute('data-garment-attribute');
+            if (key === 'backHemLandmark' || key === 'slitLandmark') {
+              dependent.value = attributes?.[key] === undefined ? '' : String(attributes[key]);
+            }
+            if (key === 'backHemLandmark') dependent.disabled = attributes?.hemShape !== 'high-low';
+            if (key === 'slitLandmark') dependent.disabled = !attributes?.slit || attributes.slit === 'none';
+          }
+        }
         if (options.onChange) options.onChange();
       });
       label.append(select);

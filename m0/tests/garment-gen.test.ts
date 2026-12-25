@@ -706,3 +706,16 @@ test('garment generation checks the result shape and repairs mismatches once wit
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('garment prompt preserves high-low hems and open slits instead of flattening them', () => {
+  const prompt = buildGarmentPrompt('high-low-dress', '浅蓝', {
+    hemShape: 'high-low',
+    hemLandmark: 'upper-thigh',
+    backHemLandmark: 'ankle',
+    slit: 'both-sides',
+    slitLandmark: 'upper-thigh',
+  });
+  assert.match(prompt, /do not shorten the back to the front length/i);
+  assert.match(prompt, /do not sew them closed/i);
+  assert.match(prompt, /keep the opening real and open/i);
+});

@@ -108,10 +108,18 @@ export interface ShapeGeometry {
   /** 袖子终点；没有袖长/袖口属性时为 undefined（蓝图不替用户决定袖子）。 */
   sleeveEndY?: number;
   silhouette?: string;
+  /** 前短后长时后摆落点；没有 high-low 时为 undefined。 */
+  backHemY?: number;
+  /** 开衩上端 Y；没有开衩时为 undefined。 */
+  slitTopY?: number;
+  /** 开衩位置；与 attributes.slit 一致。 */
+  slit?: string;
   /** 鞋类用：鞋跟抬升像素（后跟座离地高度）；没有 heelHeight 时为 undefined。 */
   heelLift?: number;
   /** 鞋类用：靴筒上沿 Y；没有 bootShaftHeight（或不是靴子）时为 undefined。 */
   shaftTopY?: number;
+  /** 鞋类用：决定鞋面轮廓的鞋型细分。 */
+  shoeStyle?: string;
   wrap: boolean;
   /** 原始适用字段，供签名和调试。 */
   fields: Partial<GarmentAttributes>;
@@ -139,6 +147,14 @@ function applicableFields(family: ShapeFamily, attributes?: GarmentAttributes): 
   if (attributes.fit) fields.fit = attributes.fit;
   if (attributes.silhouette) fields.silhouette = attributes.silhouette;
   if (attributes.hemLandmark) fields.hemLandmark = attributes.hemLandmark;
+  if (attributes.hemShape) fields.hemShape = attributes.hemShape;
+  if (attributes.hemShape === 'high-low' && attributes.backHemLandmark) {
+    fields.backHemLandmark = attributes.backHemLandmark;
+  }
+  if (attributes.slit) fields.slit = attributes.slit;
+  if (attributes.slit && attributes.slit !== 'none' && attributes.slitLandmark) {
+    fields.slitLandmark = attributes.slitLandmark;
+  }
   if (family !== 'bottoms') {
     if (attributes.sleeveLength) fields.sleeveLength = attributes.sleeveLength;
     if (attributes.cuffLandmark) fields.cuffLandmark = attributes.cuffLandmark;
@@ -147,8 +163,31 @@ function applicableFields(family: ShapeFamily, attributes?: GarmentAttributes): 
   return Object.keys(fields).length > 0 ? fields : undefined;
 }
 
+const SHOE_STYLES = new Set([
+  'sneakers',
+  'leather-shoes',
+  'pumps',
+  'flats',
+  'loafers',
+  'mary-janes',
+  'boots',
+  'heels',
+  'sandals',
+  'slippers',
+  'shoes',
+]);
+
+function shoeStyleOf(family: ShapeFamily, subcategory?: string): string | undefined {
+  if (family !== 'shoes' || !subcategory) return undefined;
+  return SHOE_STYLES.has(subcategory) ? subcategory : undefined;
+}
+
 /** 签名只取该品类适用字段，按固定顺序求哈希，不受对象键顺序影响。 */
-export function shapeSignature(categories: Category[], attributes?: GarmentAttributes): string | undefined {
+export function shapeSignature(
+  categories: Category[],
+  attributes?: GarmentAttributes,
+  subcategory?: string,
+): string | undefined {
   const family = shapeFamilyOf(categories);
   if (!family) return undefined;
   const fields = applicableFields(family, attributes);
@@ -158,10 +197,15 @@ export function shapeSignature(categories: Category[], attributes?: GarmentAttri
     fields.fit ?? '',
     fields.silhouette ?? '',
     fields.hemLandmark ?? '',
+    fields.hemShape ?? '',
+    fields.backHemLandmark ?? '',
+    fields.slit ?? '',
+    fields.slitLandmark ?? '',
     fields.sleeveLength ?? '',
     fields.cuffLandmark ?? '',
     fields.heelHeight ?? '',
     fields.bootShaftHeight ?? '',
+    shoeStyleOf(family, subcategory) ?? '',
   ];
   return createHash('sha256').update(tuple.join('|')).digest('hex').slice(0, 16);
 }
@@ -175,6 +219,7 @@ function defaultHemY(family: ShapeFamily): number {
 export function shapeGeometryFor(
   categories: Category[],
   attributes?: GarmentAttributes,
+  subcategory?: string,
 ): ShapeGeometry | undefined {
   const family = shapeFamilyOf(categories);
   if (!family) return undefined;
@@ -182,6 +227,7 @@ export function shapeGeometryFor(
   if (!fields) return undefined;
 
   if (family === 'shoes') {
+    const shoeStyle = shoeStyleOf(family, subcategory);
     return {
       family,
       shoulderHalf: 0,
@@ -192,6 +238,7 @@ export function shapeGeometryFor(
       hemY: SHOE.groundY,
       ...(fields.heelHeight ? { heelLift: SHOE_HEEL_LIFT[fields.heelHeight] } : {}),
       ...(fields.bootShaftHeight ? { shaftTopY: SHOE_SHAFT_TOP_Y[fields.bootShaftHeight] } : {}),
+      ...(shoeStyle ? { shoeStyle } : {}),
       wrap: false,
       fields,
     };
@@ -261,6 +308,14 @@ export function shapeGeometryFor(
   }
 
   const hemY = fields.hemLandmark ? (HEM_Y[fields.hemLandmark] ?? defaultHemY(family)) : defaultHemY(family);
+  const backHemY =
+    fields.hemShape === 'high-low' && fields.backHemLandmark
+      ? HEM_Y[fields.backHemLandmark]
+      : undefined;
+  const slitTopY =
+    fields.slit && fields.slit !== 'none' && fields.slitLandmark
+      ? HEM_Y[fields.slitLandmark]
+      : undefined;
 
   let sleeveEndY: number | undefined;
   if (family !== 'bottoms') {
@@ -282,6 +337,9 @@ export function shapeGeometryFor(
     hipHalf: BODY.hipHalf * scale,
     hemHalf,
     hemY,
+    ...(backHemY !== undefined ? { backHemY } : {}),
+    ...(slitTopY !== undefined ? { slitTopY } : {}),
+    ...(fields.slit && fields.slit !== 'none' ? { slit: fields.slit } : {}),
     ...(sleeveEndY !== undefined ? { sleeveEndY } : {}),
     ...(silhouette ? { silhouette } : {}),
     wrap: silhouette === 'wrap',
@@ -449,12 +507,124 @@ function wrapLines(geometry: ShapeGeometry): string {
   ].join('\n');
 }
 
+/** 鞋面结构不同，侧视蓝图就不能一律画成闭合浅口鞋。 */
+function shoeStructureSvg(geometry: ShapeGeometry): string {
+  const style = geometry.shoeStyle ?? 'shoes';
+  const stroke =
+    `fill="none" stroke="${OUTLINE_COLOR}" stroke-width="6" stroke-dasharray="${OUTLINE_DASH}" ` +
+    'stroke-linejoin="round" stroke-linecap="round"';
+  const lift = geometry.heelLift ?? 0;
+  const groundY = SHOE.groundY;
+  const { heelX, toeX } = SHOE;
+  const ballX = toeX - 160;
+  const seatX = heelX + SHOE.heelWidth;
+  const open = style === 'sandals' || style === 'slippers';
+  if (open) {
+    const sole = [
+      `M ${n(heelX)} ${n(groundY)}`,
+      ...(lift > 0
+        ? [
+            `L ${n(heelX)} ${n(groundY - lift)}`,
+            `L ${n(seatX)} ${n(groundY - lift)}`,
+            `Q ${n(seatX + 150)} ${n(groundY - lift * 0.55)} ${n(ballX)} ${n(groundY)}`,
+          ]
+        : [`L ${n(ballX)} ${n(groundY)}`]),
+      `L ${n(toeX)} ${n(groundY)}`,
+      `L ${n(toeX - 10)} ${n(groundY - 18)}`,
+      `L ${n(ballX)} ${n(groundY - 18)}`,
+      ...(lift > 0
+        ? [
+            `Q ${n(seatX + 140)} ${n(groundY - lift * 0.55 - 18)} ${n(seatX)} ${n(groundY - lift - 18)}`,
+            `L ${n(heelX + 10)} ${n(groundY - lift - 18)}`,
+          ]
+        : []),
+      'Z',
+    ].join(' ');
+    const toeStrap =
+      `<path d="M ${n(ballX + 30)} ${n(groundY - 18)} Q ${n(ballX + 70)} ${n(groundY - 78)} ${n(ballX + 100)} ${n(groundY - 18)}" ${stroke}/>`;
+    const ankleStrap = style === 'sandals'
+      ? `<path d="M ${n(SHOE.legX + 26)} ${n(SHOE.ankleGuideY)} L ${n(seatX + 68)} ${n(groundY - lift - 18)}" ${stroke}/>`
+      : '';
+    return [
+      `<g data-shoe-style="${style}">`,
+      `<path d="${sole}" ${stroke}/>`,
+      toeStrap,
+      ankleStrap,
+      '</g>',
+    ].filter(Boolean).join('\n');
+  }
+  let detail = '';
+  if (style === 'mary-janes') {
+    detail = `<path d="M ${n(heelX + 180)} ${n(groundY - 140)} Q ${n(heelX + 260)} ${n(groundY - 126)} ${n(toeX - 150)} ${n(groundY - 104)}" ${stroke}/>`;
+  } else if (style === 'loafers') {
+    detail = `<path d="M ${n(heelX + 150)} ${n(groundY - 120)} L ${n(heelX + 270)} ${n(groundY - 104)}" ${stroke}/>`;
+  } else if (style === 'leather-shoes' || style === 'sneakers') {
+    detail = [
+      `<path d="M ${n(heelX + 190)} ${n(groundY - 130)} L ${n(heelX + 250)} ${n(groundY - 104)}" ${stroke}/>`,
+      `<path d="M ${n(heelX + 220)} ${n(groundY - 142)} L ${n(heelX + 280)} ${n(groundY - 116)}" ${stroke}/>`,
+    ].join('\n');
+  }
+  return [
+    `<g data-shoe-style="${style}">`,
+    `<path d="${shoePath(geometry)}" ${stroke}/>`,
+    detail,
+    '</g>',
+  ].filter(Boolean).join('\n');
+}
+
+/** 前短后长：前摆轮廓之外，再用虚线画出垂到后摆落点的后片。 */
+function backHemOutlineSvg(geometry: ShapeGeometry): string {
+  if (geometry.backHemY === undefined) return '';
+  const width = geometry.hemHalf;
+  const topY = BODY.hipY;
+  return (
+    `<path data-back-hem="high-low" d="M ${n(CX - width)} ${n(topY)} L ${n(CX - width)} ${n(geometry.backHemY)} ` +
+    `L ${n(CX + width)} ${n(geometry.backHemY)} L ${n(CX + width)} ${n(topY)}" fill="none" ` +
+    `stroke="${OUTLINE_COLOR}" stroke-width="5" stroke-dasharray="8 8" stroke-linejoin="round"/>`
+  );
+}
+
+/** 开衩必须是轮廓上的真实缺口：先用白色遮出开口，再画两条开衩边。 */
+function slitOverlaySvg(geometry: ShapeGeometry): string {
+  if (!geometry.slit || geometry.slit === 'none') return '';
+  const top = Math.max(BODY.waistY, Math.min(geometry.slitTopY ?? geometry.hemY - 40, geometry.hemY));
+  const edge = `stroke="${OUTLINE_COLOR}" stroke-width="4" stroke-dasharray="8 6" stroke-linecap="round"`;
+  if (geometry.slit === 'side' || geometry.slit === 'both-sides') {
+    const sides = geometry.slit === 'both-sides' ? ([-1, 1] as const) : ([-1] as const);
+    return `<g data-slit="${geometry.slit}">${sides
+      .map((side) => {
+        const x = CX + side * geometry.hemHalf;
+        return (
+          `<line x1="${n(x)}" y1="${n(top)}" x2="${n(x)}" y2="${n(geometry.hemY)}" stroke="#ffffff" stroke-width="18"/>` +
+          `<line x1="${n(x - 7)}" y1="${n(top)}" x2="${n(x - 7)}" y2="${n(geometry.hemY)}" ${edge}/>` +
+          `<line x1="${n(x + 7)}" y1="${n(top)}" x2="${n(x + 7)}" y2="${n(geometry.hemY)}" ${edge}/>`
+        );
+      })
+      .join('\n')}</g>`;
+  }
+  if (geometry.slit === 'front') {
+    return (
+      `<g data-slit="front">` +
+      `<path d="M ${n(CX - 10)} ${n(geometry.hemY)} L ${CX} ${n(top)} L ${n(CX + 10)} ${n(geometry.hemY)} Z" fill="#ffffff"/>` +
+      `<line x1="${n(CX - 10)}" y1="${n(geometry.hemY)}" x2="${CX}" y2="${n(top)}" ${edge}/>` +
+      `<line x1="${CX}" y1="${n(top)}" x2="${n(CX + 10)}" y2="${n(geometry.hemY)}" ${edge}/>` +
+      `</g>`
+    );
+  }
+  // 后中开衩正面看不到布料开口，用后片虚线位置标出高度，提示模型不要封死。
+  return (
+    `<g data-slit="back">` +
+    `<line x1="${CX}" y1="${n(top)}" x2="${CX}" y2="${n(geometry.hemY)}" ${edge}/>` +
+    `</g>`
+  );
+}
+
 function garmentSvg(geometry: ShapeGeometry): string {
   const stroke =
     `fill="none" stroke="${OUTLINE_COLOR}" stroke-width="6" stroke-dasharray="${OUTLINE_DASH}" ` +
     'stroke-linejoin="round" stroke-linecap="round"';
   if (geometry.family === 'shoes') {
-    return [`<path d="${shoePath(geometry)}" ${stroke}/>`, captionSvg()].join('\n');
+    return [shoeStructureSvg(geometry), captionSvg()].join('\n');
   }
   const outline = geometry.family === 'bottoms' ? bottomsPath(geometry) : topPath(geometry);
   const sleeves =
@@ -467,11 +637,13 @@ function garmentSvg(geometry: ShapeGeometry): string {
           })
           .filter(Boolean);
   return [
+    backHemOutlineSvg(geometry),
     ...sleeves,
     `<path d="${outline}" ${stroke}/>`,
     wrapLines(geometry),
+    slitOverlaySvg(geometry),
     captionSvg(),
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 }
 
 export interface ShapeBlueprintSvg {
@@ -483,9 +655,10 @@ export interface ShapeBlueprintSvg {
 export function buildShapeBlueprintSvg(input: {
   categories: Category[];
   attributes?: GarmentAttributes;
+  subcategory?: string;
 }): ShapeBlueprintSvg | undefined {
-  const geometry = shapeGeometryFor(input.categories, input.attributes);
-  const signature = shapeSignature(input.categories, input.attributes);
+  const geometry = shapeGeometryFor(input.categories, input.attributes, input.subcategory);
+  const signature = shapeSignature(input.categories, input.attributes, input.subcategory);
   if (!geometry || !signature) return undefined;
   const svg = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${BLUEPRINT_WIDTH}" height="${BLUEPRINT_HEIGHT}" viewBox="0 0 ${BLUEPRINT_WIDTH} ${BLUEPRINT_HEIGHT}">`,
@@ -509,6 +682,7 @@ export interface ShapeBlueprint {
 export async function buildShapeBlueprint(input: {
   categories: Category[];
   attributes?: GarmentAttributes;
+  subcategory?: string;
 }): Promise<ShapeBlueprint | undefined> {
   const built = buildShapeBlueprintSvg(input);
   if (!built) return undefined;

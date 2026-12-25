@@ -19,6 +19,7 @@ import {
   planVisionCandidates,
   resolveBbox,
   runWardrobeVisionParse,
+  VisionCandidateStreamPlanner,
 } from '../src/wardrobe-vision.ts';
 import { GARMENT_TAXONOMY } from '../src/wardrobe.ts';
 
@@ -89,9 +90,10 @@ test('vision prompt lists every taxonomy subcategory id and asks for JSON with n
   assert.match(prompt, /Never output fit, silhouette, hemLandmark, sleeveLength, cuffLandmark or drape for a costume/);
   assert.doesNotMatch(prompt, /For tops, outerwear, dresses, costume and bottoms only/);
   assert.doesNotMatch(prompt, /For tops, outerwear, dresses and costume only/);
-  // 鞋组优先选具体鞋型，看不清或都不符合才用兜底的 shoes。
-  assert.match(prompt, /For the 鞋 group, choose the most specific shoe type/);
-  assert.match(prompt, /use "shoes" only when the type is unclear or none of these fits/);
+  // 鞋组先按鞋面结构选鞋型，鞋跟高度单独记录。
+  assert.match(prompt, /For the 鞋 group, classify by shoe construction first, not by heel height/);
+  assert.match(prompt, /Use "heels" only when the construction is truly unclear/);
+  assert.match(prompt, /"shoes" only when none of these fits/i);
 });
 
 test('parseVisionOutput handles plain JSON, code fences, surrounding text and malformed output', () => {
@@ -1507,4 +1509,133 @@ test('vision parse succeeds with no candidates when every item falls outside the
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('stream planner holds the first item until a second usable item appears, then matches batch cropping', () => {
+  const subject = personSubject([0, 0, 1000, 1000]);
+  const items = [
+    { subcategory: 'tshirt', color: '白色', bbox: [100, 200, 300, 400] },
+    { subcategory: 'jeans', color: '蓝色', bbox: [200, 500, 800, 900] },
+    { subcategory: 'hat', color: '黑色', bbox: [300, 50, 500, 150] },
+  ];
+  const planner = new VisionCandidateStreamPlanner(1000, 1000);
+  planner.setSubject(subject);
+
+  assert.deepEqual(planner.pushItem(items[0]), []);
+  const released = planner.pushItem(items[1]);
+  assert.equal(released.length, 2);
+  const third = planner.pushItem(items[2]);
+  assert.equal(third.length, 1);
+  assert.deepEqual(planner.closeItems(), []);
+
+  const batch = planVisionCandidates(items, 1000, 1000, subject);
+  assert.deepEqual([...released, ...third], batch.candidates);
+});
+
+test('stream planner applies the single-item rule only once the items array closes', () => {
+  const item = { subcategory: 'dress', color: '黑色', bbox: [200, 200, 800, 900] };
+
+  const personPlanner = new VisionCandidateStreamPlanner(1000, 2000);
+  personPlanner.setSubject(personSubject([100, 100, 900, 1900]));
+  assert.deepEqual(personPlanner.pushItem(item), []);
+  assert.deepEqual(personPlanner.closeItems(), planVisionCandidates([item], 1000, 2000, personSubject([100, 100, 900, 1900])).candidates);
+  assert.deepEqual(personPlanner.closeItems(), []);
+
+  const garmentPlanner = new VisionCandidateStreamPlanner(1000, 2000);
+  const garment = garmentSubject([100, 100, 900, 1000]);
+  garmentPlanner.setSubject(garment);
+  assert.deepEqual(garmentPlanner.pushItem(item), []);
+  assert.deepEqual(garmentPlanner.closeItems(), planVisionCandidates([item], 1000, 2000, garment).candidates);
+});
+
+test('stream planner does not switch to multi-item cropping when the second item has no usable box', () => {
+  const subject = personSubject([0, 0, 1000, 1000]);
+  const items = [
+    { subcategory: 'tshirt', color: '白色', bbox: [100, 200, 300, 400] },
+    { subcategory: 'jeans', color: '蓝色', bbox: 'bad' },
+  ];
+  const planner = new VisionCandidateStreamPlanner(1000, 1000);
+  planner.setSubject(subject);
+  assert.deepEqual(planner.pushItem(items[0]), []);
+  assert.deepEqual(planner.pushItem(items[1]), []);
+  assert.deepEqual(planner.closeItems(), planVisionCandidates(items, 1000, 1000, subject).candidates);
+});
+
+test('stream planner buffers until subject arrives, filters outside items, skips weak occlusion and caps at 10', () => {
+  const subject = personSubject([100, 100, 900, 900]);
+  const outside = { subcategory: 'hat', color: '黑色', bbox: [920, 920, 1000, 1000] };
+  const weak = {
+    subcategory: 'outerwear',
+    color: '藏青',
+    bbox: [200, 200, 800, 800],
+    garmentAttributes: { occluded: true, occlusionConfidence: 'weak', visibleParts: ['cuff'] },
+  };
+  const shirt = { subcategory: 'tshirt', color: '白色', bbox: [200, 200, 500, 500] };
+  const pants = { subcategory: 'jeans', color: '蓝色', bbox: [200, 500, 700, 800] };
+
+  const planner = new VisionCandidateStreamPlanner(1000, 1000);
+  assert.deepEqual(planner.pushItem(outside), []);
+  assert.deepEqual(planner.pushItem(weak), []);
+  assert.deepEqual(planner.pushItem(shirt), []);
+  assert.deepEqual(planner.pushItem(pants), []);
+  // 主体未到前不能判断归属，也不应该发出任何候选。
+  const pending = planner.pushItem({ subcategory: 'hat', color: '灰色', bbox: [250, 100, 450, 200] });
+  assert.deepEqual(pending, []);
+  const released = planner.setSubject(subject);
+  assert.deepEqual(released, planVisionCandidates([shirt, pants, { subcategory: 'hat', color: '灰色', bbox: [250, 100, 450, 200] }], 1000, 1000, subject).candidates);
+
+  const manyPlanner = new VisionCandidateStreamPlanner(1000, 1000);
+  manyPlanner.setSubject(personSubject([0, 0, 1000, 1000]));
+  const many = Array.from({ length: 12 }, (_, index) => ({
+    subcategory: 'tshirt',
+    color: '白色',
+    bbox: [index * 10, index * 10, index * 10 + 100, index * 10 + 100],
+  }));
+  const emitted = many.flatMap((item) => manyPlanner.pushItem(item)).concat(manyPlanner.closeItems());
+  assert.equal(emitted.length, 10);
+  assert.deepEqual(emitted, planVisionCandidates(many, 1000, 1000, personSubject([0, 0, 1000, 1000])).candidates);
+});
+
+test('vision prompt records high-low hems, slits, skirt styles and shoe construction', () => {
+  const prompt = buildVisionPrompt();
+  assert.match(prompt, /hemShape/);
+  assert.match(prompt, /backHemLandmark/);
+  assert.match(prompt, /front hem is visibly shorter than the back/i);
+  assert.match(prompt, /slit: "both-sides"|"both-sides"/);
+  assert.match(prompt, /ruffle tiers.*not slits/i);
+  assert.match(prompt, /qipao-dress/);
+  assert.match(prompt, /pumps/);
+  assert.match(prompt, /Do not choose "heels" just because/i);
+  assert.match(prompt, /closed-toe, low-cut, slip-on shoe.*pumps/i);
+});
+
+test('vision candidate planning keeps high-low hem and slit attributes on a skirt item', () => {
+  const plan = planVisionCandidates(
+    [
+      {
+        subcategory: 'high-low-dress',
+        color: '浅蓝',
+        bbox: [200, 200, 800, 900],
+        garmentAttributes: {
+          hemShape: 'high-low',
+          hemLandmark: 'upper-thigh',
+          backHemLandmark: 'ankle',
+          slit: 'both-sides',
+          slitLandmark: 'upper-thigh',
+        },
+      },
+    ],
+    1000,
+    1400,
+    { type: 'person', bbox: [100, 100, 900, 950] },
+  );
+  assert.equal(plan.candidates.length, 1);
+  assert.equal(plan.candidates[0]!.subcategory, 'high-low-dress');
+  assert.deepEqual(plan.candidates[0]!.garmentAttributes, {
+    hemShape: 'high-low',
+    hemLandmark: 'upper-thigh',
+    backHemLandmark: 'ankle',
+    slit: 'both-sides',
+    slitLandmark: 'upper-thigh',
+  });
 });

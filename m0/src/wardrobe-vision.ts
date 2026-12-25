@@ -9,7 +9,10 @@ import {
   GARMENT_FIT_VALUES,
   GARMENT_HEEL_HEIGHT_VALUES,
   GARMENT_HEM_LANDMARK_VALUES,
+  GARMENT_HEM_SHAPE_VALUES,
   GARMENT_SILHOUETTE_VALUES,
+  GARMENT_SLIT_LANDMARK_VALUES,
+  GARMENT_SLIT_VALUES,
   GARMENT_SLEEVE_LENGTH_VALUES,
   GARMENT_SCARF_LENGTH_VALUES,
   GARMENT_SCARF_WIDTH_VALUES,
@@ -91,6 +94,8 @@ export function buildVisionPrompt(): string {
     group.subcategories.filter((sub) => sub.category === 'outwear' || sub.category === 'bottoms'),
   );
   const strictList = strictSubcategories.map((sub) => `${sub.id} (${sub.name})`).join(', ');
+  // 动作描述较长，放在 items 之后，避免模型先写完整段动作才输出第一件单品。
+  const actionExample = `"action":{"label":"侧身叉腰微笑","prompt":"Angle the body 45 degrees to the viewer's right, twist the torso toward the viewer, shift the hips to the viewer's left; rest her right hand on her right hip, elbow out, left arm relaxed; weight on her right leg, left knee slightly bent, left foot forward; turn the head back toward the viewer, chin level, gaze at the viewer, soft closed-mouth smile."}`;
   return [
     'You are analyzing a photo to build a personal wardrobe. First confirm the photo\'s subject as described below, then list every wearable garment and accessory that belongs to that subject, and describe the pose of the main person if a person is visible.',
     'STEP 1 — CONFIRM THE SUBJECT before you list anything. Decide what the photo mainly presents and return it in a top-level "subject" object: {"type": "person" | "garment" | "none", "description": a few English words about what the photo mainly shows, "bbox": [x0, y0, x1, y1] on the same 0-1000 normalized scale as item boxes}.',
@@ -109,11 +114,13 @@ export function buildVisionPrompt(): string {
     `Outerwear and bottoms are large items — ${strictList} — and they must never be guessed: list one with "occluded": true only when you clearly see its own construction — for outerwear a collar or lapel, shoulder seam, front opening or zip, sleeve, cuff or hem; for bottoms a waistband, fly or closure, pocket, leg or hem. If you can see no such evidence of that garment, do not list it at all.`,
     'For each item choose exactly one subcategory id from this list:',
     ...taxonomyLines,
-    'For the 鞋 group, choose the most specific shoe type: sneakers (lace-up, canvas, running or chunky sneakers), leather shoes (oxfords, derbies, loafers, flats), boots, high heels, sandals, slippers (indoor slippers, flip-flops, slides); use "shoes" only when the type is unclear or none of these fits.',
+    'Prefer the most specific skirt or dress style when it is clearly visible: qipao-dress (mandarin collar, diagonal placket, knot buttons), high-low-dress or high-low-skirt (a high-low hem is the defining style), slip-dress, shirt-dress, pinafore-dress, a-line-skirt, pencil-skirt, pleated-skirt, wrap-skirt. Use "dress" or "skirt" only when no specific style clearly fits. Choosing a style category never replaces the hem and slit attributes below.',
+    'For the 鞋 group, classify by shoe construction first, not by heel height: sneakers (lace-up, canvas, running or chunky), leather-shoes (oxfords, derbies), pumps (closed-toe, low-cut, slip-on pumps with a pointed or round toe), flats (ballet flats), loafers, mary-janes (closed toe with a strap), boots, sandals (open-toe or strappy shoes, including heeled sandals), slippers (indoor slippers, flip-flops, slides). Record heel height separately in "heelHeight". Do not choose "heels" just because the shoe has a high heel: a closed-toe, low-cut, slip-on shoe with a high heel is "pumps", and an open or strappy high-heeled shoe is "sandals". Use "heels" only when the construction is truly unclear, and "shoes" only when none of these fits.',
     'Use "costume" (整套造型) only for a costume, cosplay outfit, mascot suit, uniform costume, armour or other full-body look that does not match any ordinary garment type above. When the subject wears such a look, list the ENTIRE look as ONE item with subcategory "costume" and one bbox around the whole look, from the top of the headwear or hair down to the soles of the shoes: the clothing plus every worn piece that belongs to it — socks or stockings, shoes, hat or headpiece, jewelry, tie, scarf, gloves — and the wig or hairstyle shown (the bbox covers the hair too; never discard a wig because hair is normally not a wearable item). Do not list any of those pieces separately, do not split it into top, skirt, trousers, armour or other pieces, and for this look ignore the legwear, layering and accessory splitting rules above. Do NOT include bags or glasses in the costume: list a bag or glasses as their own items with the "bags" / "glasses" subcategory when visible. Never use "costume" for an ordinary garment that matches a normal subcategory (a normal dress is "dress", a jacket is "outerwear", a skirt is "skirt").',
     'Classify an occluded item only from its own visible evidence (its collar, cuffs, hem, fabric, buttons, pattern). Never give it the subcategory of the garment covering it. For an inner top hidden under another garment, if the evidence is weak, choose the closest subcategory and still mark it occluded with "occlusionConfidence":"weak". Never do this for outerwear or bottoms: list them only with "occlusionConfidence":"strong", otherwise leave them out.',
     'Also give a short color name in Chinese (for example 白色, 黑色, 牛仔蓝; use 肉色 or 裸色 for skin-toned hosiery), at most 20 characters.',
     'Also give a bounding box around that item in the original photo: [x0, y0, x1, y1], where (x0, y0) is the top-left corner and (x1, y1) is the bottom-right corner, normalized to 0-1000 by the full image width and height (0 = left/top edge, 1000 = right/bottom edge).',
+    'For a high-low skirt or dress, the item bbox must include the lowest point of the back hem or train, not stop at the front hem, so the crop does not cut off the back panel.',
     'For an occluded item, draw the box tight around the visible parts that identify it (for example only the collar and cuffs), not around the whole hidden area and never around the garment covering it. Boxes of layered garments may overlap.',
     'List each item once. If the photo shows a single garment on its own (subject type "garment"), return a subject bbox and one item box covering the garment, not the surrounding clothes or objects.',
     'At most 10 items. If there are no wearable items, return an empty items array.',
@@ -123,13 +130,16 @@ export function buildVisionPrompt(): string {
     `- "occluded": true if part of this garment is hidden behind or covered by another garment or accessory. "visibleParts": the parts you can actually see, any of ${single(GARMENT_VISIBLE_PART_VALUES)}. When "occluded" is true also give "occlusionConfidence": "strong" or "weak" ("strong" only when the visible parts you can name clearly establish this garment and its type; "weak" when you are partly guessing), and "occludedBy": the subcategory id of the item covering it (for example "scarf", "tie", "outerwear"); omit "occludedBy" when a body part, hair or an object outside the list covers it.`,
     `- For tops, outerwear, dresses and bottoms only: "fit": one of ${single(GARMENT_FIT_VALUES)}; "silhouette": one of ${single(GARMENT_SILHOUETTE_VALUES)}.`,
     `- For tops, outerwear, dresses and bottoms only: "hemLandmark": where the hem ends on the body, one of ${single(GARMENT_HEM_LANDMARK_VALUES)}.`,
+    `- For dresses and bottoms only: "hemShape", one of ${single(GARMENT_HEM_SHAPE_VALUES)}. "even" means the front and back hems end at the same level; "high-low" means the front hem is visibly shorter than the back; "asymmetrical" means the left and right sides are uneven. Judge the front and back separately and never average them. When "hemShape" is "high-low", put the shorter FRONT hem in "hemLandmark" and the longer BACK hem in "backHemLandmark" (same values). Give "high-low" only when the back panel is visible extending below the front; if you can see only the front and not the back, omit "hemShape".`,
+    `- For dresses and bottoms only: "slit", one of ${single(GARMENT_SLIT_VALUES)}. Inspect the hem for real openings: "side" for one side seam, "both-sides" for both side seams (common on qipao skirts and dresses), "front", "back", or "none" when clearly no slit. Ruffle tiers, pleats and layered hems are not slits. When "slit" is not "none", also give "slitLandmark": where the top of the opening lands on the leg, one of ${single(GARMENT_SLIT_LANDMARK_VALUES)}.`,
+    `- For dresses and bottoms only: "backHemLandmark": the back hem landing point when "hemShape" is "high-low", one of ${single(GARMENT_HEM_LANDMARK_VALUES)}; omit it for every other hem shape.`,
     `- For tops, outerwear and dresses only: "sleeveLength": one of ${single(GARMENT_SLEEVE_LENGTH_VALUES)}; "cuffLandmark": where the cuff ends on the arm, one of ${single(GARMENT_CUFF_LANDMARK_VALUES)}.`,
     `- For tops, outerwear, dresses and bottoms only: "drape": how the fabric hangs, one of ${single(GARMENT_DRAPE_VALUES)}.`,
     `- For items in the 袜子 group only: "sockLength" (where the sock or stocking top ends on the leg), one of ${single(GARMENT_SOCK_LENGTH_VALUES)}; "sockSheerness" (how much skin shows through), one of ${single(GARMENT_SOCK_SHEERNESS_VALUES)}; "sockStyle", one of ${single(GARMENT_SOCK_STYLE_VALUES)}.`,
     `- For items in the 围巾 group only: "scarfLength" (where the hanging ends reach when the scarf hangs freely around the neck), one of ${single(GARMENT_SCARF_LENGTH_VALUES)}; "scarfWidth" (the width of the fabric), one of ${single(GARMENT_SCARF_WIDTH_VALUES)}.`,
     `- For items in the 领带 group only: "tieWidth" (the width of the blade), one of ${single(GARMENT_TIE_WIDTH_VALUES)}; "tieLength" (where the tip ends when the knot sits at the collar), one of ${single(GARMENT_TIE_LENGTH_VALUES)}.`,
     `- For items in the 鞋 group only: "heelHeight" (how high the heel is), one of ${single(GARMENT_HEEL_HEIGHT_VALUES)}; "bootShaftHeight" (where the top of the boot shaft ends on the leg; boots only), one of ${single(GARMENT_BOOT_SHAFT_VALUES)}.`,
-    'Never output fit, silhouette, hemLandmark, sleeveLength, cuffLandmark or drape for items in the 袜子 group, and never output sockLength, sockSheerness or sockStyle for any other group. Never output scarfLength or scarfWidth for items outside the 围巾 group, and never output tieWidth or tieLength for items outside the 领带 group. Never output heelHeight or bootShaftHeight for items outside the 鞋 group. Never output fit, silhouette, hemLandmark, sleeveLength, cuffLandmark or drape for a costume: a costume is a whole look with several parts and has no single garment shape attributes. Hats, bags, glasses and jewelry have no shape attributes, and shoes have only heelHeight and bootShaftHeight: output only occluded / visibleParts for them when relevant.',
+    'Never output fit, silhouette, hemLandmark, sleeveLength, cuffLandmark or drape for items in the 袜子 group, and never output sockLength, sockSheerness or sockStyle for any other group. Never output scarfLength or scarfWidth for items outside the 围巾 group, and never output tieWidth or tieLength for items outside the 领带 group. Never output heelHeight or bootShaftHeight for items outside the 鞋 group. Never output fit, silhouette, hemLandmark, sleeveLength, cuffLandmark or drape for a costume: a costume is a whole look with several parts and has no single garment shape attributes. Never output hemShape, backHemLandmark, slit or slitLandmark for tops, outerwear, costume, shoes, accessories or socks: these four fields belong only to dresses and bottoms. Hats, bags, glasses and jewelry have no shape attributes, and shoes have only heelHeight and bootShaftHeight: output only occluded / visibleParts for them when relevant.',
     'Only include fit, silhouette, hemLandmark, sleeveLength, cuffLandmark, drape, sockLength, sockSheerness, sockStyle, scarfLength, scarfWidth, tieWidth, tieLength, heelHeight and bootShaftHeight when that part of the garment is clearly visible enough to judge. Omit any attribute you cannot see; never guess typical proportions from the category. "layers" is the exception: it is an editable capability suggestion based on garment type, so still suggest it for tops and outerwear when the garment type is clear. An occluded inner garment usually has only layer/layers, occluded and visibleParts.',
     'For a scarf or tie, give a length only when the hanging ends or the tie tip are visible enough to judge where they land: if the scarf is knotted, tucked, covered or cut off by the frame, omit "scarfLength"; if the tie tip is hidden or cut off by the frame, omit "tieLength". Width can be given whenever the fabric or blade is clearly visible.',
     'Example legwear item, only when sheer hosiery is actually visible: {"subcategory":"tights","color":"肉色","bbox":[320,420,680,920],"garmentAttributes":{"sockLength":"waist","sockSheerness":"sheer","sockStyle":"plain"}}.',
@@ -138,9 +148,9 @@ export function buildVisionPrompt(): string {
     '- "prompt": one detailed English pose instruction for an image editing model that reproduces the main person\'s pose and facial expression exactly as seen. Write about 50-65 words of plain, concrete English as direct imperative sentences, and never more than 400 characters. Describe only what is visible: the overall body orientation and angle to the viewer, torso twist or lean, shoulder tilt and hip shift; each arm and hand separately, including elbow bend, where the hand rests and any visible wrist or finger gesture; the leg stance, which leg carries the weight, any bent knee, and the position and direction of each visible foot; head tilt or turn, chin height and gaze direction; and the facial expression, including whether they smile, whether the lips are closed or parted, whether teeth show, how open the eyes are, where they look, and the brow position. Make every left/right explicit as "viewer\'s left/right" or "her/his own left/right"; never leave "left" or "right" ambiguous. If a limb, foot or the face is hidden, turned away or too small to read, describe only what is visible and never guess. Do NOT mention clothing, accessories, hairstyle, background, lighting, camera type, lens, framing or image quality, do not describe actions that need furniture or props not visible in the photo, and do not use vague mood words without a visible cue.',
     '- If the subject is not a person (type "garment" or "none"), set both "label" and "prompt" to empty strings.',
     'FINAL CHECK before writing the JSON: (1) if "legwearCheck"."hosiery" is not "none", "items" must contain that legwear item with its own bbox and sock attributes (sockLength, sockSheerness, sockStyle), unless a "costume" item is present — then the hosiery is part of that costume item and must not be listed separately; (2) if the legs show any sheen, waistband, toe seam or fabric edge above the shoe, "legwearCheck"."hosiery" must not be "none"; (3) a legwear item\'s bbox covers the legs or feet it occupies; (4) "subject" is present and every item in "items" belongs to the subject, with its bbox inside the subject bbox or overlapping it for an item worn at the edge (such as a bag in the hand); (5) "legwearCheck" and "action" describe only the subject person, and "action" is empty when the subject is not a person.',
-    'Reply with JSON only, no markdown, no explanation, in exactly this shape:',
-    '{"subject":{"type":"person","description":"woman in a beige cardigan standing in a clothing store","bbox":[80,40,920,980]},"action":{"label":"侧身叉腰微笑","prompt":"Angle the body 45 degrees to the viewer\'s right, twist the torso toward the viewer, shift the hips to the viewer\'s left; rest her right hand on her right hip, elbow out, left arm relaxed; weight on her right leg, left knee slightly bent, left foot forward; turn the head back toward the viewer, chin level, gaze at the viewer, soft closed-mouth smile."},"legwearCheck":{"legsVisible":true,"hosiery":"tights","evidence":"even sheen and a waistband above the hem"},"items":[{"subcategory":"knit","color":"米色","bbox":[100,180,900,640],"garmentAttributes":{"layer":2,"layers":[1,2],"fit":"loose","silhouette":"boxy","hemLandmark":"hip","sleeveLength":"long","cuffLandmark":"wrist","drape":"medium"}},{"subcategory":"shirt","color":"白色","bbox":[360,180,640,280],"garmentAttributes":{"layer":0,"occluded":true,"visibleParts":["collar","cuff"],"occlusionConfidence":"weak","occludedBy":"outerwear"}},{"subcategory":"outerwear","color":"藏青","bbox":[120,260,880,560],"garmentAttributes":{"layer":2,"layers":[1,2],"occluded":true,"occlusionConfidence":"strong","occludedBy":"scarf","visibleParts":["collar","sleeve","hem"],"silhouette":"boxy","hemLandmark":"hip"}},{"subcategory":"tights","color":"肉色","bbox":[320,600,680,960],"garmentAttributes":{"sockLength":"waist","sockSheerness":"sheer","sockStyle":"plain"}}]}',
-    'Example for a single garment photo: {"subject":{"type":"garment","description":"white shirt on a hanger","bbox":[240,120,760,880]},"action":{"label":"","prompt":""},"legwearCheck":{"legsVisible":false,"hosiery":"none","evidence":"no person visible"},"items":[{"subcategory":"shirt","color":"白色","bbox":[250,130,750,870]}]}.',
+    'Reply with JSON only, no markdown, no explanation, in exactly this shape (subject and legwearCheck first, items next, action last so items arrive as early as possible):',
+    `{"subject":{"type":"person","description":"woman in a beige cardigan standing in a clothing store","bbox":[80,40,920,980]},"legwearCheck":{"legsVisible":true,"hosiery":"tights","evidence":"even sheen and a waistband above the hem"},"items":[{"subcategory":"knit","color":"米色","bbox":[100,180,900,640],"garmentAttributes":{"layer":2,"layers":[1,2],"fit":"loose","silhouette":"boxy","hemLandmark":"hip","sleeveLength":"long","cuffLandmark":"wrist","drape":"medium"}},{"subcategory":"shirt","color":"白色","bbox":[360,180,640,280],"garmentAttributes":{"layer":0,"occluded":true,"visibleParts":["collar","cuff"],"occlusionConfidence":"weak","occludedBy":"outerwear"}},{"subcategory":"outerwear","color":"藏青","bbox":[120,260,880,560],"garmentAttributes":{"layer":2,"layers":[1,2],"occluded":true,"occlusionConfidence":"strong","occludedBy":"scarf","visibleParts":["collar","sleeve","hem"],"silhouette":"boxy","hemLandmark":"hip"}},{"subcategory":"tights","color":"肉色","bbox":[320,600,680,960],"garmentAttributes":{"sockLength":"waist","sockSheerness":"sheer","sockStyle":"plain"}}],${actionExample}}`,
+    `Example for a single garment photo: {"subject":{"type":"garment","description":"white shirt on a hanger","bbox":[240,120,760,880]},"legwearCheck":{"legsVisible":false,"hosiery":"none","evidence":"no person visible"},"items":[{"subcategory":"shirt","color":"白色","bbox":[250,130,750,870]}],"action":{"label":"","prompt":""}}.`,
   ].join('\n');
 }
 
@@ -442,6 +452,23 @@ interface ParsedVisionItem {
   bbox: [number, number, number, number] | undefined;
 }
 
+/** 单件原始识别结果 → 品类、颜色、属性和裁剪框；整批和流式规划共用。 */
+function parseVisionRawItem(raw: unknown, imageWidth: number, imageHeight: number): ParsedVisionItem {
+  const record = asRecord(raw) ?? {};
+  const subRaw = typeof record.subcategory === 'string' ? record.subcategory.trim() : '';
+  const sub = subRaw ? findSubcategory(subRaw) : undefined;
+  const colorRaw = typeof record.color === 'string' ? record.color.trim() : '';
+  const rect = resolveBbox(record.bbox, imageWidth, imageHeight);
+  return {
+    subcategory: sub?.id ?? null,
+    category: sub?.category ?? null,
+    color: colorRaw.slice(0, VISION_COLOR_MAX_LENGTH),
+    garmentAttributes: parseVisionAttributes(record.garmentAttributes, sub?.category, sub?.id),
+    rect,
+    bbox: rect ? normalizedBbox(record.bbox) : undefined,
+  };
+}
+
 /**
  * 叠穿提示：一框大部分落在另一框内时，提示可能是内搭/外层关系；
  * 只提示，不自动改品类或层数。
@@ -539,21 +566,7 @@ export function planVisionCandidates(
     items = items.slice(0, MAX_VISION_ITEMS);
   }
 
-  const parsed: ParsedVisionItem[] = items.map((raw) => {
-    const record = asRecord(raw) ?? {};
-    const subRaw = typeof record.subcategory === 'string' ? record.subcategory.trim() : '';
-    const sub = subRaw ? findSubcategory(subRaw) : undefined;
-    const colorRaw = typeof record.color === 'string' ? record.color.trim() : '';
-    const rect = resolveBbox(record.bbox, imageWidth, imageHeight);
-    return {
-      subcategory: sub?.id ?? null,
-      category: sub?.category ?? null,
-      color: colorRaw.slice(0, VISION_COLOR_MAX_LENGTH),
-      garmentAttributes: parseVisionAttributes(record.garmentAttributes, sub?.category, sub?.id),
-      rect,
-      bbox: rect ? normalizedBbox(record.bbox) : undefined,
-    };
-  });
+  const parsed: ParsedVisionItem[] = items.map((raw) => parseVisionRawItem(raw, imageWidth, imageHeight));
 
   // 被遮挡的外套/下装没有强证据时直接不列候选：不靠补全提示词凭空生成一整件。
   const kept: ParsedVisionItem[] = [];
@@ -610,6 +623,113 @@ export function planVisionCandidates(
     warnings,
     cropped: true,
   };
+}
+
+/**
+ * 流式视觉识别的增量候选规划。单件/多件的裁剪规则依赖整份 items，
+ * 因此先持有可用候选，直到第二件可用候选出现或 items 数组闭合，保证结果与整批规划一致。
+ */
+export class VisionCandidateStreamPlanner {
+  private subjectResolved = false;
+  private subject: VisionSubject | undefined;
+  private pending: unknown[] = [];
+  private itemsClosed = false;
+  private done = false;
+  private accepted = 0;
+  private kept: ParsedVisionItem[] = [];
+  private usable: ParsedVisionItem[] = [];
+  private multi = false;
+
+  constructor(
+    private readonly imageWidth: number,
+    private readonly imageHeight: number,
+  ) {}
+
+  /** 顶层 subject 完整到达后调用；之前缓存的单品会按主体归属重新处理。 */
+  setSubject(raw: unknown): VisionCandidatePlan[] {
+    if (!this.subjectResolved) {
+      this.subjectResolved = true;
+      this.subject = parseVisionSubject(raw);
+    }
+    return this.flush();
+  }
+
+  pushItem(raw: unknown): VisionCandidatePlan[] {
+    if (this.done || this.itemsClosed) return [];
+    if (!this.subjectResolved) {
+      this.pending.push(raw);
+      return [];
+    }
+    return this.accept(raw);
+  }
+
+  /** items 数组闭合；只有此时才能按最终件数决定单件规则。 */
+  closeItems(): VisionCandidatePlan[] {
+    if (this.done) return [];
+    this.itemsClosed = true;
+    return this.subjectResolved ? this.flush() : [];
+  }
+
+  /** 流结束时兜底：若 subject 从未出现，用整批解析出的 subject 解锁剩余候选。 */
+  finish(subjectRaw?: unknown): VisionCandidatePlan[] {
+    if (this.done) return [];
+    if (!this.subjectResolved) {
+      this.subjectResolved = true;
+      this.subject = parseVisionSubject(subjectRaw);
+    }
+    return this.flush();
+  }
+
+  private flush(): VisionCandidatePlan[] {
+    const released: VisionCandidatePlan[] = [];
+    const pending = this.pending;
+    this.pending = [];
+    for (const raw of pending) released.push(...this.accept(raw));
+    if (this.itemsClosed) released.push(...this.finalizeRemaining());
+    return released;
+  }
+
+  private accept(raw: unknown): VisionCandidatePlan[] {
+    if (this.done) return [];
+    const filtered = filterItemsBySubject([raw], this.subject);
+    if (filtered.active && filtered.dropped > 0) return [];
+    if (this.accepted >= MAX_VISION_ITEMS) return [];
+    this.accepted += 1;
+
+    const item = parseVisionRawItem(raw, this.imageWidth, this.imageHeight);
+    if (
+      item.garmentAttributes?.occluded === true
+      && !canReconstructOccludedGarment(item.garmentAttributes, item.category ?? undefined)
+    ) {
+      return [];
+    }
+    this.kept.push(item);
+    if (!item.rect) return [];
+    this.usable.push(item);
+
+    if (!this.multi) {
+      if (this.usable.length < 2) return [];
+      this.multi = true;
+      return this.usable.map((usable) => toCandidatePlan(usable, usable.rect!));
+    }
+    return [toCandidatePlan(item, item.rect)];
+  }
+
+  private finalizeRemaining(): VisionCandidatePlan[] {
+    this.done = true;
+    if (this.multi || this.kept.length === 0) return [];
+    const cropToSubject = this.subject?.type === 'garment';
+    const imageArea = this.imageWidth * this.imageHeight;
+
+    if (this.kept.length === 1) {
+      const only = this.kept[0]!;
+      return [toCandidatePlan(only, planSingleCandidate(only, cropToSubject, imageArea).rect)];
+    }
+    if (this.usable.length !== 1) return [];
+    // 多件里只有一件有有效位置时，整批规则也回到单件裁剪。
+    const only = this.usable[0]!;
+    return [toCandidatePlan(only, planSingleCandidate(only, cropToSubject, imageArea).rect)];
+  }
 }
 
 export async function cropCandidate(image: Buffer, rect: CropRect): Promise<Buffer> {

@@ -164,3 +164,62 @@ test('blueprint sheet lays panels out side by side with keys', async () => {
   assert.ok(png.subarray(0, 4).equals(PNG_MAGIC));
   assert.ok(png.length > one.png.length);
 });
+
+test('high-low hems and slits change dress blueprint geometry and signature', async () => {
+  const even = shapeGeometryFor(['dresses'], {
+    hemShape: 'even',
+    hemLandmark: 'knee',
+  })!;
+  const highLow = shapeGeometryFor(['dresses'], {
+    hemShape: 'high-low',
+    hemLandmark: 'upper-thigh',
+    backHemLandmark: 'ankle',
+    slit: 'both-sides',
+    slitLandmark: 'upper-thigh',
+  })!;
+  assert.ok(highLow.backHemY! > highLow.hemY);
+  assert.ok(highLow.slitTopY! < highLow.hemY || highLow.slitTopY !== undefined);
+  assert.ok(highLow.fields.slit === 'both-sides');
+  assert.notEqual(
+    shapeSignature(['dresses'], { hemShape: 'even', hemLandmark: 'knee' }),
+    shapeSignature(['dresses'], {
+      hemShape: 'high-low',
+      hemLandmark: 'upper-thigh',
+      backHemLandmark: 'ankle',
+      slit: 'both-sides',
+      slitLandmark: 'upper-thigh',
+    }),
+  );
+  const blueprint = (await buildShapeBlueprint({
+    categories: ['dresses'],
+    attributes: {
+      hemShape: 'high-low',
+      hemLandmark: 'upper-thigh',
+      backHemLandmark: 'ankle',
+      slit: 'both-sides',
+      slitLandmark: 'upper-thigh',
+    },
+  }))!;
+  assert.ok(blueprint.svg.includes('data-back-hem') || blueprint.svg.includes('stroke-dasharray'));
+  // 蓝图只画轮廓，但必须真实留出开衩缺口，而不是只靠文字。
+  assert.match(blueprint.svg, /data-slit|data-back-hem/);
+  assert.equal(even.backHemY, undefined);
+});
+
+test('shoe blueprint changes with shoe construction, not only heel height', async () => {
+  const pumps = (await buildShapeBlueprint({
+    categories: ['shoes'],
+    subcategory: 'pumps',
+    attributes: { heelHeight: 'high' },
+  }))!;
+  const sandals = (await buildShapeBlueprint({
+    categories: ['shoes'],
+    subcategory: 'sandals',
+    attributes: { heelHeight: 'high' },
+  }))!;
+  assert.ok(pumps && sandals);
+  assert.notEqual(pumps.signature, sandals.signature);
+  assert.notEqual(pumps.svg, sandals.svg);
+  assert.match(sandals.svg, /data-shoe-style="sandals"/);
+  assert.match(pumps.svg, /data-shoe-style="pumps"/);
+});

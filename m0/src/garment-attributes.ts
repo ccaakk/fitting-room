@@ -33,6 +33,18 @@ export const GARMENT_HEM_LANDMARK_VALUES = [
 ] as const;
 export type GarmentHemLandmark = (typeof GARMENT_HEM_LANDMARK_VALUES)[number];
 
+/** 前后 / 左右下摆是否同高。前短后长时，hemLandmark 记前摆，backHemLandmark 记后摆。 */
+export const GARMENT_HEM_SHAPE_VALUES = ['even', 'high-low', 'asymmetrical'] as const;
+export type GarmentHemShape = (typeof GARMENT_HEM_SHAPE_VALUES)[number];
+
+/** 裙摆开衩位置；both-sides 对应旗袍式左右两侧都开口。 */
+export const GARMENT_SLIT_VALUES = ['none', 'side', 'both-sides', 'front', 'back'] as const;
+export type GarmentSlit = (typeof GARMENT_SLIT_VALUES)[number];
+
+/** 开衩上端落在腿上的位置。 */
+export const GARMENT_SLIT_LANDMARK_VALUES = ['upper-thigh', 'knee', 'mid-calf', 'ankle'] as const;
+export type GarmentSlitLandmark = (typeof GARMENT_SLIT_LANDMARK_VALUES)[number];
+
 export const GARMENT_SLEEVE_LENGTH_VALUES = [
   'sleeveless',
   'cap',
@@ -115,6 +127,10 @@ export const GARMENT_ATTRIBUTE_FIELD_KEYS = [
   'fit',
   'silhouette',
   'hemLandmark',
+  'hemShape',
+  'backHemLandmark',
+  'slit',
+  'slitLandmark',
   'sleeveLength',
   'cuffLandmark',
   'drape',
@@ -138,7 +154,24 @@ const UPPER_BODY_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = [
   'cuffLandmark',
   'drape',
 ];
-const BOTTOM_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = ['fit', 'silhouette', 'hemLandmark', 'drape'];
+/** 裙摆结构和开衩只对连衣裙 / 下装有意义。 */
+const SKIRT_STRUCTURE_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = [
+  'hemShape',
+  'backHemLandmark',
+  'slit',
+  'slitLandmark',
+];
+const DRESS_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = [
+  ...UPPER_BODY_ATTRIBUTE_FIELDS,
+  ...SKIRT_STRUCTURE_ATTRIBUTE_FIELDS,
+];
+const BOTTOM_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = [
+  'fit',
+  'silhouette',
+  'hemLandmark',
+  'drape',
+  ...SKIRT_STRUCTURE_ATTRIBUTE_FIELDS,
+];
 const SOCK_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = ['sockLength', 'sockSheerness', 'sockStyle'];
 const SCARF_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = ['scarfLength', 'scarfWidth'];
 const TIE_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = ['tieWidth', 'tieLength'];
@@ -147,10 +180,10 @@ const SHOE_ATTRIBUTE_FIELDS: readonly GarmentAttributeField[] = ['heelHeight', '
 /** 各品类可用的属性字段；帽、包、眼镜、首饰没有版型字段，围巾和领带只有尺寸字段，鞋只有鞋跟高度和靴筒高度。 */
 export function applicableGarmentAttributeFields(category: Category | undefined): readonly GarmentAttributeField[] {
   if (!category) return [];
+  if (category === 'dresses') return DRESS_ATTRIBUTE_FIELDS;
   if (
     category === 'tops' ||
     category === 'outwear' ||
-    category === 'dresses' ||
     category === 'tops_and_bottoms'
   ) {
     return UPPER_BODY_ATTRIBUTE_FIELDS;
@@ -238,6 +271,14 @@ export interface GarmentAttributes {
   fit?: GarmentFit;
   silhouette?: GarmentSilhouette;
   hemLandmark?: GarmentHemLandmark;
+  /** 前短后长 / 左右不对称等下摆形状。 */
+  hemShape?: GarmentHemShape;
+  /** 仅 high-low：后摆落点；hemLandmark 此时记前摆。 */
+  backHemLandmark?: GarmentHemLandmark;
+  /** 下摆开衩位置；none 表示确认没有开衩。 */
+  slit?: GarmentSlit;
+  /** 仅开衩存在时：开衩上端落在腿上的位置。 */
+  slitLandmark?: GarmentSlitLandmark;
   sleeveLength?: GarmentSleeveLength;
   cuffLandmark?: GarmentCuffLandmark;
   drape?: GarmentDrape;
@@ -299,6 +340,14 @@ export function parseGarmentAttributes(raw: unknown): GarmentAttributes | undefi
   if (silhouette !== undefined) attrs.silhouette = silhouette;
   const hemLandmark = pickEnum(record.hemLandmark, GARMENT_HEM_LANDMARK_VALUES);
   if (hemLandmark !== undefined) attrs.hemLandmark = hemLandmark;
+  const hemShape = pickEnum(record.hemShape, GARMENT_HEM_SHAPE_VALUES);
+  if (hemShape !== undefined) attrs.hemShape = hemShape;
+  const backHemLandmark = pickEnum(record.backHemLandmark, GARMENT_HEM_LANDMARK_VALUES);
+  if (backHemLandmark !== undefined) attrs.backHemLandmark = backHemLandmark;
+  const slit = pickEnum(record.slit, GARMENT_SLIT_VALUES);
+  if (slit !== undefined) attrs.slit = slit;
+  const slitLandmark = pickEnum(record.slitLandmark, GARMENT_SLIT_LANDMARK_VALUES);
+  if (slitLandmark !== undefined) attrs.slitLandmark = slitLandmark;
   const sleeveLength = pickEnum(record.sleeveLength, GARMENT_SLEEVE_LENGTH_VALUES);
   if (sleeveLength !== undefined) attrs.sleeveLength = sleeveLength;
   const cuffLandmark = pickEnum(record.cuffLandmark, GARMENT_CUFF_LANDMARK_VALUES);
@@ -371,6 +420,10 @@ export function parseGarmentAttributes(raw: unknown): GarmentAttributes | undefi
     }
     if (parts.length > 0) attrs.visibleParts = parts;
   }
+
+  // 依赖字段只在对应主字段成立时保留，避免旧字段串到别的裙型上。
+  if (attrs.hemShape !== 'high-low') delete attrs.backHemLandmark;
+  if (!attrs.slit || attrs.slit === 'none') delete attrs.slitLandmark;
 
   return Object.keys(attrs).length > 0 ? attrs : undefined;
 }
@@ -505,6 +558,38 @@ const HEM_PHRASES: Record<GarmentHemLandmark, string> = {
   floor: 'hem reaches the floor',
 };
 
+const HEM_SHAPE_PHRASES: Record<GarmentHemShape, string> = {
+  even: 'even hem front and back',
+  'high-low': 'high-low hem',
+  asymmetrical: 'asymmetrical hem',
+};
+
+const BACK_HEM_PHRASES: Record<GarmentHemLandmark, string> = {
+  waist: 'back hem ends at the waist',
+  'high-hip': 'back hem ends at the high hip',
+  hip: 'back hem ends at the hip',
+  'upper-thigh': 'back hem ends at the upper thigh',
+  knee: 'back hem ends at the knee',
+  'mid-calf': 'back hem ends at mid-calf',
+  ankle: 'back hem reaches the ankle',
+  floor: 'back hem reaches the floor',
+};
+
+const SLIT_PHRASES: Record<GarmentSlit, string> = {
+  none: 'no slits',
+  side: 'a slit on the side',
+  'both-sides': 'open slits on both sides',
+  front: 'a front slit',
+  back: 'a back slit',
+};
+
+const SLIT_LANDMARK_PHRASES: Record<GarmentSlitLandmark, string> = {
+  'upper-thigh': 'ending at the upper thigh',
+  knee: 'ending at the knee',
+  'mid-calf': 'ending at mid-calf',
+  ankle: 'ending at the ankle',
+};
+
 const SLEEVE_PHRASES: Record<GarmentSleeveLength, string> = {
   sleeveless: 'sleeveless',
   cap: 'cap sleeves',
@@ -601,6 +686,14 @@ export function describeGarmentAttributesEn(attrs: GarmentAttributes | undefined
   if (attrs.fit) phrases.push(FIT_PHRASES[attrs.fit]);
   if (attrs.silhouette) phrases.push(SILHOUETTE_PHRASES[attrs.silhouette]);
   if (attrs.hemLandmark) phrases.push(HEM_PHRASES[attrs.hemLandmark]);
+  if (attrs.hemShape) phrases.push(HEM_SHAPE_PHRASES[attrs.hemShape]);
+  if (attrs.hemShape === 'high-low' && attrs.backHemLandmark) {
+    phrases.push(BACK_HEM_PHRASES[attrs.backHemLandmark]);
+  }
+  if (attrs.slit && attrs.slit !== 'none') {
+    const slit = attrs.slitLandmark ? `${SLIT_PHRASES[attrs.slit]} ${SLIT_LANDMARK_PHRASES[attrs.slitLandmark]}` : SLIT_PHRASES[attrs.slit];
+    phrases.push(slit);
+  }
   if (attrs.sleeveLength) phrases.push(SLEEVE_PHRASES[attrs.sleeveLength]);
   if (attrs.cuffLandmark) phrases.push(CUFF_PHRASES[attrs.cuffLandmark]);
   if (attrs.drape) phrases.push(DRAPE_PHRASES[attrs.drape]);
@@ -645,6 +738,52 @@ const HEM_INSTRUCTIONS: Record<GarmentHemLandmark, string> = {
   ankle: 'The hem must end exactly at the ankle, not shorter and not longer.',
   floor: 'The hem must reach the floor.',
 };
+
+const HEM_POSITION_TEXT: Record<GarmentHemLandmark, string> = {
+  waist: 'the waist',
+  'high-hip': 'the high hip',
+  hip: 'the hip',
+  'upper-thigh': 'the upper thigh',
+  knee: 'the knee',
+  'mid-calf': 'mid-calf',
+  ankle: 'the ankle',
+  floor: 'the floor',
+};
+
+/** 前短后长 / 不对称下摆的几何要求；避免模型把前后摆取平均。 */
+function describeHemShapeInstruction(attrs: GarmentAttributes): string {
+  if (!attrs.hemShape) return '';
+  if (attrs.hemShape === 'even') {
+    return 'The front and back hem end at the same level; do not make it high-low or asymmetrical.';
+  }
+  if (attrs.hemShape === 'asymmetrical') {
+    return 'The hem is deliberately asymmetrical from left to right; keep the uneven hem instead of straightening it.';
+  }
+  const front = attrs.hemLandmark ? HEM_POSITION_TEXT[attrs.hemLandmark] : 'the front level';
+  const back = attrs.backHemLandmark ? HEM_POSITION_TEXT[attrs.backHemLandmark] : 'a noticeably lower level';
+  return (
+    `The hem is deliberately high-low: the front hem must end exactly at ${front}, while the back panel continues down and ends exactly at ${back}, hanging behind the legs. ` +
+    'Do not make the hem level, and do not shorten the back to the front length.'
+  );
+}
+
+/** 开衩的几何要求：必须是真实开口，且上端对齐腿部位置。 */
+function describeSlitInstruction(attrs: GarmentAttributes): string {
+  if (!attrs.slit || attrs.slit === 'none') return '';
+  const where = attrs.slit === 'both-sides'
+    ? 'real open slits at both side seams'
+    : attrs.slit === 'side'
+      ? 'a real open slit at the side seam'
+      : attrs.slit === 'front'
+        ? 'a real open slit at the center front'
+        : 'a real open slit at the center back';
+  const top = attrs.slitLandmark ? HEM_POSITION_TEXT[attrs.slitLandmark] : undefined;
+  const opening = top
+    ? `from the hem upward to ${top}`
+    : 'from the hem upward to the described height';
+  const close = attrs.slit === 'both-sides' ? 'do not sew them closed or draw them as decorative seam lines' : 'do not sew it closed or draw it as a decorative seam line';
+  return `The skirt has ${where} ${opening}; the leg shows through the opening. Keep the opening real and open: ${close}.`;
+}
 
 const SLEEVE_INSTRUCTIONS: Record<GarmentSleeveLength, string> = {
   sleeveless: 'It has no sleeves; the shoulders and arms are bare.',
@@ -745,6 +884,10 @@ export function describeGarmentShapeInstructionsEn(attrs: GarmentAttributes | un
   if (attrs.fit) lines.push(FIT_INSTRUCTIONS[attrs.fit]);
   if (attrs.silhouette) lines.push(SILHOUETTE_INSTRUCTIONS[attrs.silhouette]);
   if (attrs.hemLandmark) lines.push(HEM_INSTRUCTIONS[attrs.hemLandmark]);
+  const hemShape = describeHemShapeInstruction(attrs);
+  if (hemShape) lines.push(hemShape);
+  const slit = describeSlitInstruction(attrs);
+  if (slit) lines.push(slit);
   if (attrs.sleeveLength) lines.push(SLEEVE_INSTRUCTIONS[attrs.sleeveLength]);
   if (attrs.cuffLandmark) lines.push(CUFF_INSTRUCTIONS[attrs.cuffLandmark]);
   if (attrs.drape) lines.push(DRAPE_INSTRUCTIONS[attrs.drape]);
@@ -767,7 +910,14 @@ const LONG_HEM_LANDMARKS: ReadonlySet<GarmentHemLandmark> = new Set(['knee', 'mi
  * 不明确说“这是刻意为之，不要退回常规长度”，模型会照单品照把衣服缩短。
  */
 export function describeSilhouetteOverrideEn(attrs: GarmentAttributes | undefined): string {
-  if (!attrs?.hemLandmark || !LONG_HEM_LANDMARKS.has(attrs.hemLandmark)) return '';
+  if (!attrs) return '';
+  if (attrs.slit && attrs.slit !== 'none') {
+    return 'This construction is deliberate and must be preserved exactly: keep the open slit and the named hem shape, and do not simplify the garment into a closed, level hem.';
+  }
+  if (attrs.hemShape === 'high-low') {
+    return 'This construction is deliberate and must be preserved exactly: keep the front and back hems at their different levels, and do not simplify the garment into a single level hem.';
+  }
+  if (!attrs.hemLandmark || !LONG_HEM_LANDMARKS.has(attrs.hemLandmark)) return '';
   return 'This length is deliberate and must be drawn exactly: do not shorten the garment or fall back to the usual length for this garment type (for example a normal hip-length version), even if its photo or a typical example looks shorter.';
 }
 

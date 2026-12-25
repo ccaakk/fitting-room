@@ -425,6 +425,7 @@ export async function runGarmentImageGeneration(input: GarmentGenerationInput): 
       ? await buildShapeBlueprint({
           categories: [subcategoryEntry.category],
           attributes: input.garmentAttributes,
+          subcategory,
         })
       : undefined;
   } catch {

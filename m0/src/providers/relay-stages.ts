@@ -41,6 +41,7 @@ export function hasRelayBlueprint(garment: Garment): boolean {
   return buildShapeBlueprintSvg({
     categories: garment.categories,
     attributes: garment.garmentAttributes,
+    subcategory: garment.subcategory,
   }) !== undefined;
 }
 
