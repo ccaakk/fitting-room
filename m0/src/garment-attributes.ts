@@ -151,6 +151,7 @@ export function applicableGarmentAttributeFields(category: Category | undefined)
     category === 'tops' ||
     category === 'outwear' ||
     category === 'dresses' ||
+    category === 'costume' ||
     category === 'tops_and_bottoms'
   ) {
     return UPPER_BODY_ATTRIBUTE_FIELDS;

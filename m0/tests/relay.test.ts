@@ -447,28 +447,47 @@ test('dress with shoes and socks applies the shoes separately instead of keeping
   assert.match(socksOnly, /Keep the person's shoes and the rest of the outfit unchanged\./);
 });
 
-test('costume replaces the whole outfit with costume wording and does not ask for visible legs', () => {
-  const costume = { asset: { url: 'https://example.com/costume.jpg' }, categories: ['dresses' as const], subcategory: 'costume', detail: 'a costume in "红色"' };
+test('costume replaces the outfit and hair with costume wording and releases the original hairstyle', () => {
+  const costume = { asset: { url: 'https://example.com/costume.jpg' }, categories: ['costume' as const], subcategory: 'costume', detail: 'a costume in "红色"' };
   const single = buildRelayPrompt(makeCase({
     garmentImages: [costume],
   }));
-  assert.match(single, /Image 2: a costume in "红色"\. Replace the person's entire outfit with this costume, keeping the person's legs and footwear natural\./);
+  assert.match(
+    single,
+    /Image 2: a costume in "红色"\. Replace the person's outfit and hair with this costume — clothing, footwear, socks, headwear, jewelry, scarf, tie and the wig\/hairstyle shown in its reference image\. Keep the person's body natural and unchanged\./,
+  );
   assert.doesNotMatch(single, /this dress/);
   assert.doesNotMatch(single, /legs and footwear visible/);
+  // 发型跟随整套参考图，脸仍锁死。
+  assert.match(
+    single,
+    /Hairstyle and hair colour follow the costume reference image, not Image 1\./,
+  );
+  assert.doesNotMatch(single, /expression and hairstyle exactly as in Image 1/);
+  assert.match(single, /while fitting the costume; the costume's wig or hairstyle is part of the costume/);
 
-  // 同时选了鞋：整套造型行不保留原来的鞋，腿也不要求露出来。
-  const withShoes = buildRelayPrompt(makeCase({
+  // 同时选了包：整套造型行保留由各自参考图应用的包，两者不冲突。
+  const withBag = buildRelayPrompt(makeCase({
     mode: 'outfit',
     garmentImages: [
       costume,
-      { asset: { url: 'https://example.com/shoes.jpg' }, categories: ['shoes'], detail: 'black boots' },
+      { asset: { url: 'https://example.com/bag.jpg' }, categories: ['bags'], detail: 'a black bag' },
     ],
   }));
   assert.match(
-    withShoes,
-    /Image 2: a costume in "红色"\. Replace the person's entire outfit with this costume, keeping the person's legs natural; the shoes are applied separately from their own reference image\./,
+    withBag,
+    /Image 2: a costume in "红色"\. Replace the person's outfit and hair with this costume — clothing, footwear, socks, headwear, jewelry, scarf, tie and the wig\/hairstyle shown in its reference image\. Keep the person's body natural and unchanged\. Keep any bag or glasses that are applied from their own reference images\./,
   );
-  assert.doesNotMatch(withShoes, /Replace the person's entire outfit with this dress/);
+  assert.doesNotMatch(withBag, /Replace the person's entire outfit with this dress/);
+  assert.doesNotMatch(withBag, /this dress/);
+
+  // 普通连衣裙不受影响：仍保留原发型，不出现整套造型的措辞。
+  const dress = buildRelayPrompt(makeCase({
+    garmentImages: [{ asset: { url: 'https://example.com/dress.jpg' }, categories: ['dresses'], detail: 'a navy dress' }],
+  }));
+  assert.match(dress, /Replace the person's entire outfit with this dress/);
+  assert.doesNotMatch(dress, /Hairstyle and hair colour follow the costume/);
+  assert.match(dress, /expression and hairstyle exactly as in Image 1/);
 });
 
 test('relay plan enforces image counts per mode', () => {

@@ -97,11 +97,11 @@ export const GARMENT_TAXONOMY: GarmentGroup[] = [
     subcategories: [{ id: 'dress', name: '连衣裙', en: 'dress', category: 'dresses' }],
   },
   {
-    // 戏服 / Cosplay 这类整身造型不硬塞进具体单品。试衣上按连衣裙的全身替换处理，
-    // 互斥、校验、属性、蓝图、分步和 provider 支持都沿用 dresses，只有提示词措辞区分。
+    // 戏服 / Cosplay 这类整身造型不硬塞进具体单品：识别成一整套（含配饰和假发），
+    // 试衣时整身替换，除了包和眼镜以外和所有品类互斥。
     id: 'costumes',
     name: '整套造型',
-    subcategories: [{ id: 'costume', name: '戏服 / Cosplay', en: 'costume', category: 'dresses' }],
+    subcategories: [{ id: 'costume', name: '戏服 / Cosplay', en: 'costume', category: 'costume' }],
   },
   {
     id: 'shoes',
@@ -198,9 +198,14 @@ export function isAccessoryCategory(category: Category): boolean {
   return ACCESSORY_CATEGORIES.has(category);
 }
 
-/** 可与连衣裙 / 整套造型同时选择的品类：配饰（含袜子）和鞋；上装、外套、下装、整套搭配不行。 */
+/** 可与连衣裙同时选择的品类：配饰（含袜子）和鞋；上装、外套、下装、整套搭配不行。 */
 export function isDressCompanionCategory(category: Category): boolean {
   return isAccessoryCategory(category) || category === 'shoes';
+}
+
+/** 整套造型已经包含衣服、鞋袜、帽子、首饰、围巾、领带和假发；只有包和眼镜可以另外搭配。 */
+export function isCostumeCompanionCategory(category: Category): boolean {
+  return category === 'bags' || category === 'glasses';
 }
 
 /** 衣柜筛选按大类（组）匹配：首饰组含项链/耳环、上装组含外套(outwear)；未知细分回落到存储的 category。 */

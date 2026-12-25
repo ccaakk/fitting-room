@@ -51,7 +51,7 @@ export function hasRelayBlueprint(garment: Garment): boolean {
 function stageRank(garment: Garment): number {
   const has = (category: Category): boolean => garment.categories.includes(category);
   if (has('socks')) return 0;
-  if (has('dresses') || has('bottoms') || has('tops') || has('outwear') || has('tops_and_bottoms')) return 1;
+  if (has('dresses') || has('costume') || has('bottoms') || has('tops') || has('outwear') || has('tops_and_bottoms')) return 1;
   if (has('shoes')) return 2;
   if (has('ties') || has('scarves')) return 3;
   return 4;

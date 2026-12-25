@@ -446,6 +446,7 @@ function describeGarmentBase(
   layer?: UpperLayerContext,
   legwearLayer?: LegwearLayerContext,
   shoesSelected = false,
+  separateAccessoriesSelected = false,
 ): string {
   const imageNo = index + 2; // image 1 is the person
   const categories = garment.categories;
@@ -453,15 +454,15 @@ function describeGarmentBase(
   // detail 由衣柜细分和颜色生成，例如 "a navy dress"；直接替代泛称，避免提示词重复。
   const detail = garment.detail?.trim();
 
+  // 整套造型包含衣服、鞋袜、帽子、首饰、围巾、领带和假发：整身替换，发型也跟着整套走。
+  if (has('costume')) {
+    const keepAccessories = separateAccessoriesSelected
+      ? ' Keep any bag or glasses that are applied from their own reference images.'
+      : '';
+    return `Image ${imageNo}: ${detail ?? 'a costume'}. Replace the person's outfit and hair with this costume — clothing, footwear, socks, headwear, jewelry, scarf, tie and the wig/hairstyle shown in its reference image. Keep the person's body natural and unchanged.${keepAccessories}`;
+  }
   if (has('dresses')) {
-    // 同时选了鞋时，鞋由自己的参考图应用，连衣裙 / 整套造型这一行不能再要求保留原来的鞋。
-    if (garment.subcategory === 'costume') {
-      // 整套造型可能盖住腿，不能要求腿露出来；只说腿和鞋保持原样。
-      const keepLegs = shoesSelected
-        ? "keeping the person's legs natural; the shoes are applied separately from their own reference image"
-        : "keeping the person's legs and footwear natural";
-      return `Image ${imageNo}: ${detail ?? 'a costume'}. Replace the person's entire outfit with this costume, ${keepLegs}.`;
-    }
+    // 同时选了鞋时，鞋由自己的参考图应用，连衣裙这一行不能再要求保留原来的鞋。
     const keepLegs = shoesSelected
       ? "keeping the person's legs visible and natural; the shoes are applied separately from their own reference image"
       : "keeping the person's legs and footwear visible and natural";
@@ -530,6 +531,11 @@ export function faceIdentitySuffix(imageNo = 1): string {
 
 export const FACE_IDENTITY_SUFFIX = faceIdentitySuffix(1);
 
+/** 整套造型自带假发/发型时用：只锁脸和五官，发型发色跟随整套参考图。 */
+export function faceIdentitySuffixForCostume(imageNo = 1): string {
+  return `Keep the person's face, facial structure, freckles, moles, skin texture, age and expression exactly as in Image ${imageNo}. Do not beautify, smooth, slim, or restyle the face; the face must stay unambiguously the same person. Hairstyle and hair colour follow the costume reference image, not Image ${imageNo}.`;
+}
+
 /** 体型锁定：姿势和衣服可以换，骨架和比例必须来自原图。姿势生成和试衣共用同一份措辞。 */
 export function bodyLockLine(imageNo = 1): string {
   return `Keep the same real body: same height, shoulder width, waist, hips, leg length and body proportions as in Image ${imageNo}. Do not slim the body, lengthen the legs, or make the figure more idealized.`;
@@ -543,6 +549,10 @@ export const BODY_LOCK_LINE = bodyLockLine(1);
  */
 export const TRYON_EDIT_SCOPE_LINE =
   "This is a clothing edit, not a face edit: treat the person's head, face and hair as a locked, read-only region. Do not redraw, reshape, beautify or restyle the face while fitting the garments.";
+
+/** 整套造型的试衣范围：头发不锁，假发/发型是整套造型的一部分。 */
+export const TRYON_EDIT_SCOPE_COSTUME_LINE =
+  "This is a clothing edit, not a face edit: treat the person's face as a locked, read-only region. Do not redraw, reshape, beautify or restyle the face while fitting the costume; the costume's wig or hairstyle is part of the costume and comes from its reference image.";
 
 /** 全身照里脸很小，明确要求逐项复制而不是生成一张通用脸。 */
 export const TRYON_SMALL_FACE_LINE =
@@ -609,8 +619,19 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
   }
   // 本步是否含鞋：连衣裙和袜子的文案据此决定是否保留原来的鞋。
   const shoesSelected = testCase.garmentImages.some((garment) => garment.categories.includes('shoes'));
+  // 整套造型会和包、眼镜同选；这两条由各自参考图应用，整套造型行不能说把配饰全部替换掉。
+  const separateAccessoriesSelected = testCase.garmentImages.some(
+    (garment) => garment.categories.includes('bags') || garment.categories.includes('glasses'),
+  );
   const garments = testCase.garmentImages.map((garment, index) =>
-    describeGarmentBase(garment, index, layerByIndex.get(index), legwearByIndex.get(index), shoesSelected),
+    describeGarmentBase(
+      garment,
+      index,
+      layerByIndex.get(index),
+      legwearByIndex.get(index),
+      shoesSelected,
+      separateAccessoriesSelected,
+    ),
   );
   // 有蓝图时：形状目标来自每件蓝图图的红色虚线轮廓（纯标注，不含布料外观），
   // 颜色、面料、纹理和自然褶皱仍来自单品照 + 属性文字。没有蓝图时保留旧的纯文字版型区块。
@@ -740,19 +761,28 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
   const introLine = identityImageNo
     ? `You are editing a fashion photo. Image 1 is the person in the chosen pose and the only source for the scene, background, lighting, camera angle, framing and pose${poseAuthorityNote}; ${garmentRange};${blueprintSentence ? ` ${blueprintSentence}` : ''} ${blueprintSentence ? 'The last image' : 'the last image'} (Image ${identityImageNo}) is the original photo of the same person and is used only as an identity reference, not as a second scene, pose or outfit.`
     : `You are editing a fashion photo. Image 1 is the person and the only source for the scene, background, lighting, camera angle, framing and pose${poseAuthorityNote}; ${blueprintSentence ? `${garmentRange}; ${blueprintSentence}` : 'the other images are garment reference photos.'}`;
+  const costumeSelected = testCase.garmentImages.some((garment) => garment.categories.includes('costume'));
   const identityBlock = identityImageNo
     ? [
-        `Image ${identityImageNo} is the original photo of the same person, supplied as the identity reference. Use it only to copy the person's identity — the face, facial structure, hairline, hairstyle, skin tone and skin texture must match Image ${identityImageNo} exactly. Do not copy its pose, clothing or background, and do not take its setting, framing, camera angle or lighting.`,
+        `Image ${identityImageNo} is the original photo of the same person, supplied as the identity reference. Use it only to copy the person's identity — ${
+          costumeSelected
+            ? 'the face, facial structure, skin tone and skin texture'
+            : 'the face, facial structure, hairline, hairstyle, skin tone and skin texture'
+        } must match Image ${identityImageNo} exactly. Do not copy its pose, clothing or background, and do not take its setting, framing, camera angle or lighting.`,
+        ...(costumeSelected
+          ? ['Do not copy the hairstyle or hair colour from the identity photo: the hairstyle, hair colour and any wig come from the costume reference image.']
+          : []),
         `Where the face in Image 1 differs from Image ${identityImageNo}, keep the original identity from Image ${identityImageNo}.`,
       ]
     : [];
   const lockImageNo = identityImageNo ?? 1;
+  const faceSuffix = costumeSelected ? faceIdentitySuffixForCostume(lockImageNo) : faceIdentitySuffix(lockImageNo);
   const bodyLine = identityImageNo
     ? `${bodyLockLine(lockImageNo)} Use Image ${identityImageNo} only for body proportions; never take its pose, background, framing or lighting.`
     : bodyLockLine(lockImageNo);
   const faceLine = identityImageNo
-    ? `${faceIdentitySuffix(lockImageNo)} Use Image ${identityImageNo} only for facial identity; never take its pose, background, framing or lighting.`
-    : faceIdentitySuffix(lockImageNo);
+    ? `${faceSuffix} Use Image ${identityImageNo} only for facial identity; never take its pose, background, framing or lighting.`
+    : faceSuffix;
   const sceneLock = [
     'SCENE AND POSE LOCK — HIGHEST PRIORITY.',
     `Image 1 is the only source for the background, setting, lighting, camera angle, framing and pose; keep all of them exactly as in Image 1${poseAuthorityNote}.`,
@@ -764,7 +794,7 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
 
   return [
     introLine,
-    TRYON_EDIT_SCOPE_LINE,
+    ...(costumeSelected ? [TRYON_EDIT_SCOPE_COSTUME_LINE] : [TRYON_EDIT_SCOPE_LINE]),
     `Keep the same pose, viewing angle, hands, feet and background as Image 1${poseAuthorityNote}.`,
     ...identityBlock,
     'Make it look like an unedited real photo straight out of a camera, not AI-generated: natural skin with visible pores, fine texture and small imperfections, slight natural asymmetry, individual hair strands.',
@@ -836,19 +866,20 @@ function continuationGarmentLine(
   upperIndices: number[],
   sockIndices: number[],
   shoesSelected = false,
+  separateAccessoriesSelected = false,
 ): string {
   const imageNo = index + 2;
   const detail = garment.detail?.trim();
   const has = (category: string): boolean => garment.categories.includes(category as never);
   const phrase = matchDetailsPhrase(describeGarmentAttributesEn(garment.garmentAttributes) !== '');
 
+  if (has('costume')) {
+    const keepAccessories = separateAccessoriesSelected
+      ? ' Keep any bag or glasses that are applied from their own reference images.'
+      : '';
+    return `Image ${imageNo}: ${detail ?? 'a costume'}. Replace the clothing, accessories and hair currently worn in Image 1 with this costume — including its footwear, headwear, jewelry and wig/hairstyle — and do not keep the previously worn accessories.${keepAccessories}`;
+  }
   if (has('dresses')) {
-    if (garment.subcategory === 'costume') {
-      const keepLegs = shoesSelected
-        ? "keeping the person's legs natural; the shoes are applied separately from their own reference image"
-        : "keeping the person's legs and footwear natural";
-      return `Image ${imageNo}: ${detail ?? 'a costume'}. Replace the clothing currently worn in Image 1 with this costume, ${keepLegs}. Keep any accessories already worn in Image 1.`;
-    }
     const keepLegs = shoesSelected
       ? "keeping the person's legs visible and natural; the shoes are applied separately from their own reference image"
       : "keeping the person's legs and footwear visible and natural";
@@ -986,8 +1017,19 @@ export function buildRelayContinuationPrompt(
 
   // 本步是否含鞋：连衣裙和袜子的文案据此决定是否保留原来的鞋。
   const shoesSelected = testCase.garmentImages.some((garment) => garment.categories.includes('shoes'));
+  const separateAccessoriesSelected = testCase.garmentImages.some(
+    (garment) => garment.categories.includes('bags') || garment.categories.includes('glasses'),
+  );
   const garments = testCase.garmentImages.map((garment, index) =>
-    continuationGarmentLine(garment, index, continuation, upperIndices, sockIndices, shoesSelected));
+    continuationGarmentLine(
+      garment,
+      index,
+      continuation,
+      upperIndices,
+      sockIndices,
+      shoesSelected,
+      separateAccessoriesSelected,
+    ));
 
   const identityImageNo = layout.identityImageNo;
   const garmentRange = testCase.garmentImages.length === 1
@@ -1004,19 +1046,28 @@ export function buildRelayContinuationPrompt(
     : '';
   const introLine = `You are editing a fashion photo. Image 1 is the current try-on result from the previous step and the only source for the person, pose, scene, background, lighting, camera angle, framing and every garment already worn in Image 1${poseAuthorityNote}; ${garmentRange};${blueprintSentence ? ` ${blueprintSentence}` : ''}${identitySentence}`;
 
+  const costumeSelected = testCase.garmentImages.some((garment) => garment.categories.includes('costume'));
   const identityBlock = identityImageNo
     ? [
-        `Image ${identityImageNo} is the original photo of the same person, supplied as the identity reference. Use it only to copy the person's identity — the face, facial structure, hairline, hairstyle, skin tone and skin texture must match Image ${identityImageNo} exactly. Do not copy its pose, clothing or background, and do not take its setting, framing, camera angle or lighting.`,
+        `Image ${identityImageNo} is the original photo of the same person, supplied as the identity reference. Use it only to copy the person's identity — ${
+          costumeSelected
+            ? 'the face, facial structure, skin tone and skin texture'
+            : 'the face, facial structure, hairline, hairstyle, skin tone and skin texture'
+        } must match Image ${identityImageNo} exactly. Do not copy its pose, clothing or background, and do not take its setting, framing, camera angle or lighting.`,
+        ...(costumeSelected
+          ? ['Do not copy the hairstyle or hair colour from the identity photo: the hairstyle, hair colour and any wig come from the costume reference image.']
+          : []),
         `Where the face in Image 1 differs from Image ${identityImageNo}, keep the original identity from Image ${identityImageNo}.`,
       ]
     : [];
   const lockImageNo = identityImageNo ?? 1;
+  const faceSuffix = costumeSelected ? faceIdentitySuffixForCostume(lockImageNo) : faceIdentitySuffix(lockImageNo);
   const bodyLine = identityImageNo
     ? `${bodyLockLine(lockImageNo)} Use Image ${identityImageNo} only for body proportions; never take its pose, background, framing or lighting.`
     : bodyLockLine(lockImageNo);
   const faceLine = identityImageNo
-    ? `${faceIdentitySuffix(lockImageNo)} Use Image ${identityImageNo} only for facial identity; never take its pose, background, framing or lighting.`
-    : faceIdentitySuffix(lockImageNo);
+    ? `${faceSuffix} Use Image ${identityImageNo} only for facial identity; never take its pose, background, framing or lighting.`
+    : faceSuffix;
 
   const upperOrder = [
     ...(continuation.priorUpperCount > 0 ? [priorUpperLabel(continuation.priorUpperCount)] : []),
@@ -1052,7 +1103,7 @@ export function buildRelayContinuationPrompt(
   return [
     introLine,
     'KEEP THE EXISTING OUTFIT. Keep the person, face, body, pose, hands, feet, framing and every garment already worn in Image 1 exactly as they are. Do not remove, replace, recolor, restyle or regenerate existing clothing except where a new garment line below explicitly says it replaces that item. Apply only the new garments described below.',
-    TRYON_EDIT_SCOPE_LINE,
+    ...(costumeSelected ? [TRYON_EDIT_SCOPE_COSTUME_LINE] : [TRYON_EDIT_SCOPE_LINE]),
     `Keep the same pose, viewing angle, hands, feet and background as Image 1${poseAuthorityNote}.`,
     ...identityBlock,
     'Make it look like an unedited real photo straight out of a camera, not AI-generated: natural skin with visible pores, fine texture and small imperfections, slight natural asymmetry, individual hair strands.',

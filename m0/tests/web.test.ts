@@ -167,7 +167,7 @@ test('tryon selection allows accessories, socks and shoes with a dress but not o
   );
 });
 
-test('tryon selection treats a costume as a full-body outfit like a dress', () => {
+test('tryon selection lets a costume pair only with bags and glasses', async () => {
   const upload = (subcategory: string) => ({ dataUrl: 'data:image/jpeg;base64,AAAA', subcategory });
 
   // 整套造型单独选可以；不能和上装、下装、连衣裙一起选。
@@ -179,6 +179,57 @@ test('tryon selection treats a costume as a full-body outfit like a dress', () =
       /整套造型/,
       garmentIds.join(','),
     );
+  }
+
+  // 按品类逐个验证：套装已含衣服、鞋袜、帽子、首饰、围巾、领带和假发，只有包和眼镜能另搭。
+  const dir = mkdtempSync(join(ROOT, '.tmp-costume-selection-'));
+  try {
+    writeFileSync(join(dir, 'front.jpg'), await tinyJpeg());
+    const items = [
+      { id: 'wd-costume', category: 'costume', subcategory: 'costume' },
+      { id: 'wd-costume-2', category: 'costume', subcategory: 'costume' },
+      { id: 'wd-bag', category: 'bags', subcategory: 'handbag' },
+      { id: 'wd-glasses', category: 'glasses', subcategory: 'sunglasses' },
+      ...[
+        ['tshirt', 'tops'],
+        ['outerwear', 'outwear'],
+        ['jeans', 'bottoms'],
+        ['dress', 'dresses'],
+        ['socks', 'socks'],
+        ['shoes', 'shoes'],
+        ['cap', 'hats'],
+        ['earrings', 'earrings'],
+        ['necklace', 'necklaces'],
+        ['scarf', 'scarves'],
+        ['tie', 'ties'],
+      ].map(([subcategory, category]) => ({ id: `wd-${subcategory}`, category, subcategory })),
+    ];
+    writeFileSync(join(dir, 'items.json'), JSON.stringify(items.map((item) => ({
+      ...item,
+      images: { front: `${basename(dir)}/front.jpg` },
+      createdAt: '2026-01-01T00:00:00.000Z',
+    }))), 'utf8');
+    const store = new WardrobeStore(dir);
+
+    // 包和眼镜可以各自和整套造型一起选。
+    for (const companion of ['wd-bag', 'wd-glasses']) {
+      const selection = parseTryonSelection({
+        personId: 'modelFemale',
+        wardrobeIds: ['wd-costume', companion],
+      }, store);
+      assert.deepEqual(selection.wardrobeIds, ['wd-costume', companion]);
+    }
+
+    // 另一套整套造型、其他衣服和配饰都拒绝。
+    for (const other of ['wd-costume-2', 'wd-tshirt', 'wd-outerwear', 'wd-jeans', 'wd-dress', 'wd-socks', 'wd-shoes', 'wd-cap', 'wd-earrings', 'wd-necklace', 'wd-scarf', 'wd-tie']) {
+      assert.throws(
+        () => parseTryonSelection({ personId: 'modelFemale', wardrobeIds: ['wd-costume', other] }, store),
+        /整套造型/,
+        other,
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -1469,6 +1520,8 @@ test('preview server serves bootstrap, media whitelist and tryon', async () => {
     assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.ties, ['tieWidth', 'tieLength']);
     assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.shoes, ['heelHeight', 'bootShaftHeight']);
     assert.ok(bootstrap.json.catalog.attributeFieldsByCategory.tops.includes('sleeveLength'));
+    assert.ok(Array.isArray(bootstrap.json.catalog.attributeFieldsByCategory.costume));
+    assert.ok(bootstrap.json.catalog.attributeFieldsByCategory.costume.includes('silhouette'));
     // 前端用同一份筒长配置推断袜子叠穿顺序。
     assert.deepEqual(bootstrap.json.catalog.sockLayering, {
       lengths: ['no-show', 'ankle', 'mid-calf', 'knee', 'over-knee', 'waist'],

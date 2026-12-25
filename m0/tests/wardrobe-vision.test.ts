@@ -65,10 +65,13 @@ test('vision prompt lists every taxonomy subcategory id and asks for JSON with n
   assert.match(prompt, /Chinese label/i);
   assert.match(prompt, /English pose instruction/i);
   assert.match(prompt, /empty strings/i);
-  // 整套造型：认不出普通单品的戏服 / Cosplay 归到 costume，整件作为一条，不拆件。
+  // 整套造型：认不出普通单品的戏服 / Cosplay 归到 costume，整件作为一条，不拆件，包含配饰和假发，包和眼镜单独列。
   assert.match(prompt, /subcategory "costume"/);
   assert.match(prompt, /ONE item with subcategory "costume"/);
   assert.match(prompt, /整套造型/);
+  assert.match(prompt, /the wig or hairstyle shown/);
+  assert.match(prompt, /never discard a wig/);
+  assert.match(prompt, /Do NOT include bags or glasses in the costume/);
   // 鞋组优先选具体鞋型，看不清或都不符合才用兜底的 shoes。
   assert.match(prompt, /For the 鞋 group, choose the most specific shoe type/);
   assert.match(prompt, /use "shoes" only when the type is unclear or none of these fits/);
@@ -154,6 +157,8 @@ test('legwearAuditWarnings warns only when hosiery is judged present but no legw
     '识别提示：模型判断腿部穿着连裤袜，但没有列为单品，请核对是否漏了袜类',
   ]);
   assert.deepEqual(legwearAuditWarnings({ legsVisible: true, hosiery: 'tights' }, [{ category: 'socks' }]), []);
+  // 整套造型把袜类算在整套里，不提示漏袜类。
+  assert.deepEqual(legwearAuditWarnings({ legsVisible: true, hosiery: 'tights' }, [{ category: 'costume', subcategory: 'costume' }]), []);
   assert.deepEqual(legwearAuditWarnings({ legsVisible: true, hosiery: 'none' }, candidates), []);
   assert.deepEqual(legwearAuditWarnings({ legsVisible: false, hosiery: 'tights' }, candidates), []);
   assert.deepEqual(legwearAuditWarnings({ legsVisible: true, hosiery: 'not-a-subcategory' }, candidates), []);
@@ -224,10 +229,10 @@ test('planVisionCandidates maps subcategories, trims colors and crops only when 
   assert.equal(single.cropped, false);
   assert.deepEqual(single.candidates, [{ subcategory: 'dress', category: 'dresses', color: '黑色', rect: null }]);
 
-  // 整套造型映射到连衣裙大类，试衣时按全身替换并沿用连衣裙的互斥规则。
+  // 整套造型映射到独有的 costume 大类，试衣时整身替换、发型跟随参考图。
   const costume = planVisionCandidates([{ subcategory: 'costume', color: '红色' }], 1000, 2000);
   assert.equal(costume.cropped, false);
-  assert.deepEqual(costume.candidates, [{ subcategory: 'costume', category: 'dresses', color: '红色', rect: null }]);
+  assert.deepEqual(costume.candidates, [{ subcategory: 'costume', category: 'costume', color: '红色', rect: null }]);
 
   // 具体鞋型保留细分，大类仍是 shoes；旧的 shoes 兜底继续有效。
   for (const [subcategory, color] of [['boots', '黑色'], ['sneakers', '白色'], ['shoes', '棕色']] as const) {

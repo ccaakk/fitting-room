@@ -124,11 +124,11 @@ test('continuation prompt applies shoes separately when a dress and shoes arrive
   assert.match(prompt, /Image 3: black boots\. Put these shoes on over the legwear already worn in Image 1/);
 });
 
-test('continuation prompt replaces the outfit with a costume using costume wording', () => {
+test('continuation prompt replaces the outfit and hair with a costume using costume wording', () => {
   const testCase = makeCase([
     {
       asset: { url: 'https://example.com/costume.jpg' },
-      categories: ['dresses'],
+      categories: ['costume'],
       subcategory: 'costume',
       detail: 'a costume in "红色"',
     },
@@ -142,7 +142,12 @@ test('continuation prompt replaces the outfit with a costume using costume wordi
   });
   assert.match(
     prompt,
-    /Image 2: a costume in "红色"\. Replace the clothing currently worn in Image 1 with this costume, keeping the person's legs and footwear natural\. Keep any accessories already worn in Image 1\./,
+    /Image 2: a costume in "红色"\. Replace the clothing, accessories and hair currently worn in Image 1 with this costume — including its footwear, headwear, jewelry and wig\/hairstyle — and do not keep the previously worn accessories\./,
   );
   assert.doesNotMatch(prompt, /with this dress/);
+  // 续接的整套造型同样放开原发型，只锁脸。
+  assert.match(prompt, /Hairstyle and hair colour follow the costume reference image, not Image 3\./);
+  assert.doesNotMatch(prompt, /expression and hairstyle exactly as in Image 3/);
+  assert.match(prompt, /the hairstyle, hair colour and any wig come from the costume reference image/);
+  assert.match(prompt, /while fitting the costume; the costume's wig or hairstyle is part of the costume/);
 });

@@ -118,7 +118,7 @@ export interface ShapeGeometry {
 }
 
 export function shapeFamilyOf(categories: Category[]): ShapeFamily | undefined {
-  if (categories.includes('dresses')) return 'dresses';
+  if (categories.includes('dresses') || categories.includes('costume')) return 'dresses';
   if (categories.includes('tops') || categories.includes('outwear')) return 'tops';
   if (categories.includes('bottoms')) return 'bottoms';
   if (categories.includes('shoes')) return 'shoes';

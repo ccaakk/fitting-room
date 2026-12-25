@@ -1010,7 +1010,7 @@
       }
       costHint.classList.toggle('is-warn', warn);
     }
-    $('limit-hint').textContent = `单品照最多 ${state.maxGarments} 件；连衣裙/整套造型可搭配配饰、袜子和鞋`;
+    $('limit-hint').textContent = `单品照最多 ${state.maxGarments} 件；连衣裙可搭配配饰、袜子和鞋，整套造型只能再搭包和眼镜`;
     syncPhotoImportEntry();
   }
 
@@ -1260,18 +1260,33 @@
   const SOCKS_LAYERING_LIMIT = 2;
   const SOCKS_LAYERING_LIMIT_MESSAGE = `袜子最多叠穿 ${SOCKS_LAYERING_LIMIT} 件，请先取消一件`;
 
+  /** 整套造型已经包含衣服、鞋袜、帽子、首饰、围巾、领带和假发；只有包和眼镜可以另搭。 */
+  function isCostumeCompanionCategory(category) {
+    return category === 'bags' || category === 'glasses';
+  }
+
+  const COSTUME_COMPANION_SLOTS = new Set(['accessory:bags', 'accessory:glasses']);
+
   /** 非上装品类的槽位：配饰按品类各占一个，其余按品类；上装层次由层次求解器处理。 */
   function slotOfCategory(category) {
     if (category === 'dresses') return 'dress';
+    if (category === 'costume') return 'costume';
     if (category === 'bottoms') return 'bottom';
     if (category === 'shoes') return 'shoes';
     if (isAccessoryCategory(category)) return `accessory:${category}`;
     return `category:${category}`;
   }
 
-  /** 非上装槽位是否互斥；连衣裙 / 整套造型与服务端一致：可与配饰、袜子、鞋同选，和上装/下装/整套搭配互斥。 */
+  /**
+   * 非上装槽位是否互斥；连衣裙与服务端一致：可与配饰、袜子、鞋同选，和上装/下装/整套搭配互斥。
+   * 整套造型独占：除了包和眼镜，和所有品类（含另一套整套造型）互斥。
+   */
   function slotsConflict(a, b) {
     if (a === b) return true;
+    if (a === 'costume' || b === 'costume') {
+      const other = a === 'costume' ? b : a;
+      return !COSTUME_COMPANION_SLOTS.has(other);
+    }
     if (a === 'dress') return b === 'bottom' || b === 'category:tops_and_bottoms';
     if (b === 'dress') return a === 'bottom' || a === 'category:tops_and_bottoms';
     return false;
@@ -1365,7 +1380,8 @@
       if (exclude && exclude(entry)) return false;
       // 袜子之间不互斥，最多 2 件由 planSelectionAddition 统一限制。
       if (category === 'socks' && entry.category === 'socks') return false;
-      if (targetUpper) return entry.category === 'dresses';
+      if (category === 'costume') return !isCostumeCompanionCategory(entry.category);
+      if (targetUpper) return entry.category === 'dresses' || entry.category === 'costume';
       if (category === 'dresses') {
         return isUpperBodyCategory(entry.category) || slotsConflict(targetSlot, slotOfCategory(entry.category));
       }
@@ -2273,7 +2289,7 @@
     preview.append(img);
   }
 
-  /** 手动上传和链接主图共用：品类校验、连衣裙/整套造型只和配饰叠加、件数上限；替换上传位不重复占名额。 */
+  /** 手动上传和链接主图共用：品类校验、连衣裙/整套造型的互斥规则、件数上限；替换上传位不重复占名额。 */
   function applyUploadSelection(next) {
     if (wardrobeLocked()) return false;
     const sub = subcategoryOf(next.subcategory);

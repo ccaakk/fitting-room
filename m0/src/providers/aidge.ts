@@ -26,7 +26,9 @@ export function planAidge(testCase: TestCase): AidgePlan {
     if (garment.categories.length === 0) fail(`garmentImages[${index}] 至少指定 1 个类别`);
     itemCount += garment.categories.length;
     for (const category of garment.categories) {
-      if (!categories.includes(category)) categories.push(category);
+      // 外部接口不认识整套造型；它本身就是一件整身衣物，按连衣裙上报。
+      const mapped = category === 'costume' ? 'dresses' : category;
+      if (!categories.includes(mapped)) categories.push(mapped);
     }
   });
 

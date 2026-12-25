@@ -13,6 +13,7 @@ export type Category =
   | 'outwear'
   | 'bottoms'
   | 'dresses'
+  | 'costume'
   | 'tops_and_bottoms'
   | 'socks'
   | 'shoes'

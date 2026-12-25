@@ -24,6 +24,7 @@ import {
   findSubcategory,
   GARMENT_TAXONOMY,
   isAccessoryCategory,
+  isCostumeCompanionCategory,
   isDressCompanionCategory,
   isFrontShapeStale,
   isWardrobeSlot,
@@ -55,10 +56,16 @@ test('taxonomy maps subcategories to provider categories', () => {
   assert.equal(categoryOfSubcategory('jeans'), 'bottoms');
   assert.equal(categoryOfSubcategory('skirt'), 'bottoms');
   assert.equal(categoryOfSubcategory('dress'), 'dresses');
-  // 戏服 / Cosplay 归到整套造型，试衣行为沿用连衣裙（占全身位）。
-  assert.equal(categoryOfSubcategory('costume'), 'dresses');
+  // 戏服 / Cosplay 归到独立的整套造型大类，不借用连衣裙。
+  assert.equal(categoryOfSubcategory('costume'), 'costume');
   assert.equal(findGroupOfSubcategory('costume')?.id, 'costumes');
   assert.equal(findSubcategory('costume')?.name, '戏服 / Cosplay');
+  // 整套造型已含衣服、鞋袜、帽子、首饰、围巾、领带和假发，只有包和眼镜可以另搭。
+  assert.equal(isCostumeCompanionCategory('bags'), true);
+  assert.equal(isCostumeCompanionCategory('glasses'), true);
+  for (const category of ['tops', 'outwear', 'bottoms', 'dresses', 'costume', 'socks', 'shoes', 'hats', 'earrings', 'necklaces', 'scarves', 'ties'] as const) {
+    assert.equal(isCostumeCompanionCategory(category), false, category);
+  }
   // 鞋：6 个具体鞋型 + 保留的 shoes 兜底，category 都是 shoes（互斥、连衣裙搭配、无蓝图不变）。
   for (const id of ['sneakers', 'leather-shoes', 'boots', 'heels', 'sandals', 'slippers', 'shoes']) {
     assert.equal(categoryOfSubcategory(id), 'shoes');

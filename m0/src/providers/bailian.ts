@@ -7,7 +7,7 @@ export interface BailianPlan {
   bottomImageIndex?: number;
 }
 
-const BAILIAN_CATEGORIES = new Set(['tops', 'bottoms', 'dresses', 'tops_and_bottoms']);
+const BAILIAN_CATEGORIES = new Set(['tops', 'bottoms', 'dresses', 'costume', 'tops_and_bottoms']);
 const ALLOWED_RESOLUTIONS = new Set([-1, 1024, 1280]);
 
 function fail(message: string): never {

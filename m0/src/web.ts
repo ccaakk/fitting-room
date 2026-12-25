@@ -131,6 +131,7 @@ import {
   findWardrobeVariant,
   GARMENT_TAXONOMY,
   isDressCompanionCategory,
+  isCostumeCompanionCategory,
   isFrontShapeStale,
   isWardrobeScope,
   isWardrobeSlot,
@@ -414,10 +415,18 @@ export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, mod
     ...wardrobeIds.map((id) => wardrobe!.get(id)!.category),
     ...(upload ? [categoryOfSubcategory(upload.subcategory)] : []),
   ];
+  // 整套造型已包含衣服、鞋袜、帽子、首饰、围巾、领带和假发；只能另外搭配包和眼镜。
+  const costumeCount = categories.filter((category) => category === 'costume').length;
+  const costumeBlockingCount = categories.filter(
+    (category) => category !== 'costume' && !isCostumeCompanionCategory(category),
+  ).length;
+  if (costumeCount > 1 || (costumeCount > 0 && costumeBlockingCount > 0)) {
+    throw new WebError('整套造型只能另外搭配包和眼镜，不能和衣服、鞋袜、帽子、首饰、围巾、领带或另一套整套造型一起选');
+  }
   const dressCount = categories.filter((category) => category === 'dresses').length;
   const dressBlockingCount = categories.filter((category) => !isDressCompanionCategory(category)).length;
   if (dressCount > 0 && dressBlockingCount > 1) {
-    throw new WebError('连衣裙/整套造型只能搭配配饰、袜子和鞋，不能和上装、下装或其他整身衣服一起选');
+    throw new WebError('连衣裙只能搭配配饰、袜子和鞋，不能和上装、下装或其他整身衣服一起选');
   }
   const sockCount = categories.filter((category) => category === 'socks').length;
   if (sockCount > MAX_LAYERED_SOCKS) {
@@ -1563,6 +1572,7 @@ const ATTRIBUTE_FIELD_CATEGORIES: Category[] = [
   'outwear',
   'bottoms',
   'dresses',
+  'costume',
   'tops_and_bottoms',
   'socks',
   'shoes',
