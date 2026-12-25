@@ -2403,7 +2403,7 @@ async function handleModelImport(req: IncomingMessage, res: ServerResponse, deps
   const preservePrompt = normalizePreservePrompt(root.preservePrompt);
   const bytes = decodeUploadDataUrl(root.dataUrl);
 
-  // 一次视觉调用同时完成单人全身校验和头部定位；校验不通过不保存模特、不写文件。
+  // 一次视觉调用同时完成主体全身校验和头部定位；校验不通过不保存模特、不写文件。
   const check = await requireFullBodyPhoto(bytes, deps);
 
   // 校验通过后用同一次结果换算面部细节框；框缺失或换算失败不阻断导入，前端可手动优化。
@@ -2612,7 +2612,7 @@ async function handlePoseGenerate(
 }
 
 /**
- * 直接导入一张用户照片作为姿势：先调用视觉模型校验单人完整全身照，通过后才写入。
+ * 直接导入一张用户照片作为姿势：先调用视觉模型校验主体人物完整全身入镜，通过后才写入。
  * 校验是一次付费视觉调用，会记账并受月度额度约束；失败不写文件、不占导入配额。
  */
 async function handlePoseImport(

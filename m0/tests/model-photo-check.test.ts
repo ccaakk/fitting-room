@@ -104,6 +104,9 @@ test('model photo check asks for full-body parts, sends a normalized JPEG and re
   assert.match(prompt, /back/i);
   assert.match(prompt, /do not guess/i);
   assert.match(prompt, /0-1000/);
+  assert.match(prompt, /main subject/i);
+  assert.match(prompt, /more than one person is allowed/i);
+  assert.match(prompt, /do not matter/i);
   const imageUrl = messages[0]!.content[1]!.image_url!.url;
   assert.match(imageUrl, /^data:image\/jpeg;base64,/);
   assert.deepEqual(seen.response_format, { type: 'json_object' });
@@ -126,7 +129,7 @@ test('model photo check rejects missing body parts with specific single-part mes
     assert.equal(result.status, 'rejected', field);
     if (result.status !== 'rejected') continue;
     assert.match(result.message, expected);
-    assert.match(result.message, /从头到脚完整入镜/);
+    assert.match(result.message, /主体人物的/);
     assert.ok(result.issues.length > 0);
   }
 });
@@ -162,7 +165,7 @@ test('model photo check rejects all parts missing as one combined message', asyn
   assert.match(result.message, /双脚（含鞋底）没有完整入镜/);
 });
 
-test('model photo check rejects no-person, multiple-people and body-incomplete results', async () => {
+test('model photo check rejects no-person and body-incomplete results', async () => {
   const none = await checkModelPhoto({
     image: await sampleImage(),
     config: makeConfig(),
@@ -174,18 +177,8 @@ test('model photo check rejects no-person, multiple-people and body-incomplete r
   if (none.status === 'rejected') {
     assert.deepEqual(none.issues, ['no-person']);
     assert.match(none.message, /没有看到清晰的人物/);
-  }
-
-  const many = await checkModelPhoto({
-    image: await sampleImage(),
-    config: makeConfig(),
-    recordLedger: () => {},
-    execute: async () => ok(verdict({ personCount: 2 })),
-  });
-  assert.equal(many.status, 'rejected');
-  if (many.status === 'rejected') {
-    assert.deepEqual(many.issues, ['multiple-people']);
-    assert.match(many.message, /多位人物/);
+    assert.match(none.message, /主体人物/);
+    assert.doesNotMatch(none.message, /单人/);
   }
 
   const body = await checkModelPhoto({
@@ -197,7 +190,31 @@ test('model photo check rejects no-person, multiple-people and body-incomplete r
   assert.equal(body.status, 'rejected');
   if (body.status === 'rejected') {
     assert.deepEqual(body.issues, ['body-incomplete']);
-    assert.match(body.message, /整个身体没有完整入镜/);
+    assert.match(body.message, /主体人物的整个身体没有完整入镜/);
+    assert.match(body.message, /主体人物从头到脚完整入镜/);
+  }
+});
+
+test('model photo check allows multiple people when the main subject is complete head to feet', async () => {
+  const result = await checkModelPhoto({
+    image: await sampleImage(),
+    config: makeConfig(),
+    recordLedger: () => {},
+    execute: async () => ok(verdict({ personCount: 3 })),
+  });
+  assert.equal(result.status, 'passed');
+  if (result.status === 'passed') assert.deepEqual(result.headBox, [600, 280, 740, 460]);
+
+  const croppedMain = await checkModelPhoto({
+    image: await sampleImage(),
+    config: makeConfig(),
+    recordLedger: () => {},
+    execute: async () => ok(verdict({ personCount: 2, feetInFrame: false, fullBodyInFrame: false })),
+  });
+  assert.equal(croppedMain.status, 'rejected');
+  if (croppedMain.status === 'rejected') {
+    assert.deepEqual(croppedMain.issues, ['feet-incomplete']);
+    assert.match(croppedMain.message, /主体人物的双脚（含鞋底）没有完整入镜/);
   }
 });
 

@@ -16,7 +16,6 @@ import type { VisionExecutor } from './wardrobe-vision.ts';
 
 export type ModelPhotoIssueCode =
   | 'no-person'
-  | 'multiple-people'
   | 'head-incomplete'
   | 'upper-body-incomplete'
   | 'lower-body-incomplete'
@@ -47,18 +46,19 @@ const PHOTO_CHECK_PROMPT = [
   'Return strict JSON only:',
   '{"personCount": <integer>, "headInFrame": <boolean>, "upperBodyInFrame": <boolean>, "lowerBodyInFrame": <boolean>, "feetInFrame": <boolean>, "fullBodyInFrame": <boolean>, "issues": [<issue codes>], "headBox": [x0,y0,x1,y1] or null}',
   'Rules:',
-  '- personCount is the number of clearly visible people; ignore tiny distant background passersby. A valid photo must have exactly one main person.',
-  '- headInFrame: the whole head, from the top of the hair to the chin, is inside the frame.',
-  '- upperBodyInFrame: the shoulders, torso, waist and hips are fully inside the frame.',
-  '- lowerBodyInFrame: the hips, legs and knees are fully inside the frame.',
-  '- feetInFrame: both feet or shoes, including the soles, are fully inside the frame.',
-  '- A body part is true only when it is completely inside the frame and not cut off by any image edge or hidden by foreground objects or other people. Merely seeing a small part of it is not enough.',
-  '- fullBodyInFrame: true only when the entire person from the top of the head to the bottom of both feet or shoes is inside the frame.',
+  '- personCount is the total number of clearly visible people; ignore tiny distant background passersby. More than one person is allowed.',
+  '- Identify the main subject: the largest, most central person in the foreground. Judge only the main subject; other people in the background or near the edges do not matter, even if they are cropped or partly out of frame. If no single main subject can be determined, set the related fields to false.',
+  '- headInFrame: the main subject\'s whole head, from the top of the hair to the chin, is inside the frame.',
+  '- upperBodyInFrame: the main subject\'s shoulders, torso, waist and hips are fully inside the frame.',
+  '- lowerBodyInFrame: the main subject\'s hips, legs and knees are fully inside the frame.',
+  '- feetInFrame: the main subject\'s both feet or shoes, including the soles, are fully inside the frame.',
+  '- A body part is true only when it is completely inside the frame and not cut off by any image edge or hidden by foreground objects. Merely seeing a small part of it is not enough.',
+  '- fullBodyInFrame: true only when the entire main subject from the top of the head to the bottom of both feet or shoes is inside the frame.',
   '- Hands and fingers do not need to be fully visible: hands in pockets, behind the back, or naturally hidden by the body do not make the photo invalid.',
-  '- The person may face the camera or show their back.',
+  '- The main subject may face the camera or show their back.',
   '- If you are not sure, do not guess: set the related field to false and list the issue.',
-  '- issues: choose any that apply from ["no-person","multiple-people","head-incomplete","upper-body-incomplete","lower-body-incomplete","feet-incomplete","body-incomplete"].',
-  '- headBox: [x0,y0,x1,y1] on a 0-1000 normalized scale tightly covering the entire head of the main person from the top of the hair to the chin and both sides of the face; otherwise null.',
+  '- issues: choose any that apply from ["no-person","head-incomplete","upper-body-incomplete","lower-body-incomplete","feet-incomplete","body-incomplete"].',
+  '- headBox: [x0,y0,x1,y1] on a 0-1000 normalized scale tightly covering the entire head of the main subject from the top of the hair to the chin and both sides of the face; otherwise null.',
 ].join('\n');
 
 function extractJsonObject(content: string): Record<string, unknown> | undefined {
@@ -95,23 +95,19 @@ function makeCheckRunId(): string {
 
 const PART_ISSUE_MESSAGES: Record<ModelPhotoIssueCode, string> = {
   'no-person': '画面里没有看到清晰的人物',
-  'multiple-people': '画面里有多位人物，只能保留一位清晰人物',
-  'head-incomplete': '头部没有完整入镜',
-  'upper-body-incomplete': '上半身没有完整入镜',
-  'lower-body-incomplete': '下半身没有完整入镜',
-  'feet-incomplete': '双脚（含鞋底）没有完整入镜',
-  'body-incomplete': '整个身体没有完整入镜',
+  'head-incomplete': '主体人物的头部没有完整入镜',
+  'upper-body-incomplete': '主体人物的上半身没有完整入镜',
+  'lower-body-incomplete': '主体人物的下半身没有完整入镜',
+  'feet-incomplete': '主体人物的双脚（含鞋底）没有完整入镜',
+  'body-incomplete': '主体人物的整个身体没有完整入镜',
 };
 
 function rejectedMessage(issues: ModelPhotoIssueCode[]): string {
   if (issues.includes('no-person')) {
-    return '照片未导入：画面里没有看到清晰的人物。请上传一位人物从头到脚完整入镜的单人全身照。';
-  }
-  if (issues.includes('multiple-people')) {
-    return '照片未导入：画面里有多位人物，只能保留一位清晰人物。请让其他人物离开画面后重试。';
+    return '照片未导入：画面里没有看到清晰的人物。请上传一位主体人物从头到脚完整入镜的全身照。';
   }
   const reasons = issues.map((code) => PART_ISSUE_MESSAGES[code]).join('、');
-  return `照片未导入：${reasons}。请让一位人物从头到脚完整入镜，不要裁切或遮挡后重试。`;
+  return `照片未导入：${reasons}。请让主体人物从头到脚完整入镜，不要裁切或遮挡后重试。`;
 }
 
 type ParsedVerdict =
@@ -150,10 +146,6 @@ function decide(
     const issues: ModelPhotoIssueCode[] = ['no-person'];
     return { status: 'rejected', issues, message: rejectedMessage(issues) };
   }
-  if (parsed.personCount > 1) {
-    const issues: ModelPhotoIssueCode[] = ['multiple-people'];
-    return { status: 'rejected', issues, message: rejectedMessage(issues) };
-  }
   const issues: ModelPhotoIssueCode[] = [];
   for (const [code, inFrame] of Object.entries(parsed.parts) as Array<[ModelPhotoIssueCode, boolean]>) {
     if (!inFrame) issues.push(code);
@@ -174,7 +166,7 @@ function failedResult(reason: 'request-failed' | 'invalid-response'): ModelPhoto
     message:
       reason === 'request-failed'
         ? '照片校验失败：视觉模型暂时不可用，本次没有导入，请稍后重试。'
-        : '照片校验失败：无法确认照片是否满足单人全身照要求，本次没有导入，请换一张清晰的单人全身照后重试。',
+        : '照片校验失败：无法确认照片中的主体人物是否完整全身入镜，本次没有导入，请换一张主体人物清晰、从头到脚完整的照片后重试。',
   };
 }
 
@@ -190,7 +182,7 @@ function assertPhotoCheckVisionReady(config: AppConfig): string {
 }
 
 /**
- * 调用一次视觉模型校验上传照片是否为单人完整全身照，同时返回头部框用于自动裁剪面部细节。
+ * 调用一次视觉模型校验上传照片的主体人物是否完整全身入镜，同时返回主体头部框用于自动裁剪面部细节。
  * 视觉模型未配置/缺 Key/坏图/额度不足时抛出带状态码的阻断错误；模型调用本身失败或结果无法确认时返回 failed。
  * 不创建运行目录，只预留额度并结算一条 vision 账本记录。
  */
@@ -261,7 +253,7 @@ export async function checkModelPhoto(input: ModelPhotoCheckInput): Promise<Mode
     estimatedCostCny,
     actualCostCny: actualRelayCost(result.usage),
     ...(result.providerTaskId ? { providerTaskId: result.providerTaskId } : {}),
-    ...(error || invalid ? { error: error ?? '返回结果无法确认是否为单人完整全身照' } : {}),
+    ...(error || invalid ? { error: error ?? '返回结果无法确认主体人物是否完整全身入镜' } : {}),
     estimatedSummary: `模特照片校验：${outcome.status === 'passed' ? '合格' : rejected ? '不合格' : '失败'} · ${visionModel}`,
   };
   if (input.recorder) input.recorder.settle(record);

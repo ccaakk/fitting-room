@@ -32,7 +32,7 @@ const passPhotoCheck: ModelPhotoCheckFn = async () => ({
   imageSize: { width: 8, height: 8 },
 });
 
-function rejectedPhotoCheck(message = '照片未导入：双脚（含鞋底）没有完整入镜。'): ModelPhotoCheckFn {
+function rejectedPhotoCheck(message = '照片未导入：主体人物的双脚（含鞋底）没有完整入镜。'): ModelPhotoCheckFn {
   return async () => ({ status: 'rejected', issues: ['feet-incomplete'], message });
 }
 
@@ -40,7 +40,7 @@ function failedPhotoCheck(): ModelPhotoCheckFn {
   return async () => ({
     status: 'failed',
     reason: 'invalid-response',
-    message: '照片校验失败：无法确认照片是否满足单人全身照要求，本次没有导入。',
+    message: '照片校验失败：无法确认照片中的主体人物是否完整全身入镜，本次没有导入。',
   });
 }
 
@@ -3881,7 +3881,7 @@ test('model import is rejected with the body-part reason and never saves or gene
     models,
     listRuns: () => [],
     refreshReport: () => undefined,
-    checkModelPhoto: rejectedPhotoCheck('照片未导入：头部没有完整入镜。请让一位人物从头到脚完整入镜，不要裁切或遮挡后重试。'),
+    checkModelPhoto: rejectedPhotoCheck('照片未导入：主体人物的头部没有完整入镜。请让主体人物从头到脚完整入镜，不要裁切或遮挡后重试。'),
     generatePose: async () => {
       generateCalls++;
       throw new Error('校验失败不应触发生成');
@@ -3994,8 +3994,8 @@ test('pose import runs the full-body check before saving and keeps quota on reje
     refreshReport: () => undefined,
     checkModelPhoto: async () => {
       checkCalls++;
-      if (mode === 'reject') return { status: 'rejected', issues: ['feet-incomplete'], message: '照片未导入：双脚（含鞋底）没有完整入镜。' };
-      if (mode === 'fail') return { status: 'failed', reason: 'invalid-response', message: '照片校验失败：无法确认照片是否满足单人全身照要求。' };
+      if (mode === 'reject') return { status: 'rejected', issues: ['feet-incomplete'], message: '照片未导入：主体人物的双脚（含鞋底）没有完整入镜。' };
+      if (mode === 'fail') return { status: 'failed', reason: 'invalid-response', message: '照片校验失败：无法确认照片中的主体人物是否完整全身入镜。' };
       return { status: 'passed', imageSize: { width: 8, height: 8 } };
     },
   });

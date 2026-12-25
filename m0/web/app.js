@@ -6245,7 +6245,7 @@
     }
   }
 
-  /** 提交前先做一次视觉模型单人完整全身校验，通过后才登记为姿势；校验会记账。 */
+  /** 提交前先做一次视觉模型主体完整全身校验，通过后才登记为姿势；校验会记账。 */
   async function importPosePhoto() {
     const model = currentModel();
     if (!model || model.builtin || poseImport.busy || !poseImport.dataUrl) return;
@@ -6259,7 +6259,7 @@
     }
     if (poseImportFile) poseImportFile.disabled = true;
     if (poseImportNote) {
-      poseImportNote.textContent = '正在校验是否为单人全身照…';
+      poseImportNote.textContent = '正在校验主体人物是否全身入镜…';
       poseImportNote.hidden = false;
     }
 
