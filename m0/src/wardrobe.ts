@@ -390,6 +390,8 @@ export interface WardrobeQuery {
   q?: string;
   /** 大类 id（如 tops），缺省或 'all' 表示全部。 */
   category?: string;
+  /** 细分 id（见 GARMENT_TAXONOMY）；缺省表示不限。与 category 同时给出时两者都需命中。 */
+  subcategory?: string;
   limit?: number;
   /** keyset 分页：上一页最后一行的 (created_at, id)。 */
   before?: { createdAt: string; id: string };
@@ -397,7 +399,7 @@ export interface WardrobeQuery {
 
 export interface WardrobePage {
   items: WardrobeItem[];
-  /** 关键词 + 大类命中的总条数（不受 limit/before 影响）。 */
+  /** 关键词 + 大类 + 细分命中的总条数（不受 limit/before 影响）。 */
   matched: number;
   /** 全部衣柜条数（不受筛选影响），供「我的衣柜 (N)」计数。 */
   total: number;
@@ -413,9 +415,13 @@ export interface WardrobePage {
 export function queryWardrobe(items: WardrobeItem[], query: WardrobeQuery = {}): WardrobePage {
   const q = (query.q ?? '').trim().toLowerCase();
   const category = query.category && query.category !== 'all' ? query.category : undefined;
+  const subcategory = (query.subcategory ?? '').trim();
 
   const matched = items.filter(
-    (item) => (!category || groupIdOfItem(item) === category) && wardrobeMatchesQuery(item, q),
+    (item) =>
+      (!category || groupIdOfItem(item) === category) &&
+      (!subcategory || item.subcategory === subcategory) &&
+      wardrobeMatchesQuery(item, q),
   );
   const sorted = [...matched].sort(
     (a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id),

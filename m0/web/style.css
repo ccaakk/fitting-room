@@ -1401,6 +1401,16 @@ button.primary.small {
   background: var(--ink);
 }
 
+/* 选中大类后出现的细分品类副行：比大类行更紧凑，复用 .chip 的配色与焦点样式。 */
+.wardrobe-subfilters {
+  margin-top: -6px;
+}
+
+.wardrobe-subfilters .chip {
+  padding: 2px 10px;
+  font-size: 12px;
+}
+
 .wardrobe-card {
   position: relative;
   cursor: pointer;

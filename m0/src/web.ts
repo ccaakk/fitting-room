@@ -3371,6 +3371,10 @@ function parseWardrobeQuery(url: URL): WardrobeQuery {
     const valid = GARMENT_TAXONOMY.some((group) => group.id === categoryRaw);
     if (!valid) throw new WebError('category 只允许全部或大类 id');
   }
+  const subcategoryRaw = (params.get('subcategory') ?? '').trim();
+  if (subcategoryRaw && !findSubcategory(subcategoryRaw)) {
+    throw new WebError('subcategory 只允许细分品类 id');
+  }
   let limit = WARDROBE_PAGE_SIZE;
   const limitRaw = (params.get('limit') ?? '').trim();
   if (limitRaw) {
@@ -3387,6 +3391,7 @@ function parseWardrobeQuery(url: URL): WardrobeQuery {
   }
   const query: WardrobeQuery = { q, limit };
   if (categoryRaw && categoryRaw !== 'all') query.category = categoryRaw;
+  if (subcategoryRaw) query.subcategory = subcategoryRaw;
   if (beforeCreatedAt && beforeId) query.before = { createdAt: beforeCreatedAt, id: beforeId };
   return query;
 }

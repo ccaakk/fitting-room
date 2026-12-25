@@ -966,6 +966,82 @@ test('queryWardrobe filters accessories by taxonomy group', () => {
   assert.deepEqual(ids('socks'), ['wd-socks']);
 });
 
+test('queryWardrobe filters by exact subcategory and combines with group and keyword', () => {
+  const make = (
+    id: string,
+    subcategory: string,
+    category: WardrobeItem['category'],
+    overrides: Partial<WardrobeItem> = {},
+  ): WardrobeItem => {
+    const base: WardrobeItem = {
+      id,
+      category,
+      subcategory,
+      images: { front: `users/1/wardrobe/images/${id}/front.jpg` },
+      variants: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+    };
+    const merged = { ...base, ...overrides };
+    return {
+      ...merged,
+      variants: [{ id: 'main', ...(merged.color ? { color: merged.color } : {}), images: merged.images }],
+    };
+  };
+  const items: WardrobeItem[] = [
+    make('wd-tee', 'tshirt', 'tops', { brand: 'UNIQLO', color: '黑色', createdAt: '2026-01-01T00:00:00.000Z' }),
+    make('wd-nike-tee', 'tshirt', 'tops', { brand: 'Nike', color: '白色', createdAt: '2026-01-02T00:00:00.000Z' }),
+    make('wd-shirt', 'shirt', 'tops', { brand: 'Zara', createdAt: '2026-01-03T00:00:00.000Z' }),
+    make('wd-sneakers', 'sneakers', 'shoes', { brand: 'Adidas', createdAt: '2026-01-04T00:00:00.000Z' }),
+    make('wd-others', 'shoes', 'shoes', { brand: 'Clarks', createdAt: '2026-01-05T00:00:00.000Z' }),
+    make('wd-legacy', 'legacy-shoe', 'shoes', { brand: 'Old', createdAt: '2026-01-06T00:00:00.000Z' }),
+    make('wd-short-socks', 'socks', 'socks', { brand: 'Boss', createdAt: '2026-01-07T00:00:00.000Z' }),
+    make('wd-stockings', 'stockings', 'socks', { brand: 'Sheer', createdAt: '2026-01-08T00:00:00.000Z' }),
+  ];
+  const ids = (query: Parameters<typeof queryWardrobe>[1]): string[] =>
+    queryWardrobe(items, query).items.map((item) => item.id);
+
+  // 单独按细分筛选，跨组只认精确细分。
+  const tees = queryWardrobe(items, { subcategory: 'tshirt' });
+  assert.deepEqual(tees.items.map((item) => item.id), ['wd-nike-tee', 'wd-tee']);
+  assert.equal(tees.matched, 2);
+  assert.equal(tees.total, items.length);
+  assert.deepEqual([...tees.colors].sort(), ['白色', '黑色'].sort());
+
+  // 大类 + 细分：AND 收窄。
+  assert.deepEqual(ids({ category: 'tops' }), ['wd-shirt', 'wd-nike-tee', 'wd-tee']);
+  assert.deepEqual(ids({ category: 'tops', subcategory: 'tshirt' }), ['wd-nike-tee', 'wd-tee']);
+  assert.deepEqual(ids({ category: 'tops', subcategory: 'jeans' }), []);
+  assert.equal(queryWardrobe(items, { category: 'tops', subcategory: 'jeans' }).matched, 0);
+
+  // 重名 id：shoes / socks 作为细分只命中同名细分，作为大类命中整组。
+  assert.deepEqual(ids({ category: 'shoes' }), ['wd-legacy', 'wd-others', 'wd-sneakers']);
+  assert.deepEqual(ids({ subcategory: 'shoes' }), ['wd-others']);
+  assert.deepEqual(ids({ category: 'shoes', subcategory: 'shoes' }), ['wd-others']);
+  assert.deepEqual(ids({ category: 'socks' }), ['wd-stockings', 'wd-short-socks']);
+  assert.deepEqual(ids({ subcategory: 'socks' }), ['wd-short-socks']);
+
+  // 未知细分的旧条目不被具体细分命中。
+  assert.deepEqual(ids({ subcategory: 'sneakers' }), ['wd-sneakers']);
+
+  // 细分 + 关键词：AND。
+  assert.deepEqual(ids({ subcategory: 'tshirt', q: 'nike' }), ['wd-nike-tee']);
+
+  // 细分筛选下的 keyset 分页：游标、matched、hasMore 与未筛选一致。
+  const page1 = queryWardrobe(items, { subcategory: 'tshirt', limit: 1 });
+  assert.deepEqual(page1.items.map((item) => item.id), ['wd-nike-tee']);
+  assert.equal(page1.matched, 2);
+  assert.equal(page1.hasMore, true);
+  const last = page1.items[page1.items.length - 1]!;
+  const page2 = queryWardrobe(items, {
+    subcategory: 'tshirt',
+    limit: 1,
+    before: { createdAt: last.createdAt, id: last.id },
+  });
+  assert.deepEqual(page2.items.map((item) => item.id), ['wd-tee']);
+  assert.equal(page2.matched, 2);
+  assert.equal(page2.hasMore, false);
+});
+
 test('wardrobe variants share style metadata and keep images independent', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'm0-wardrobe-variants-'));
   try {

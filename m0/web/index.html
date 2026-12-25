@@ -96,7 +96,8 @@
           <span class="muted" id="batch-count">已选 0 件</span>
           <button type="button" id="batch-delete" class="ghost small danger" disabled>删除选中</button>
         </div>
-        <div class="chips" id="wardrobe-filters"></div>
+        <div class="chips" id="wardrobe-filters" role="group" aria-label="按大类筛选"></div>
+        <div class="chips wardrobe-subfilters" id="wardrobe-subfilters" role="group" aria-label="按细分品类筛选" hidden></div>
         <div id="wardrobe-error" class="error" hidden></div>
         <div class="card-grid garments" id="wardrobe-grid"></div>
         <div class="wardrobe-foot">

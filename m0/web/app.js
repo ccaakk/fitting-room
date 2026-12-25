@@ -8,6 +8,8 @@
       hasMore: false,
       colors: [],
       filter: 'all',
+      /** 大类内进一步筛选的细分品类 id；'all' 表示整个大类。 */
+      subcategory: 'all',
       query: '',
       /** 首次/切换范围拉取中：先不显示“衣柜还是空的”，避免闪一下空状态。 */
       loading: false,
@@ -135,6 +137,7 @@
   const garmentsEl = $('garments');
   const wardrobeGrid = $('wardrobe-grid');
   const wardrobeFilters = $('wardrobe-filters');
+  const wardrobeSubfilters = $('wardrobe-subfilters');
   const historyFiltersEl = $('history-filters');
   const comboEl = $('combo');
   const comboDock = $('combo-dock');
@@ -2179,6 +2182,8 @@
       const itemGroup = groupOf(item.subcategory)?.id ?? item.category;
       if (itemGroup !== view.filter) return false;
     }
+    // 精确比对细分 id；未知细分的旧条目不会被具体细分命中，与服务端一致。
+    if (view.subcategory !== 'all' && item.subcategory !== view.subcategory) return false;
     const query = view.query.trim().toLowerCase();
     if (!query) return true;
     const haystack = [
@@ -2252,6 +2257,7 @@
     const query = view.query.trim();
     if (query) params.set('q', query);
     if (view.filter !== 'all') params.set('category', view.filter);
+    if (view.subcategory !== 'all') params.set('subcategory', view.subcategory);
     params.set('limit', String(WARDROBE_PAGE_SIZE));
     if (!reset) {
       const last = view.items[view.items.length - 1];
@@ -2389,8 +2395,10 @@
     return wrap;
   }
 
+  /** 大类一行；选中具体大类后，下一行出现该组的细分品类（选中「全部」大类时隐藏）。 */
   function renderWardrobeFilters() {
-    const listState = captureListState(wardrobeFilters);
+    const filterState = captureListState(wardrobeFilters);
+    const subfilterState = captureListState(wardrobeSubfilters);
     wardrobeFilters.textContent = '';
     const view = wardrobeView();
     const options = [{ id: 'all', name: '全部' }, ...state.taxonomy.map((group) => ({ id: group.id, name: group.name }))];
@@ -2398,9 +2406,12 @@
       const chip = el('button', 'chip', option.name);
       chip.type = 'button';
       chip.dataset.focusKey = `filter:${option.id}`;
-      chip.classList.toggle('active', view.filter === option.id);
+      const active = view.filter === option.id;
+      chip.classList.toggle('active', active);
+      chip.setAttribute('aria-pressed', String(active));
       chip.addEventListener('click', () => {
         view.filter = option.id;
+        view.subcategory = 'all';
         if (state.batchMode) state.batchIds.clear();
         clearWardrobeError();
         renderWardrobeFilters();
@@ -2408,7 +2419,31 @@
       });
       wardrobeFilters.append(chip);
     }
-    restoreListState(wardrobeFilters, listState);
+    restoreListState(wardrobeFilters, filterState);
+
+    const group = view.filter === 'all' ? undefined : state.taxonomy.find((entry) => entry.id === view.filter);
+    const subOptions = group
+      ? [{ id: 'all', name: '全部' }, ...group.subcategories.map((sub) => ({ id: sub.id, name: sub.name }))]
+      : [];
+    wardrobeSubfilters.textContent = '';
+    wardrobeSubfilters.hidden = subOptions.length === 0;
+    for (const option of subOptions) {
+      const chip = el('button', 'chip', option.name);
+      chip.type = 'button';
+      chip.dataset.focusKey = `subfilter:${option.id}`;
+      const active = view.subcategory === option.id;
+      chip.classList.toggle('active', active);
+      chip.setAttribute('aria-pressed', String(active));
+      chip.addEventListener('click', () => {
+        view.subcategory = option.id;
+        if (state.batchMode) state.batchIds.clear();
+        clearWardrobeError();
+        renderWardrobeFilters();
+        void loadWardrobe(true);
+      });
+      wardrobeSubfilters.append(chip);
+    }
+    restoreListState(wardrobeSubfilters, subfilterState);
   }
 
   function renderWardrobe() {
@@ -2436,7 +2471,10 @@
       ? '临时衣柜还是空的，点“导入衣服”添加一件，7 天后自动清理。'
       : '衣柜还是空的，点“导入衣服”添加第一件。';
     if (items.length === 0 && view.total > 0) {
-      wardrobeGrid.append(el('p', 'hint', '没有匹配的衣服，换个关键词或品类试试。'));
+      const hint = view.subcategory !== 'all'
+        ? '这个细分品类下没有匹配的衣服，换个细分品类、大类或关键词试试。'
+        : '没有匹配的衣服，换个关键词或品类试试。';
+      wardrobeGrid.append(el('p', 'hint', hint));
       renderBatchBar();
       return;
     }
@@ -4659,6 +4697,8 @@
     const id = updated.id;
     const updatedScope = wardrobeScopeOfItem(updated);
     const view = wardrobeView(updatedScope);
+    const previous = state.wardrobeIndex.get(id);
+    const matchedBefore = previous ? wardrobeItemMatchesView(previous, updatedScope) : false;
     state.wardrobeIndex.set(id, updated);
     const index = view.items.findIndex((entry) => entry.id === id);
     if (index >= 0) {
@@ -4669,6 +4709,8 @@
       }
     } else if (wardrobeItemMatchesView(updated, updatedScope)) {
       view.items.unshift(updated);
+      // 之前不命中、现在命中才增加命中数；未加载但本来就命中的条目已计入 matched。
+      if (!matchedBefore) view.matched += 1;
     }
     for (const variant of variantsOfItem(updated)) {
       const color = variant.color?.trim();

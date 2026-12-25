@@ -918,6 +918,13 @@ test('wardrobe and media are isolated between users', async () => {
     assert.equal(aliceList.json.hasMore, false);
     assert.equal((await call(ctx.port, 'GET', '/api/wardrobe?q=zzz', { cookie: aliceCookie })).json.matched, 0);
     assert.equal((await call(ctx.port, 'GET', '/api/wardrobe?category=tops', { cookie: aliceCookie })).json.matched, 1);
+    assert.equal((await call(ctx.port, 'GET', '/api/wardrobe?subcategory=tshirt', { cookie: aliceCookie })).json.matched, 1);
+    assert.equal(
+      (await call(ctx.port, 'GET', '/api/wardrobe?category=tops&subcategory=tshirt', { cookie: aliceCookie })).json.matched,
+      1,
+    );
+    assert.equal((await call(ctx.port, 'GET', '/api/wardrobe?subcategory=jeans', { cookie: aliceCookie })).json.matched, 0);
+    assert.equal((await call(ctx.port, 'GET', '/api/wardrobe?subcategory=tshirt', { cookie: bobCookie })).json.matched, 0);
 
     assert.equal((await call(ctx.port, 'GET', `/media/wardrobe/${itemId}/front`, { cookie: aliceCookie })).status, 200);
     assert.equal((await call(ctx.port, 'GET', `/media/wardrobe/${itemId}/front`, { cookie: bobCookie })).status, 404);

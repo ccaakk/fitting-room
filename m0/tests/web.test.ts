@@ -1304,7 +1304,56 @@ test('preview server filters and paginates wardrobe on the server', async () => 
     assert.equal(jewelry.json.matched, 1);
     assert.equal(jewelry.json.items[0].brand, 'APM');
 
-    for (const query of ['limit=0', 'limit=101', 'limit=abc', 'category=nope', 'beforeCreatedAt=x']) {
+    // 细分品类筛选：单独用、与大类和关键词组合、按细分翻页。
+    assert.equal((await add('shirt', 'Zara', '白色')).status, 200);
+    assert.equal((await add('sneakers', 'Adidas', '白色')).status, 200);
+    assert.equal((await add('shoes', 'Clarks', '棕色')).status, 200);
+    const teesOnly = await jsonRequest(port, 'GET', '/api/wardrobe?subcategory=tshirt');
+    assert.equal(teesOnly.json.matched, 2);
+    assert.ok(teesOnly.json.items.every((item: { subcategory: string }) => item.subcategory === 'tshirt'));
+    const topsTees = await jsonRequest(port, 'GET', '/api/wardrobe?category=tops&subcategory=tshirt');
+    assert.equal(topsTees.json.matched, 2);
+    assert.deepEqual(topsTees.json.items.map((item: { brand: string }) => item.brand), ['Nike', 'UNIQLO']);
+    const nikeTee = await jsonRequest(port, 'GET', '/api/wardrobe?subcategory=tshirt&q=nike');
+    assert.equal(nikeTee.json.matched, 1);
+    assert.equal(nikeTee.json.items[0].brand, 'Nike');
+    // shoes 既是鞋大类也是「其他鞋」细分：按大类命中整组，按细分只命中其他鞋。
+    const allShoes = await jsonRequest(port, 'GET', '/api/wardrobe?category=shoes');
+    assert.equal(allShoes.json.matched, 2);
+    const otherShoes = await jsonRequest(port, 'GET', '/api/wardrobe?subcategory=shoes');
+    assert.equal(otherShoes.json.matched, 1);
+    assert.equal(otherShoes.json.items[0].brand, 'Clarks');
+    const shoesOtherShoes = await jsonRequest(port, 'GET', '/api/wardrobe?category=shoes&subcategory=shoes');
+    assert.equal(shoesOtherShoes.json.matched, 1);
+    assert.equal(shoesOtherShoes.json.items[0].brand, 'Clarks');
+    // 合法但不配套的组合返回 200 空结果。
+    const mismatch = await jsonRequest(port, 'GET', '/api/wardrobe?category=tops&subcategory=jeans');
+    assert.equal(mismatch.status, 200);
+    assert.equal(mismatch.json.matched, 0);
+    assert.deepEqual(mismatch.json.items, []);
+    const teePage1 = await jsonRequest(port, 'GET', '/api/wardrobe?subcategory=tshirt&limit=1');
+    assert.equal(teePage1.json.matched, 2);
+    assert.equal(teePage1.json.hasMore, true);
+    const teeLast = teePage1.json.items[0];
+    const teePage2 = await jsonRequest(
+      port,
+      'GET',
+      `/api/wardrobe?subcategory=tshirt&limit=1&beforeCreatedAt=${encodeURIComponent(teeLast.createdAt)}&beforeId=${encodeURIComponent(teeLast.id)}`,
+    );
+    assert.equal(teePage2.json.matched, 2);
+    assert.equal(teePage2.json.hasMore, false);
+    assert.notEqual(teePage2.json.items[0].id, teeLast.id);
+
+    for (const query of [
+      'limit=0',
+      'limit=101',
+      'limit=abc',
+      'category=nope',
+      'beforeCreatedAt=x',
+      'subcategory=nope',
+      'subcategory=hats',
+      'subcategory=all',
+    ]) {
       const bad = await jsonRequest(port, 'GET', `/api/wardrobe?${query}`);
       assert.equal(bad.status, 400, query);
     }
@@ -1528,6 +1577,18 @@ test('preview server separates temporary wardrobe scope, counts and promotion', 
     assert.equal((await jsonRequest(port, 'GET', temporary.json.item.images.front)).status, 200);
 
     const expiring = await add('Expiring', 'temporary');
+    const temporaryJeans = await jsonRequest(port, 'POST', '/api/wardrobe', {
+      subcategory: 'jeans',
+      brand: 'TempJeans',
+      scope: 'temporary',
+      images: { front },
+    });
+    assert.equal(temporaryJeans.status, 200);
+    const tempJeans = await jsonRequest(port, 'GET', '/api/wardrobe?scope=temporary&subcategory=jeans');
+    assert.equal(tempJeans.json.matched, 1);
+    assert.deepEqual(tempJeans.json.items.map((item: { id: string }) => item.id), [temporaryJeans.json.item.id]);
+    const permJeans = await jsonRequest(port, 'GET', '/api/wardrobe?scope=permanent&subcategory=jeans');
+    assert.equal(permJeans.json.matched, 0);
     nowMs = Date.parse('2026-01-08T00:00:00.000Z');
     const expiredList = await jsonRequest(port, 'GET', '/api/wardrobe?scope=temporary');
     assert.deepEqual(expiredList.json.items, []);
