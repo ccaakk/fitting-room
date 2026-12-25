@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writ
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { loadAssets } from './assets.ts';
 import { ROOT } from './config.ts';
-import { normalizeUploadImage } from './image-prep.ts';
+import { cropFaceDetail, normalizeFaceDetailBox, normalizeUploadImage, type NormalizedImageBox } from './image-prep.ts';
 import { findPosePreset, IMPORTED_POSE_PRESET_ID, type PosePreset } from './model-presets.ts';
 import type { AssetMap } from './types.ts';
 
@@ -10,6 +10,9 @@ export const MODELS_DIR = join(ROOT, 'models');
 export const MODEL_IMAGES_DIR = join(MODELS_DIR, 'images');
 export const BUILTIN_POSES_FILE = join(ROOT, 'fixtures', 'models', 'poses.json');
 export const BUILTIN_MODELS_DIR = join(ROOT, 'fixtures', 'models');
+/** 每个自定义模特单独保存的面部细节图与归一化框选记录。 */
+const SOURCE_FACE_DETAIL_FILE = 'source-face.jpg';
+const SOURCE_FACE_DETAIL_META_FILE = 'source-face.json';
 
 /** 内置模板：正面图仍登记在 assets.json，额外姿势登记在 fixtures/models/poses.json。 */
 export const BUILTIN_MODEL_DEFS = [
@@ -54,6 +57,13 @@ export interface ModelProfile {
   /** 导入时填写的保真补充关键词，生成姿势时附加到提示词里。 */
   preservePrompt: string;
   poses: ModelPose[];
+}
+
+export interface SourceFaceDetail {
+  /** 已保存的面部细节图绝对路径。 */
+  file: string;
+  /** 归一化到 0-1000 的裁剪框。 */
+  box: NormalizedImageBox;
 }
 
 interface BuiltinPoseEntry {
@@ -301,11 +311,82 @@ export class ModelStore {
     return absolute;
   }
 
+  /** 读取已保存的面部细节图和框选记录；坏文件或未保存过按不存在处理。 */
+  getSourceFaceDetail(modelId: string): SourceFaceDetail | undefined {
+    const model = this.get(modelId);
+    if (!model || model.builtin) return undefined;
+    const modelDir = join(this.imagesDir, model.id);
+    const file = join(modelDir, SOURCE_FACE_DETAIL_FILE);
+    const metaFile = join(modelDir, SOURCE_FACE_DETAIL_META_FILE);
+    if (!isInside(this.imagesDir, file) || !isFile(file) || !isFile(metaFile)) return undefined;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(metaFile, 'utf8'));
+    } catch {
+      return undefined;
+    }
+    const box = normalizeFaceDetailBox(
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>).box
+        : undefined,
+    );
+    return box ? { file, box } : undefined;
+  }
+
+  hasSourceFaceDetail(modelId: string): boolean {
+    return Boolean(this.getSourceFaceDetail(modelId));
+  }
+
+  resolveSourceFaceDetail(modelId: string): string | undefined {
+    return this.getSourceFaceDetail(modelId)?.file;
+  }
+
+  /** 按归一化框从原始全身照裁出面部细节并保存；写入失败保留旧文件。 */
+  async saveSourceFaceDetail(modelId: string, rawBox: unknown): Promise<SourceFaceDetail> {
+    const model = this.get(modelId);
+    if (!model) throw new ModelError('找不到这个模特', 404);
+    if (model.builtin) throw new ModelError('内置模特不能在本机修改，请用命令行生成候选后登记', 409);
+    const box = normalizeFaceDetailBox(rawBox);
+    if (!box) throw new ModelError('请框选面部区域');
+    const sourceFile = this.resolveReference(modelId);
+    if (!sourceFile) throw new ModelError('找不到这个模特的原图', 404);
+    let sourceImage: Buffer;
+    try {
+      sourceImage = readFileSync(sourceFile);
+    } catch {
+      throw new ModelError('找不到这个模特的原图', 404);
+    }
+    let cropped: Buffer;
+    try {
+      cropped = await cropFaceDetail(sourceImage, box);
+    } catch (error) {
+      throw new ModelError((error as Error).message || '裁切面部细节失败');
+    }
+    const modelDir = join(this.imagesDir, model.id);
+    mkdirSync(modelDir, { recursive: true });
+    const file = join(modelDir, SOURCE_FACE_DETAIL_FILE);
+    const metaFile = join(modelDir, SOURCE_FACE_DETAIL_META_FILE);
+    const suffix = `.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+    const faceTemp = `${file}${suffix}`;
+    const metaTemp = `${metaFile}${suffix}`;
+    try {
+      writeFileSync(faceTemp, cropped);
+      writeFileSync(metaTemp, `${JSON.stringify({ box }, null, 2)}\n`, 'utf8');
+      renameSync(faceTemp, file);
+      renameSync(metaTemp, metaFile);
+    } catch {
+      rmSync(faceTemp, { force: true });
+      rmSync(metaTemp, { force: true });
+      throw new ModelError('保存面部细节失败', 500);
+    }
+    return { file, box };
+  }
+
   /** 校验并规范化原图，写入 models/images/<id>/source.jpg。 */
   async add(
     input: unknown,
     sourceImage: Buffer,
-    options: { style?: ModelStyle; preservePrompt?: unknown } = {},
+    options: { style?: ModelStyle; preservePrompt?: unknown; faceDetailBox?: unknown } = {},
   ): Promise<ModelProfile> {
     const name = normalizeModelName(input);
     const preservePrompt = normalizePreservePrompt(options.preservePrompt);
@@ -359,6 +440,13 @@ export class ModelStore {
     };
     this.custom.push(model);
     this.saveCustom();
+    if (options.faceDetailBox !== undefined) {
+      try {
+        await this.saveSourceFaceDetail(id, options.faceDetailBox);
+      } catch {
+        // 自动面部细节是尽力而为：裁切失败不阻断导入，前端会提示手动优化。
+      }
+    }
     return model;
   }
 

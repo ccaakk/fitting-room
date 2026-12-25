@@ -119,6 +119,74 @@ export async function cropIdentityHeadshot(input: Buffer): Promise<IdentityHeads
   }
 }
 
+/** 0-1000 归一化的图片区域 [x0, y0, x1, y1]。 */
+export type NormalizedImageBox = [number, number, number, number];
+
+/** 面部细节框的最小宽高（归一化到 0-1000，即至少 2%）。 */
+export const MIN_FACE_DETAIL_BOX_SIZE = 20;
+
+export function normalizeFaceDetailBox(value: unknown): NormalizedImageBox | undefined {
+  if (!Array.isArray(value) || value.length !== 4) return undefined;
+  const numbers = value.map((item) => (typeof item === 'number' && Number.isFinite(item) ? item : NaN));
+  if (numbers.some((item) => Number.isNaN(item))) return undefined;
+  const [x0, y0, x1, y1] = numbers as NormalizedImageBox;
+  if (x0 < 0 || y0 < 0 || x1 > 1000 || y1 > 1000) return undefined;
+  if (x1 - x0 < MIN_FACE_DETAIL_BOX_SIZE || y1 - y0 < MIN_FACE_DETAIL_BOX_SIZE) return undefined;
+  return [x0, y0, x1, y1];
+}
+
+/** 把视觉模型返回的头部框扩成适合做身份参考的头肩区域。 */
+export function faceDetailBoxFromHeadBox(
+  headBox: NormalizedImageBox,
+  imageWidth: number,
+  imageHeight: number,
+): NormalizedImageBox | undefined {
+  if (imageWidth <= 0 || imageHeight <= 0) return undefined;
+  const headLeft = (headBox[0] / 1000) * imageWidth;
+  const headTop = (headBox[1] / 1000) * imageHeight;
+  const headRight = (headBox[2] / 1000) * imageWidth;
+  const headBottom = (headBox[3] / 1000) * imageHeight;
+  const headWidth = headRight - headLeft;
+  const headHeight = headBottom - headTop;
+  if (headWidth <= 0 || headHeight <= 0) return undefined;
+  const size = Math.min(Math.max(headWidth * 2, headHeight * 1.9), imageWidth, imageHeight);
+  const centerX = (headLeft + headRight) / 2;
+  const centerY = (headTop + headBottom) / 2 + headHeight * 0.15;
+  const left = Math.min(Math.max(centerX - size / 2, 0), imageWidth - size);
+  const top = Math.min(Math.max(centerY - size / 2, 0), imageHeight - size);
+  const box: NormalizedImageBox = [
+    (left / imageWidth) * 1000,
+    (top / imageHeight) * 1000,
+    ((left + size) / imageWidth) * 1000,
+    ((top + size) / imageHeight) * 1000,
+  ];
+  return normalizeFaceDetailBox(box);
+}
+
+/** 按归一化框从原图裁出面部细节图；框必须已在图片范围内。 */
+export async function cropFaceDetail(input: Buffer, box: NormalizedImageBox): Promise<Buffer> {
+  const valid = normalizeFaceDetailBox(box);
+  if (!valid) throw new Error('请框选面部区域');
+  let meta;
+  try {
+    meta = await sharp(input).metadata();
+  } catch {
+    throw new Error('上传内容不是可识别的图片');
+  }
+  const width = meta.width ?? 0;
+  const height = meta.height ?? 0;
+  if (!width || !height) throw new Error('上传内容不是可识别的图片');
+  const left = Math.min(Math.max(Math.floor((valid[0] / 1000) * width), 0), Math.max(width - 1, 0));
+  const top = Math.min(Math.max(Math.floor((valid[1] / 1000) * height), 0), Math.max(height - 1, 0));
+  const right = Math.min(Math.max(Math.ceil((valid[2] / 1000) * width), left + 1), width);
+  const bottom = Math.min(Math.max(Math.ceil((valid[3] / 1000) * height), top + 1), height);
+  return sharp(input)
+    .extract({ left, top, width: right - left, height: bottom - top })
+    .flatten({ background: '#ffffff' })
+    .jpeg({ quality: 90, mozjpeg: true })
+    .toBuffer();
+}
+
 export async function normalizeSampleImage(
   input: Buffer,
   width: number,

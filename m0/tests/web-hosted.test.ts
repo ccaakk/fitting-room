@@ -2318,3 +2318,52 @@ test('hosted server shares the admin vision model and scopes photo parsing per u
     await ctx.close();
   }
 });
+
+test('hosted model source media and face detail are isolated per owner', async () => {
+  const ctx = await startHosted({
+    extraDeps: {
+      locateModelHead: async () => [300, 250, 500, 450],
+    },
+  });
+  try {
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
+
+    const created = await call(ctx.port, 'POST', '/api/models', {
+      cookie: aliceCookie,
+      body: { name: '爱丽丝模特', dataUrl: await jpegDataUrl() },
+    });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    const modelId = created.json.model.id as string;
+    assert.equal(created.json.model.faceDetailReady, true);
+
+    // 所有者可读原图和保存面部细节。
+    const ownSource = await call(ctx.port, 'GET', `/media/model/${encodeURIComponent(modelId)}/source`, {
+      cookie: aliceCookie,
+    });
+    assert.equal(ownSource.status, 200);
+    assert.match(String(ownSource.headers['content-type'] ?? ''), /image\/jpeg/);
+    const ownSave = await call(ctx.port, 'POST', `/api/models/${encodeURIComponent(modelId)}/face-detail`, {
+      cookie: aliceCookie,
+      body: { box: [250, 100, 750, 600] },
+    });
+    assert.equal(ownSave.status, 200, JSON.stringify(ownSave.json));
+    assert.deepEqual(ownSave.json.faceDetailBox, [250, 100, 750, 600]);
+
+    // 其他用户读不到对方的模特原图或面部细节，也看不到对方模特。
+    const bobBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: bobCookie });
+    assert.equal(bobBoot.status, 200);
+    assert.equal(bobBoot.json.catalog.models.some((item: { id: string }) => item.id === modelId), false);
+    const bobSource = await call(ctx.port, 'GET', `/media/model/${encodeURIComponent(modelId)}/source`, {
+      cookie: bobCookie,
+    });
+    assert.equal(bobSource.status, 404);
+    const bobSave = await call(ctx.port, 'POST', `/api/models/${encodeURIComponent(modelId)}/face-detail`, {
+      cookie: bobCookie,
+      body: { box: [250, 100, 750, 600] },
+    });
+    assert.equal(bobSave.status, 404);
+  } finally {
+    await ctx.close();
+  }
+});

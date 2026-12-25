@@ -6,6 +6,7 @@ import test from 'node:test';
 import sharp from 'sharp';
 import { ModelStore, ModelError, MAX_IMPORTED_POSES_PER_MODEL, normalizeModelName } from '../src/models.ts';
 import { findPosePreset, IMPORTED_POSE_PRESET_ID, makeCustomPosePreset, POSE_PRESETS } from '../src/model-presets.ts';
+import { cropFaceDetail, faceDetailBoxFromHeadBox, normalizeFaceDetailBox } from '../src/image-prep.ts';
 import type { AssetMap } from '../src/types.ts';
 
 const ASSETS: AssetMap = {
@@ -360,4 +361,69 @@ test('imported pose id is reserved and not an AI-generatable preset', () => {
   assert.equal(IMPORTED_POSE_PRESET_ID, 'imported');
   assert.equal(findPosePreset(IMPORTED_POSE_PRESET_ID), undefined);
   assert.equal(POSE_PRESETS.some((preset) => preset.id === IMPORTED_POSE_PRESET_ID), false);
+});
+
+test('face detail crops follow the chosen normalized box and detect bad boxes', async () => {
+  const input = await sharp({
+    create: { width: 400, height: 600, channels: 3, background: '#ffffff' },
+  })
+    .composite([
+      {
+        input: { create: { width: 80, height: 100, channels: 3, background: '#ff0000' } },
+        left: 250,
+        top: 400,
+      },
+    ])
+    .jpeg()
+    .toBuffer();
+
+  assert.deepEqual(normalizeFaceDetailBox([600, 650, 850, 850]), [600, 650, 850, 850]);
+  assert.equal(normalizeFaceDetailBox([600, 650, 600, 850]), undefined);
+  assert.equal(normalizeFaceDetailBox([-1, 0, 100, 100]), undefined);
+  assert.equal(normalizeFaceDetailBox([0, 0, 1001, 100]), undefined);
+  assert.equal(normalizeFaceDetailBox([0, 0, 5, 5]), undefined);
+
+  const cropped = await cropFaceDetail(input, [600, 650, 850, 850]);
+  const meta = await sharp(cropped).metadata();
+  assert.equal(meta.width, 100);
+  assert.equal(meta.height, 120);
+  const stats = await sharp(cropped).stats();
+  assert.ok(stats.channels[0]!.mean > 200, 'crop should contain the red head-area rectangle');
+  assert.ok(stats.channels[1]!.mean < 120);
+
+  const expanded = faceDetailBoxFromHeadBox([600, 250, 700, 360], 400, 600);
+  assert.ok(expanded);
+  assert.ok(expanded[0] < 600 && expanded[1] < 250 && expanded[2] > 700 && expanded[3] > 360);
+  assert.ok(expanded[0] >= 0 && expanded[1] >= 0 && expanded[2] <= 1000 && expanded[3] <= 1000);
+});
+
+test('saved face detail survives reloads and is removed with the model', async () => {
+  const { dir, store } = tempStore();
+  try {
+    const model = await store.add({ name: '面部细节' }, await tinyJpeg());
+    assert.equal(store.hasSourceFaceDetail(model.id), false);
+    assert.equal(store.resolveSourceFaceDetail(model.id), undefined);
+
+    await store.saveSourceFaceDetail(model.id, [250, 100, 750, 600]);
+    const saved = store.getSourceFaceDetail(model.id);
+    assert.ok(saved);
+    assert.deepEqual(saved.box, [250, 100, 750, 600]);
+    assert.equal(store.hasSourceFaceDetail(model.id), true);
+    assert.ok(existsSync(saved.file));
+    const before = readFileSync(saved.file);
+
+    const reloaded = new ModelStore(dir, ASSETS, null);
+    assert.equal(reloaded.hasSourceFaceDetail(model.id), true);
+    assert.deepEqual(reloaded.getSourceFaceDetail(model.id)?.box, [250, 100, 750, 600]);
+
+    await assert.rejects(() => store.saveSourceFaceDetail(model.id, [100, 100, 100, 200]), /面部/);
+    assert.deepEqual(readFileSync(saved.file), before);
+    await assert.rejects(() => store.saveSourceFaceDetail('modelFemale', [100, 100, 500, 500]), /内置/);
+    await assert.rejects(() => store.saveSourceFaceDetail('missing', [100, 100, 500, 500]), /找不到/);
+
+    store.remove(model.id);
+    assert.equal(existsSync(saved.file), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

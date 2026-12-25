@@ -18,7 +18,15 @@ import {
 import { loadConfig, ROOT, relayEstimateCostCny, resolveRelayVersion, type AppConfig, type RelayConfig, type RelayModelOption } from './config.ts';
 import { ensureThumb, parseThumbWidth, THUMB_CACHE_CONTROL } from './thumbs.ts';
 import type { Db } from './db.ts';
-import { cropIdentityHeadshot, normalizeUploadImage, UPLOAD_MAX_BYTES } from './image-prep.ts';
+import sharp from 'sharp';
+import {
+  cropIdentityHeadshot,
+  faceDetailBoxFromHeadBox,
+  normalizeFaceDetailBox,
+  normalizeUploadImage,
+  UPLOAD_MAX_BYTES,
+} from './image-prep.ts';
+import { locateModelHead as defaultLocateModelHead } from './model-head-locator.ts';
 import { findPosePreset, makeCustomPosePreset, POSE_PRESETS, type PosePreset } from './model-presets.ts';
 import {
   ModelError,
@@ -1038,20 +1046,35 @@ export async function buildTryonCase(
     const referencePath = models.resolveReference(selection.personId);
     if (referencePath && resolve(referencePath) !== resolve(posePath)) {
       const identityId = `${webId}-identity`;
-      const headshot = await cropIdentityHeadshot(readFileSync(referencePath));
-      // 裁切结果统一是 JPEG，扩展名跟着改，未裁切时保留原扩展名。
+      const savedFacePath = models.resolveSourceFaceDetail(selection.personId);
       const identitySnapshot = join(
         uploadsDir,
-        `${webId}-identity${headshot.cropped ? '.jpg' : extname(referencePath) || '.jpg'}`,
+        `${webId}-identity${savedFacePath ? '.jpg' : ''}`,
       );
-      writeFileSync(identitySnapshot, headshot.bytes);
-      identityHeadshot = headshot.cropped;
-      assetCopy[identityId] = {
-        file: toRootRelative(identitySnapshot),
-        note: headshot.cropped
-          ? `模特 ${model.name} · 原始全身照头部裁切（身份参考）`
-          : `模特 ${model.name} · 原始全身照（身份参考）`,
-      };
+      if (savedFacePath) {
+        // 已在导入或手动优化时裁好面部细节：直接复用保存图，不再每次试衣重新裁。
+        copyFileSync(savedFacePath, identitySnapshot);
+        identityHeadshot = true;
+        assetCopy[identityId] = {
+          file: toRootRelative(identitySnapshot),
+          note: `模特 ${model.name} · 面部细节（身份参考）`,
+        };
+      } else {
+        const headshot = await cropIdentityHeadshot(readFileSync(referencePath));
+        // 旧模特尚无保存的面部细节：保留固定比例裁切兜底，直到用户手动优化。
+        const fallbackSnapshot = join(
+          uploadsDir,
+          `${webId}-identity${headshot.cropped ? '.jpg' : extname(referencePath) || '.jpg'}`,
+        );
+        writeFileSync(fallbackSnapshot, headshot.bytes);
+        identityHeadshot = headshot.cropped;
+        assetCopy[identityId] = {
+          file: toRootRelative(fallbackSnapshot),
+          note: headshot.cropped
+            ? `模特 ${model.name} · 原始全身照头部裁切（身份参考）`
+            : `模特 ${model.name} · 原始全身照（身份参考）`,
+        };
+      }
       identityRef = identityId;
     }
   }
@@ -1183,6 +1206,8 @@ interface ServerDeps {
   ) => Promise<RunRecord>;
   /** 测试时注入假姿势生成函数，默认走真实中转调用。 */
   generatePose?: PoseGenerateFn;
+  /** 测试时注入假头部定位函数，默认走真实视觉模型调用；导入模特时尽力定位一次。 */
+  locateModelHead?: (input: { image: Buffer; config: AppConfig }) => Promise<unknown>;
   /** 测试时注入假照片解析函数，默认走真实视觉模型调用。 */
   parseWardrobePhoto?: (input: {
     image: Buffer;
@@ -1342,7 +1367,8 @@ function posePayload(modelId: string, pose: ModelPose): Record<string, unknown> 
   };
 }
 
-function modelPayload(model: ModelProfile): Record<string, unknown> {
+function modelPayload(model: ModelProfile, models?: ModelStore): Record<string, unknown> {
+  const face = model.builtin ? undefined : models?.getSourceFaceDetail(model.id);
   return {
     id: model.id,
     name: model.name,
@@ -1351,6 +1377,8 @@ function modelPayload(model: ModelProfile): Record<string, unknown> {
     sourcePoseId: model.sourcePoseId,
     preservePrompt: model.preservePrompt,
     createdAt: model.createdAt,
+    faceDetailReady: Boolean(face),
+    ...(face ? { faceDetailBox: face.box } : {}),
     poses: model.poses.map((pose) => posePayload(model.id, pose)),
   };
 }
@@ -1620,7 +1648,7 @@ const ATTRIBUTE_FIELD_CATEGORIES: Category[] = [
 
 function catalogPayload(assets: AssetMap, models?: ModelStore): Record<string, unknown> {
   return {
-    models: (models?.list() ?? []).map(modelPayload),
+    models: (models?.list() ?? []).map((model) => modelPayload(model, models)),
     presets: POSE_PRESETS,
     // 兼容旧的固定人物字段；页面改用 models。
     persons: WEB_PERSONS.map((person) => ({
@@ -2311,9 +2339,27 @@ function handleWardrobeDelete(res: ServerResponse, id: string, deps: ServerDeps)
   sendJson(res, 200, { ok: true, counts: wardrobe.counts() });
 }
 
-/** 处理模特图片：只认模特库里登记过的姿势。 */
+/**
+ * 处理模特图片：只认模特库里登记过的姿势；自定义原图模特的 source 返回原始全身照供手动框选。
+ * 棚拍模特的上传原图按既有约定保持私有，不通过媒体路由暴露。
+ */
 function serveModelImage(res: ServerResponse, modelId: string, poseId: string, deps: ServerDeps): void {
-  const filePath = requireModels(deps).resolveImage(modelId, poseId);
+  const models = requireModels(deps);
+  if (poseId === 'source') {
+    const model = models.get(modelId);
+    if (!model || model.builtin || model.style === 'studio') {
+      sendText(res, 404, '图片不存在');
+      return;
+    }
+    const sourceFile = models.resolveReference(modelId);
+    if (!sourceFile) {
+      sendText(res, 404, '图片不存在');
+      return;
+    }
+    sendFile(res, sourceFile, { noStore: true });
+    return;
+  }
+  const filePath = models.resolveImage(modelId, poseId);
   if (!filePath) {
     sendText(res, 404, '图片不存在');
     return;
@@ -2330,11 +2376,42 @@ async function handleModelImport(req: IncomingMessage, res: ServerResponse, deps
   }
   const preservePrompt = normalizePreservePrompt(root.preservePrompt);
   const bytes = decodeUploadDataUrl(root.dataUrl);
+
+  // 首次导入时尽力用视觉模型定位头部并换算成面部细节框；失败不阻断导入，前端可手动优化。
+  let faceDetailBox: [number, number, number, number] | undefined;
+  try {
+    const normalized = await normalizeUploadImage(bytes);
+    const locate = deps.locateModelHead ?? defaultLocateModelHead;
+    const [headBox, meta] = await Promise.all([
+      locate({ image: normalized, config: deps.config }),
+      sharp(normalized).metadata(),
+    ]);
+    const validHeadBox = normalizeFaceDetailBox(headBox);
+    if (validHeadBox) {
+      faceDetailBox = faceDetailBoxFromHeadBox(validHeadBox, meta.width ?? 0, meta.height ?? 0);
+    }
+  } catch {
+    faceDetailBox = undefined;
+  }
+
   const model = await models.add({ name: root.name }, bytes, {
     style: root.studio === true ? 'studio' : 'original',
     preservePrompt,
+    ...(faceDetailBox ? { faceDetailBox } : {}),
   });
-  sendJson(res, 200, { model: modelPayload(model) });
+  sendJson(res, 200, { model: modelPayload(model, models) });
+}
+
+async function handleModelFaceDetailSave(
+  req: IncomingMessage,
+  res: ServerResponse,
+  modelId: string,
+  deps: ServerDeps,
+): Promise<void> {
+  const models = requireModels(deps);
+  const root = asObject(await readBody(req));
+  const saved = await models.saveSourceFaceDetail(modelId, root.box);
+  sendJson(res, 200, { faceDetailReady: true, faceDetailBox: saved.box });
 }
 
 function handleModelDelete(res: ServerResponse, modelId: string, deps: ServerDeps): void {
@@ -3400,6 +3477,11 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
   }
   if (req.method === 'POST' && path.startsWith('/api/models/')) {
     const rest = path.slice('/api/models/'.length);
+    const faceDetailMatch = /^([^/]+)\/face-detail$/.exec(rest);
+    if (faceDetailMatch) {
+      await handleModelFaceDetailSave(req, res, decodeURIComponent(faceDetailMatch[1]!), deps);
+      return;
+    }
     const importMatch = /^([^/]+)\/poses\/import$/.exec(rest);
     if (importMatch) {
       await handlePoseImport(req, res, decodeURIComponent(importMatch[1]!), deps);

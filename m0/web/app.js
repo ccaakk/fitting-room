@@ -1360,6 +1360,22 @@
     const active = selectedPose(model);
     $('pose-panel-title').textContent = `${model.name} 的姿势 · ${model.poses.length}`;
     $('pose-open').hidden = model.builtin;
+
+    const faceDetailOpen = $('face-detail-open');
+    const faceDetailHint = $('face-detail-hint');
+    const canOptimizeFace = !model.builtin && model.style !== 'studio';
+    faceDetailOpen.hidden = !canOptimizeFace;
+    faceDetailOpen.title = model.faceDetailReady
+      ? '已保存面部细节，可再次点击重新框选调整'
+      : '当前还没有自动裁好面部细节，点击手动框选头部';
+    // 旧模特或自动定位失败时，提示可以手动优化；棚拍原图按既有约定不公开，不提示。
+    if (faceDetailHint) {
+      const needsFace = canOptimizeFace && !model.faceDetailReady;
+      faceDetailHint.hidden = !needsFace || model.poses.length === 0;
+      faceDetailHint.textContent = needsFace
+        ? '这张原图还没有自动裁出面部细节，建议点“优化面部细节”框选整个头部和脸。'
+        : '';
+    }
     const poseHint = posePanel.querySelector('.pose-hint');
     if (poseHint) poseHint.hidden = model.poses.length === 0;
     if (model.poses.length === 0) {
@@ -1434,6 +1450,216 @@
     }
     restoreListState(posesEl, listState);
   }
+
+  // ---------- 优化面部细节：手动框选原图脸部区域 ----------
+
+  const FACE_DEFAULT_BOX = [300, 40, 700, 440];
+  const FACE_MIN_BOX = 40;
+  const faceDetailModal = $('face-detail-modal');
+  const faceDetailImg = $('face-detail-img');
+  const faceDetailStage = $('face-detail-stage');
+  const faceDetailBoxEl = $('face-detail-box');
+  const faceDetailStatus = $('face-detail-status');
+  const faceDetailError = $('face-detail-error');
+  const faceDetailSave = $('face-detail-save');
+  const faceDetailOpen = $('face-detail-open');
+  let faceCropModelId = null;
+  let faceCropBox = [...FACE_DEFAULT_BOX];
+  let faceCropDrag = null;
+  let faceCropSaving = false;
+  let faceCropLoadToken = 0;
+
+  function isValidFaceBox(value) {
+    if (!Array.isArray(value) || value.length !== 4) return false;
+    if (!value.every((item) => typeof item === 'number' && Number.isFinite(item))) return false;
+    const [x0, y0, x1, y1] = value;
+    return x0 >= 0 && y0 >= 0 && x1 <= 1000 && y1 <= 1000
+      && x1 - x0 >= 20 && y1 - y0 >= 20;
+  }
+
+  function clampNumber(value, min, max) {
+    return Math.min(Math.max(value, min), max);
+  }
+
+  function renderFaceCropBox() {
+    if (!isValidFaceBox(faceCropBox)) {
+      faceDetailBoxEl.hidden = true;
+      return;
+    }
+    const [x0, y0, x1, y1] = faceCropBox;
+    faceDetailBoxEl.hidden = false;
+    faceDetailBoxEl.style.left = `${x0 / 10}%`;
+    faceDetailBoxEl.style.top = `${y0 / 10}%`;
+    faceDetailBoxEl.style.width = `${(x1 - x0) / 10}%`;
+    faceDetailBoxEl.style.height = `${(y1 - y0) / 10}%`;
+  }
+
+  function openFaceDetailModal(model) {
+    faceCropModelId = model.id;
+    faceCropBox = isValidFaceBox(model.faceDetailBox)
+      ? model.faceDetailBox.slice(0, 4)
+      : [...FACE_DEFAULT_BOX];
+    faceCropDrag = null;
+    faceCropSaving = false;
+    faceDetailError.hidden = true;
+    faceDetailError.textContent = '';
+    faceDetailSave.disabled = false;
+    faceDetailSave.textContent = '保存面部细节';
+    faceDetailStatus.textContent = '正在加载原图…';
+    faceDetailBoxEl.hidden = true;
+    faceDetailImg.removeAttribute('src');
+    const token = ++faceCropLoadToken;
+    faceDetailImg.onload = () => {
+      if (token !== faceCropLoadToken) return;
+      faceDetailStatus.textContent = '拖动方框选中人物整个头部和脸，拖四角可缩放；框外区域会变暗。';
+      renderFaceCropBox();
+    };
+    faceDetailImg.onerror = () => {
+      if (token !== faceCropLoadToken) return;
+      faceDetailStatus.textContent = '';
+      faceDetailError.textContent = '原图加载失败，请稍后重试。';
+      faceDetailError.hidden = false;
+      faceDetailSave.disabled = true;
+      faceDetailBoxEl.hidden = true;
+    };
+    faceDetailImg.src = `/media/model/${encodeURIComponent(model.id)}/source?t=${Date.now()}`;
+    openModalEl(faceDetailModal);
+  }
+
+  function faceCropPointerRect() {
+    const rect = faceDetailImg.getBoundingClientRect();
+    return {
+      width: Math.max(rect.width, 1),
+      height: Math.max(rect.height, 1),
+    };
+  }
+
+  function beginFaceCropDrag(event, mode) {
+    if (faceCropSaving || faceDetailBoxEl.hidden) return;
+    event.preventDefault();
+    event.stopPropagation();
+    faceCropDrag = {
+      pointerId: event.pointerId,
+      mode,
+      startX: event.clientX,
+      startY: event.clientY,
+      box: faceCropBox.slice(),
+    };
+    if (typeof faceDetailBoxEl.setPointerCapture === 'function') {
+      faceDetailBoxEl.setPointerCapture(event.pointerId);
+    }
+  }
+
+  faceDetailBoxEl.addEventListener('pointerdown', (event) => {
+    const handle = event.target && event.target.closest
+      ? event.target.closest('[data-handle]')
+      : null;
+    beginFaceCropDrag(event, handle ? handle.dataset.handle : 'move');
+  });
+
+  faceDetailBoxEl.addEventListener('pointermove', (event) => {
+    const drag = faceCropDrag;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    const rect = faceCropPointerRect();
+    const dx = ((event.clientX - drag.startX) / rect.width) * 1000;
+    const dy = ((event.clientY - drag.startY) / rect.height) * 1000;
+    let [x0, y0, x1, y1] = drag.box;
+    if (drag.mode === 'move') {
+      const width = x1 - x0;
+      const height = y1 - y0;
+      x0 = clampNumber(x0 + dx, 0, 1000 - width);
+      y0 = clampNumber(y0 + dy, 0, 1000 - height);
+      x1 = x0 + width;
+      y1 = y0 + height;
+    } else {
+      if (drag.mode.includes('w')) x0 = clampNumber(x0 + dx, 0, x1 - FACE_MIN_BOX);
+      if (drag.mode.includes('e')) x1 = clampNumber(x1 + dx, x0 + FACE_MIN_BOX, 1000);
+      if (drag.mode.includes('n')) y0 = clampNumber(y0 + dy, 0, y1 - FACE_MIN_BOX);
+      if (drag.mode.includes('s')) y1 = clampNumber(y1 + dy, y0 + FACE_MIN_BOX, 1000);
+    }
+    faceCropBox = [x0, y0, x1, y1];
+    renderFaceCropBox();
+  });
+
+  function endFaceCropDrag(event) {
+    if (!faceCropDrag || faceCropDrag.pointerId !== event.pointerId) return;
+    if (typeof faceDetailBoxEl.releasePointerCapture === 'function'
+      && faceDetailBoxEl.hasPointerCapture?.(event.pointerId)) {
+      faceDetailBoxEl.releasePointerCapture(event.pointerId);
+    }
+    faceCropDrag = null;
+  }
+  faceDetailBoxEl.addEventListener('pointerup', endFaceCropDrag);
+  faceDetailBoxEl.addEventListener('pointercancel', endFaceCropDrag);
+
+  faceDetailBoxEl.addEventListener('keydown', (event) => {
+    if (faceCropSaving || faceDetailBoxEl.hidden) return;
+    const step = event.shiftKey ? 20 : 8;
+    let dx = 0;
+    let dy = 0;
+    if (event.key === 'ArrowLeft') dx = -step;
+    else if (event.key === 'ArrowRight') dx = step;
+    else if (event.key === 'ArrowUp') dy = -step;
+    else if (event.key === 'ArrowDown') dy = step;
+    else return;
+    event.preventDefault();
+    let [x0, y0, x1, y1] = faceCropBox;
+    const width = x1 - x0;
+    const height = y1 - y0;
+    x0 = clampNumber(x0 + dx, 0, 1000 - width);
+    y0 = clampNumber(y0 + dy, 0, 1000 - height);
+    faceCropBox = [x0, y0, x0 + width, y0 + height];
+    renderFaceCropBox();
+  });
+
+  faceDetailOpen.addEventListener('click', () => {
+    const model = currentModel();
+    if (!model || model.builtin || model.style === 'studio') return;
+    openFaceDetailModal(model);
+  });
+
+  faceDetailSave.addEventListener('click', async () => {
+    if (!faceCropModelId || faceCropSaving) return;
+    const model = state.models.find((item) => item.id === faceCropModelId);
+    if (!model) {
+      closeModalEl(faceDetailModal);
+      return;
+    }
+    faceCropSaving = true;
+    faceCropDrag = null;
+    faceDetailSave.disabled = true;
+    faceDetailSave.textContent = '保存中…';
+    faceDetailError.hidden = true;
+    faceDetailError.textContent = '';
+    try {
+      const response = await apiFetch(`/api/models/${encodeURIComponent(model.id)}/face-detail`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ box: faceCropBox }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `保存失败 HTTP ${response.status}`);
+      model.faceDetailReady = true;
+      model.faceDetailBox = Array.isArray(data.faceDetailBox) ? data.faceDetailBox : faceCropBox.slice();
+      closeModalEl(faceDetailModal);
+      renderPoses();
+    } catch (error) {
+      faceDetailError.textContent = error instanceof Error ? error.message : String(error);
+      faceDetailError.hidden = false;
+    } finally {
+      faceCropSaving = false;
+      faceDetailSave.disabled = false;
+      faceDetailSave.textContent = '保存面部细节';
+    }
+  });
+
+  // 关闭弹窗时清掉加载令牌，防止迟到的原图回调改到已关闭的弹窗。
+  faceDetailModal.addEventListener('click', (event) => {
+    if (event.target.closest && event.target.closest('[data-close="face-detail-modal"]')) {
+      faceCropLoadToken += 1;
+    }
+  });
 
   async function deleteModel(model) {
     if (!window.confirm(`删除模特“${model.name}”？照片和已生成的姿势都会从本机删除，已有试衣结果不受影响。`)) return;

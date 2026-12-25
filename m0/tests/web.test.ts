@@ -3724,3 +3724,155 @@ test('layered socks: allows two, rejects a third, orders inner (longer) first, a
     rmSync(uploadsDir, { recursive: true, force: true });
   }
 });
+
+test('model import auto-saves detected face detail and tolerates a failed detection', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-face-import-'));
+  const models = new ModelStore(dir, ASSETS, null);
+  let locateCalls = 0;
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    locateModelHead: async () => {
+      locateCalls++;
+      return [600, 250, 700, 350];
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const photo = await sharp({ create: { width: 120, height: 240, channels: 3, background: '#ffffff' } })
+      .jpeg()
+      .toBuffer();
+    const created = await jsonRequest(port, 'POST', '/api/models', {
+      name: '自动面部',
+      dataUrl: `data:image/jpeg;base64,${photo.toString('base64')}`,
+    });
+    assert.equal(created.status, 200);
+    assert.equal(created.json.model.faceDetailReady, true);
+    assert.ok(Array.isArray(created.json.model.faceDetailBox));
+    assert.equal(created.json.model.faceDetailBox.length, 4);
+    assert.equal(locateCalls, 1);
+    assert.equal(models.hasSourceFaceDetail(created.json.model.id), true);
+    assert.deepEqual(models.getSourceFaceDetail(created.json.model.id)?.box, created.json.model.faceDetailBox);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  const failingDir = mkdtempSync(join(tmpdir(), 'm0-face-import-fail-'));
+  const failingModels = new ModelStore(failingDir, ASSETS, null);
+  const failingServer = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models: failingModels,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    locateModelHead: async () => {
+      throw new Error('vision unavailable');
+    },
+  });
+  await new Promise<void>((resolve) => failingServer.listen(0, WEB_HOST, resolve));
+  const failingPort = (failingServer.address() as { port: number }).port;
+  try {
+    const created = await jsonRequest(failingPort, 'POST', '/api/models', {
+      name: '失败兜底',
+      dataUrl: await jpegDataUrl(),
+    });
+    assert.equal(created.status, 200);
+    assert.equal(created.json.model.faceDetailReady, false);
+    assert.equal(failingModels.hasSourceFaceDetail(created.json.model.id), false);
+  } finally {
+    await new Promise<void>((resolve) => failingServer.close(() => resolve()));
+    rmSync(failingDir, { recursive: true, force: true });
+  }
+});
+
+test('face detail can be saved manually and source media is limited to custom models', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-face-manual-'));
+  const models = new ModelStore(dir, ASSETS, null);
+  const portrait = await sharp({ create: { width: 120, height: 240, channels: 3, background: '#336699' } })
+    .jpeg()
+    .toBuffer();
+  const model = await models.add({ name: '手动裁剪' }, portrait);
+  const sourcePath = models.resolveReference(model.id)!;
+  const sourceBytes = readFileSync(sourcePath);
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const sourceRes = await fetch(`http://${WEB_HOST}:${port}/media/model/${encodeURIComponent(model.id)}/source`);
+    assert.equal(sourceRes.status, 200);
+    assert.deepEqual(Buffer.from(await sourceRes.arrayBuffer()), sourceBytes);
+
+    const builtinSource = await fetch(`http://${WEB_HOST}:${port}/media/model/modelFemale/source`);
+    assert.equal(builtinSource.status, 404);
+
+    const saved = await jsonRequest(port, 'POST', `/api/models/${encodeURIComponent(model.id)}/face-detail`, {
+      box: [250, 100, 750, 600],
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.json.faceDetailReady, true);
+    assert.deepEqual(saved.json.faceDetailBox, [250, 100, 750, 600]);
+    assert.equal(models.hasSourceFaceDetail(model.id), true);
+    assert.deepEqual(models.getSourceFaceDetail(model.id)?.box, [250, 100, 750, 600]);
+
+    const invalid = await jsonRequest(port, 'POST', `/api/models/${encodeURIComponent(model.id)}/face-detail`, {
+      box: [100, 100, 100, 500],
+    });
+    assert.equal(invalid.status, 400);
+    assert.match(invalid.json.error, /框选面部/);
+
+    const builtin = await jsonRequest(port, 'POST', '/api/models/modelFemale/face-detail', {
+      box: [100, 100, 500, 500],
+    });
+    assert.equal(builtin.status, 409);
+
+    const missing = await jsonRequest(port, 'POST', '/api/models/missing/face-detail', {
+      box: [100, 100, 500, 500],
+    });
+    assert.equal(missing.status, 404);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('buildTryonCase reuses a saved face detail image instead of cropping the source each time', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-face-reuse-'));
+  const uploadsDir = mkdtempSync(join(tmpdir(), 'm0-face-reuse-uploads-'));
+  try {
+    const models = new ModelStore(dir, ASSETS, null);
+    const portrait = await sharp({ create: { width: 120, height: 240, channels: 3, background: '#ff0000' } })
+      .jpeg()
+      .toBuffer();
+    const model = await models.add({ name: '已优化面部' }, portrait);
+    await models.saveSourceFaceDetail(model.id, [250, 100, 750, 600]);
+    const facePath = models.resolveSourceFaceDetail(model.id)!;
+    const faceBytes = readFileSync(facePath);
+    const pose = models.addGeneratedPose(model.id, 'side-45', await tinyJpeg('#00ff00'));
+    const selection = parseTryonSelection(
+      { personId: model.id, poseId: pose.id, garmentIds: ['topTee'] },
+      undefined,
+      models,
+    );
+    const built = await buildTryonCase(selection, ASSETS, undefined, models, uploadsDir);
+    const identityAsset = built.assets[String(built.testCase.identityReference)]!;
+    assert.ok(identityAsset.file);
+    const identitySnapshot = resolve(ROOT, identityAsset.file);
+    assert.equal(built.testCase.options?.identityHeadshot, true);
+    assert.deepEqual(readFileSync(identitySnapshot), faceBytes);
+    assert.match(identityAsset.note ?? '', /面部细节/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(uploadsDir, { recursive: true, force: true });
+  }
+});

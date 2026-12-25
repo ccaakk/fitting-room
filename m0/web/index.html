@@ -55,10 +55,14 @@
       <div id="pose-panel" class="pose-panel" hidden>
         <div class="pose-panel-head">
           <span id="pose-panel-title"></span>
-          <button type="button" id="pose-open" class="ghost small" hidden>生成新姿势</button>
+          <div class="pose-panel-actions">
+            <button type="button" id="pose-open" class="ghost small" hidden>生成新姿势</button>
+            <button type="button" id="face-detail-open" class="ghost small" hidden>优化面部细节</button>
+          </div>
         </div>
         <div class="pose-strip" id="poses"></div>
         <p class="hint pose-hint">点缩略图切换试衣用的姿势。</p>
+        <p class="hint face-detail-hint" id="face-detail-hint" hidden></p>
       </div>
 
       <div class="section-head">
@@ -454,6 +458,32 @@
         <div id="model-import-error" class="error" hidden></div>
         <button type="submit" class="primary" id="model-import-submit">保存到我的模特</button>
       </form>
+    </div>
+  </div>
+
+  <!-- 优化面部细节：手动框选模特原图的脸部区域 -->
+  <div id="face-detail-modal" class="modal" hidden>
+    <div class="modal-card face-detail-card" role="dialog" aria-modal="true" aria-labelledby="face-detail-title">
+      <div class="modal-head">
+        <h2 id="face-detail-title">优化面部细节</h2>
+        <button type="button" class="ghost" data-close="face-detail-modal">关闭</button>
+      </div>
+      <p class="hint">在原图上拖动或缩放方框，框住人物的整个头部和脸。试衣时会只把框内这块作为面部身份参考，不再截到背景或身体。</p>
+      <div id="face-detail-stage" class="face-detail-stage">
+        <img id="face-detail-img" alt="模特原始全身照" draggable="false" />
+        <div id="face-detail-box" class="face-detail-box" role="application" aria-label="面部裁剪框，拖动移动，拖四角缩放" tabindex="0" hidden>
+          <span class="face-detail-handle nw" data-handle="nw"></span>
+          <span class="face-detail-handle ne" data-handle="ne"></span>
+          <span class="face-detail-handle sw" data-handle="sw"></span>
+          <span class="face-detail-handle se" data-handle="se"></span>
+        </div>
+      </div>
+      <p class="hint" id="face-detail-status" role="status"></p>
+      <div id="face-detail-error" class="error" hidden></div>
+      <div class="face-detail-actions">
+        <button type="button" class="ghost" data-close="face-detail-modal">取消</button>
+        <button type="button" class="primary" id="face-detail-save">保存面部细节</button>
+      </div>
     </div>
   </div>
 
