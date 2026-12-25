@@ -207,3 +207,24 @@ test('continuation prompt replaces the outfit and hair with a costume using cost
   assert.match(prompt, /the hairstyle, hair colour and any wig come from the costume reference image/);
   assert.match(prompt, /while fitting the costume; the costume's wig or hairstyle is part of the costume/);
 });
+
+test('continuation prompt with a headshot identity reference keeps the pose and body on Image 1', () => {
+  const testCase = makeCase([garment('tops', 'a white shirt')]);
+  testCase.options = { ...testCase.options, identityHeadshot: true };
+  const prompt = buildRelayContinuationPrompt(testCase, undefined, {
+    priorGarmentCount: 1,
+    priorUpperCount: 0,
+    priorLegwearCount: 0,
+    priorShoeCount: 0,
+    priorCategories: ['bottoms'],
+  });
+
+  assert.match(prompt, /Image 3 is a head-and-shoulders crop of the original photo of the same person, supplied as a facial-features reference only/);
+  assert.match(prompt, /Copy only the facial features — face shape, facial structure, freckles, moles, skin texture, age and skin tone — from Image 3/);
+  assert.match(prompt, /Image 3 is not a body reference; never take body proportions, pose, background, framing or lighting from it/);
+  assert.match(prompt, /Keep the head angle, gaze, expression and body pose of Image 1; only the facial features come from Image 3/);
+  assert.match(prompt, /copy every facial feature faithfully from Image 3 instead of inventing a generic face, while keeping the head angle, gaze and pose from Image 1/);
+  assert.match(prompt, /Keep the person's facial features — face shape, facial structure, freckles, moles, skin texture and age — exactly as in Image 3; keep the expression, gaze and head angle from Image 1\. Keep the hairstyle and hair colour from Image 1\./);
+  assert.match(prompt, /Image 3 supplies only facial features; never copy, blend, extend or infer its pose, head angle, gaze, expression, body, limbs, framing, lighting or background/);
+  assert.ok(prompt.endsWith('Image 1 wins for the scene, pose, head angle, gaze, expression, framing, lighting and existing clothing.'));
+});

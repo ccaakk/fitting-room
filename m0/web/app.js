@@ -9,6 +9,8 @@
       colors: [],
       filter: 'all',
       query: '',
+      /** 首次/切换范围拉取中：先不显示“衣柜还是空的”，避免闪一下空状态。 */
+      loading: false,
     };
   }
 
@@ -162,12 +164,91 @@
   let lightboxReturnFocus = null;
   /** 每个弹窗打开前的焦点元素，关闭后归还。 */
   const modalReturnFocus = new Map();
+  const srStatus = $('sr-status');
+  /** 页面原始标题：后台完成试衣时临时改标题提醒，回到页面后恢复。 */
+  const BASE_TITLE = document.title;
+  let titleAlertActive = false;
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && titleAlertActive) {
+      document.title = BASE_TITLE;
+      titleAlertActive = false;
+    }
+  });
+
+  /** 试衣在后台跑完时提醒：读屏播报、后台标签页标题、结果区滚入视口并轻提示。 */
+  function announceTryonDone(ok, message) {
+    if (srStatus) {
+      srStatus.textContent = ok ? '试衣完成，结果已显示。' : `试衣失败：${message || '未知错误'}`;
+    }
+    if (document.hidden) {
+      document.title = ok ? `✓ 试衣完成 · ${BASE_TITLE}` : `试衣失败 · ${BASE_TITLE}`;
+      titleAlertActive = true;
+    }
+    if (isAnyOverlayOpen()) return;
+    const target = ok ? resultEl : errorEl;
+    if (!target || target.hidden) return;
+    const rect = target.getBoundingClientRect();
+    if (rect.top < 0 || rect.bottom > window.innerHeight) {
+      const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      target.scrollIntoView({ block: 'nearest', behavior: reduce ? 'auto' : 'smooth' });
+    }
+    if (ok) {
+      resultEl.classList.remove('is-fresh');
+      void resultEl.offsetWidth;
+      resultEl.classList.add('is-fresh');
+    }
+  }
+
+  resultEl.addEventListener('animationend', (event) => {
+    if (event.target === resultEl) resultEl.classList.remove('is-fresh');
+  });
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
     if (className) node.className = className;
     if (text !== undefined) node.textContent = text;
     return node;
+  }
+
+  /**
+   * 重建列表前记下滚动位置和焦点所在控件（用 data-focus-key 标识），
+   * 重建后恢复：点选衣服/切换配色不再把列表弹回顶部，键盘焦点也不会丢。
+   */
+  function captureListState(container, options = {}) {
+    // 隐藏中的容器读 scrollTop 恒为 0，跳过捕获，避免把原来的滚动位置清掉。
+    if (!container || container.getClientRects().length === 0) return undefined;
+    const active = document.activeElement;
+    const inside = active && container.contains(active);
+    return {
+      scrollTop: container.scrollTop,
+      scrollLeft: options.horizontal ? container.scrollLeft : undefined,
+      focusKey: inside && active.dataset ? active.dataset.focusKey : undefined,
+    };
+  }
+
+  function restoreListState(container, saved) {
+    if (!container || !saved) return;
+    container.scrollTop = saved.scrollTop;
+    if (saved.scrollLeft !== undefined) container.scrollLeft = saved.scrollLeft;
+    if (!saved.focusKey) return;
+    const target = [...container.querySelectorAll('[data-focus-key]')]
+      .find((node) => node.dataset.focusKey === saved.focusKey);
+    if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
+  }
+
+  /** 给点开看大图的图片补上键盘可达：Tab 能聚焦，Enter / 空格打开灯箱。 */
+  function makeZoomable(img, url, label) {
+    img.tabIndex = 0;
+    img.setAttribute('role', 'button');
+    img.setAttribute('aria-label', label);
+    img.addEventListener('click', () => openLightbox(url));
+    img.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      openLightbox(url);
+    });
+    return img;
   }
 
   /** 列表小图走服务端 320px 缩略图，灯箱大图走 1024px 缩略图；下载原图仍用原图。 */
@@ -249,21 +330,82 @@
     errorEl.textContent = '';
   }
 
+  // ---------- 弹层栈：焦点陷阱 + 背景 inert + 滚动锁 ----------
+
+  /** 当前打开的自定义弹层（.modal / 灯箱 / 手机上的颜色底部弹层），后进先出。 */
+  const overlayStack = [];
+  const FOCUSABLE_SELECTOR = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+
+  function overlayTop() {
+    return overlayStack[overlayStack.length - 1];
+  }
+
+  function isAnyOverlayOpen() {
+    return overlayStack.length > 0 || isColorPickerOpen();
+  }
+
+  function pushOverlay(root) {
+    if (!root) return;
+    const existing = overlayStack.indexOf(root);
+    if (existing >= 0) overlayStack.splice(existing, 1);
+    overlayStack.push(root);
+    syncOverlayState();
+  }
+
+  function popOverlay(root) {
+    const index = overlayStack.indexOf(root);
+    if (index >= 0) overlayStack.splice(index, 1);
+    syncOverlayState();
+  }
+
+  /** 只有最上层弹层可交互：其余 body 子元素设 inert，并锁住页面滚动。 */
+  function syncOverlayState() {
+    const top = overlayTop();
+    for (const child of document.body.children) {
+      if (child.tagName === 'SCRIPT' || child.tagName === 'STYLE' || child.tagName === 'LINK') continue;
+      // 没有弹层时全部解除；登录/改密是整页级门禁，桌面端颜色选择器是挂在弹窗输入框下的
+      // 非模态浮层，都不设 inert。
+      if (!top || child === top || child.id === 'auth-gate' || child.id === 'color-picker') {
+        child.removeAttribute('inert');
+      } else {
+        child.setAttribute('inert', '');
+      }
+    }
+    document.documentElement.classList.toggle('overlay-open', Boolean(top));
+  }
+
+  function visibleFocusables(root) {
+    if (!root) return [];
+    return [...root.querySelectorAll(FOCUSABLE_SELECTOR)]
+      .filter((node) => node.getClientRects().length > 0);
+  }
+
+  function focusFirstInOverlay(root) {
+    if (!root) return;
+    // 聚焦弹窗里第一个可见可聚焦元素（通常是标题栏的“关闭”），不自动跳进输入框：
+    // 避免手机上弹键盘挡住内容，也避免把“用户管理”这类长弹窗直接滚到底部。
+    const target = visibleFocusables(root)[0];
+    if (target && typeof target.focus === 'function') target.focus();
+  }
+
   function openLightbox(src) {
     lightboxImg.src = lightboxUrl(src);
     lightboxReturnFocus = document.activeElement;
     lightbox.hidden = false;
+    pushOverlay(lightbox);
     lightboxClose.focus?.();
   }
 
   function closeLightbox() {
     if (lightbox.hidden) return;
     lightbox.hidden = true;
+    popOverlay(lightbox);
     lightboxImg.removeAttribute('src');
-    if (lightboxReturnFocus && typeof lightboxReturnFocus.focus === 'function') {
-      lightboxReturnFocus.focus();
-    }
+    const previous = lightboxReturnFocus;
     lightboxReturnFocus = null;
+    if (previous && typeof previous.focus === 'function' && document.contains(previous)) {
+      previous.focus();
+    }
   }
 
   lightbox.addEventListener('click', closeLightbox);
@@ -276,21 +418,20 @@
 
   // ---------- 通用弹窗：焦点归还 + Esc 关闭 ----------
 
-  /** 打开弹窗时聚焦首个可聚焦元素；关闭时把焦点还给触发元素。 */
+  /** 打开弹窗时聚焦首个可见表单控件 / 可聚焦元素；关闭时把焦点还给触发元素。 */
   function openModalEl(modal) {
-    if (!modal) return;
+    if (!modal || !modal.hidden) return;
     modalReturnFocus.set(modal, document.activeElement);
     modal.hidden = false;
-    const focusable = modal.querySelector(
-      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
-    );
-    if (focusable && typeof focusable.focus === 'function') focusable.focus();
+    pushOverlay(modal);
+    focusFirstInOverlay(modal);
   }
 
   function closeModalEl(modal) {
     if (!modal || modal.hidden) return;
     closeColorPicker({ restoreFocus: false });
     modal.hidden = true;
+    popOverlay(modal);
     const previous = modalReturnFocus.get(modal);
     modalReturnFocus.delete(modal);
     if (previous && typeof previous.focus === 'function' && document.contains(previous)) {
@@ -298,26 +439,44 @@
     }
   }
 
-  /** Esc 关闭最上层可见弹窗 / 灯箱。 */
+  /** Esc 关闭最上层弹层；Tab 在弹层内循环，不跑到背景页面。 */
   document.addEventListener('keydown', (event) => {
-    if (event.key !== 'Escape') return;
-    if (isColorPickerOpen()) {
+    if (event.key === 'Escape') {
+      if (isColorPickerOpen()) {
+        event.preventDefault();
+        closeColorPicker();
+        return;
+      }
+      const top = overlayTop();
+      if (!top) return;
       event.preventDefault();
-      closeColorPicker();
+      if (top === lightbox) closeLightbox();
+      else if (top === importModal) closeImportModal();
+      else if (top === photoImportModal) closePhotoImportModal();
+      else closeModalEl(top);
       return;
     }
-    if (!lightbox.hidden) {
-      event.preventDefault();
-      closeLightbox();
-      return;
-    }
-    const openModals = [...document.querySelectorAll('.modal')].filter((modal) => !modal.hidden);
-    const top = openModals[openModals.length - 1];
+    if (event.key !== 'Tab') return;
+    const top = overlayTop();
     if (!top) return;
-    event.preventDefault();
-    if (top === importModal) closeImportModal();
-    else if (top === photoImportModal) closePhotoImportModal();
-    else closeModalEl(top);
+    const focusables = visibleFocusables(top);
+    if (focusables.length === 0) {
+      event.preventDefault();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (!top.contains(active)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    } else if (event.shiftKey && active === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && active === last) {
+      event.preventDefault();
+      first.focus();
+    }
   });
 
   // ---------- 登录与账号（仅托管模式） ----------
@@ -1149,6 +1308,7 @@
 
       const pick = el('button', 'card model-pick');
       pick.type = 'button';
+      pick.setAttribute('aria-pressed', String(selected));
       const activeJob = modelActiveJob(model.id);
       const jobText = activeJob ? `生成中 ${poseJobDone(activeJob)}/${activeJob.items.length}` : '';
       if (cover) {
@@ -1190,6 +1350,7 @@
 
   function renderPoses() {
     const model = currentModel();
+    const listState = captureListState(posesEl);
     posesEl.textContent = '';
     if (!model) {
       posePanel.hidden = true;
@@ -1211,6 +1372,8 @@
       item.classList.toggle('selected', active?.id === pose.id);
       const pick = el('button', 'pose-pick');
       pick.type = 'button';
+      pick.dataset.focusKey = `pose:${model.id}:${pose.id}`;
+      pick.setAttribute('aria-pressed', String(active?.id === pose.id));
       const img = el('img');
       img.src = pose.mediaUrl;
       img.alt = pose.label;
@@ -1269,6 +1432,7 @@
       }
       posesEl.append(item);
     }
+    restoreListState(posesEl, listState);
   }
 
   async function deleteModel(model) {
@@ -1669,10 +1833,12 @@
   // ---------- 内置衣服 ----------
 
   function renderGarments() {
+    const listState = captureListState(garmentsEl);
     garmentsEl.textContent = '';
     for (const garment of state.garments) {
       const card = el('button', 'card');
       card.type = 'button';
+      card.dataset.focusKey = `builtin:${garment.id}`;
       const img = el('img');
       img.src = garment.mediaUrl;
       img.alt = garment.name;
@@ -1680,7 +1846,9 @@
       const body = el('div', 'card-body');
       body.append(el('div', 'card-name', garment.name), el('div', 'card-note', garment.note));
       card.append(img, body);
-      card.classList.toggle('selected', state.garmentIds.has(garment.id));
+      const selected = state.garmentIds.has(garment.id);
+      card.classList.toggle('selected', selected);
+      card.setAttribute('aria-pressed', String(selected));
       card.addEventListener('click', () => {
         if (!toggleSelection('builtin', garment.id, garment.category, garment.garmentAttributes)) return;
         renderGarments();
@@ -1690,6 +1858,7 @@
       });
       garmentsEl.append(card);
     }
+    restoreListState(garmentsEl, listState);
   }
 
   // ---------- 衣柜 ----------
@@ -1851,6 +2020,7 @@
     const seq = ++wardrobeSeq;
     const scope = state.wardrobeScope;
     const view = wardrobeView(scope);
+    if (reset) view.loading = true;
     const params = new URLSearchParams();
     params.set('scope', scope);
     const query = view.query.trim();
@@ -1887,12 +2057,16 @@
       applyWardrobeCounts(data.counts);
       clearWardrobeError();
       syncColorOptions();
+      view.loading = false;
       // 搜索/筛选/切换范围后回到列表顶部；加载更多保留当前滚动位置。
       if (reset) wardrobeGrid.scrollTop = 0;
       renderWardrobe();
     } catch (error) {
       if (seq !== wardrobeSeq) return;
+      view.loading = false;
       showWardrobeError(error instanceof Error ? error.message : String(error));
+      // 失败也要重绘，避免“加载中”把空状态一直藏住。
+      renderWardrobe();
     } finally {
       if (seq === wardrobeSeq && more) {
         more.disabled = false;
@@ -1944,6 +2118,7 @@
       const index = variants.indexOf(variant);
       const button = el('button', 'variant-swatch');
       button.type = 'button';
+      button.dataset.focusKey = `variant:${item.id}:${variant.id}`;
       button.classList.toggle('active', variant.id === shown.id);
       button.title = variantLabelOf(variant, index);
       button.setAttribute('aria-label', `切换到 ${variantLabelOf(variant, index)}`);
@@ -1959,6 +2134,7 @@
     if (variants.length > 4) {
       const more = el('button', 'variant-swatch variant-more', `+${variants.length - direct.length}`);
       more.type = 'button';
+      more.dataset.focusKey = `variant-more:${item.id}`;
       more.setAttribute('aria-label', `查看全部 ${variants.length} 个配色`);
       more.setAttribute('aria-expanded', String(state.wardrobeVariantMenuId === item.id));
       more.addEventListener('click', () => {
@@ -1972,6 +2148,7 @@
       variants.forEach((variant, index) => {
         const option = el('button', 'variant-option');
         option.type = 'button';
+        option.dataset.focusKey = `variant-option:${item.id}:${variant.id}`;
         option.classList.toggle('active', variant.id === shown.id);
         const img = document.createElement('img');
         img.src = thumbUrl(variant.images.front);
@@ -1987,12 +2164,14 @@
   }
 
   function renderWardrobeFilters() {
+    const listState = captureListState(wardrobeFilters);
     wardrobeFilters.textContent = '';
     const view = wardrobeView();
     const options = [{ id: 'all', name: '全部' }, ...state.taxonomy.map((group) => ({ id: group.id, name: group.name }))];
     for (const option of options) {
       const chip = el('button', 'chip', option.name);
       chip.type = 'button';
+      chip.dataset.focusKey = `filter:${option.id}`;
       chip.classList.toggle('active', view.filter === option.id);
       chip.addEventListener('click', () => {
         view.filter = option.id;
@@ -2003,11 +2182,13 @@
       });
       wardrobeFilters.append(chip);
     }
+    restoreListState(wardrobeFilters, listState);
   }
 
   function renderWardrobe() {
     const scope = state.wardrobeScope;
     const view = wardrobeView(scope);
+    const listState = captureListState(wardrobeGrid);
     renderWardrobeCounts();
     const policy = $('wardrobe-policy');
     if (policy) policy.hidden = scope !== 'temporary';
@@ -2023,7 +2204,8 @@
       }
     }
     const emptyEl = $('wardrobe-empty');
-    emptyEl.hidden = !(items.length === 0 && view.total === 0);
+    // 切换范围后的首次拉取还没回来时不显示“衣柜还是空的”，避免闪一下空状态。
+    emptyEl.hidden = view.loading || !(items.length === 0 && view.total === 0);
     emptyEl.textContent = scope === 'temporary'
       ? '临时衣柜还是空的，点“导入衣服”添加一件，7 天后自动清理。'
       : '衣柜还是空的，点“导入衣服”添加第一件。';
@@ -2046,6 +2228,7 @@
         check.className = 'batch-check';
         check.checked = selected;
         check.disabled = wardrobeLocked();
+        check.dataset.focusKey = `batch:${item.id}`;
         check.setAttribute('aria-label', `选择 ${item.name}`);
         check.addEventListener('click', (event) => event.stopPropagation());
         check.addEventListener('change', () => {
@@ -2066,35 +2249,12 @@
           renderWardrobe();
         });
         card.append(check);
-      } else {
-        const selectedNow = state.wardrobeIds.has(item.id);
-        card.classList.toggle('selected', selectedNow);
-        card.tabIndex = 0;
-        card.setAttribute('role', 'button');
-        card.setAttribute('aria-pressed', String(selectedNow));
-        card.setAttribute('aria-label', `${item.name} · ${shownLabel}${selectedNow ? '（已选）' : ''}`);
-        const activate = () => {
-          state.wardrobeVariantChoice.set(item.id, shown.id);
-          if (!toggleSelection('wardrobe', item.id, categoryOfWardrobeItem(item), item.garmentAttributes)) return;
-          renderGarments();
-          renderWardrobe();
-          renderCombo();
-          updateStart();
-        };
-        card.addEventListener('click', activate);
-        card.addEventListener('keydown', (event) => {
-          if (event.key === 'Enter' || event.key === ' ') {
-            event.preventDefault();
-            activate();
-          }
-        });
       }
       const img = el('img');
       img.src = thumbUrl(shown.images.front);
       img.alt = `${item.name} · ${shownLabel}`;
       img.loading = 'lazy';
       const imageWrap = el('div', 'card-image-wrap');
-      imageWrap.append(img);
       const body = el('div', 'card-body');
       const appearance = [shown.color, shown.pattern].filter(Boolean).join(' · ');
       body.append(
@@ -2111,12 +2271,35 @@
       if (badges.childElementCount > 0) body.append(badges);
       const bodyWrap = el('div', 'card-body-wrap');
       if (state.batchMode) {
+        imageWrap.append(img);
         bodyWrap.append(body);
       } else {
+        const selectedNow = state.wardrobeIds.has(item.id);
+        card.classList.toggle('selected', selectedNow);
+        // 选择语义放在包住图片的真实 button 上，避免 div[role=button] 里再嵌
+        // “详情/编辑”和配色按钮这种不合法的嵌套交互控件。
+        const selectBtn = el('button', 'card-select');
+        selectBtn.type = 'button';
+        selectBtn.dataset.focusKey = `wardrobe:${item.id}`;
+        selectBtn.setAttribute('aria-pressed', String(selectedNow));
+        selectBtn.setAttribute('aria-label', `${item.name} · ${shownLabel}${selectedNow ? '（已选）' : ''}`);
+        selectBtn.append(img);
+        imageWrap.append(selectBtn);
+        const activate = () => {
+          state.wardrobeVariantChoice.set(item.id, shown.id);
+          if (!toggleSelection('wardrobe', item.id, categoryOfWardrobeItem(item), item.garmentAttributes)) return;
+          renderGarments();
+          renderWardrobe();
+          renderCombo();
+          updateStart();
+        };
+        // 点图片按钮、文字或卡片空白处都能选中；点“详情/编辑/配色”会 stopPropagation，不会误触。
+        card.addEventListener('click', activate);
         const actions = el('div', 'card-actions');
         const info = el('button', 'info-btn', '详情');
         info.type = 'button';
         info.disabled = wardrobeLocked();
+        info.dataset.focusKey = `info:${item.id}`;
         info.addEventListener('click', (event) => {
           event.stopPropagation();
           if (wardrobeLocked()) return;
@@ -2125,6 +2308,7 @@
         const edit = el('button', 'info-btn', '编辑');
         edit.type = 'button';
         edit.disabled = wardrobeLocked();
+        edit.dataset.focusKey = `edit:${item.id}`;
         edit.addEventListener('click', (event) => {
           event.stopPropagation();
           if (wardrobeLocked()) return;
@@ -2135,6 +2319,7 @@
           const promote = el('button', 'info-btn promote-btn', '存到我的衣柜');
           promote.type = 'button';
           promote.disabled = wardrobeLocked();
+          promote.dataset.focusKey = `promote:${item.id}`;
           promote.addEventListener('click', (event) => {
             event.stopPropagation();
             if (wardrobeLocked()) return;
@@ -2151,6 +2336,7 @@
       }
       wardrobeGrid.append(card);
     }
+    restoreListState(wardrobeGrid, listState);
     renderBatchBar();
   }
 
@@ -2193,7 +2379,7 @@
     }
     if (state.detailId && removed.has(state.detailId)) {
       state.detailId = undefined;
-      detailModal.hidden = true;
+      closeModalEl(detailModal);
     }
     syncColorOptions();
     renderGarments();
@@ -2712,7 +2898,12 @@
   }
 
   if (comboClearBtn) {
-    comboClearBtn.addEventListener('click', clearComboSelection);
+    comboClearBtn.addEventListener('click', () => {
+      const count = selectionEntries().length;
+      if (count === 0) return;
+      if (!window.confirm(`清空已选的 ${count} 件单品？模特和姿势会保留。`)) return;
+      clearComboSelection();
+    });
   }
 
   function comboThumb(src, alt, onRemove) {
@@ -3464,6 +3655,7 @@
     state.wardrobeScope = next;
     state.batchIds.clear();
     clearWardrobeError();
+    wardrobeView(next).loading = true;
     const search = $('wardrobe-search');
     if (search) search.value = wardrobeView(next).query;
     renderWardrobeFilters();
@@ -3471,14 +3663,37 @@
     void loadWardrobe(true);
   }
 
-  for (const tab of document.querySelectorAll('.tab')) {
-    tab.addEventListener('click', () => {
-      for (const other of document.querySelectorAll('.tab')) other.classList.toggle('active', other === tab);
-      $('tab-builtin').hidden = tab.dataset.tab !== 'builtin';
-      $('tab-wardrobe').hidden = tab.dataset.tab !== 'wardrobe';
-      if (tab.dataset.tab === 'wardrobe') {
-        switchWardrobeScope(tab.dataset.scope === 'temporary' ? 'temporary' : 'permanent');
-      }
+  const tabButtons = [...document.querySelectorAll('.tab')];
+
+  function activateTab(tab, options = {}) {
+    for (const other of tabButtons) {
+      const active = other === tab;
+      other.classList.toggle('active', active);
+      other.setAttribute('aria-selected', String(active));
+      other.tabIndex = active ? 0 : -1;
+    }
+    $('tab-builtin').hidden = tab.dataset.tab !== 'builtin';
+    $('tab-wardrobe').hidden = tab.dataset.tab !== 'wardrobe';
+    if (tab.dataset.tab === 'wardrobe') {
+      $('tab-wardrobe').setAttribute('aria-labelledby', tab.id);
+      switchWardrobeScope(tab.dataset.scope === 'temporary' ? 'temporary' : 'permanent');
+    }
+    if (options.focus) tab.focus();
+  }
+
+  for (const tab of tabButtons) {
+    tab.tabIndex = tab.classList.contains('active') ? 0 : -1;
+    tab.addEventListener('click', () => activateTab(tab));
+    tab.addEventListener('keydown', (event) => {
+      const index = tabButtons.indexOf(tab);
+      let nextIndex;
+      if (event.key === 'ArrowRight') nextIndex = (index + 1) % tabButtons.length;
+      else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + tabButtons.length) % tabButtons.length;
+      else if (event.key === 'Home') nextIndex = 0;
+      else if (event.key === 'End') nextIndex = tabButtons.length - 1;
+      else return;
+      event.preventDefault();
+      activateTab(tabButtons[nextIndex], { focus: true });
     });
   }
 
@@ -3832,7 +4047,7 @@
     img.src = editDraftSource(entry);
     img.alt = caption;
     img.loading = 'lazy';
-    img.addEventListener('click', () => openLightbox(img.src));
+    makeZoomable(img, img.src, `查看${caption}大图`);
     thumb.append(img);
     if (entry.kind === 'new') thumb.append(el('span', 'edit-image-badge', '新图'));
     const buttons = el('div', 'edit-image-buttons');
@@ -4525,8 +4740,7 @@
   const photoImportModal = $('photo-import-modal');
   const photoImportFile = $('photo-import-file');
   const photoImportParseBtn = $('photo-import-parse');
-  const photoImportSaveBtn = $('photo-import-save');
-  const photoImportClearBtn = $('photo-import-clear');
+  const photoImportDoneBtn = $('photo-import-done');
   const photoImportPreview = $('photo-import-preview');
   const photoImportStatusEl = $('photo-import-status');
   const photoImportError = $('photo-import-error');
@@ -4553,8 +4767,15 @@
       source: undefined,
       fileName: '',
       parsing: false,
-      saving: false,
-      /** 候选：{ id, index, subcategory, category, color, garmentAttributes, cropped, sourceImage, image, selected, saved, regenerating, regenError }。 */
+      /** 识别流结束（成功或失败）后为 true；决定“完成”按钮和重试入口。 */
+      finished: false,
+      /** 收到 done 事件（有完整提示和动作）后为 true。 */
+      streamDone: false,
+      parseStartedAt: 0,
+      streamError: '',
+      /** 顺序保存队列，保证每件都拿到前一件之后的 counts。 */
+      saveChain: Promise.resolve(),
+      /** 候选：{ id, index, subcategory, category, color, garmentAttributes, cropped, sourceImage, image, saved, saving, saveError, saveRetryable, regenerating, regenError }。 */
       candidates: [],
       warnings: [],
       /** 识别到的主人物动作 { label, prompt }；没有人物时为 null。 */
@@ -4588,7 +4809,7 @@
     photoImportStatusEl.hidden = false;
   }
 
-  /** 识别等待计时：后台没有阶段回报，只如实显示已等待秒数，避免“干等”。 */
+  /** 识别等待计时：流式识别时按已识别/已加入件数更新，不覆盖每张卡片自己的状态。 */
   let photoImportTicker = null;
 
   function stopPhotoImportTicker() {
@@ -4596,20 +4817,49 @@
     photoImportTicker = null;
   }
 
-  function photoImportBusyText(seconds) {
-    if (seconds < 60) return `正在识别照片里的单品，已等待 ${seconds} 秒…`;
-    return `正在识别照片里的单品，已等待 ${seconds} 秒…照片里单品较多时会更久`;
+  function photoImportIsBusy(draft) {
+    return draft.parsing || draft.candidates.some((candidate) => candidate.saving || candidate.regenerating);
   }
 
-  function startPhotoImportTicker() {
+  function photoImportStatusText(draft) {
+    if (draft.streamError) return '';
+    if (draft.parsing) {
+      const seconds = Math.max(0, Math.floor((Date.now() - draft.parseStartedAt) / 1000));
+      const joined = draft.candidates.filter((candidate) => candidate.saved).length;
+      const progress = draft.candidates.length > 0
+        ? `已识别 ${draft.candidates.length} 件，已加入 ${joined} 件；`
+        : '';
+      const tail = seconds >= 60 ? '照片里单品较多时会更久' : '';
+      return `${progress}正在识别照片里的单品，已等待 ${seconds} 秒…${tail}`;
+    }
+    if (draft.candidates.some((candidate) => candidate.saving)) {
+      return '正在把识别到的单品加入衣柜…';
+    }
+    if (draft.candidates.length > 0) {
+      const joined = draft.candidates.filter((candidate) => candidate.saved).length;
+      const pending = draft.candidates.length - joined;
+      return pending > 0 ? `已加入 ${joined} 件，还有 ${pending} 件未加入。` : `已加入 ${joined} 件。`;
+    }
+    if (draft.finished) {
+      return draft.warnings.length > 0
+        ? '没有识别到可保存的单品；被遮挡且证据不足的单品已跳过，详见下方提示。'
+        : '没有识别到可穿戴的单品，换一张更清晰的照片再试试。';
+    }
+    return '';
+  }
+
+  function syncPhotoImportStatus() {
+    const draft = photoImportState();
+    const busy = draft.parsing || draft.candidates.some((candidate) => candidate.saving);
+    setPhotoImportStatus(photoImportStatusText(draft), { busy });
+  }
+
+  function startPhotoImportTicker(draft) {
     stopPhotoImportTicker();
-    const startedAt = Date.now();
-    const tick = () => {
-      const seconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
-      setPhotoImportStatus(photoImportBusyText(seconds), { busy: true });
-    };
-    tick();
-    photoImportTicker = setInterval(tick, 1000);
+    syncPhotoImportStatus();
+    photoImportTicker = setInterval(() => {
+      if (state.photoImport === draft) syncPhotoImportStatus();
+    }, 1000);
   }
 
   /** 衣柜工具栏“从照片导入”按钮：视觉模型未配置或衣柜锁定时禁用并提示。 */
@@ -4623,37 +4873,37 @@
 
   /** 解析、保存或任一件单品重新生成进行中都算忙，期间禁用会改动整份草稿的操作。 */
   function photoImportBusy(draft) {
-    return draft.parsing || draft.saving || draft.candidates.some((candidate) => candidate.regenerating);
+    return photoImportIsBusy(draft);
   }
 
-  /** 识别和保存会锁住所有候选卡片；重新生成只锁自己那一张。 */
+  /** 只有识别流本身会锁住所有候选卡片；保存/重新生成只锁自己那一张。 */
   function photoImportDraftLocked(draft) {
-    return draft.parsing || draft.saving;
+    return draft.parsing;
   }
 
   function syncPhotoImportControls() {
     const draft = photoImportState();
     const busy = photoImportBusy(draft);
-    const selectedCount = draft.candidates.filter((candidate) => candidate.selected && !candidate.saved).length;
-    photoImportParseBtn.disabled = busy || !draft.source;
+    photoImportParseBtn.disabled = busy || !draft.source || draft.candidates.length > 0;
     photoImportParseBtn.textContent = draft.parsing ? '识别中…' : '开始识别';
     photoImportParseBtn.classList.toggle('is-loading', draft.parsing);
     photoImportFile.disabled = busy;
-    photoImportSaveBtn.disabled = busy || selectedCount === 0;
-    photoImportSaveBtn.classList.toggle('is-loading', draft.saving);
-    photoImportSaveBtn.textContent = draft.saving
-      ? '保存中…'
-      : selectedCount > 0 ? `保存所选 (${selectedCount})` : '保存所选';
-    photoImportClearBtn.disabled = busy;
-    photoImportActionUse.disabled = busy || photoImportActionModel.options.length === 0;
+    photoImportDoneBtn.disabled = busy || !draft.finished;
+    photoImportActionUse.disabled = !draft.streamDone
+      || busy
+      || photoImportActionModel.options.length === 0;
+    // 识别/保存中关闭会被忽略，干脆把关闭按钮置灰，别让它看起来能点。
+    for (const button of photoImportModal.querySelectorAll('[data-close="photo-import-modal"]')) {
+      button.disabled = busy;
+    }
   }
 
   /** 照片导入弹窗的“识别到的动作”区块：展示动作、选择目标模特并填入姿势弹窗。 */
   function renderPhotoImportAction() {
     const draft = photoImportState();
     const action = draft.action;
-    photoImportActionEl.hidden = !action;
-    if (!action) return;
+    photoImportActionEl.hidden = !draft.streamDone || !action;
+    if (!action || !draft.streamDone) return;
     photoImportActionLabel.textContent = action.label;
     photoImportActionPrompt.textContent = action.prompt;
     const models = state.models.filter((model) => !model.builtin);
@@ -4668,27 +4918,10 @@
     const preferred = [state.personId, previous].find((id) => models.some((model) => model.id === id));
     if (preferred) photoImportActionModel.value = preferred;
     photoImportActionModel.disabled = models.length === 0;
-    photoImportActionUse.disabled = models.length === 0 || photoImportBusy(draft);
+    photoImportActionUse.disabled = models.length === 0 || !draft.streamDone || photoImportBusy(draft);
     photoImportActionHint.textContent = models.length === 0
       ? '还没有自己的模特：先点右上角“+ 导入模特”添加一个模特，再回来把动作填入姿势弹窗。'
       : '会把动作提示词填入“生成新姿势”弹窗的自定义动作输入框，并在生成时参考照片中人物的姿势和表情；确认后再点“生成自定义动作”。';
-  }
-
-  /** 识别中使用：先给占位骨架卡，结果回来前布局不塌陷，用户也知道在出结果。 */
-  function appendPhotoImportSkeletons(target) {
-    for (let i = 0; i < 3; i += 1) {
-      const card = el('div', 'photo-candidate is-skeleton');
-      card.setAttribute('aria-hidden', 'true');
-      card.append(el('span', 'skeleton-block skeleton-thumb'));
-      const body = el('div', 'photo-candidate-body');
-      body.append(
-        el('span', 'skeleton-block skeleton-line is-wide'),
-        el('span', 'skeleton-block skeleton-line'),
-        el('span', 'skeleton-block skeleton-line is-short'),
-      );
-      card.append(body);
-      target.append(card);
-    }
   }
 
   function renderPhotoImportCandidates() {
@@ -4698,39 +4931,24 @@
     photoImportCandidatesEl.setAttribute('aria-busy', parsing ? 'true' : 'false');
     const hasCandidates = draft.candidates.length > 0;
     // 没有候选但有警告（例如被遮挡的外套/下装证据不足被跳过）时也要显示，否则用户看不到跳过提示。
-    photoImportCandidatesEl.hidden = !hasCandidates && draft.warnings.length === 0 && !parsing;
-    photoImportFoot.hidden = parsing || !hasCandidates;
+    photoImportCandidatesEl.hidden = !hasCandidates && draft.warnings.length === 0 && !parsing && !draft.finished;
+    photoImportFoot.hidden = parsing || (!hasCandidates && !draft.finished);
     if (hasCandidates) {
       const target = draft.scope === 'temporary' ? '临时衣柜（7 天后自动清理）' : '我的衣柜';
+      const joined = draft.candidates.filter((candidate) => candidate.saved).length;
       photoImportCandidatesEl.append(
-        el('p', 'hint', `识别到 ${draft.candidates.length} 件单品：勾选要保存到${target}的单品，保存前可修改品类和颜色。`),
+        el('p', 'hint', `识别到 ${draft.candidates.length} 件单品，已加入 ${joined} 件到${target}；识别到一件就自动加入，未加入的可补选品类或重试。`),
       );
     }
     for (const warning of draft.warnings) {
       photoImportCandidatesEl.append(el('p', 'hint warning', warning));
-    }
-    if (parsing) {
-      appendPhotoImportSkeletons(photoImportCandidatesEl);
-      renderPhotoImportAction();
-      return;
     }
     const draftLocked = photoImportDraftLocked(draft);
     for (const candidate of draft.candidates) {
       const card = el('div', 'photo-candidate');
       if (candidate.saved) card.classList.add('saved');
 
-      const locked = candidate.saved || draftLocked || candidate.regenerating;
-      const check = document.createElement('input');
-      check.type = 'checkbox';
-      check.className = 'photo-candidate-check';
-      check.checked = candidate.selected && !candidate.saved;
-      check.disabled = locked;
-      check.setAttribute('aria-label', `选择第 ${candidate.index + 1} 件单品`);
-      check.addEventListener('change', () => {
-        candidate.selected = check.checked;
-        syncPhotoImportControls();
-      });
-
+      const locked = candidate.saved || candidate.saving || draftLocked || candidate.regenerating;
       const thumb = el('button', `photo-candidate-thumb${candidate.regenerating ? ' is-scanning' : ''}`);
       thumb.type = 'button';
       thumb.title = '查看大图';
@@ -4849,49 +5067,56 @@
       }
 
       const actions = el('div', 'photo-candidate-actions');
-      if (candidate.saved) actions.append(el('span', 'tag', '已保存'));
-      const regenBtn = el(
-        'button',
-        `ghost small${candidate.regenerating ? ' is-loading' : ''}`,
-        candidate.regenerating ? '生成中…' : '重新生成单品图',
-      );
-      regenBtn.type = 'button';
-      regenBtn.disabled = locked;
-      regenBtn.addEventListener('click', () => void regeneratePhotoCandidate(candidate.id));
-      actions.append(regenBtn);
+      if (candidate.saved) {
+        actions.append(el('span', 'tag', '已加入衣柜'));
+      } else if (candidate.saving) {
+        const saving = el('span', 'hint photo-candidate-saving');
+        saving.append(el('span', 'spinner inline'), el('span', null, '正在加入衣柜…'));
+        actions.append(saving);
+      }
+      if (!candidate.saved && !candidate.saving) {
+        const needsCategory = !candidate.subcategory || !subcategoryOf(candidate.subcategory);
+        if (candidate.saveError) {
+          body.append(el('p', 'hint is-warn', candidate.saveError));
+        } else if (needsCategory) {
+          body.append(el('p', 'hint', '请选择细分品类后加入衣柜。'));
+        }
+        if (!candidate.saveError || candidate.saveRetryable) {
+          const addBtn = el('button', 'primary small', candidate.saveError ? '重新加入' : '加入衣柜');
+          addBtn.type = 'button';
+          addBtn.disabled = locked || needsCategory;
+          addBtn.addEventListener('click', () => void addPhotoImportCandidate(candidate.id));
+          actions.append(addBtn);
+        }
+        const regenBtn = el(
+          'button',
+          `ghost small${candidate.regenerating ? ' is-loading' : ''}`,
+          candidate.regenerating ? '生成中…' : '重新生成单品图',
+        );
+        regenBtn.type = 'button';
+        regenBtn.disabled = locked;
+        regenBtn.addEventListener('click', () => void regeneratePhotoCandidate(candidate.id));
+        actions.append(regenBtn);
+      }
       body.append(actions);
       if (candidate.regenError) body.append(el('p', 'hint is-warn', candidate.regenError));
 
-      card.append(check, thumb, body);
+      card.append(thumb, body);
       photoImportCandidatesEl.append(card);
     }
+    if (parsing) {
+      const waiting = el('p', 'hint photo-import-waiting');
+      waiting.append(el('span', 'spinner inline'), el('span', null, hasCandidates ? '正在识别下一件…' : '正在识别照片里的单品…'));
+      photoImportCandidatesEl.append(waiting);
+    }
     renderPhotoImportAction();
-  }
-
-  function resetPhotoImportDraft() {
-    const draft = photoImportState();
-    draft.source = undefined;
-    draft.fileName = '';
-    draft.candidates = [];
-    draft.warnings = [];
-    draft.action = null;
-    state.recognizedAction = undefined;
-    photoImportFile.value = '';
-    photoImportFileName.textContent = '';
-    photoImportPreview.textContent = '';
-    photoImportPreview.classList.remove('is-scanning');
-    photoImportPreview.hidden = true;
-    stopPhotoImportTicker();
-    showPhotoImportError('');
-    setPhotoImportStatus('');
-    renderPhotoImportCandidates();
-    syncPhotoImportControls();
   }
 
   /** 关闭弹窗并丢弃草稿；解析/保存/重新生成中忽略关闭，避免中途丢结果。 */
   function closePhotoImportModal(force = false) {
     const draft = state.photoImport;
     if (draft && !force && photoImportBusy(draft)) return;
+    const hadSaved = Boolean(draft?.candidates.some((candidate) => candidate.saved));
     closeModalEl(photoImportModal);
     stopPhotoImportTicker();
     state.photoImport = undefined;
@@ -4907,6 +5132,12 @@
     showPhotoImportError('');
     setPhotoImportStatus('');
     syncPhotoImportControls();
+    if (hadSaved) {
+      renderGarments();
+      renderWardrobe();
+      renderCombo();
+      updateStart();
+    }
   }
 
   function openPhotoImportModal() {
@@ -4939,7 +5170,14 @@
     draft.candidates = [];
     draft.warnings = [];
     draft.action = null;
+    draft.parsing = false;
+    draft.finished = false;
+    draft.streamDone = false;
+    draft.streamError = '';
+    draft.parseStartedAt = 0;
+    draft.saveChain = Promise.resolve();
     state.recognizedAction = undefined;
+    stopPhotoImportTicker();
     photoImportFileName.textContent = draft.fileName;
     photoImportPreview.textContent = '';
     photoImportPreview.classList.remove('is-scanning');
@@ -4964,79 +5202,213 @@
     }
   });
 
+  function normalizePhotoImportAction(rawAction) {
+    if (!rawAction || typeof rawAction !== 'object') return null;
+    const prompt = normalizePoseActionText(rawAction.prompt);
+    if (!prompt) return null;
+    const reference = typeof rawAction.referenceImage === 'string'
+      && rawAction.referenceImage.startsWith('data:image/')
+      ? rawAction.referenceImage
+      : undefined;
+    return {
+      label: normalizePoseActionText(rawAction.label) || '照片动作',
+      prompt,
+      ...(reference ? { referenceImage: reference } : {}),
+    };
+  }
+
+  function createPhotoImportCandidate(draft, item, index) {
+    const image = typeof item.image === 'string' ? item.image : '';
+    if (!image) return null;
+    return {
+      id: draft.nextId++,
+      index,
+      subcategory: typeof item.subcategory === 'string' ? item.subcategory : '',
+      category: typeof item.category === 'string' ? item.category : '',
+      color: typeof item.color === 'string' ? item.color : '',
+      garmentAttributes: item.garmentAttributes && typeof item.garmentAttributes === 'object'
+        ? { ...item.garmentAttributes }
+        : {},
+      cropped: Boolean(item.cropped),
+      sourceImage: image,
+      image,
+      saved: false,
+      saving: false,
+      saveError: '',
+      saveRetryable: true,
+      regenerating: false,
+      regenError: '',
+    };
+  }
+
+  function photoImportCategoryReady(candidate) {
+    return Boolean(candidate.subcategory && subcategoryOf(candidate.subcategory));
+  }
+
+  function applyPhotoImportDone(draft, data) {
+    draft.warnings = Array.isArray(data.warnings) ? data.warnings.filter((w) => typeof w === 'string') : [];
+    const action = normalizePhotoImportAction(data.action);
+    draft.action = action;
+    state.recognizedAction = action ?? undefined;
+    draft.streamDone = true;
+  }
+
+  function handlePhotoImportStreamEvent(draft, event) {
+    if (!event || typeof event !== 'object') return;
+    if (event.type === 'candidate') {
+      const item = event.candidate && typeof event.candidate === 'object' ? event.candidate : event;
+      const index = Number.isInteger(event.index) ? event.index : draft.candidates.length;
+      const candidate = createPhotoImportCandidate(draft, item, index);
+      if (!candidate) return;
+      draft.candidates.push(candidate);
+      if (photoImportCategoryReady(candidate)) {
+        enqueuePhotoImportSave(draft, candidate);
+      } else {
+        renderPhotoImportCandidates();
+        syncPhotoImportControls();
+        syncPhotoImportStatus();
+      }
+      return;
+    }
+    if (event.type === 'done') {
+      applyPhotoImportDone(draft, event);
+      renderPhotoImportCandidates();
+      syncPhotoImportControls();
+      return;
+    }
+    if (event.type === 'error') {
+      draft.streamError = typeof event.error === 'string' && event.error
+        ? event.error
+        : '照片解析失败，请重试';
+    }
+  }
+
+  function parsePhotoImportStreamLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed) return null;
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      throw new Error('识别结果格式异常，请重试');
+    }
+  }
+
+  async function readPhotoImportStream(response, onEvent) {
+    if (!response.body) {
+      const text = await response.text();
+      for (const line of text.split('\n')) {
+        const event = parsePhotoImportStreamLine(line);
+        if (event) onEvent(event);
+      }
+      return;
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (value) buffer += decoder.decode(value, { stream: true });
+        let newline = buffer.indexOf('\n');
+        while (newline >= 0) {
+          const event = parsePhotoImportStreamLine(buffer.slice(0, newline));
+          buffer = buffer.slice(newline + 1);
+          if (event) onEvent(event);
+          newline = buffer.indexOf('\n');
+        }
+        if (done) break;
+      }
+      buffer += decoder.decode();
+      const last = parsePhotoImportStreamLine(buffer);
+      if (last) onEvent(last);
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // 流已经结束或已取消。
+      }
+    }
+  }
+
   async function parsePhotoImport() {
     const draft = photoImportState();
-    if (!draft.source || photoImportBusy(draft)) return;
+    if (!draft.source || photoImportBusy(draft) || draft.candidates.length > 0) return;
     showPhotoImportError('');
     draft.parsing = true;
+    draft.finished = false;
+    draft.streamDone = false;
+    draft.streamError = '';
+    draft.parseStartedAt = Date.now();
     draft.candidates = [];
     draft.warnings = [];
     draft.action = null;
+    draft.saveChain = Promise.resolve();
     state.recognizedAction = undefined;
     photoImportPreview.classList.add('is-scanning');
-    startPhotoImportTicker();
+    startPhotoImportTicker(draft);
     renderPhotoImportCandidates();
     syncPhotoImportControls();
+    let sawTerminal = false;
+    let sawDone = false;
     try {
       const response = await apiFetch('/api/wardrobe/parse-photo', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ image: draft.source }),
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/x-ndjson',
+        },
+        body: JSON.stringify({ image: draft.source, stream: true }),
       });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.error || `识别失败 HTTP ${response.status}`);
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error || `识别失败 HTTP ${response.status}`);
+      }
       if (state.photoImport !== draft) return;
-      const incoming = Array.isArray(data.candidates) ? data.candidates : [];
-      draft.candidates = incoming.map((item, index) => ({
-        id: draft.nextId++,
-        index,
-        subcategory: typeof item.subcategory === 'string' ? item.subcategory : '',
-        category: typeof item.category === 'string' ? item.category : '',
-        color: typeof item.color === 'string' ? item.color : '',
-        garmentAttributes: item.garmentAttributes && typeof item.garmentAttributes === 'object'
-          ? { ...item.garmentAttributes }
-          : {},
-        cropped: Boolean(item.cropped),
-        sourceImage: item.image,
-        image: item.image,
-        selected: true,
-        saved: false,
-        regenerating: false,
-        regenError: '',
-      }));
-      draft.warnings = Array.isArray(data.warnings) ? data.warnings.filter((w) => typeof w === 'string') : [];
-      const rawAction = data.action && typeof data.action === 'object' ? data.action : null;
-      const actionPrompt = normalizePoseActionText(rawAction?.prompt);
-      const actionReference = typeof rawAction?.referenceImage === 'string'
-        && rawAction.referenceImage.startsWith('data:image/')
-        ? rawAction.referenceImage
-        : undefined;
-      const action = actionPrompt
-        ? {
-            label: normalizePoseActionText(rawAction?.label) || '照片动作',
-            prompt: actionPrompt,
-            ...(actionReference ? { referenceImage: actionReference } : {}),
-          }
-        : null;
-      draft.action = action;
-      state.recognizedAction = action ?? undefined;
-      setPhotoImportStatus(
-        draft.candidates.length === 0
-          ? draft.warnings.length > 0
-            ? '没有识别到可保存的单品；被遮挡且证据不足的单品已跳过，详见下方提示。'
-            : '没有识别到可穿戴的单品，换一张更清晰的照片再试试。'
-          : '',
-      );
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('application/x-ndjson')) {
+        // 兼容旧服务端：一次返回整批 JSON，这里同样逐件自动加入。
+        const data = await response.json().catch(() => ({}));
+        if (state.photoImport !== draft) return;
+        const incoming = Array.isArray(data.candidates) ? data.candidates : [];
+        for (let index = 0; index < incoming.length; index += 1) {
+          const candidate = createPhotoImportCandidate(draft, incoming[index], index);
+          if (candidate) draft.candidates.push(candidate);
+        }
+        applyPhotoImportDone(draft, data);
+        for (const candidate of draft.candidates) {
+          if (photoImportCategoryReady(candidate)) enqueuePhotoImportSave(draft, candidate);
+        }
+        renderPhotoImportCandidates();
+        syncPhotoImportControls();
+        return;
+      }
+      await readPhotoImportStream(response, (event) => {
+        if (state.photoImport !== draft) return;
+        if (event.type === 'done') sawDone = true;
+        if (event.type === 'done' || event.type === 'error') sawTerminal = true;
+        handlePhotoImportStreamEvent(draft, event);
+      });
+      if (state.photoImport === draft && !draft.streamError) {
+        if (!sawTerminal) draft.streamError = '照片解析中断，请重试';
+        else if (!sawDone) draft.streamError = '照片解析失败，请重试';
+      }
     } catch (error) {
       if (state.photoImport === draft) {
-        setPhotoImportStatus('');
-        showPhotoImportError(error instanceof Error ? error.message : String(error));
+        draft.streamError = error instanceof Error ? error.message : String(error);
       }
     } finally {
       draft.parsing = false;
+      draft.finished = true;
       stopPhotoImportTicker();
       photoImportPreview.classList.remove('is-scanning');
-      if (state.photoImport === draft && !photoImportModal.hidden) {
+      if (state.photoImport === draft) {
+        if (draft.streamError) {
+          const joined = draft.candidates.filter((candidate) => candidate.saved).length;
+          showPhotoImportError(
+            joined > 0 ? `已加入 ${joined} 件；其余识别失败：${draft.streamError}` : draft.streamError,
+          );
+        }
+        syncPhotoImportStatus();
         renderPhotoImportCandidates();
         syncPhotoImportControls();
       }
@@ -5067,7 +5439,7 @@
   async function regeneratePhotoCandidate(id) {
     const draft = photoImportState();
     const candidate = draft.candidates.find((entry) => entry.id === id);
-    if (!candidate || candidate.saved || photoImportDraftLocked(draft) || candidate.regenerating) return;
+    if (!candidate || candidate.saved || candidate.saving || photoImportDraftLocked(draft) || candidate.regenerating) return;
     showPhotoImportError('');
     if (!candidate.subcategory || !subcategoryOf(candidate.subcategory)) {
       showPhotoImportError('请先为这件单品选择细分品类，再重新生成单品图');
@@ -5112,25 +5484,12 @@
     }
   }
 
-  async function savePhotoImport() {
-    const draft = photoImportState();
-    if (photoImportBusy(draft)) return;
-    const targets = draft.candidates.filter((candidate) => candidate.selected && !candidate.saved);
-    if (targets.length === 0) return;
-    showPhotoImportError('');
-    const missing = targets.find((candidate) => !candidate.subcategory || !subcategoryOf(candidate.subcategory));
-    if (missing) {
-      showPhotoImportError(`第 ${missing.index + 1} 件单品还没有选择细分品类，请补选后再保存`);
-      return;
-    }
-    draft.saving = true;
-    renderPhotoImportCandidates();
-    syncPhotoImportControls();
-    let savedCount = 0;
+  /** 单件保存：成功即更新衣柜；明确被服务端拒绝可修正后重试，结果不明确的网络中断不自动重试。 */
+  async function savePhotoImportCandidate(draft, candidate) {
     try {
-      for (const candidate of targets) {
-        setPhotoImportStatus(`正在保存第 ${savedCount + 1}/${targets.length} 件…`);
-        const response = await apiFetch('/api/wardrobe', {
+      let response;
+      try {
+        response = await apiFetch('/api/wardrobe', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -5143,45 +5502,84 @@
             images: { front: candidate.image },
           }),
         });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(data.error || `保存失败 HTTP ${response.status}`);
-        addWardrobeItemToState(data.item, data.counts);
-        candidate.saved = true;
-        candidate.selected = false;
-        savedCount += 1;
-        if (state.photoImport === draft) {
-          renderPhotoImportCandidates();
-          syncPhotoImportControls();
-        }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        candidate.saveError = `网络异常（${reason}），结果不确定：请先查看衣柜确认是否已加入，避免重复。`;
+        candidate.saveRetryable = false;
+        return;
       }
-      setPhotoImportStatus('');
-      closePhotoImportModal(true);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        candidate.saveError = data.error || `保存失败 HTTP ${response.status}`;
+        candidate.saveRetryable = true;
+        return;
+      }
+      if (!data.item) {
+        candidate.saveError = '保存结果异常：请先查看衣柜确认是否已加入，避免重复。';
+        candidate.saveRetryable = false;
+        return;
+      }
+      addWardrobeItemToState(data.item, data.counts);
+      candidate.saved = true;
+      candidate.saveError = '';
+      candidate.saveRetryable = true;
       renderGarments();
       renderWardrobe();
       renderCombo();
       updateStart();
-    } catch (error) {
-      if (state.photoImport === draft) {
-        setPhotoImportStatus('');
-        const reason = error instanceof Error ? error.message : String(error);
-        showPhotoImportError(savedCount > 0 ? `已保存 ${savedCount} 件；其余保存失败：${reason}` : reason);
-      }
     } finally {
-      draft.saving = false;
-      if (state.photoImport === draft && !photoImportModal.hidden) {
+      candidate.saving = false;
+      if (state.photoImport === draft) {
         renderPhotoImportCandidates();
         syncPhotoImportControls();
+        syncPhotoImportStatus();
       }
     }
   }
 
-  photoImportSaveBtn.addEventListener('click', () => {
-    void savePhotoImport();
-  });
+  /** 加入顺序保存队列：逐件串行提交，前一件的 counts 先合并，再存下一件。 */
+  function enqueuePhotoImportSave(draft, candidate) {
+    if (candidate.saved || candidate.saving) return;
+    candidate.saving = true;
+    candidate.saveError = '';
+    candidate.saveRetryable = true;
+    if (state.photoImport === draft) {
+      renderPhotoImportCandidates();
+      syncPhotoImportControls();
+      syncPhotoImportStatus();
+    }
+    draft.saveChain = draft.saveChain
+      .catch(() => {})
+      .then(async () => {
+        if (state.photoImport !== draft || candidate.saved) {
+          candidate.saving = false;
+          if (state.photoImport === draft) {
+            renderPhotoImportCandidates();
+            syncPhotoImportControls();
+            syncPhotoImportStatus();
+          }
+          return;
+        }
+        await savePhotoImportCandidate(draft, candidate);
+      });
+  }
 
-  photoImportClearBtn.addEventListener('click', () => {
-    if (photoImportBusy(photoImportState())) return;
-    resetPhotoImportDraft();
+  /** 手动“加入衣柜 / 重新加入”：用于补选品类后或保存失败重试。 */
+  function addPhotoImportCandidate(id) {
+    const draft = photoImportState();
+    const candidate = draft.candidates.find((entry) => entry.id === id);
+    if (!candidate || candidate.saved || candidate.saving || candidate.regenerating) return;
+    if (photoImportDraftLocked(draft)) return;
+    if (!photoImportCategoryReady(candidate)) {
+      showPhotoImportError('请先为这件单品选择细分品类，再加入衣柜');
+      return;
+    }
+    showPhotoImportError('');
+    enqueuePhotoImportSave(draft, candidate);
+  }
+
+  photoImportDoneBtn.addEventListener('click', () => {
+    closePhotoImportModal();
   });
 
   photoImportActionUse.addEventListener('click', () => {
@@ -5838,6 +6236,8 @@
     poseCustomInput.addEventListener('input', updateCustomPoseState);
     // 回车直接生成（Shift+Enter 换行）。
     poseCustomInput.addEventListener('keydown', (event) => {
+      // 中文输入法选词时按回车只是确认候选词，不应触发生成。
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Enter' && !event.shiftKey) {
         event.preventDefault();
         void generateCustomPose();
@@ -5905,7 +6305,7 @@
       const img = el('img');
       img.src = url;
       img.alt = label;
-      img.addEventListener('click', () => openLightbox(url));
+      makeZoomable(img, url, `查看${label}大图`);
       box.append(img, el('span', 'muted', label));
       gallery.append(box);
     }
@@ -6102,12 +6502,17 @@
   function finishTryonJob(job, options = {}) {
     if (!job || job.status === 'running' || state.handledTryonJobId === job.id) return;
     state.handledTryonJobId = job.id;
+    // boot() 恢复上次已完成的任务时 refresh=false：只显示结果，不当成“刚完成”来提醒。
+    const live = options.refresh !== false;
     if (job.status === 'succeeded' && job.result) {
       showResult(job.result);
+      if (live) announceTryonDone(true);
     } else {
-      showError(job.error || '试衣失败');
+      const message = job.error || '试衣失败';
+      showError(message);
+      if (live) announceTryonDone(false, message);
     }
-    if (options.refresh !== false) void refreshHistory();
+    if (live) void refreshHistory();
   }
 
   /** 有任务在跑时每 2 秒拉一次任务状态；没有任务时停表。 */
@@ -6289,8 +6694,11 @@
     }
   }
 
-  resultImg.addEventListener('click', () => {
-    if (resultImg.src) openLightbox(resultImg.src);
+  resultImg.addEventListener('click', (event) => {
+    if (!resultImg.src) return;
+    // 结果图包在 target="_blank" 的链接里：只开灯箱，不要同时打开新标签页。
+    event.preventDefault();
+    openLightbox(resultImg.src);
   });
 
   // ---------- 历史结果 ----------
@@ -7417,6 +7825,8 @@
     colorOptions = colorPickerCandidates();
     colorPickerOpen = true;
     colorPicker.hidden = false;
+    // 桌面端是锚定在输入框下的下拉浮层，不算模态；手机上才是需要锁背景的底部弹层。
+    if (sheet) pushOverlay(colorPicker);
     colorPickerToggle.setAttribute('aria-expanded', 'true');
     if (sheet) {
       colorInput.removeAttribute('role');
@@ -7444,6 +7854,7 @@
     const returnFocus = options.focus ?? colorPickerReturnFocus;
     colorPickerOpen = false;
     colorPicker.hidden = true;
+    if (mode === 'sheet') popOverlay(colorPicker);
     colorPickerToggle.setAttribute('aria-expanded', 'false');
     colorInput.removeAttribute('role');
     colorInput.removeAttribute('aria-expanded');
@@ -7774,7 +8185,25 @@
     }
   }
 
+  let booting = false;
+
+  function showBootError(message) {
+    const banner = $('boot-error');
+    const text = $('boot-error-text');
+    if (text) text.textContent = message;
+    if (banner) banner.hidden = false;
+    const modelLine = $('model-line');
+    if (modelLine) modelLine.textContent = '读取配置失败';
+  }
+
+  function clearBootError() {
+    const banner = $('boot-error');
+    if (banner) banner.hidden = true;
+  }
+
   async function boot() {
+    if (booting) return;
+    booting = true;
     try {
       const response = await apiFetch('/api/bootstrap');
       const data = await response.json().catch(() => ({}));
@@ -7823,6 +8252,8 @@
       syncColorOptions();
       fillSubcategorySelect($('upload-subcategory'), { placeholder: '请选择衣服品类' });
       fillImportGroups();
+      clearBootError();
+      clearError();
       renderHeader();
       renderModels();
       renderPoses();
@@ -7845,8 +8276,19 @@
       if (latestJob && latestJob.status !== 'running') finishTryonJob(latestJob, { refresh: false });
       ensureTryonPolling();
     } catch (error) {
-      showError(`读取配置失败：${error instanceof Error ? error.message : String(error)}`);
+      // 右栏底部的 #error 在手机上要滚很远才看得到，启动失败改用顶部横幅 + 重试。
+      showBootError(`读取配置失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      booting = false;
     }
+  }
+
+  const bootRetry = $('boot-retry');
+  if (bootRetry) {
+    bootRetry.addEventListener('click', () => {
+      clearBootError();
+      void boot();
+    });
   }
 
   boot();

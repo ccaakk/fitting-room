@@ -18,7 +18,7 @@ import {
 import { loadConfig, ROOT, relayEstimateCostCny, resolveRelayVersion, type AppConfig, type RelayConfig, type RelayModelOption } from './config.ts';
 import { ensureThumb, parseThumbWidth, THUMB_CACHE_CONTROL } from './thumbs.ts';
 import type { Db } from './db.ts';
-import { normalizeUploadImage, UPLOAD_MAX_BYTES } from './image-prep.ts';
+import { cropIdentityHeadshot, normalizeUploadImage, UPLOAD_MAX_BYTES } from './image-prep.ts';
 import { findPosePreset, makeCustomPosePreset, POSE_PRESETS, type PosePreset } from './model-presets.ts';
 import {
   ModelError,
@@ -58,6 +58,11 @@ import {
   runWardrobeVisionParse,
   type VisionParseOutcome,
 } from './wardrobe-vision.ts';
+import {
+  streamWardrobeVisionParse,
+  type VisionStreamEvent,
+  type VisionStreamParseInput,
+} from './wardrobe-vision-stream.ts';
 import {
   markPoseJobFatal,
   PoseJobConflictError,
@@ -1009,6 +1014,7 @@ export async function buildTryonCase(
   let poseLabel = '';
   let preservePrompt = '';
   let identityRef: string | undefined;
+  let identityHeadshot = false;
   if (models) {
     const model = models.get(selection.personId);
     if (!model) throw new WebError('请选择一个有效的模特');
@@ -1028,14 +1034,23 @@ export async function buildTryonCase(
     preservePrompt = model.preservePrompt?.trim() ?? '';
     // 选中的是生成过的姿势时，附上模特原始全身照作身份参考，避免试衣在已经漂移过的脸上继续漂。
     // 身份原图不占 9 件单品名额，选满 9 件单品时也照常附带。
+    // 全身照会连同原图姿势一起竞争：竖图只裁头部和肩部，只用来锁五官，不把原图站姿带进结果。
     const referencePath = models.resolveReference(selection.personId);
     if (referencePath && resolve(referencePath) !== resolve(posePath)) {
       const identityId = `${webId}-identity`;
-      const identitySnapshot = join(uploadsDir, `${webId}-identity${extname(referencePath) || '.jpg'}`);
-      copyFileSync(referencePath, identitySnapshot);
+      const headshot = await cropIdentityHeadshot(readFileSync(referencePath));
+      // 裁切结果统一是 JPEG，扩展名跟着改，未裁切时保留原扩展名。
+      const identitySnapshot = join(
+        uploadsDir,
+        `${webId}-identity${headshot.cropped ? '.jpg' : extname(referencePath) || '.jpg'}`,
+      );
+      writeFileSync(identitySnapshot, headshot.bytes);
+      identityHeadshot = headshot.cropped;
       assetCopy[identityId] = {
         file: toRootRelative(identitySnapshot),
-        note: `模特 ${model.name} · 原始全身照（身份参考）`,
+        note: headshot.cropped
+          ? `模特 ${model.name} · 原始全身照头部裁切（身份参考）`
+          : `模特 ${model.name} · 原始全身照（身份参考）`,
       };
       identityRef = identityId;
     }
@@ -1088,6 +1103,7 @@ export async function buildTryonCase(
       relayAspectRatio: '2:3',
       relayResolution: '2K',
       ...(preservePrompt ? { preservePrompt } : {}),
+      ...(identityHeadshot ? { identityHeadshot: true } : {}),
     },
     notes: `网页预览：${personName}${poseLabel ? `（${poseLabel}）` : ''} + ${orderedGarments.map((garment) => garment.label).join(' + ')}`,
   };
@@ -1174,6 +1190,8 @@ interface ServerDeps {
     runsDir?: string;
     recorder?: RunRecorder;
   }) => Promise<VisionParseOutcome>;
+  /** 测试时注入假流式照片解析器，默认走真实流式视觉模型调用。 */
+  streamWardrobePhoto?: (input: VisionStreamParseInput) => AsyncGenerator<VisionStreamEvent, void, void>;
   /** 测试时注入假单品图生成函数，默认走真实中转生图。 */
   generateGarmentImage?: (input: {
     image: Buffer;
@@ -1896,10 +1914,149 @@ function parseDataUrlImage(value: unknown, label: string): Buffer {
   }
 }
 
+function serializeVisionStreamEvent(event: VisionStreamEvent): Record<string, unknown> {
+  if (event.type === 'start') return { type: 'start', model: event.model };
+  if (event.type === 'candidate') {
+    return {
+      type: 'candidate',
+      index: event.index,
+      candidate: {
+        index: event.index,
+        subcategory: event.candidate.subcategory,
+        category: event.candidate.category,
+        color: event.candidate.color,
+        garmentAttributes: event.candidate.garmentAttributes,
+        cropped: event.candidate.cropped,
+        image: `data:image/jpeg;base64,${event.candidate.image.toString('base64')}`,
+      },
+    };
+  }
+  if (event.type === 'done') {
+    return {
+      type: 'done',
+      warnings: event.warnings,
+      action: event.action
+        ? {
+            ...event.action,
+            ...(event.poseReference
+              ? { referenceImage: `data:image/jpeg;base64,${event.poseReference.toString('base64')}` }
+              : {}),
+          }
+        : null,
+    };
+  }
+  return { type: 'error', error: event.error };
+}
+
+function writeNdjsonLine(res: ServerResponse, payload: Record<string, unknown>): Promise<boolean> {
+  if (res.destroyed || res.writableEnded) return Promise.resolve(false);
+  const flushed = res.write(`${JSON.stringify(payload)}\n`);
+  if (flushed) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const finish = (ok: boolean): void => {
+      res.off('drain', onDrain);
+      res.off('close', onClose);
+      resolve(ok);
+    };
+    const onDrain = (): void => finish(true);
+    const onClose = (): void => finish(false);
+    res.on('drain', onDrain);
+    res.on('close', onClose);
+  });
+}
+
+/** 请求带 stream:true 时，边解析边把候选作为 NDJSON 行写出。 */
+async function handleWardrobePhotoParseStream(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: ServerDeps,
+  bytes: Buffer,
+): Promise<void> {
+  const parse = deps.streamWardrobePhoto ?? streamWardrobeVisionParse;
+  const controller = new AbortController();
+  const onClose = (): void => {
+    if (!res.writableEnded) controller.abort();
+  };
+  res.on('close', onClose);
+
+  const iterator = parse({
+    image: bytes,
+    config: deps.config,
+    runsDir: deps.runsDir,
+    recorder: deps.recorder,
+    signal: controller.signal,
+  });
+
+  let first: IteratorResult<VisionStreamEvent, void>;
+  try {
+    first = await iterator.next();
+  } catch (error) {
+    res.off('close', onClose);
+    throw error;
+  }
+  if (first.done) {
+    res.off('close', onClose);
+    throw new WebError('照片解析失败，请重试', 502);
+  }
+  if (first.value.type === 'error') {
+    res.off('close', onClose);
+    throw new WebError(first.value.error, 502);
+  }
+
+  res.writeHead(200, {
+    'Content-Type': 'application/x-ndjson; charset=utf-8',
+    'Cache-Control': 'no-store, no-transform',
+    'X-Accel-Buffering': 'no',
+    ...securityHeaders(),
+  });
+  res.flushHeaders();
+  req.socket?.setNoDelay(true);
+
+  let finished = false;
+  try {
+    let ok = await writeNdjsonLine(res, serializeVisionStreamEvent(first.value));
+    if (ok) {
+      for (;;) {
+        let next: IteratorResult<VisionStreamEvent, void>;
+        try {
+          next = await iterator.next();
+        } catch (error) {
+          await writeNdjsonLine(res, {
+            type: 'error',
+            error: error instanceof Error ? error.message : String(error),
+          });
+          finished = true;
+          break;
+        }
+        if (next.done) {
+          finished = true;
+          break;
+        }
+        if (next.value.type === 'done' || next.value.type === 'error') finished = true;
+        ok = await writeNdjsonLine(res, serializeVisionStreamEvent(next.value));
+        if (!ok || finished) break;
+      }
+    }
+    if (!finished && !res.destroyed) {
+      await writeNdjsonLine(res, { type: 'error', error: '照片解析中断，请重试' });
+      finished = true;
+    }
+  } finally {
+    res.off('close', onClose);
+    if (!finished) controller.abort();
+    if (!res.writableEnded) res.end();
+    if (!finished) void iterator.return(undefined as never).catch(() => {});
+  }
+}
+
 /** 从照片解析衣柜候选单品：视觉模型识别 + 按 bbox 裁剪（单件人物照用整张原图）。 */
 async function handleWardrobePhotoParse(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
   const root = asObject(await readBody(req));
   const bytes = parseDataUrlImage(root.image, '照片');
+  if (root.stream === true) {
+    await handleWardrobePhotoParseStream(req, res, deps, bytes);
+    return;
+  }
   const parse = deps.parseWardrobePhoto ?? runWardrobeVisionParse;
   const outcome = await parse({
     image: bytes,

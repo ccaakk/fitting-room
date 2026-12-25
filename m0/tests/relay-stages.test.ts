@@ -139,6 +139,12 @@ test('buildStageCase keeps identity, options and only the stage garments', () =>
   assert.equal(stageCase.garmentImages.length, 1);
   assert.equal(stageCase.garmentImages[0], testCase.garmentImages[1]);
   assert.equal(stageCase.mode, 'single');
+
+  // 身份参考图裁成头肩照的标记要一路带到每一步，否则只有第一步锁五官、后续步骤又会拿原图姿势。
+  const headshotCase: TestCase = { ...testCase, options: { ...testCase.options, identityHeadshot: true } };
+  const headshotStage = buildStageCase(headshotCase, stage);
+  assert.equal(headshotStage.options?.identityHeadshot, true);
+  assert.equal(headshotCase.options?.identityHeadshot, true);
 });
 
 test('buildStageCase carries the whole-selection socks-without-shoes decision into every stage', () => {

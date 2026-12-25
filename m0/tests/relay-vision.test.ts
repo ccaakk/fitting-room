@@ -1,11 +1,64 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import test from 'node:test';
+import type { AppConfig } from '../src/config.ts';
 import {
   buildChatCompletionsUrl,
   buildVisionChatBody,
   extractChatContent,
+  runChatCompletionStream,
   sanitizeChatRequest,
 } from '../src/providers/relay-vision.ts';
+
+function streamConfig(baseUrl: string): AppConfig {
+  return {
+    sampleModel: 'gpt-image-1',
+    relay: {
+      apiKey: 'fake-key',
+      baseUrl,
+      model: 'tt-image-2.5',
+      version: 'flare',
+      protocol: 'media',
+      unitCostCny: 0.05,
+      visionModel: 'gemini-2.5-flash',
+    },
+    dashscopeBaseUrl: 'https://dashscope.aliyuncs.com/api/v1',
+    bailianModel: 'aitryon-plus',
+    aidgeEndpoint: 'https://aidge.invalid/',
+    signedUrlTtlSeconds: 3600,
+    pollIntervalMs: 5000,
+    pollTimeoutMs: 300_000,
+    costs: { bailianUnitCny: 0.5, aidge1kUnitCny: 0.4, aidge2kUnitCny: 0.5 },
+  };
+}
+
+async function withServer(
+  handler: (body: any, index: number, res: import('node:http').ServerResponse) => void,
+  run: (baseUrl: string) => Promise<void>,
+): Promise<void> {
+  let count = 0;
+  const server = createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += chunk;
+    });
+    req.on('end', () => {
+      count += 1;
+      handler(raw ? JSON.parse(raw) : {}, count, res);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    await run(`http://127.0.0.1:${port}`);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
+function sseData(value: unknown): string {
+  return `data: ${typeof value === 'string' ? value : JSON.stringify(value)}\n\n`;
+}
 
 test('buildChatCompletionsUrl joins the relay root with /v1/chat/completions', () => {
   assert.equal(buildChatCompletionsUrl('https://api.lk888.ai'), 'https://api.lk888.ai/v1/chat/completions');
@@ -68,4 +121,165 @@ test('sanitizeChatRequest replaces image data URLs with byte-size summaries', ()
   // 原请求体不被修改。
   const original = body.messages as Array<{ content: Array<{ image_url?: { url: string } }> }>;
   assert.match(original[0]!.content[1]!.image_url!.url, /^data:image\/jpeg;base64,/);
+});
+
+test('buildVisionChatBody only adds streaming fields when requested', () => {
+  const plain = buildVisionChatBody({ model: 'm', prompt: 'p', imageDataUrl: 'data:image/jpeg;base64,AA' });
+  assert.equal('stream' in plain, false);
+  assert.equal('stream_options' in plain, false);
+  const streamed = buildVisionChatBody(
+    { model: 'm', prompt: 'p', imageDataUrl: 'data:image/jpeg;base64,AA' },
+    { stream: true, includeUsage: true },
+  );
+  assert.equal(streamed.stream, true);
+  assert.deepEqual(streamed.stream_options, { include_usage: true });
+});
+
+test('runChatCompletionStream parses SSE split across arbitrary byte chunks', async () => {
+  const content = '{"items":[{"color":"白色"}]}';
+  const sse = [
+    sseData({ id: 'chat-1', choices: [{ delta: { content: '{"items":[' } }] }),
+    sseData({ choices: [{ delta: { content: '{"color":"白色"}]}' } }] }),
+    sseData({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+    sseData({ choices: [], usage: { cost: 0.012, total_tokens: 40 } }),
+    sseData('[DONE]'),
+  ].join('');
+  const bytes = Buffer.from(sse, 'utf8');
+  let seenBody: any;
+
+  await withServer(
+    (body, _index, res) => {
+      seenBody = body;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+      for (let offset = 0; offset < bytes.length; offset += 7) {
+        res.write(bytes.subarray(offset, offset + 7));
+      }
+      res.end();
+    },
+    async (baseUrl) => {
+      const deltas: string[] = [];
+      const result = await runChatCompletionStream(
+        streamConfig(baseUrl),
+        buildVisionChatBody(
+          { model: 'gemini-2.5-flash', prompt: 'p', imageDataUrl: 'data:image/jpeg;base64,AA' },
+          { stream: true, includeUsage: true },
+        ),
+        { onContent: (delta) => deltas.push(delta) },
+      );
+      assert.equal(result.status, 'succeeded');
+      assert.equal(result.content, content);
+      assert.equal(result.providerTaskId, 'chat-1');
+      assert.deepEqual(result.usage, { cost: 0.012, total_tokens: 40 });
+      assert.equal(deltas.join(''), content);
+      assert.equal(seenBody.stream, true);
+    },
+  );
+});
+
+test('runChatCompletionStream treats a plain JSON response as a fallback', async () => {
+  await withServer(
+    (_body, _index, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: '{"items":[]}' } }] }));
+    },
+    async (baseUrl) => {
+      const deltas: string[] = [];
+      const result = await runChatCompletionStream(
+        streamConfig(baseUrl),
+        buildVisionChatBody(
+          { model: 'm', prompt: 'p', imageDataUrl: 'data:image/jpeg;base64,AA' },
+          { stream: true },
+        ),
+        { onContent: (delta) => deltas.push(delta) },
+      );
+      assert.equal(result.status, 'succeeded');
+      assert.equal(result.content, '{"items":[]}');
+      assert.deepEqual(deltas, ['{"items":[]}']);
+    },
+  );
+});
+
+test('runChatCompletionStream retries without JSON mode only before content arrives', async () => {
+  const bodies: any[] = [];
+  await withServer(
+    (body, index, res) => {
+      bodies.push(body);
+      if (index === 1) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'response_format is not supported' } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(
+        sseData({ choices: [{ delta: { content: '{"items":[]}' }, finish_reason: 'stop' }] }) + sseData('[DONE]'),
+      );
+    },
+    async (baseUrl) => {
+      const result = await runChatCompletionStream(
+        streamConfig(baseUrl),
+        buildVisionChatBody(
+          { model: 'm', prompt: 'p', imageDataUrl: 'data:image/jpeg;base64,AA' },
+          { stream: true },
+        ),
+      );
+      assert.equal(result.status, 'succeeded');
+      assert.equal(bodies.length, 2);
+      assert.ok(bodies[0].response_format);
+      assert.equal('response_format' in bodies[1], false);
+      assert.equal(bodies[1].stream, true);
+    },
+  );
+});
+
+test('runChatCompletionStream falls back to non-streaming when the relay rejects stream', async () => {
+  const bodies: any[] = [];
+  await withServer(
+    (body, index, res) => {
+      bodies.push(body);
+      if (index === 1) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'stream is not supported by this relay' } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: '{"items":[]}' } }] }));
+    },
+    async (baseUrl) => {
+      const result = await runChatCompletionStream(
+        streamConfig(baseUrl),
+        buildVisionChatBody(
+          { model: 'm', prompt: 'p', imageDataUrl: 'data:image/jpeg;base64,AA' },
+          { stream: true, includeUsage: true },
+        ),
+      );
+      assert.equal(result.status, 'succeeded');
+      assert.equal(result.content, '{"items":[]}');
+      assert.equal(bodies.length, 2);
+      assert.equal(bodies[1].stream, undefined);
+      assert.equal(bodies[1].stream_options, undefined);
+    },
+  );
+});
+
+test('runChatCompletionStream does not retry after content was already delivered', async () => {
+  let requests = 0;
+  await withServer(
+    (_body, _index, res) => {
+      requests += 1;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(sseData({ choices: [{ delta: { content: '{"items":' } }] }));
+      setTimeout(() => res.destroy(), 5);
+    },
+    async (baseUrl) => {
+      const result = await runChatCompletionStream(
+        streamConfig(baseUrl),
+        buildVisionChatBody(
+          { model: 'm', prompt: 'p', imageDataUrl: 'data:image/jpeg;base64,AA' },
+          { stream: true },
+        ),
+      );
+      assert.equal(result.status, 'failed');
+      assert.equal(requests, 1);
+    },
+  );
 });

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>缪斯 MUSE · AI 试衣间</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23141310'/%3E%3Ctext x='31' y='46' font-family='Georgia,serif' font-style='italic' font-size='42' text-anchor='middle' fill='%23f4f0e6'%3EM%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/style.css" />
@@ -38,6 +38,11 @@
     </div>
   </header>
 
+  <div id="boot-error" class="boot-error" role="alert" hidden>
+    <span id="boot-error-text"></span>
+    <button type="button" id="boot-retry" class="ghost small">重试</button>
+  </div>
+
   <main class="layout">
     <section class="panel panel-compose">
       <div class="section-head">
@@ -61,19 +66,19 @@
         <span class="hint" id="limit-hint">单品照最多 9 件；连衣裙可搭配配饰、袜子和鞋，整套造型只能再搭包和眼镜</span>
       </div>
 
-      <div class="tabs">
-        <button type="button" class="tab active" data-tab="builtin">内置样图</button>
-        <button type="button" class="tab" data-tab="wardrobe" data-scope="permanent">我的衣柜 <span id="wardrobe-count"></span></button>
-        <button type="button" class="tab" data-tab="wardrobe" data-scope="temporary">临时衣柜 <span id="temporary-wardrobe-count"></span></button>
+      <div class="tabs" role="tablist" aria-label="选择衣服来源">
+        <button type="button" class="tab active" id="tab-btn-builtin" role="tab" aria-selected="true" aria-controls="tab-builtin" data-tab="builtin">内置样图</button>
+        <button type="button" class="tab" id="tab-btn-wardrobe-permanent" role="tab" aria-selected="false" aria-controls="tab-wardrobe" data-tab="wardrobe" data-scope="permanent">我的衣柜 <span id="wardrobe-count"></span></button>
+        <button type="button" class="tab" id="tab-btn-wardrobe-temporary" role="tab" aria-selected="false" aria-controls="tab-wardrobe" data-tab="wardrobe" data-scope="temporary">临时衣柜 <span id="temporary-wardrobe-count"></span></button>
       </div>
 
-      <div id="tab-builtin">
+      <div id="tab-builtin" role="tabpanel" aria-labelledby="tab-btn-builtin">
         <div class="card-grid garments" id="garments"></div>
       </div>
 
-      <div id="tab-wardrobe" hidden>
+      <div id="tab-wardrobe" role="tabpanel" aria-labelledby="tab-btn-wardrobe-permanent" hidden>
         <div class="wardrobe-toolbar">
-          <input type="search" id="wardrobe-search" placeholder="搜索品牌、型号、颜色、备注" />
+          <input type="search" id="wardrobe-search" placeholder="搜索品牌、型号、颜色、备注" aria-label="搜索衣柜" />
           <button type="button" id="wardrobe-batch-toggle" class="ghost small">批量管理</button>
           <button type="button" id="wardrobe-photo-import" class="ghost small" disabled>从照片导入</button>
           <button type="button" id="wardrobe-import" class="primary small">导入衣服</button>
@@ -212,7 +217,7 @@
           <div class="progress-steps" id="progress-steps" hidden aria-hidden="true"></div>
         </div>
       </div>
-      <div id="error" class="error" hidden></div>
+      <div id="error" class="error" role="alert" hidden></div>
       <div id="result" class="result" hidden>
         <a id="result-link" target="_blank" rel="noopener"><img id="result-img" alt="试衣结果" /></a>
         <div class="result-actions">
@@ -222,9 +227,9 @@
       </div>
 
       <h2>历史结果</h2>
-      <p class="hint">最近的结果记录，点击图片可放大查看，点「下载原图」保存完整分辨率图片。生成记录只保留最近 3 个月，到期会自动清理，请及时下载原图保存。</p>
+      <p class="hint">生成记录只保留最近 3 个月，请及时下载原图。点图片可放大查看。</p>
       <div class="history-toolbar">
-        <input type="search" id="history-search" placeholder="搜索模特名" autocomplete="off" />
+        <input type="search" id="history-search" placeholder="搜索模特名" autocomplete="off" aria-label="按模特名搜索历史" />
         <label class="history-date">
           <span>从</span>
           <input type="date" id="history-from" />
@@ -255,7 +260,12 @@
         <h2 id="photo-import-title">从照片导入</h2>
         <button type="button" class="ghost" data-close="photo-import-modal">关闭</button>
       </div>
-      <p class="hint">上传模特穿搭照或单件衣服照片。视觉模型会先确认画面主体（画面里最主要的人物，或正在展示的单件衣物），只识别主体身上的单品；背景里的路人、挂放的其他衣物和杂物不计入，被忽略的物品会在识别结果里提示。勾选后保存到“我的衣柜”。照片会发送给视觉模型服务识别，可能需要几十秒；照片本身不会存入衣柜。</p>
+      <p class="hint">上传模特穿搭照或单件衣服照片，视觉模型只识别画面主体上的单品；识别到一件就自动加入“我的衣柜”，缺品类或保存失败的可就地补选、重试。</p>
+      <details class="more-info">
+        <summary>识别说明</summary>
+        <p>视觉模型会先确认画面主体（画面里最主要的人物，或正在展示的单件衣物），背景里的路人、挂放的其他衣物和杂物不计入，被忽略的物品会在识别结果里提示。</p>
+        <p>照片会发送给视觉模型服务识别，可能需要几十秒；照片本身不会存入衣柜。识别出的单品按顺序逐件加入衣柜，中途失败时已加入的不会撤回。</p>
+      </details>
       <div class="photo-import-source">
         <label class="upload-btn">
           <input type="file" id="photo-import-file" accept="image/jpeg,image/png,image/webp" hidden />
@@ -280,8 +290,7 @@
       </div>
       <div id="photo-import-candidates" class="photo-import-candidates" hidden></div>
       <div class="photo-import-foot" id="photo-import-foot" hidden>
-        <button type="button" class="ghost small" id="photo-import-clear">清空</button>
-        <button type="button" class="primary small" id="photo-import-save" disabled>保存所选</button>
+        <button type="button" class="primary small" id="photo-import-done" disabled>完成</button>
       </div>
     </div>
   </div>
@@ -369,9 +378,12 @@
           </div>
           <input type="file" id="edit-replace-input" accept="image/jpeg,image/png,image/webp" hidden />
           <input type="file" id="edit-detail-input" accept="image/jpeg,image/png,image/webp" multiple hidden />
-          <p class="hint">正面图不可删除，只能替换；背面和细节图可移除或替换；细节图最多 4 张。图片只存本机 wardrobe/，试衣时只用正面图。</p>
-          <p class="hint">颜色、图案和图片只属于当前配色；品类、品牌、链接、备注和版型由同一款的所有配色共用。新增配色只接受上传真实单品图，不会从主配色借用图片。</p>
-          <p class="hint">改完上面的“版型与叠穿”后，点“按当前版型重新生成”会按当前品类、颜色和版型重画当前配色的正面图（原正面图会保留为原图，之后重生成都基于原图）；有细节图时会一起作为参考，让重画的正面图保留面料、纽扣等细节。</p>
+          <p class="hint">正面图不可删除，只能替换；背面和细节图可移除或替换；细节图最多 4 张。试衣时只用正面图。</p>
+          <details class="more-info">
+            <summary>图片与配色说明</summary>
+            <p>图片只存本机 wardrobe/。颜色、图案和图片只属于当前配色；品类、品牌、链接、备注和版型由同一款的所有配色共用。新增配色只接受上传真实单品图，不会从主配色借用图片。</p>
+            <p>改完上面的“版型与叠穿”后，点“按当前版型重新生成”会按当前品类、颜色和版型重画当前配色的正面图（原正面图会保留为原图，之后重生成都基于原图）；有细节图时会一起作为参考，让重画的正面图保留面料、纽扣等细节。</p>
+          </details>
           <p class="hint is-warn" id="edit-shape-hint" hidden></p>
         </div>
         <div id="import-error" class="error" hidden></div>
@@ -452,7 +464,7 @@
         <h2 id="pose-modal-title">生成新姿势</h2>
         <button type="button" class="ghost" data-close="pose-modal" id="pose-close">关闭</button>
       </div>
-      <p class="hint" id="pose-modal-hint">每张都从原始全身照单独生成，保持脸、体型、衣服和背景不变，只改站姿；自定义动作里写了表情时，会按描述一并调整表情。通用编辑模型不能保证完全像本人，生成后请先看效果再使用。</p>
+      <p class="hint" id="pose-modal-hint">每张都从原始全身照单独生成，只改站姿；自定义动作里写了表情时会一并调整。通用编辑模型不能保证完全像本人，生成后请先看效果再使用。</p>
       <div class="preset-list" id="preset-list"></div>
       <p class="hint">已生成的姿势不能重复勾选；想换一版，先删掉旧姿势。</p>
       <div class="custom-pose">
@@ -467,7 +479,7 @@
       </div>
       <section class="import-pose" aria-labelledby="pose-import-title">
         <h3 class="import-pose-title" id="pose-import-title">或者：从手机导入照片</h3>
-        <p class="hint">拍照或从相册选一张。照片会直接成为这个模特的一个新姿势，可用来试衣、可删除；不调用 AI，不产生费用，也不会修改模特的原始全身照。请确认是同一位模特本人。</p>
+        <p class="hint">拍照或从相册选一张，直接成为该模特的新姿势，可用来试衣、可删除；不调用 AI、不产生费用，也不改动原始全身照。请确认是同一位模特本人。</p>
         <p class="hint" id="pose-import-studio-note" hidden>棚拍模特的导入照片不会变成白底，也不会替换已有的白底默认姿势，只作为额外姿势并列显示。</p>
         <label class="import-pose-picker">选择或拍摄照片
           <input type="file" id="pose-import-file" accept="image/*" />
@@ -627,7 +639,7 @@
         <button type="button" class="ghost" data-close="admin-runs-modal">关闭</button>
       </div>
       <div class="admin-runs-toolbar">
-        <input type="search" id="admin-runs-search" placeholder="搜索用户名、任务 ID、模型、错误信息" autocomplete="off" spellcheck="false" />
+        <input type="search" id="admin-runs-search" placeholder="搜索用户名、任务 ID、模型、错误信息" autocomplete="off" spellcheck="false" aria-label="搜索生图记录" />
         <select id="admin-runs-kind" aria-label="类型">
           <option value="">全部类型</option>
           <option value="tryon">试衣</option>
@@ -669,6 +681,8 @@
       <div id="admin-error" class="error" hidden></div>
     </div>
   </div>
+
+  <p id="sr-status" class="sr-only" role="status" aria-live="polite"></p>
 
   <script src="/layer-plan.js"></script>
   <script src="/app.js"></script>

@@ -82,6 +82,11 @@ export interface CaseOptions {
    * 默认不穿鞋（脱掉 Image 1 的鞋）。未写时按本步单品推断。
    */
   socksWithoutShoes?: boolean;
+  /**
+   * 身份参考图已裁成头肩照：只提供五官，不提供体型、姿势、头部角度和表情。
+   * 未写或 false 时身份参考图是完整原始全身照（体型比例仍参考它）。
+   */
+  identityHeadshot?: boolean;
 }
 
 export interface TestCase {

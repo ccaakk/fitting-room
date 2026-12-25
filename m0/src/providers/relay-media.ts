@@ -609,6 +609,34 @@ export function faceIdentitySuffixForCostume(imageNo = 1): string {
   return `Keep the person's face, facial structure, freckles, moles, skin texture, age and expression exactly as in Image ${imageNo}. Do not beautify, smooth, slim, or restyle the face; the face must stay unambiguously the same person. Hairstyle and hair colour follow the costume reference image, not Image ${imageNo}.`;
 }
 
+/**
+ * 带身份参考图时用：五官/身份按身份参考图，表情、视线、头部角度按 Image 1；
+ * 明确禁止从身份参考图取姿势、头部角度、表情、身体和构图，否则模型会把原图全身姿势一起搬过来。
+ * headshot 为 true 时身份参考图只有头和肩：只取五官，发型也按 Image 1（整套造型按整套参考图）。
+ */
+export function faceIdentitySuffixForReference(
+  imageNo: number,
+  options: { costume?: boolean; headshot?: boolean } = {},
+): string {
+  const { costume = false, headshot = false } = options;
+  const features = headshot
+    ? 'facial features — face shape, facial structure, freckles, moles, skin texture and age —'
+    : costume
+      ? 'face, facial structure, freckles, moles, skin texture and age'
+      : 'face, facial structure, freckles, moles, skin texture, age and hairstyle';
+  const hair = costume
+    ? ` Hairstyle and hair colour follow the costume reference image, not Image ${imageNo}.`
+    : headshot
+      ? ' Keep the hairstyle and hair colour from Image 1.'
+      : '';
+  return `Keep the person's ${features} exactly as in Image ${imageNo}; keep the expression, gaze and head angle from Image 1.${hair} Do not beautify, smooth, slim, or restyle the face; the face must stay unambiguously the same person. Use Image ${imageNo} only for those facial features; never take its pose, head angle, gaze, expression, body, limbs, framing, lighting or background.`;
+}
+
+/** 身份参考图已裁成头肩照时的锁脸后缀。 */
+export function faceIdentitySuffixForHeadshot(imageNo: number, costume = false): string {
+  return faceIdentitySuffixForReference(imageNo, { costume, headshot: true });
+}
+
 /** 体型锁定：姿势和衣服可以换，骨架和比例必须来自原图。姿势生成和试衣共用同一份措辞。 */
 export function bodyLockLine(imageNo = 1): string {
   return `Keep the same real body: same height, shoulder width, waist, hips, leg length and body proportions as in Image ${imageNo}. Do not slim the body, lengthen the legs, or make the figure more idealized.`;
@@ -630,6 +658,12 @@ export const TRYON_EDIT_SCOPE_COSTUME_LINE =
 /** 全身照里脸很小，明确要求逐项复制而不是生成一张通用脸。 */
 export const TRYON_SMALL_FACE_LINE =
   'The face is small in a full-body shot: copy every facial feature faithfully instead of inventing a generic face.';
+
+/** 带身份参考图时：五官从身份参考图复制，但头部角度、视线和姿势仍按 Image 1。 */
+export function tryonSmallFaceLine(identityImageNo?: number): string {
+  if (identityImageNo === undefined) return TRYON_SMALL_FACE_LINE;
+  return `The face is small in a full-body shot: copy every facial feature faithfully from Image ${identityImageNo} instead of inventing a generic face, while keeping the head angle, gaze and pose from Image 1.`;
+}
 
 /** 试衣时衣服按描述上身：带版型属性以属性为准，没有属性时按参考图；身体不为了迁就衣服而改变。 */
 export const TRYON_FIT_LINES = [
@@ -824,8 +858,10 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
     : [];
 
   const preservePrompt = testCase.options?.preservePrompt?.trim() ?? '';
-  // 选中的姿势不是原图时，最后一张是同一人的原始全身照，只用来锁身份；服装图编号不变。
+  // 选中的姿势不是原图时，最后一张是同一人的原始全身照（竖图裁成头肩照），只用来锁五官；
+  // 服装图编号不变。整张原图会把原图姿势一起带进结果，所以只取五官、不取身体和姿势。
   const identityImageNo = layout.identityImageNo;
+  const identityHeadshot = Boolean(testCase.options?.identityHeadshot);
   const garmentRange =
     testCase.garmentImages.length === 1
       ? 'Image 2 is a garment reference photo'
@@ -836,8 +872,13 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
     : blueprintImageNos.length === 1
       ? `Image ${blueprintImageNos[0]} is a shape blueprint, not a garment.`
       : `Images ${blueprintImageNos.join(', ')} are shape blueprints, not garments.`;
+  const identityIntro = identityImageNo
+    ? identityHeadshot
+      ? `${blueprintSentence ? 'The last image' : 'the last image'} (Image ${identityImageNo}) is a head-and-shoulders crop of the original photo of the same person, supplied as a facial-features reference only — not as a source for pose, head angle, gaze, expression, body, scene or outfit.`
+      : `${blueprintSentence ? 'The last image' : 'the last image'} (Image ${identityImageNo}) is the original photo of the same person and is used only as an identity reference, not as a second scene, pose or outfit.`
+    : '';
   const introLine = identityImageNo
-    ? `You are editing a fashion photo. Image 1 is the person in the chosen pose and the only source for the scene, background, lighting, camera angle, framing and pose${poseAuthorityNote}; ${garmentRange};${blueprintSentence ? ` ${blueprintSentence}` : ''} ${blueprintSentence ? 'The last image' : 'the last image'} (Image ${identityImageNo}) is the original photo of the same person and is used only as an identity reference, not as a second scene, pose or outfit.`
+    ? `You are editing a fashion photo. Image 1 is the person in the chosen pose and the only source for the scene, background, lighting, camera angle, framing, head angle, gaze, expression and pose${poseAuthorityNote}; ${garmentRange};${blueprintSentence ? ` ${blueprintSentence}` : ''} ${identityIntro}`
     : `You are editing a fashion photo. Image 1 is the person and the only source for the scene, background, lighting, camera angle, framing and pose${poseAuthorityNote}; ${blueprintSentence ? `${garmentRange}; ${blueprintSentence}` : 'the other images are garment reference photos.'}`;
   const footwearLock = footwearLockLines(footwear, {
     socksInStep: socksSelected,
@@ -845,38 +886,45 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
   });
   const identityBlock = identityImageNo
     ? [
-        `Image ${identityImageNo} is the original photo of the same person, supplied as the identity reference. Use it only to copy the person's identity — ${
-          costumeSelected
-            ? 'the face, facial structure, skin tone and skin texture'
-            : 'the face, facial structure, hairline, hairstyle, skin tone and skin texture'
-        } must match Image ${identityImageNo} exactly. Do not copy its pose, clothing or background, and do not take its setting, framing, camera angle or lighting.`,
+        identityHeadshot
+          ? `Image ${identityImageNo} is a head-and-shoulders crop of the original photo of the same person, supplied as a facial-features reference only. Copy only the facial features — face shape, facial structure, freckles, moles, skin texture, age and skin tone — from Image ${identityImageNo}. Never take its head angle, gaze, expression, hairstyle, body, pose, limb positions, framing, lighting or background.`
+          : `Image ${identityImageNo} is the original photo of the same person, supplied as the identity reference. Copy only the person's facial identity — ${
+              costumeSelected
+                ? 'the face, facial structure, skin tone and skin texture'
+                : 'the face, facial structure, hairline, hairstyle, skin tone and skin texture'
+            } — from Image ${identityImageNo}. Never take its head angle, gaze, expression, body, pose, limb positions, clothing, framing, lighting or background.`,
         ...(costumeSelected
-          ? ['Do not copy the hairstyle or hair colour from the identity photo: the hairstyle, hair colour and any wig come from the costume reference image.']
+          ? [`Do not copy the hairstyle or hair colour from Image ${identityImageNo}: the hairstyle, hair colour and any wig come from the costume reference image.`]
           : []),
-        `Where the face in Image 1 differs from Image ${identityImageNo}, keep the original identity from Image ${identityImageNo}.`,
+        `Keep the head angle, gaze, expression and body pose of Image 1; only the facial features come from Image ${identityImageNo}. If matching the facial features from Image ${identityImageNo} conflicts with Image 1's pose, head angle, gaze or limb positions, keep Image 1's pose and approximate the facial features — never change the pose, head angle, gaze or limb positions to match Image ${identityImageNo}.`,
       ]
     : [];
-  const lockImageNo = identityImageNo ?? 1;
-  const faceSuffix = costumeSelected ? faceIdentitySuffixForCostume(lockImageNo) : faceIdentitySuffix(lockImageNo);
+  const faceSuffix = identityImageNo
+    ? faceIdentitySuffixForReference(identityImageNo, { costume: costumeSelected, headshot: identityHeadshot })
+    : costumeSelected
+      ? faceIdentitySuffixForCostume(1)
+      : faceIdentitySuffix(1);
   const bodyLine = identityImageNo
-    ? `${bodyLockLine(lockImageNo)} Use Image ${identityImageNo} only for body proportions; never take its pose, background, framing or lighting.`
-    : bodyLockLine(lockImageNo);
-  const faceLine = identityImageNo
-    ? `${faceSuffix} Use Image ${identityImageNo} only for facial identity; never take its pose, background, framing or lighting.`
-    : faceSuffix;
+    ? identityHeadshot
+      ? `${bodyLockLine(1)} Image ${identityImageNo} is not a body reference; never take body proportions, pose, background, framing or lighting from it.`
+      : `${bodyLockLine(identityImageNo)} Use Image ${identityImageNo} only for body proportions; never take its pose, background, framing or lighting.`
+    : bodyLockLine(1);
+  const faceLine = faceSuffix;
   const sceneLock = [
     'SCENE AND POSE LOCK — HIGHEST PRIORITY.',
-    `Image 1 is the only source for the background, setting, lighting, camera angle, framing and pose; keep all of them exactly as in Image 1${poseAuthorityNote}.`,
+    `Image 1 is the only source for the background, setting, lighting, camera angle, framing, head angle, gaze, expression and pose; keep all of them exactly as in Image 1${poseAuthorityNote}.`,
     ...(identityImageNo
-      ? [`Image ${identityImageNo} supplies only facial identity and body proportions; never copy, blend, extend or infer its background, setting, pose, framing or lighting.`]
+      ? [identityHeadshot
+          ? `Image ${identityImageNo} supplies only facial features; never copy, blend, extend or infer its pose, head angle, gaze, expression, body, limbs, framing, lighting or background.`
+          : `Image ${identityImageNo} supplies only facial identity and body proportions; never copy, blend, extend or infer its pose, head angle, gaze, expression, framing, lighting or background.`]
       : []),
-    `No other image may supply, blend or replace the background, setting or lighting. If any instruction or reference conflicts, Image 1 wins for the scene, pose, framing and lighting${poseAuthorityNote}.${carryExceptions.length > 0 ? ' No other instruction, preference or reference may extend or replace that adjustment.' : ''}`,
+    `No other image may supply, blend or replace the background, setting or lighting. If any instruction or reference conflicts, Image 1 wins for the scene, pose, head angle, gaze, expression, framing and lighting${poseAuthorityNote}.${carryExceptions.length > 0 ? ' No other instruction, preference or reference may extend or replace that adjustment.' : ''}`,
   ].join(' ');
 
   return [
     introLine,
     ...(costumeSelected ? [TRYON_EDIT_SCOPE_COSTUME_LINE] : [TRYON_EDIT_SCOPE_LINE]),
-    `Keep the same pose, viewing angle, hands, feet and background as Image 1${poseAuthorityNote}${barefoot ? ', except that the shoes from Image 1 are removed as described below' : ''}.`,
+    `Keep the same pose, viewing angle, head angle, gaze, expression, hands, feet and background as Image 1${poseAuthorityNote}${barefoot ? ', except that the shoes from Image 1 are removed as described below' : ''}.`,
     ...identityBlock,
     'Make it look like an unedited real photo straight out of a camera, not AI-generated: natural skin with visible pores, fine texture and small imperfections, slight natural asymmetry, individual hair strands.',
     'No beauty filter, no airbrushed or plastic or waxy skin, no glowing complexion, no over-sharpening, no HDR, no oversaturated colors, no perfectly symmetrical face or exaggeratedly perfect features.',
@@ -900,7 +948,7 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
     ...legwearLock,
     ...footwearLock,
     ...carryBlock,
-    TRYON_SMALL_FACE_LINE,
+    tryonSmallFaceLine(identityImageNo),
     bodyLine,
     faceLine,
     sceneLock,
@@ -1121,6 +1169,7 @@ export function buildRelayContinuationPrompt(
     ));
 
   const identityImageNo = layout.identityImageNo;
+  const identityHeadshot = Boolean(testCase.options?.identityHeadshot);
   const garmentRange = testCase.garmentImages.length === 1
     ? 'Image 2 is a new garment reference photo'
     : `Images 2-${testCase.garmentImages.length + 1} are new garment reference photos`;
@@ -1131,9 +1180,11 @@ export function buildRelayContinuationPrompt(
       ? `Image ${blueprintImageNos[0]} is a shape blueprint for a new garment, not a garment.`
       : `Images ${blueprintImageNos.join(', ')} are shape blueprints for new garments, not garments.`;
   const identitySentence = identityImageNo
-    ? ` Image ${identityImageNo} is the original photo of the same person and is used only as an identity reference, not as a second scene, pose or outfit.`
+    ? identityHeadshot
+      ? ` Image ${identityImageNo} is a head-and-shoulders crop of the original photo of the same person, supplied as a facial-features reference only — not as a source for pose, head angle, gaze, expression, body, scene or outfit.`
+      : ` Image ${identityImageNo} is the original photo of the same person and is used only as an identity reference, not as a second scene, pose or outfit.`
     : '';
-  const introLine = `You are editing a fashion photo. Image 1 is the current try-on result from the previous step and the only source for the person, pose, scene, background, lighting, camera angle, framing and every garment already worn in Image 1${poseAuthorityNote}; ${garmentRange};${blueprintSentence ? ` ${blueprintSentence}` : ''}${identitySentence}`;
+  const introLine = `You are editing a fashion photo. Image 1 is the current try-on result from the previous step and the only source for the person, pose, scene, background, lighting, camera angle, framing, head angle, gaze, expression and every garment already worn in Image 1${poseAuthorityNote}; ${garmentRange};${blueprintSentence ? ` ${blueprintSentence}` : ''}${identitySentence}`;
 
   const footwearLock = footwearLockLines(footwear, {
     socksInStep: socksSelected,
@@ -1141,25 +1192,30 @@ export function buildRelayContinuationPrompt(
   });
   const identityBlock = identityImageNo
     ? [
-        `Image ${identityImageNo} is the original photo of the same person, supplied as the identity reference. Use it only to copy the person's identity — ${
-          costumeSelected
-            ? 'the face, facial structure, skin tone and skin texture'
-            : 'the face, facial structure, hairline, hairstyle, skin tone and skin texture'
-        } must match Image ${identityImageNo} exactly. Do not copy its pose, clothing or background, and do not take its setting, framing, camera angle or lighting.`,
+        identityHeadshot
+          ? `Image ${identityImageNo} is a head-and-shoulders crop of the original photo of the same person, supplied as a facial-features reference only. Copy only the facial features — face shape, facial structure, freckles, moles, skin texture, age and skin tone — from Image ${identityImageNo}. Never take its head angle, gaze, expression, hairstyle, body, pose, limb positions, framing, lighting or background.`
+          : `Image ${identityImageNo} is the original photo of the same person, supplied as the identity reference. Copy only the person's facial identity — ${
+              costumeSelected
+                ? 'the face, facial structure, skin tone and skin texture'
+                : 'the face, facial structure, hairline, hairstyle, skin tone and skin texture'
+            } — from Image ${identityImageNo}. Never take its head angle, gaze, expression, body, pose, limb positions, clothing, framing, lighting or background.`,
         ...(costumeSelected
-          ? ['Do not copy the hairstyle or hair colour from the identity photo: the hairstyle, hair colour and any wig come from the costume reference image.']
+          ? [`Do not copy the hairstyle or hair colour from Image ${identityImageNo}: the hairstyle, hair colour and any wig come from the costume reference image.`]
           : []),
-        `Where the face in Image 1 differs from Image ${identityImageNo}, keep the original identity from Image ${identityImageNo}.`,
+        `Keep the head angle, gaze, expression and body pose of Image 1; only the facial features come from Image ${identityImageNo}. If matching the facial features from Image ${identityImageNo} conflicts with Image 1's pose, head angle, gaze or limb positions, keep Image 1's pose and approximate the facial features — never change the pose, head angle, gaze or limb positions to match Image ${identityImageNo}.`,
       ]
     : [];
-  const lockImageNo = identityImageNo ?? 1;
-  const faceSuffix = costumeSelected ? faceIdentitySuffixForCostume(lockImageNo) : faceIdentitySuffix(lockImageNo);
+  const faceSuffix = identityImageNo
+    ? faceIdentitySuffixForReference(identityImageNo, { costume: costumeSelected, headshot: identityHeadshot })
+    : costumeSelected
+      ? faceIdentitySuffixForCostume(1)
+      : faceIdentitySuffix(1);
   const bodyLine = identityImageNo
-    ? `${bodyLockLine(lockImageNo)} Use Image ${identityImageNo} only for body proportions; never take its pose, background, framing or lighting.`
-    : bodyLockLine(lockImageNo);
-  const faceLine = identityImageNo
-    ? `${faceSuffix} Use Image ${identityImageNo} only for facial identity; never take its pose, background, framing or lighting.`
-    : faceSuffix;
+    ? identityHeadshot
+      ? `${bodyLockLine(1)} Image ${identityImageNo} is not a body reference; never take body proportions, pose, background, framing or lighting from it.`
+      : `${bodyLockLine(identityImageNo)} Use Image ${identityImageNo} only for body proportions; never take its pose, background, framing or lighting.`
+    : bodyLockLine(1);
+  const faceLine = faceSuffix;
 
   const upperOrder = [
     ...(continuation.priorUpperCount > 0 ? [priorUpperLabel(continuation.priorUpperCount)] : []),
@@ -1196,7 +1252,7 @@ export function buildRelayContinuationPrompt(
     introLine,
     `KEEP THE EXISTING OUTFIT. Keep the person, face, body, pose, hands, feet, framing and every garment already worn in Image 1 exactly as they are. Do not remove, replace, recolor, restyle or regenerate existing clothing except where a new garment line below explicitly says it ${barefoot ? 'replaces or removes' : 'replaces'} that item. Apply only the new garments described below.${barefoot ? ' The shoes from Image 1 are removed as described in the legwear line below.' : ''}`,
     ...(costumeSelected ? [TRYON_EDIT_SCOPE_COSTUME_LINE] : [TRYON_EDIT_SCOPE_LINE]),
-    `Keep the same pose, viewing angle, hands, feet and background as Image 1${poseAuthorityNote}${barefoot ? ', except that the shoes from Image 1 are removed as described below' : ''}.`,
+    `Keep the same pose, viewing angle, head angle, gaze, expression, hands, feet and background as Image 1${poseAuthorityNote}${barefoot ? ', except that the shoes from Image 1 are removed as described below' : ''}.`,
     ...identityBlock,
     'Make it look like an unedited real photo straight out of a camera, not AI-generated: natural skin with visible pores, fine texture and small imperfections, slight natural asymmetry, individual hair strands.',
     'No beauty filter, no airbrushed or plastic or waxy skin, no glowing complexion, no over-sharpening, no HDR, no oversaturated colors, no perfectly symmetrical face or exaggeratedly perfect features.',
@@ -1220,16 +1276,18 @@ export function buildRelayContinuationPrompt(
     ...legwearLock,
     ...footwearLock,
     ...carryBlock,
-    TRYON_SMALL_FACE_LINE,
+    tryonSmallFaceLine(identityImageNo),
     bodyLine,
     faceLine,
     [
       'SCENE, POSE AND EXISTING OUTFIT LOCK — HIGHEST PRIORITY.',
-      `Image 1 is the only source for the background, setting, lighting, camera angle, framing, pose and clothing already worn; keep all of them exactly as in Image 1${poseAuthorityNote}${barefoot ? ', except that the shoes from Image 1 are removed as described above' : ''}.`,
+      `Image 1 is the only source for the background, setting, lighting, camera angle, framing, head angle, gaze, expression, pose and clothing already worn; keep all of them exactly as in Image 1${poseAuthorityNote}${barefoot ? ', except that the shoes from Image 1 are removed as described above' : ''}.`,
       ...(identityImageNo
-        ? [`Image ${identityImageNo} supplies only facial identity and body proportions; never copy, blend, extend or infer its background, setting, pose, framing or lighting.`]
+        ? [identityHeadshot
+            ? `Image ${identityImageNo} supplies only facial features; never copy, blend, extend or infer its pose, head angle, gaze, expression, body, limbs, framing, lighting or background.`
+            : `Image ${identityImageNo} supplies only facial identity and body proportions; never copy, blend, extend or infer its pose, head angle, gaze, expression, framing, lighting or background.`]
         : []),
-      `No other image may supply, blend or replace the background, setting, lighting or existing outfit. If any instruction or reference conflicts, Image 1 wins for the scene, pose, framing, lighting and existing clothing${poseAuthorityNote}.`,
+      `No other image may supply, blend or replace the background, setting, lighting or existing outfit. If any instruction or reference conflicts, Image 1 wins for the scene, pose, head angle, gaze, expression, framing, lighting and existing clothing${poseAuthorityNote}.`,
     ].join(' '),
   ].join('\n');
 }

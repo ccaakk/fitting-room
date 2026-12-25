@@ -16,6 +16,8 @@ import {
   extractGeminiImage,
   FACE_IDENTITY_SUFFIX,
   faceIdentitySuffix,
+  faceIdentitySuffixForHeadshot,
+  faceIdentitySuffixForReference,
   extractRelayTaskId,
   parseRelayStatus,
   planRelay,
@@ -283,7 +285,7 @@ test('relay prompt defines an authorised carry exception for every bag carry sty
   assert.match(natural, /carry this bag naturally/);
   assert.doesNotMatch(natural, /carry this bag crossbody/);
   assert.doesNotMatch(natural, new RegExp(CARRY_EXCEPTIONS_MARKER));
-  assert.match(natural, /Keep the same pose, viewing angle, hands, feet and background as Image 1\./);
+  assert.match(natural, /Keep the same pose, viewing angle, head angle, gaze, expression, hands, feet and background as Image 1\./);
 
   for (const style of BAG_CARRY_VALUES) {
     const rule = BAG_CARRY_RULES[style];
@@ -324,10 +326,10 @@ test('wrist carry overrides every pose lock and spells out the wrist anatomy', (
 
   // 所有姿势锁都必须给同一个窄例外让路。
   assert.match(prompt, /framing and pose, except for the specific adjustment explicitly authorised in CARRY EXCEPTIONS;/);
-  assert.match(prompt, /Keep the same pose, viewing angle, hands, feet and background as Image 1, except for the specific adjustment explicitly authorised in CARRY EXCEPTIONS\./);
+  assert.match(prompt, /Keep the same pose, viewing angle, head angle, gaze, expression, hands, feet and background as Image 1, except for the specific adjustment explicitly authorised in CARRY EXCEPTIONS\./);
   assert.match(prompt, /keeping the pose and viewing angle from image 1, except for the specific adjustment explicitly authorised in CARRY EXCEPTIONS, photorealistic/);
   assert.match(prompt, /keep all of them exactly as in Image 1, except for the specific adjustment explicitly authorised in CARRY EXCEPTIONS\./);
-  assert.match(prompt, /Image 1 wins for the scene, pose, framing and lighting, except for the specific adjustment explicitly authorised in CARRY EXCEPTIONS\. No other instruction, preference or reference may extend or replace that adjustment\.$/);
+  assert.match(prompt, /Image 1 wins for the scene, pose, head angle, gaze, expression, framing and lighting, except for the specific adjustment explicitly authorised in CARRY EXCEPTIONS\. No other instruction, preference or reference may extend or replace that adjustment\.$/);
   assert.match(prompt, /cannot cancel or contradict a carry instruction or widen its adjustment, and where they conflict, the carry instruction wins/);
 
   // 例外区块位于 preservePrompt 之后、最终锁脸和场景锁之前，且不自称最高优先级。
@@ -367,7 +369,7 @@ test('relay prompt keeps the face locked near the end and locks the scene last',
   assert.match(prompt, /no HDR/i);
   assert.match(prompt, /unretouched like a real photograph/i);
   assert.ok(prompt.indexOf(FACE_IDENTITY_SUFFIX) < prompt.indexOf('SCENE AND POSE LOCK — HIGHEST PRIORITY'));
-  assert.ok(prompt.endsWith('Image 1 wins for the scene, pose, framing and lighting.'));
+  assert.ok(prompt.endsWith('Image 1 wins for the scene, pose, head angle, gaze, expression, framing and lighting.'));
 });
 
 test('relay prompt describes accessories and coexists with a dress', () => {
@@ -674,26 +676,43 @@ test('relay plan keeps the identity reference and per-garment blueprints outside
   );
 });
 
-test('relay prompt with an identity reference locks identity to the original but keeps the scene on Image 1', () => {
+test('relay prompt with an identity reference keeps facial features on the identity photo and the pose on Image 1', () => {
   const prompt = buildRelayPrompt(makeCase({
     identityReference: { url: 'https://example.com/identity.jpg' },
   }));
   // 人物 1 + 衣服 1 + 身份参考 = Image 3。
-  assert.match(prompt, /Image 1 is the person in the chosen pose and the only source for the scene, background, lighting, camera angle, framing and pose/);
+  assert.match(prompt, /Image 1 is the person in the chosen pose and the only source for the scene, background, lighting, camera angle, framing, head angle, gaze, expression and pose/);
   assert.match(prompt, /Image 2 is a garment reference photo/);
   assert.match(prompt, /last image \(Image 3\) is the original photo of the same person/);
-  assert.match(prompt, /Use it only to copy the person's identity/);
-  assert.match(prompt, /Do not copy its pose, clothing or background, and do not take its setting, framing, camera angle or lighting/);
-  assert.match(prompt, /Where the face in Image 1 differs from Image 3, keep the original identity from Image 3/);
-  // 衣服编号不变；锁脸和体型都指向身份参考图，但都明确排除原图场景。
+  assert.match(prompt, /Copy only the person's facial identity/);
+  assert.match(prompt, /Never take its head angle, gaze, expression, body, pose, limb positions, clothing, framing, lighting or background/);
+  assert.match(prompt, /Keep the head angle, gaze, expression and body pose of Image 1; only the facial features come from Image 3/);
+  assert.match(prompt, /never change the pose, head angle, gaze or limb positions to match Image 3/);
+  // 衣服编号不变；体型仍参考身份图，锁脸按身份图取五官、表情和头部角度按 Image 1。
   assert.match(prompt, /Image 2: .*Replace the person's top/);
   assert.match(prompt, /Use Image 3 only for body proportions; never take its pose, background, framing or lighting/);
-  assert.match(prompt, /Use Image 3 only for facial identity; never take its pose, background, framing or lighting/);
-  assert.ok(prompt.indexOf(bodyLockLine(3)) < prompt.indexOf(faceIdentitySuffix(3)));
-  assert.ok(prompt.indexOf(faceIdentitySuffix(3)) < prompt.indexOf('SCENE AND POSE LOCK — HIGHEST PRIORITY'));
-  assert.match(prompt, /Image 3 supplies only facial identity and body proportions; never copy, blend, extend or infer its background, setting, pose, framing or lighting/);
-  assert.ok(prompt.endsWith('Image 1 wins for the scene, pose, framing and lighting.'));
+  assert.match(prompt, /Keep the person's face, facial structure, freckles, moles, skin texture, age and hairstyle exactly as in Image 3; keep the expression, gaze and head angle from Image 1/);
+  assert.ok(prompt.indexOf(bodyLockLine(3)) < prompt.indexOf(faceIdentitySuffixForReference(3)));
+  assert.ok(prompt.indexOf(faceIdentitySuffixForReference(3)) < prompt.indexOf('SCENE AND POSE LOCK — HIGHEST PRIORITY'));
+  assert.match(prompt, /Image 3 supplies only facial identity and body proportions; never copy, blend, extend or infer its pose, head angle, gaze, expression, framing, lighting or background/);
+  assert.ok(prompt.endsWith('Image 1 wins for the scene, pose, head angle, gaze, expression, framing and lighting.'));
   assert.ok(!prompt.includes(FACE_IDENTITY_SUFFIX), '带身份图时锁脸不能指向 Image 1');
+});
+
+test('relay prompt with a headshot identity reference never takes the original body pose', () => {
+  const prompt = buildRelayPrompt(makeCase({
+    identityReference: { url: 'https://example.com/identity.jpg' },
+    options: { identityHeadshot: true },
+  }));
+  assert.match(prompt, /head-and-shoulders crop of the original photo of the same person/);
+  assert.match(prompt, /Copy only the facial features — face shape, facial structure, freckles, moles, skin texture, age and skin tone — from Image 3/);
+  assert.match(prompt, /Image 3 is not a body reference; never take body proportions, pose, background, framing or lighting from it/);
+  assert.match(prompt, /Keep the same real body: same height, shoulder width, waist, hips, leg length and body proportions as in Image 1/);
+  assert.match(prompt, /Image 3 supplies only facial features; never copy, blend, extend or infer its pose/);
+  assert.match(prompt, /copy every facial feature faithfully from Image 3 instead of inventing a generic face, while keeping the head angle, gaze and pose from Image 1/);
+  assert.ok(prompt.includes(faceIdentitySuffixForHeadshot(3)));
+  assert.match(prompt, /Keep the hairstyle and hair colour from Image 1\./);
+  assert.ok(prompt.endsWith('Image 1 wins for the scene, pose, head angle, gaze, expression, framing and lighting.'));
 });
 
 test('relay prompt hardens the head as a read-only region for try-on', () => {
@@ -709,7 +728,7 @@ test('relay prompt hardens the head as a read-only region for try-on', () => {
   assert.match(plain, /Image 1 is the person and the only source for the scene, background, lighting, camera angle, framing and pose/);
   assert.match(plain, /the other images are garment reference photos/);
   assert.doesNotMatch(plain, /identity reference/);
-  assert.ok(plain.endsWith('Image 1 wins for the scene, pose, framing and lighting.'));
+  assert.ok(plain.endsWith('Image 1 wins for the scene, pose, head angle, gaze, expression, framing and lighting.'));
 });
 
 test('data URLs are stable and carry the mime type', () => {

@@ -13,7 +13,8 @@ import { ModelStore } from '../src/models.ts';
 import type { CasePlan, TryonChainPlan } from '../src/plan.ts';
 import { RunBlockedError } from '../src/run-service.ts';
 import { RelaySettingsStore } from '../src/settings.ts';
-import type { AssetMap, PoseRunRecord, RunRecord, StoredRunRecord } from '../src/types.ts';
+import type { AssetMap, PoseRunRecord, RunRecord, StoredRunRecord, WardrobeRunRecord } from '../src/types.ts';
+import type { VisionStreamEvent } from '../src/wardrobe-vision-stream.ts';
 import { WardrobeStore, type WardrobeItem } from '../src/wardrobe.ts';
 import {
   buildTryonCase,
@@ -94,6 +95,42 @@ function jsonRequest(
             json = text;
           }
           resolve({ status: res.statusCode ?? 0, json, headers: res.headers });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+function textRequest(
+  port: number,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<{ status: number; text: string; headers: Record<string, string | string[] | undefined> }> {
+  return new Promise((resolve, reject) => {
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    const req = request(
+      {
+        host: WEB_HOST,
+        port,
+        method,
+        path,
+        headers: payload
+          ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
+          : undefined,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk) => chunks.push(chunk as Buffer));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            text: Buffer.concat(chunks).toString('utf8'),
+            headers: res.headers,
+          });
         });
       },
     );
@@ -1363,6 +1400,41 @@ test('buildTryonCase snapshots model pose and identity reference for accepted jo
     assert.deepEqual(readFileSync(personSnapshot), personBytes);
     assert.equal(existsSync(identitySnapshot), true);
     assert.deepEqual(readFileSync(identitySnapshot), identityBytes);
+    // 8x8 方图无法安全裁头，原样保留为完整身份参考图。
+    assert.equal(built.testCase.options?.identityHeadshot, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(uploadsDir, { recursive: true, force: true });
+  }
+});
+
+test('buildTryonCase crops a portrait model photo to a headshot identity reference', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-tryon-headshot-'));
+  const uploadsDir = mkdtempSync(join(tmpdir(), 'm0-tryon-headshot-uploads-'));
+  try {
+    const models = new ModelStore(dir, ASSETS, null);
+    const portrait = await sharp({
+      create: { width: 120, height: 240, channels: 3, background: '#ff0000' },
+    }).jpeg().toBuffer();
+    const model = await models.add({ name: '竖图模特' }, portrait);
+    const pose = models.addGeneratedPose(model.id, 'side-45', await tinyJpeg('#00ff00'));
+    const selection = parseTryonSelection(
+      { personId: model.id, poseId: pose.id, garmentIds: ['topTee'] },
+      undefined,
+      models,
+    );
+    const built = await buildTryonCase(selection, ASSETS, undefined, models, uploadsDir);
+    const identityAsset = built.assets[String(built.testCase.identityReference)]!;
+    assert.ok(identityAsset.file);
+    const identitySnapshot = resolve(ROOT, identityAsset.file);
+    const meta = await sharp(readFileSync(identitySnapshot)).metadata();
+
+    assert.equal(built.testCase.options?.identityHeadshot, true);
+    // 顶部 32% 高度、水平居中 70% 宽度：240 * 0.32 = 76.8 -> 77；120 * 0.7 = 84。
+    assert.equal(meta.width, 84);
+    assert.equal(meta.height, 77);
+    assert.doesNotMatch(identityAsset.note ?? '', /原始全身照（身份参考）/);
+    assert.match(identityAsset.note ?? '', /头部裁切/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(uploadsDir, { recursive: true, force: true });
@@ -3156,6 +3228,86 @@ test('preview server reports photo parse errors: unconfigured vision model is 40
   } finally {
     await new Promise<void>((resolve) => plain.close(() => resolve()));
     await new Promise<void>((resolve) => failing.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('photo parse stream serves NDJSON only when stream is requested and keeps early errors as JSON', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-web-stream-'));
+  const store = new WardrobeStore(dir);
+  const baseConfig = makeConfig();
+  const config = { ...baseConfig, relay: { ...baseConfig.relay, visionModel: 'gemini-2.5-flash' } };
+  let mode: 'ok' | 'unsupported' = 'ok';
+  const record: WardrobeRunRecord = {
+    kind: 'vision',
+    runId: 'vision-stream-1',
+    provider: 'relay',
+    model: 'gemini-2.5-flash',
+    startedAt: new Date().toISOString(),
+    finishedAt: new Date().toISOString(),
+    durationMs: 5,
+    status: 'succeeded',
+    estimatedCostCny: 0.05,
+    estimatedSummary: '视觉识别 1 件 · gemini-2.5-flash',
+    itemCount: 1,
+  };
+  const server = createPreviewServer({
+    config,
+    assets: ASSETS,
+    wardrobe: store,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    streamWardrobePhoto: async function* (): AsyncGenerator<VisionStreamEvent, void, void> {
+      if (mode === 'unsupported') throw new RunBlockedError('视觉模型未配置，请联系管理员', 409);
+      yield { type: 'start', runId: record.runId, model: record.model };
+      yield {
+        type: 'candidate',
+        index: 0,
+        candidate: {
+          subcategory: 'tshirt',
+          category: 'tops',
+          color: '白色',
+          cropped: false,
+          image: await tinyJpeg('#ffffff'),
+        },
+      };
+      yield {
+        type: 'done',
+        warnings: ['提示'],
+        action: { label: '侧身叉腰', prompt: 'standing with right hand on hip' },
+        poseReference: await tinyJpeg('#ff0000'),
+        record,
+      };
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const streamed = await textRequest(port, 'POST', '/api/wardrobe/parse-photo', {
+      image: await jpegDataUrl(),
+      stream: true,
+    });
+    assert.equal(streamed.status, 200);
+    assert.match(String(streamed.headers['content-type']), /application\/x-ndjson/);
+    assert.match(String(streamed.headers['cache-control']), /no-transform/);
+    assert.equal(streamed.headers['x-accel-buffering'], 'no');
+    const events = streamed.text.trim().split('\n').map((line) => JSON.parse(line));
+    assert.deepEqual(events.map((event) => event.type), ['start', 'candidate', 'done']);
+    assert.match(events[1].candidate.image, /^data:image\/jpeg;base64,/);
+    assert.deepEqual(events[2].warnings, ['提示']);
+    assert.equal(events[2].action.label, '侧身叉腰');
+    assert.match(events[2].action.referenceImage, /^data:image\/jpeg;base64,/);
+
+    // 流式模式下的预处理错误在写响应头之前抛出，仍按普通 JSON 错误返回。
+    mode = 'unsupported';
+    const failed = await jsonRequest(port, 'POST', '/api/wardrobe/parse-photo', {
+      image: await jpegDataUrl(),
+      stream: true,
+    });
+    assert.equal(failed.status, 409);
+    assert.match(failed.json.error, /视觉模型未配置/);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
   }
 });

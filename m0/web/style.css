@@ -7,10 +7,10 @@
   --well: #ece6d9;
   --ink: #141310;
   --ink-soft: #4a463f;
-  --muted: #7d776c;
+  --muted: #6b655a;
   --line: #d9d3c4;
   --line-strong: #b9b1a0;
-  --accent: #c8402a;
+  --accent: #b8381f;
   --accent-soft: #f3dcd5;
   --ok: #2f6b46;
   --ok-soft: #e3efe6;
@@ -81,14 +81,18 @@ h2:first-child {
 
 input::placeholder,
 textarea::placeholder {
-  color: #a8a192;
+  color: #8a8375;
 }
 
 button:focus-visible,
 a:focus-visible,
 .card:focus-visible,
 .tab:focus-visible,
-.chip:focus-visible {
+.chip:focus-visible,
+.card-select:focus-visible,
+.history-item img:focus-visible,
+.detail-gallery img:focus-visible,
+.edit-image-tile img:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -1152,7 +1156,7 @@ button.primary:disabled {
 
 .history-item .history-meta {
   padding: 6px 8px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--muted);
   line-height: 1.5;
 }
@@ -1166,7 +1170,7 @@ button.primary:disabled {
 }
 
 .history-item .history-time {
-  font-size: 10px;
+  font-size: 11px;
 }
 
 .history-item .history-error {
@@ -1178,7 +1182,7 @@ button.primary:disabled {
 .history-download {
   display: inline-block;
   margin-top: 4px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--accent);
   text-decoration: none;
 }
@@ -3556,45 +3560,6 @@ body.auth-locked .layout {
   opacity: 0.65;
 }
 
-/* 识别中的占位骨架卡：形状和真实候选卡一致，结果回来前不塌陷 */
-.photo-candidate.is-skeleton {
-  align-items: stretch;
-  pointer-events: none;
-}
-
-.photo-candidate.is-skeleton .photo-candidate-body {
-  justify-content: center;
-  gap: 10px;
-}
-
-.skeleton-thumb {
-  flex: none;
-  width: 84px;
-  height: 112px;
-}
-
-.skeleton-line {
-  height: 12px;
-  width: 80%;
-}
-
-.skeleton-line.is-wide {
-  width: 100%;
-}
-
-.skeleton-line.is-short {
-  width: 45%;
-}
-
-.photo-candidate-check {
-  flex: none;
-  width: 18px;
-  height: 18px;
-  margin: 4px 0 0;
-  accent-color: var(--accent);
-  cursor: pointer;
-}
-
 .photo-candidate-thumb {
   flex: none;
   padding: 0;
@@ -3655,10 +3620,23 @@ body.auth-locked .layout {
   flex-wrap: wrap;
 }
 
+.photo-candidate-saving {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.photo-import-waiting {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0 2px;
+}
+
 .photo-import-foot {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 10px;
   margin-top: 14px;
 }
@@ -3669,11 +3647,6 @@ body.auth-locked .layout {
   }
 
   .photo-candidate-thumb img {
-    width: 64px;
-    height: 86px;
-  }
-
-  .skeleton-thumb {
     width: 64px;
     height: 86px;
   }
@@ -4017,5 +3990,216 @@ body.auth-locked .layout {
   .is-loading::before,
   .spinner {
     animation-duration: 2.4s;
+  }
+
+  .result.is-fresh {
+    animation: none;
+  }
+}
+
+/* ---------- 体验优化补充 ---------- */
+
+/* 读屏专用状态播报（试衣完成/失败等） */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* 启动失败横幅：放在顶部，手机上也一眼看得到；带重试按钮 */
+.boot-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  width: calc(100% - 56px);
+  max-width: 1224px;
+  margin: 12px auto 0;
+  padding: 10px 16px;
+  border: 1px solid var(--danger);
+  border-radius: 4px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 14px;
+}
+
+/* 弹层打开时锁住页面滚动，避免滚轮/触摸滚动穿透到背景 */
+html {
+  scrollbar-gutter: stable;
+}
+
+html.overlay-open,
+html.overlay-open body {
+  overflow: hidden;
+}
+
+.modal {
+  overscroll-behavior: contain;
+}
+
+/* 新完成的试衣结果轻描边提示一次 */
+@keyframes fresh-glow {
+  0% {
+    box-shadow: 0 0 0 0 rgba(184, 56, 31, 0.45);
+  }
+  100% {
+    box-shadow: 0 0 0 14px rgba(184, 56, 31, 0);
+  }
+}
+
+.result.is-fresh {
+  border-radius: 4px;
+  animation: fresh-glow 1.4s ease-out 1;
+}
+
+/* 衣柜卡片里包住图片的选择按钮：重置按钮外观，图片样式沿用 .card img */
+.card-select {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  line-height: 0;
+}
+
+/* 长说明折叠：主句留在页面上，次要细节收进 details */
+.more-info {
+  margin: 0 0 10px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.more-info > summary {
+  cursor: pointer;
+  color: var(--ink-soft);
+  width: fit-content;
+}
+
+.more-info > summary:hover {
+  color: var(--ink);
+}
+
+.more-info[open] > summary {
+  margin-bottom: 6px;
+}
+
+.more-info p {
+  margin: 0 0 6px;
+}
+
+/* 手机顶栏：不吸顶、隐藏冗长模型说明、适配刘海安全区；衣服列表不再内层滚动 */
+@media (max-width: 700px) {
+  .topbar {
+    position: static;
+    padding: 10px 16px;
+    padding-top: calc(10px + env(safe-area-inset-top, 0px));
+    padding-left: max(16px, env(safe-area-inset-left, 0px));
+    padding-right: max(16px, env(safe-area-inset-right, 0px));
+  }
+
+  #model-line {
+    display: none;
+  }
+
+  .brand-name {
+    font-size: 19px;
+  }
+
+  .layout {
+    padding-left: max(12px, env(safe-area-inset-left, 0px));
+    padding-right: max(12px, env(safe-area-inset-right, 0px));
+  }
+
+  #garments,
+  #wardrobe-grid {
+    max-height: none;
+    overflow-y: visible;
+  }
+
+  /* 衣柜工具栏：手机上搜索框独占一行，按钮换到下一行，别把搜索框挤成一个字宽 */
+  .wardrobe-toolbar {
+    flex-wrap: wrap;
+  }
+
+  .wardrobe-toolbar input[type='search'] {
+    flex: 1 1 100%;
+  }
+
+  .boot-error {
+    width: calc(100% - 24px);
+    margin-top: 10px;
+  }
+}
+
+/* 触屏设备：输入控件 16px 防 iOS 聚焦放大；小按钮放大到适合手指的触控尺寸 */
+@media (hover: none) and (pointer: coarse) {
+  /* 各弹窗/工具栏里用 ID 或类写死的 13–15px 优先级更高，这里用 !important 覆盖 */
+  input:not([type='checkbox']):not([type='radio']):not([type='file']),
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+
+  .pose-remove {
+    width: 28px;
+    height: 28px;
+    line-height: 28px;
+    font-size: 16px;
+  }
+
+  .pose-remove::before {
+    content: '';
+    position: absolute;
+    inset: -8px;
+  }
+
+  .combo-remove {
+    width: 22px;
+    height: 22px;
+    line-height: 22px;
+    font-size: 13px;
+  }
+
+  .combo-remove::before {
+    content: '';
+    position: absolute;
+    inset: -5px;
+  }
+
+  .info-btn,
+  .model-remove,
+  .ghost.small {
+    min-height: 36px;
+  }
+
+  .chip {
+    min-height: 36px;
+    padding: 6px 14px;
+  }
+
+  .tab {
+    min-height: 40px;
+  }
+
+  .variant-swatch {
+    width: 32px;
+    height: 32px;
+  }
+
+  .variant-swatch.variant-more {
+    min-width: 32px;
+  }
+
+  .batch-check {
+    width: 22px;
+    height: 22px;
   }
 }

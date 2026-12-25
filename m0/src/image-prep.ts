@@ -76,6 +76,49 @@ export async function normalizeResultImage(input: Buffer): Promise<Buffer> {
   return normalizeToJpeg(input, RESULT_MAX_EDGE);
 }
 
+/** 身份参考图头部裁切保留的比例：顶部高度、水平居中宽度。 */
+const IDENTITY_HEADSHOT_HEIGHT_RATIO = 0.32;
+const IDENTITY_HEADSHOT_WIDTH_RATIO = 0.7;
+/** 只有竖图（全身照常见比例）才裁头部；方形/横图可能不是全身照，硬裁会切到脸。 */
+const IDENTITY_PORTRAIT_MIN_RATIO = 1.15;
+
+export interface IdentityHeadshot {
+  bytes: Buffer;
+  /** true 表示已裁成头肩照；false 表示原样返回。 */
+  cropped: boolean;
+}
+
+/**
+ * 把模特原始全身照裁成头肩照，只保留脸和发型，移除原图的身体姿势。
+ * 试衣时身份参考图只用来锁五官；整张全身照会把原图的站姿一起带进结果，压过选中的姿势。
+ * 非竖图或裁切失败时原样返回，不阻断试衣。
+ */
+export async function cropIdentityHeadshot(input: Buffer): Promise<IdentityHeadshot> {
+  try {
+    const meta = await sharp(input).metadata();
+    const width = meta.width ?? 0;
+    const height = meta.height ?? 0;
+    if (!width || !height || height < width * IDENTITY_PORTRAIT_MIN_RATIO) {
+      return { bytes: input, cropped: false };
+    }
+    const cropWidth = Math.round(width * IDENTITY_HEADSHOT_WIDTH_RATIO);
+    const cropHeight = Math.round(height * IDENTITY_HEADSHOT_HEIGHT_RATIO);
+    const bytes = await sharp(input)
+      .extract({
+        left: Math.round((width - cropWidth) / 2),
+        top: 0,
+        width: cropWidth,
+        height: cropHeight,
+      })
+      .flatten({ background: '#ffffff' })
+      .jpeg({ quality: 90, mozjpeg: true })
+      .toBuffer();
+    return { bytes, cropped: true };
+  } catch {
+    return { bytes: input, cropped: false };
+  }
+}
+
 export async function normalizeSampleImage(
   input: Buffer,
   width: number,
