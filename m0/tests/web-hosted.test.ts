@@ -13,6 +13,7 @@ import { reserveRun, settleRun } from '../src/run-store.ts';
 import { readHostedEnv } from '../src/server.ts';
 import type { AssetMap, PoseRunRecord, RunRecord, ShotRunRecord } from '../src/types.ts';
 import type { OotdShotInput } from '../src/ootd.ts';
+import type { OotdPlanShot } from '../src/looksets.ts';
 import { createUserWithPassword, getUserByUsername } from '../src/users.ts';
 import { createUserWardrobeStore } from '../src/user-data.ts';
 import { createPreviewServer, WEB_HOST, type HostedConfig } from '../src/web.ts';
@@ -72,8 +73,18 @@ interface StartHostedOptions {
   seed?: boolean;
   hosted?: Partial<HostedConfig>;
   extraDeps?: Record<string, unknown>;
+  /** 覆盖服务端基础配置（例如启用视觉模型）。 */
+  config?: AppConfig;
   /** 让测试拿到服务端实际使用的衣柜注册表，验证 Web 与清理共用 Store。 */
   onWardrobeStores?: (registry: WardrobeStoreRegistry) => void;
+}
+
+function ootdConfig(): AppConfig {
+  const config = makeConfig();
+  return {
+    ...config,
+    relay: { ...config.relay, visionModel: 'vision-model', visionUnitCostCny: 0.01 },
+  };
 }
 
 async function startHosted(options: StartHostedOptions = {}): Promise<HostedCtx> {
@@ -100,7 +111,7 @@ async function startHosted(options: StartHostedOptions = {}): Promise<HostedCtx>
     extraDeps.wardrobeStores = registry;
   }
   const server: Server = createPreviewServer({
-    config: makeConfig(),
+    config: options.config ?? makeConfig(),
     assets: ASSETS,
     ...extraDeps,
     hosted: {
@@ -2531,15 +2542,38 @@ async function seedHostedTryonResult(
 
 test('hosted OOTD sets and media are isolated per user and quota is preflighted', async () => {
   const calls: string[] = [];
+  let planCalls = 0;
+  const planList: OotdPlanShot[] = [1, 2, 3, 4].map((index) => ({
+    id: `plan-${index}`,
+    slot: `shot-${index}` as OotdPlanShot['slot'],
+    title: `拍摄方案 ${index}`,
+    labelEn: `LOOK ${index}`,
+    scene: `场景 ${index}`,
+    pose: `姿势 ${index}`,
+    composition: {
+      framing: `景别 ${index}`,
+      subjectScale: `人物占比 ${index}`,
+      cameraAngle: `机位 ${index}`,
+      lensLook: `构图 ${index}`,
+    },
+    lighting: `光线 ${index}`,
+    prompt: `A natural photograph for look ${index} with a clear composition, soft daylight and an eighty-five millimeter lens look.`,
+  }));
   const extraDeps = {
+    generateOotdPlan: async () => {
+      planCalls += 1;
+      return { proposals: planList };
+    },
     generateOotdShot: async (input: OotdShotInput) => {
-      calls.push(input.scene.id);
+      const id = input.plan?.id ?? 'unknown';
+      calls.push(id);
       const now = new Date().toISOString();
       const record: ShotRunRecord = {
         kind: 'shot',
-        runId: `hosted-shot-${input.scene.id}`,
+        runId: `hosted-shot-${id}`,
         sourceRunId: input.sourceRunId,
-        sceneId: input.scene.id,
+        sceneId: id,
+        label: input.plan?.title,
         provider: 'relay',
         startedAt: now,
         finishedAt: now,
@@ -2554,7 +2588,7 @@ test('hosted OOTD sets and media are isolated per user and quota is preflighted'
       return { record, image };
     },
   };
-  const ctx = await startHosted({ extraDeps });
+  const ctx = await startHosted({ extraDeps, config: ootdConfig() });
   try {
     const adminCookie = await login(ctx.port, 'admin', 'admin-password-1');
     const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
@@ -2569,18 +2603,38 @@ test('hosted OOTD sets and media are isolated per user and quota is preflighted'
     });
     assert.equal(created.status, 200, JSON.stringify(created.json));
     const setId: string = created.json.set.id;
+    assert.equal(created.json.set.shots.length, 0);
+    assert.equal(planCalls, 0);
     assert.ok(existsSync(join(ctx.dir, 'users', String(ctx.aliceId), 'sets', setId, 'manifest.json')));
 
+    const planned = await call(ctx.port, 'POST', `/api/looksets/${setId}/plan`, { cookie: aliceCookie });
+    assert.equal(planned.status, 200, JSON.stringify(planned.json));
     const startedAt = Date.now();
     let set: any;
     for (;;) {
       set = (await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie: aliceCookie })).json.set;
       if (set?.job && set.job.status !== 'running') break;
-      if (Date.now() - startedAt > 3000) throw new Error('等待托管多拍任务结束超时');
+      if (Date.now() - startedAt > 3000) throw new Error('等待托管多拍方案结束超时');
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     assert.equal(set.job.status, 'succeeded');
-    assert.deepEqual(calls, ['street', 'cafe', 'studio']);
+    assert.equal(set.proposals.length, 4);
+    assert.equal(planCalls, 1);
+
+    const render = await call(ctx.port, 'POST', `/api/looksets/${setId}/render`, {
+      cookie: aliceCookie,
+      body: { planIds: ['plan-1', 'plan-2', 'plan-3'] },
+    });
+    assert.equal(render.status, 200, JSON.stringify(render.json));
+    const startedAt2 = Date.now();
+    for (;;) {
+      set = (await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie: aliceCookie })).json.set;
+      if (set?.job && set.job.status !== 'running') break;
+      if (Date.now() - startedAt2 > 3000) throw new Error('等待托管多拍任务结束超时');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(set.job.status, 'succeeded');
+    assert.deepEqual(calls, ['plan-1', 'plan-2', 'plan-3']);
 
     // 其他用户看不到搭配集、列表和媒体。
     assert.equal((await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie: bobCookie })).status, 404);
@@ -2592,27 +2646,31 @@ test('hosted OOTD sets and media are isolated per user and quota is preflighted'
       body: { sourceRunId: 'run-alice-ootd' },
     });
     assert.equal(bobSteal.status, 404);
-    assert.deepEqual(calls, ['street', 'cafe', 'studio']);
+    assert.deepEqual(calls, ['plan-1', 'plan-2', 'plan-3']);
 
     const ownCard = await call(ctx.port, 'GET', `/media/lookset/${setId}/card?download=1`, { cookie: aliceCookie });
     assert.equal(ownCard.status, 200);
     assert.equal(ownCard.headers['content-disposition'], `attachment; filename="ootd-${setId}.png"`);
     assert.match(String(ownCard.headers['cache-control']), /no-store/);
 
-    // 超额度的用户在建集之前就被拒绝，不产生多拍调用。
+    // 超额度的用户仍可打开草稿，但方案分析按视觉费用预检后被拒绝。
     const cap = await call(ctx.port, 'PATCH', `/api/admin/users/${ctx.bobId}`, {
       cookie: adminCookie,
-      body: { monthlyCapCny: 0.01 },
+      body: { monthlyCapCny: 0.001 },
     });
     assert.equal(cap.status, 200);
-    const overCap = await call(ctx.port, 'POST', '/api/looksets/ootd', {
+    const bobDraft = await call(ctx.port, 'POST', '/api/looksets/ootd', {
       cookie: bobCookie,
       body: { sourceRunId: 'run-bob-ootd' },
     });
+    assert.equal(bobDraft.status, 200, JSON.stringify(bobDraft.json));
+    const overCap = await call(ctx.port, 'POST', `/api/looksets/${bobDraft.json.set.id}/plan`, {
+      cookie: bobCookie,
+    });
     assert.equal(overCap.status, 403, JSON.stringify(overCap.json));
     assert.match(overCap.json.error, /本月额度不足/);
-    assert.deepEqual(calls, ['street', 'cafe', 'studio']);
-    assert.deepEqual((await call(ctx.port, 'GET', '/api/looksets?kind=ootd', { cookie: bobCookie })).json.sets, []);
+    assert.equal(planCalls, 1);
+    assert.deepEqual(calls, ['plan-1', 'plan-2', 'plan-3']);
   } finally {
     await ctx.close();
   }

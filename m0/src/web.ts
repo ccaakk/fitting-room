@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { loadAssets } from './assets.ts';
 import {
@@ -15,7 +15,16 @@ import {
   SESSION_COOKIE,
   type SessionUser,
 } from './auth.ts';
-import { loadConfig, ROOT, relayEstimateCostCny, resolveRelayVersion, type AppConfig, type RelayConfig, type RelayModelOption } from './config.ts';
+import {
+  loadConfig,
+  ROOT,
+  relayEstimateCostCny,
+  resolveRelayVersion,
+  visionEstimateCostCny,
+  type AppConfig,
+  type RelayConfig,
+  type RelayModelOption,
+} from './config.ts';
 import { ensureThumb, parseThumbWidth, THUMB_CACHE_CONTROL } from './thumbs.ts';
 import type { Db } from './db.ts';
 import sharp from 'sharp';
@@ -129,17 +138,26 @@ import { describeError } from './http.ts';
 import { LookSetJobConflictError, LookSetJobRegistry, markLookSetJobFatal, type LookSetJobRun } from './lookset-jobs.ts';
 import {
   isLookSetId,
+  isOotdPlanSet,
   LookSetStore,
   lookSetSlotFile,
   lookSlotForIndex,
+  OOTD_MAX_SHOTS,
+  OOTD_MIN_SHOTS,
+  OOTD_PLAN_COUNT,
   OOTD_SCENE_IDS,
+  shotSlotForPlan,
   shotSlotForScene,
   type CandidateGarment,
   type LookSet,
+  type LookSetJob,
   type LookSetKind,
   type LookSlot,
+  type OotdPlanSet,
+  type OotdPlanShot,
   type OotdSceneId,
   type OotdSet,
+  type OotdShot,
   type PrebuyLook,
   type PrebuyProposal,
   type PrebuySet,
@@ -156,11 +174,15 @@ import {
   type ProposalGenerationInput,
   type ProposalGenerationOutcome,
 } from './prebuy.ts';
-import { composeOotdCard } from './ootd-card.ts';
+import { composeOotdCard, composeOotdPlanCard } from './ootd-card.ts';
+import { generateOotdPlan, type OotdPlanInput, type OotdPlanOutcome } from './ootd-plan.ts';
 import {
   assertOotdReady,
   findOotdScene,
+  OOTD_SCENES,
   runOotdShot,
+  type OotdIdentityReference,
+  type OotdScene,
   type OotdShotInput,
   type OotdShotOutcome,
 } from './ootd.ts';
@@ -1292,6 +1314,8 @@ interface ServerDeps {
   looksetJobs?: LookSetJobRegistry;
   /** 测试时注入假多拍生成函数，默认走真实中转调用。 */
   generateOotdShot?: (input: OotdShotInput) => Promise<OotdShotOutcome>;
+  /** 测试时注入假 OOTD 拍摄方案生成函数，默认走真实视觉模型调用。 */
+  generateOotdPlan?: (input: OotdPlanInput) => Promise<OotdPlanOutcome>;
   /** 测试时注入假候选识别函数，默认走真实视觉模型调用。 */
   recognizeCandidate?: (input: CandidateRecognitionInput) => Promise<CandidateRecognitionOutcome>;
   /** 测试时注入假搭配建议函数，默认走真实文本模型 + 规则兜底。 */
@@ -2592,6 +2616,24 @@ function prebuyItemPayload(deps: ServerDeps, entry: { itemId: string; variantId:
   };
 }
 
+function ootdShotLabel(
+  set: OotdSet,
+  shot: OotdShot | { sceneId: OotdSceneId },
+): { title: string; labelEn: string } {
+  if (isOotdPlanSet(set)) {
+    const plan = set.proposals.find((item) => item.id === (shot as OotdShot).planId);
+    return {
+      title: plan?.title ?? (shot as OotdShot).planId,
+      labelEn: plan?.labelEn ?? (shot as OotdShot).planId.toUpperCase(),
+    };
+  }
+  const scene = OOTD_SCENES.find((item) => item.id === (shot as { sceneId: OotdSceneId }).sceneId);
+  return {
+    title: scene?.label ?? String((shot as { sceneId: OotdSceneId }).sceneId),
+    labelEn: scene?.labelEn ?? String((shot as { sceneId: OotdSceneId }).sceneId).toUpperCase(),
+  };
+}
+
 function lookSetPayload(set: LookSet, store: LookSetStore, deps: ServerDeps): Record<string, unknown> {
   const base = {
     id: set.id,
@@ -2604,17 +2646,33 @@ function lookSetPayload(set: LookSet, store: LookSetStore, deps: ServerDeps): Re
   if (set.kind === 'ootd') {
     const shots = set.shots.map((shot) => ({
       ...shot,
+      ...ootdShotLabel(set, shot),
       ...(shot.status === 'succeeded' && store.hasSlot(set.id, shot.slot)
         ? { url: `/media/lookset/${set.id}/${shot.slot}` }
         : {}),
     }));
-    const complete = shots.every((shot) => shot.url);
+    const complete =
+      shots.length > 0 &&
+      shots.every((shot) => shot.status === 'succeeded' && store.hasSlot(set.id, shot.slot));
+    const plan = isOotdPlanSet(set);
     return {
       ...base,
+      mode: plan ? 'plan' : 'legacy',
       sourceRunId: set.sourceRunId,
       ...(set.personName ? { personName: set.personName } : {}),
       sourceUrl: `/media/lookset/${set.id}/source`,
+      ...(plan
+        ? {
+            ...(set.planBatchId ? { planBatchId: set.planBatchId } : {}),
+            proposals: set.proposals,
+            ...(set.analysis ? { analysis: set.analysis } : {}),
+          }
+        : {}),
       shots,
+      costs: {
+        shotCny: relayEstimateCostCny(deps.config.relay),
+        planCny: deps.config.relay.visionModel ? visionEstimateCostCny(deps.config.relay) : 0,
+      },
       ...(complete
         ? {
             cardUrl: `/media/lookset/${set.id}/card`,
@@ -2650,12 +2708,58 @@ function assertLookSetQuota(deps: ServerDeps, count: number): void {
   assertQuotaAvailable(deps.budget().reservedCny, estimate, deps.currentUser.monthlyCapCny);
 }
 
+function assertVisionQuota(deps: ServerDeps): void {
+  if (!deps.currentUser || !deps.budget) return;
+  const estimate = visionEstimateCostCny(deps.config.relay);
+  assertQuotaAvailable(deps.budget().reservedCny, estimate, deps.currentUser.monthlyCapCny);
+}
+
+function jobStatusOf(job: LookSetJobRun): LookSetJob['status'] {
+  const failed = job.items.find((item) => item.status === 'failed');
+  const cancelled = job.items.some((item) => item.status === 'cancelled');
+  return job.active ? 'running' : failed ? 'failed' : cancelled ? 'cancelled' : 'succeeded';
+}
+
+function jobRecordOf(job: LookSetJobRun): LookSetJob {
+  const failed = job.items.find((item) => item.status === 'failed');
+  return {
+    id: job.id,
+    operation: job.operation,
+    status: jobStatusOf(job),
+    startedAt: job.startedAt,
+    ...(job.finishedAt ? { finishedAt: job.finishedAt } : {}),
+    ...(failed?.error ? { error: failed.error } : {}),
+  };
+}
+
+function persistOotdPlanJob(store: LookSetStore, setId: string, job: LookSetJobRun): void {
+  store.update(setId, (current) => {
+    if (!isOotdPlanSet(current)) return current;
+    return { ...current, job: jobRecordOf(job) };
+  });
+}
+
 function persistOotdJob(store: LookSetStore, setId: string, job: LookSetJobRun): void {
   store.update(setId, (current) => {
     if (current.kind !== 'ootd') return current;
-    const byScene = new Map(job.items.map((item) => [item.key, item]));
+    const byKey = new Map(job.items.map((item) => [item.key, item]));
+    const jobRecord = jobRecordOf(job);
+    if (isOotdPlanSet(current)) {
+      const shots: OotdShot[] = current.shots.map((shot) => {
+        const item = byKey.get(shot.planId);
+        if (!item) return shot;
+        return {
+          planId: shot.planId,
+          slot: shot.slot,
+          status: item.status,
+          ...(item.runId ? { runId: item.runId } : {}),
+          ...(item.error ? { error: item.error } : {}),
+        };
+      });
+      return { ...current, shots, job: jobRecord };
+    }
     const shots = current.shots.map((shot) => {
-      const item = byScene.get(shot.sceneId);
+      const item = byKey.get(shot.sceneId);
       if (!item) return shot;
       return {
         sceneId: shot.sceneId,
@@ -2665,54 +2769,96 @@ function persistOotdJob(store: LookSetStore, setId: string, job: LookSetJobRun):
         ...(item.error ? { error: item.error } : {}),
       };
     });
-    const failed = job.items.find((item) => item.status === 'failed');
-    const cancelled = job.items.some((item) => item.status === 'cancelled');
-    const status = job.active ? 'running' : failed ? 'failed' : cancelled ? 'cancelled' : 'succeeded';
-    return {
-      ...current,
-      shots,
-      job: {
-        id: job.id,
-        operation: 'shots',
-        status,
-        startedAt: job.startedAt,
-        ...(job.finishedAt ? { finishedAt: job.finishedAt } : {}),
-        ...(failed?.error ? { error: failed.error } : {}),
-      },
-    };
+    return { ...current, shots, job: jobRecord };
   });
 }
 
-function pendingOotdScenes(set: OotdSet, store: LookSetStore): OotdSceneId[] {
+interface OotdJobTarget {
+  key: string;
+  slot: string;
+  plan?: OotdPlanShot;
+  scene?: OotdScene;
+}
+
+function pendingOotdScenes(set: Extract<OotdSet, { mode?: undefined }>, store: LookSetStore): OotdSceneId[] {
   return OOTD_SCENE_IDS.filter((sceneId) => {
     const shot = set.shots.find((item) => item.sceneId === sceneId);
     return !shot || shot.status !== 'succeeded' || !store.hasSlot(set.id, shot.slot);
   });
 }
 
+function pendingOotdPlans(set: OotdPlanSet, store: LookSetStore): OotdJobTarget[] {
+  return set.shots
+    .filter((shot) => shot.status !== 'succeeded' || !store.hasSlot(set.id, shot.slot))
+    .map((shot) => {
+      const plan = set.proposals.find((item) => item.id === shot.planId);
+      if (!plan) throw new Error(`多拍方案不存在：${shot.planId}`);
+      return { key: plan.id, slot: plan.slot, plan };
+    });
+}
+
+/** 多拍请求里单张图的 10MB 上限（与 buildPoseStyleRequest 一致）。 */
+const OOTD_IDENTITY_MAX_BYTES = 10 * 1024 * 1024;
+
+/**
+ * 多拍的身份参考图：优先用模特保存的面部细节（source-face.jpg）；
+ * 没有时仅在模特原图是竖图时裁出头肩照兜底；不返回整张原图，避免把原服装/原姿势带进多拍。
+ * 找不到、读失败或超限都返回 undefined，让多拍退回原来的单图流程。
+ */
+async function resolveOotdIdentityReference(
+  deps: ServerDeps,
+  set: OotdSet,
+): Promise<OotdIdentityReference | undefined> {
+  const models = deps.models;
+  if (!models) return undefined;
+  const personId = set.personId ?? findRunRecord(deps, set.sourceRunId)?.personId;
+  if (!personId) return undefined;
+  const usable = (bytes: Buffer) => bytes.length > 0 && bytes.length <= OOTD_IDENTITY_MAX_BYTES;
+  try {
+    const facePath = models.resolveSourceFaceDetail(personId);
+    if (facePath) {
+      const bytes = readFileSync(facePath);
+      if (usable(bytes)) return { bytes, mime: 'image/jpeg', source: 'face-detail' };
+    }
+  } catch {
+    // 读不到已保存的面部细节时继续尝试原图裁切兜底。
+  }
+  try {
+    const referencePath = models.resolveReference(personId);
+    if (!referencePath) return undefined;
+    const headshot = await cropIdentityHeadshot(readFileSync(referencePath));
+    if (!headshot.cropped || !usable(headshot.bytes)) return undefined;
+    return { bytes: headshot.bytes, mime: 'image/jpeg', source: 'headshot-crop' };
+  } catch {
+    return undefined;
+  }
+}
+
 function startOotdJob(
   deps: ServerDeps,
   store: LookSetStore,
   set: OotdSet,
-  scenes: OotdSceneId[],
+  targets: OotdJobTarget[],
+  identity?: OotdIdentityReference,
 ): LookSetJobRun {
   try {
     return looksetJobsOf(deps).start(
       ownerKeyOf(deps),
       set.id,
       'shots',
-      scenes.map(String),
+      targets.map((target) => target.key),
       async (item) => {
-        const sceneId = item.key as OotdSceneId;
-        const scene = findOotdScene(sceneId);
-        if (!scene) throw new Error(`未知的多拍场景：${sceneId}`);
+        const target = targets.find((entry) => entry.key === item.key);
+        if (!target) throw new Error(`未知的多拍项：${item.key}`);
         const sourceBytes = readFileSync(store.slotPath(set.id, 'source'));
         try {
           const generate = deps.generateOotdShot ?? runOotdShot;
           const outcome = await generate({
             sourceRunId: set.sourceRunId,
-            scene,
+            ...(target.plan ? { plan: target.plan } : {}),
+            ...(target.scene ? { scene: target.scene } : {}),
             source: { bytes: sourceBytes, mime: 'image/jpeg' },
+            ...(identity ? { identity } : {}),
             config: deps.config,
             ...(deps.runsDir ? { runsDir: deps.runsDir } : {}),
             ...(deps.recorder ? { recorder: deps.recorder } : {}),
@@ -2720,18 +2866,58 @@ function startOotdJob(
           if (outcome.record.status !== 'succeeded' || !outcome.image) {
             throw new Error(outcome.record.error || '多拍生成失败');
           }
-          store.writeSlot(set.id, shotSlotForScene(sceneId), outcome.image);
+          store.writeSlot(set.id, target.slot, outcome.image);
           return { runId: outcome.record.runId };
         } catch (error) {
-          // 额度不足或凭证缺失时剩余场景必然也失败，直接短路，不再调用厂商。
+          // 额度不足或凭证缺失时剩余项必然也失败，直接短路，不再调用厂商。
           if (error instanceof QuotaExceededError || error instanceof RunBlockedError) {
             throw markLookSetJobFatal(error);
           }
           throw error;
         }
       },
-      // 三个场景同时请求生图，总耗时接近最慢的一张。
-      { onUpdate: (job) => persistOotdJob(store, set.id, job), concurrency: scenes.length },
+      // 选中的几张同时请求生图，总耗时接近最慢的一张。
+      { onUpdate: (job) => persistOotdJob(store, set.id, job), concurrency: targets.length },
+    );
+  } catch (error) {
+    if (error instanceof LookSetJobConflictError) throw new WebError(error.message, 409);
+    throw error;
+  }
+}
+
+function startOotdPlanJob(deps: ServerDeps, store: LookSetStore, set: OotdPlanSet): LookSetJobRun {
+  try {
+    return looksetJobsOf(deps).start(
+      ownerKeyOf(deps),
+      set.id,
+      'plan',
+      ['plan'],
+      async () => {
+        const sourceBytes = readFileSync(store.slotPath(set.id, 'source'));
+        const generate = deps.generateOotdPlan ?? generateOotdPlan;
+        const outcome = await generate({
+          source: { bytes: sourceBytes, mime: 'image/jpeg' },
+          config: deps.config,
+          ...(deps.runsDir ? { runsDir: deps.runsDir } : {}),
+          ...(deps.recorder ? { recorder: deps.recorder } : {}),
+        });
+        if (outcome.error || outcome.proposals.length !== OOTD_PLAN_COUNT) {
+          throw new Error(outcome.error || '拍摄方案生成失败');
+        }
+        const planBatchId = `ootdplan-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+        store.update(set.id, (current) => {
+          if (!isOotdPlanSet(current)) return current;
+          return {
+            ...current,
+            proposals: outcome.proposals,
+            planBatchId,
+            ...(outcome.analysis ? { analysis: outcome.analysis } : {}),
+            cardKey: undefined,
+          };
+        });
+        return { ...(outcome.record?.runId ? { runId: outcome.record.runId } : {}) };
+      },
+      { onUpdate: (job) => persistOotdPlanJob(store, set.id, job), concurrency: 1 },
     );
   } catch (error) {
     if (error instanceof LookSetJobConflictError) throw new WebError(error.message, 409);
@@ -2758,35 +2944,136 @@ async function handleOotdCreate(req: IncomingMessage, res: ServerResponse, deps:
     return;
   }
 
-  assertOotdReady(deps.config);
-  assertLookSetQuota(deps, OOTD_SCENE_IDS.length);
   const set = store.createOotd({
     sourceRunId,
     sourceImage: readFileSync(resultFile),
     ...(record.personName ? { personName: record.personName } : {}),
+    ...(record.personId ? { personId: record.personId } : {}),
   });
-  startOotdJob(deps, store, set, [...OOTD_SCENE_IDS]);
   sendJson(res, 200, {
     set: lookSetPayload(store.get(set.id) ?? set, store, deps),
     budget: budgetOf(deps),
   });
 }
 
-function handleOotdRetry(res: ServerResponse, setId: string, deps: ServerDeps): void {
+async function handleOotdPlan(
+  res: ServerResponse,
+  setId: string,
+  deps: ServerDeps,
+): Promise<void> {
+  const store = lookSetsOf(deps);
+  const set = isLookSetId(setId) ? store.get(setId) : undefined;
+  if (!set || set.kind !== 'ootd') throw new WebError('搭配集不存在', 404);
+  if (!isOotdPlanSet(set)) throw new WebError('旧版多拍不支持重新生成方案', 400);
+  if (looksetJobsOf(deps).isActive(ownerKeyOf(deps), set.id)) {
+    throw new WebError('这个搭配集正在处理，等它完成后再试', 409);
+  }
+  if (set.shots.length > 0) throw new WebError('已经开始生成图片，方案已锁定', 409);
+  if (!deps.config.relay.visionModel?.trim() || !deps.config.relay.apiKey) {
+    throw new WebError('未配置视觉模型，无法分析穿搭生成拍摄方案');
+  }
+  assertVisionQuota(deps);
+  startOotdPlanJob(deps, store, set);
+  sendJson(res, 200, {
+    set: lookSetPayload(store.get(set.id) ?? set, store, deps),
+    budget: budgetOf(deps),
+  });
+}
+
+async function handleOotdRetry(res: ServerResponse, setId: string, deps: ServerDeps): Promise<void> {
   const store = lookSetsOf(deps);
   const set = isLookSetId(setId) ? store.get(setId) : undefined;
   if (!set || set.kind !== 'ootd') throw new WebError('搭配集不存在', 404);
   if (looksetJobsOf(deps).isActive(ownerKeyOf(deps), set.id)) {
     throw new WebError('这个搭配集正在生成，等它完成后再试', 409);
   }
-  const pending = pendingOotdScenes(set, store);
-  if (pending.length === 0) {
+  let targets: OotdJobTarget[];
+  if (isOotdPlanSet(set)) {
+    if (set.shots.length === 0) throw new WebError('还没有开始生成图片', 400);
+    targets = pendingOotdPlans(set, store);
+  } else {
+    targets = pendingOotdScenes(set, store).map((sceneId) => {
+      const scene = findOotdScene(sceneId);
+      if (!scene) throw new WebError(`未知的多拍场景：${sceneId}`);
+      return { key: sceneId, slot: shotSlotForScene(sceneId), scene };
+    });
+  }
+  if (targets.length === 0) {
     sendJson(res, 200, { set: lookSetPayload(set, store, deps), budget: budgetOf(deps) });
     return;
   }
   assertOotdReady(deps.config);
-  assertLookSetQuota(deps, pending.length);
-  startOotdJob(deps, store, set, pending);
+  assertLookSetQuota(deps, targets.length);
+  const identity = await resolveOotdIdentityReference(deps, set);
+  startOotdJob(deps, store, set, targets, identity);
+  sendJson(res, 200, {
+    set: lookSetPayload(store.get(set.id) ?? set, store, deps),
+    budget: budgetOf(deps),
+  });
+}
+
+async function handleLookSetRender(
+  req: IncomingMessage,
+  res: ServerResponse,
+  setId: string,
+  deps: ServerDeps,
+): Promise<void> {
+  const store = lookSetsOf(deps);
+  const set = isLookSetId(setId) ? store.get(setId) : undefined;
+  if (!set || set.kind !== 'ootd') {
+    await handlePrebuyRender(req, res, setId, deps);
+    return;
+  }
+  if (!isOotdPlanSet(set)) throw new WebError('旧版多拍不支持重新选择方案', 400);
+  const body = asObject(await readBody(req));
+  if (looksetJobsOf(deps).isActive(ownerKeyOf(deps), set.id)) {
+    throw new WebError('这个搭配集正在处理，等它完成后再试', 409);
+  }
+  if (set.shots.length > 0) throw new WebError('已经开始生成图片，方案已锁定', 409);
+  if (set.proposals.length !== OOTD_PLAN_COUNT) throw new WebError('请先生成 4 个拍摄方案');
+  if (!Array.isArray(body.planIds) || body.planIds.some((id) => typeof id !== 'string')) {
+    throw new WebError('planIds 必须是字符串数组');
+  }
+  const planIds = [...new Set(body.planIds as string[])];
+  if (planIds.length < OOTD_MIN_SHOTS || planIds.length > OOTD_MAX_SHOTS) {
+    throw new WebError(`请选择 ${OOTD_MIN_SHOTS}–${OOTD_MAX_SHOTS} 个拍摄方案`);
+  }
+  const unknown = planIds.filter((id) => !set.proposals.some((proposal) => proposal.id === id));
+  if (unknown.length > 0) throw new WebError(`拍摄方案不存在：${unknown.join('、')}`);
+  const selected = set.proposals.filter((proposal) => planIds.includes(proposal.id));
+  assertOotdReady(deps.config);
+  assertLookSetQuota(deps, selected.length);
+  const identity = await resolveOotdIdentityReference(deps, set);
+  // 解析面部细节是异步的：写入 waiting shots 前再确认一次没有别的请求抢先启动任务，
+  // 否则后面的回滚会把正在运行的 shots 清空。
+  if (looksetJobsOf(deps).isActive(ownerKeyOf(deps), set.id)) {
+    throw new WebError('这个搭配集正在处理，等它完成后再试', 409);
+  }
+  const shots: OotdShot[] = selected.map((plan) => ({
+    planId: plan.id,
+    slot: plan.slot,
+    status: 'waiting' as const,
+  }));
+  const previousJob = set.job;
+  store.update(set.id, (current) => {
+    if (!isOotdPlanSet(current)) return current;
+    return { ...current, shots, cardKey: undefined };
+  });
+  try {
+    startOotdJob(
+      deps,
+      store,
+      set,
+      selected.map((plan) => ({ key: plan.id, slot: plan.slot, plan })),
+      identity,
+    );
+  } catch (error) {
+    store.update(set.id, (current) => {
+      if (!isOotdPlanSet(current)) return current;
+      return { ...current, shots: [], ...(previousJob ? { job: previousJob } : {}) };
+    });
+    throw error;
+  }
   sendJson(res, 200, {
     set: lookSetPayload(store.get(set.id) ?? set, store, deps),
     budget: budgetOf(deps),
@@ -2814,7 +3101,7 @@ function handleLookSetGet(res: ServerResponse, setId: string, deps: ServerDeps):
   sendJson(res, 200, { set: lookSetPayload(set, store, deps), budget: budgetOf(deps) });
 }
 
-/** 画册按需合成并缓存为 card-v2.png；缺任何一张多拍都返回 409，不输出残缺画册。 */
+/** 画册按需合成并缓存；旧数据用旧四格模板，新数据按选中方案动态排版。 */
 async function serveOotdCard(
   res: ServerResponse,
   store: LookSetStore,
@@ -2829,6 +3116,51 @@ async function serveOotdCard(
     sendText(res, 409, '原图缺失，暂时不能合成画册');
     return;
   }
+
+  if (isOotdPlanSet(set)) {
+    if (set.shots.length < OOTD_MIN_SHOTS) {
+      sendText(res, 409, '还没有选择拍摄方案');
+      return;
+    }
+    const selected: Array<{ buffer: Buffer; label: string }> = [];
+    const keyParts: string[] = [set.planBatchId ?? ''];
+    for (const shot of set.shots) {
+      const plan = set.proposals.find((item) => item.id === shot.planId);
+      if (!plan || shot.status !== 'succeeded' || !store.hasSlot(set.id, shot.slot)) {
+        sendText(res, 409, '还有多拍图片没有生成，暂时不能合成画册');
+        return;
+      }
+      selected.push({ buffer: readFileSync(store.slotPath(set.id, shot.slot)), label: plan.labelEn });
+      keyParts.push(`${shot.planId}:${shot.slot}:${shot.runId ?? ''}:${plan.labelEn}`);
+    }
+    const cardKey = keyParts.join('|');
+    const cardPath = store.slotPath(set.id, 'card-plan');
+    if (!existsSync(cardPath) || set.cardKey !== cardKey) {
+      try {
+        const png = await composeOotdPlanCard({
+          source: readFileSync(store.slotPath(set.id, 'source')),
+          shots: selected,
+        });
+        const tempPath = `${cardPath}.tmp-${Math.random().toString(36).slice(2, 8)}`;
+        writeFileSync(tempPath, png);
+        renameSync(tempPath, cardPath);
+        store.update(set.id, (current) => {
+          if (!isOotdPlanSet(current)) return current;
+          return { ...current, cardKey };
+        });
+      } catch (error) {
+        sendText(res, 500, `合成画册失败：${describeError(error)}`);
+        return;
+      }
+    }
+    if (url.searchParams.get('download') === '1') {
+      sendFile(res, cardPath, { downloadFilename: `ootd-${set.id}.png`, noStore: true });
+      return;
+    }
+    sendFile(res, cardPath, { noStore: true });
+    return;
+  }
+
   const shots = {} as Record<OotdSceneId, Buffer>;
   for (const sceneId of OOTD_SCENE_IDS) {
     const slot = shotSlotForScene(sceneId);
@@ -4541,7 +4873,7 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
   if (path.startsWith('/api/looksets/')) {
     const retryMatch = /^\/api\/looksets\/([^/]+)\/retry$/.exec(path);
     if (retryMatch && req.method === 'POST') {
-      handleOotdRetry(res, decodeURIComponent(retryMatch[1]!), deps);
+      await handleOotdRetry(res, decodeURIComponent(retryMatch[1]!), deps);
       return;
     }
     const proposalsMatch = /^\/api\/looksets\/([^/]+)\/proposals$/.exec(path);
@@ -4549,9 +4881,14 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
       await handlePrebuyProposals(res, decodeURIComponent(proposalsMatch[1]!), deps);
       return;
     }
+    const planMatch = /^\/api\/looksets\/([^/]+)\/plan$/.exec(path);
+    if (planMatch && req.method === 'POST') {
+      await handleOotdPlan(res, decodeURIComponent(planMatch[1]!), deps);
+      return;
+    }
     const renderMatch = /^\/api\/looksets\/([^/]+)\/render$/.exec(path);
     if (renderMatch && req.method === 'POST') {
-      await handlePrebuyRender(req, res, decodeURIComponent(renderMatch[1]!), deps);
+      await handleLookSetRender(req, res, decodeURIComponent(renderMatch[1]!), deps);
       return;
     }
     const getMatch = /^\/api\/looksets\/([^/]+)$/.exec(path);

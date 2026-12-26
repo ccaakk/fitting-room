@@ -551,10 +551,29 @@
         <h2 id="ootd-title">一套多拍 · OOTD 画册</h2>
         <button type="button" class="ghost" data-close="ootd-modal">关闭</button>
       </div>
-      <p class="hint">从这次试衣结果生成街头、咖啡馆、棚拍三张多拍，再和原图拼成 2×2 画册。人物和整套穿搭保持不变，只改姿势、背景和光线；每张按一次生图计费，关闭弹窗不会中断后台生成。</p>
+      <p class="hint">先让 AI 看这套穿搭生成 4 个拍摄方案，由 AI 决定每张的场景、景别、人物占比、构图和光线；你从中选 2–4 张后再生成图片，最后和原图拼成画册。人物和整套穿搭保持不变；方案分析按一次视觉模型计费，每张图按一次生图计费。关闭弹窗不会中断后台任务。</p>
       <p class="hint" id="ootd-note" role="status" hidden></p>
       <div id="ootd-error" class="error" role="alert" hidden></div>
-      <div class="ootd-grid" id="ootd-grid"></div>
+      <div class="ootd-source-preview" id="ootd-source-preview" hidden>
+        <img id="ootd-source-img" alt="试衣结果原图" />
+      </div>
+      <div class="ootd-plan-actions" id="ootd-plan-actions" hidden>
+        <button type="button" class="primary small" id="ootd-plan-btn">AI 分析穿搭，生成 4 个拍摄方案</button>
+        <span class="muted" id="ootd-plan-cost"></span>
+      </div>
+      <div class="ootd-analysis" id="ootd-analysis" hidden></div>
+      <div id="ootd-proposals-section" hidden>
+        <div class="ootd-plan-head">
+          <h3>选择要生成的拍摄方案（2–4 张）</h3>
+          <button type="button" class="ghost small" id="ootd-replan">换一批方案</button>
+        </div>
+        <div class="ootd-proposals" id="ootd-proposals"></div>
+        <div class="ootd-plan-foot">
+          <span class="muted" id="ootd-select-status" role="status"></span>
+          <button type="button" class="primary small" id="ootd-render" disabled>开始生成</button>
+        </div>
+      </div>
+      <div class="ootd-grid" id="ootd-grid" hidden></div>
       <div class="ootd-card-preview" id="ootd-card-preview" hidden>
         <img id="ootd-card-img" alt="OOTD 画册预览" />
       </div>

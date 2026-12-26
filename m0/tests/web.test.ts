@@ -6,7 +6,7 @@ import { basename, join, resolve } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
 import { ROOT, type AppConfig } from '../src/config.ts';
-import { normalizeResultImage, normalizeUploadImage } from '../src/image-prep.ts';
+import { cropIdentityHeadshot, normalizeResultImage, normalizeUploadImage } from '../src/image-prep.ts';
 import { RUNS_DIR } from '../src/ledger.ts';
 import { POSE_PRESETS } from '../src/model-presets.ts';
 import { ModelStore } from '../src/models.ts';
@@ -14,7 +14,7 @@ import type { CasePlan, TryonChainPlan } from '../src/plan.ts';
 import { RunBlockedError } from '../src/run-service.ts';
 import { RelaySettingsStore } from '../src/settings.ts';
 import type { AssetMap, PoseRunRecord, RunRecord, ShotRunRecord, StoredRunRecord, WardrobeRunRecord } from '../src/types.ts';
-import { LookSetStore } from '../src/looksets.ts';
+import { LookSetStore, type OotdPlanShot } from '../src/looksets.ts';
 import { PrebuyFeasibilityError, type ProposalGenerationInput } from '../src/prebuy.ts';
 import type { VisionStreamEvent } from '../src/wardrobe-vision-stream.ts';
 import { WardrobeStore, type WardrobeItem } from '../src/wardrobe.ts';
@@ -59,6 +59,14 @@ const ASSETS: AssetMap = {
   dress: { file: 'fixtures/garments/dress.jpg' },
   outfitTopBottomShoes: { file: 'fixtures/garments/outfit-top-bottom-shoes.jpg' },
 };
+
+function ootdConfig(): AppConfig {
+  const config = makeConfig();
+  return {
+    ...config,
+    relay: { ...config.relay, visionModel: 'vision-model', visionUnitCostCny: 0.01 },
+  };
+}
 
 function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   return {
@@ -4216,7 +4224,12 @@ async function ootdTestJpeg(width: number, height: number, color: string): Promi
   return sharp({ create: { width, height, channels: 3, background: color } }).jpeg().toBuffer();
 }
 
-function ootdShotOutcome(sceneId: 'street' | 'cafe' | 'studio', sourceRunId: string, image: Buffer): {
+function ootdShotOutcome(
+  targetId: string,
+  sourceRunId: string,
+  image: Buffer,
+  label = targetId,
+): {
   record: ShotRunRecord;
   image: Buffer;
 } {
@@ -4224,19 +4237,39 @@ function ootdShotOutcome(sceneId: 'street' | 'cafe' | 'studio', sourceRunId: str
   return {
     record: {
       kind: 'shot',
-      runId: `shot-${sceneId}-${Math.random().toString(36).slice(2, 6)}`,
+      runId: `shot-${targetId}-${Math.random().toString(36).slice(2, 6)}`,
       sourceRunId,
-      sceneId,
+      sceneId: targetId,
+      label,
       provider: 'relay',
       startedAt: now,
       finishedAt: now,
       durationMs: 1,
       status: 'succeeded',
       estimatedCostCny: 0.05,
-      estimatedSummary: `OOTD 多拍 ${sceneId}`,
+      estimatedSummary: `OOTD 多拍 ${label}`,
     },
     image,
   };
+}
+
+function ootdPlanList(): OotdPlanShot[] {
+  return [1, 2, 3, 4].map((index) => ({
+    id: `plan-${index}`,
+    slot: `shot-${index}` as OotdPlanShot['slot'],
+    title: `拍摄方案 ${index}`,
+    labelEn: `LOOK ${index}`,
+    scene: `场景 ${index}`,
+    pose: `姿势 ${index}`,
+    composition: {
+      framing: `景别 ${index}`,
+      subjectScale: `人物占比 ${index}`,
+      cameraAngle: `机位 ${index}`,
+      lensLook: `构图 ${index}`,
+    },
+    lighting: `光线 ${index}`,
+    prompt: `A natural photograph for look ${index} with a clear composition, soft daylight, and an eighty-five millimeter lens look.`,
+  }));
 }
 
 function ootdSourceRecord(runId: string, resultFile: string): RunRecord {
@@ -4270,7 +4303,7 @@ async function waitLookSet(
   }
 }
 
-test('OOTD create is idempotent, generates three scenes and serves a downloadable card', async () => {
+test('OOTD creates a draft, plans four shots, renders the selected subset and serves a dynamic card', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'm0-ootd-web-'));
   const runsDir = join(dir, 'runs');
   const sourceRunId = 'ootd-source-1';
@@ -4279,17 +4312,23 @@ test('OOTD create is idempotent, generates three scenes and serves a downloadabl
   const sourcePath = join(runsDir, sourceRunId, 'result.jpg');
   writeFileSync(sourcePath, sourceBytes);
   const sets = new LookSetStore(join(dir, 'sets'));
+  const planCalls: string[] = [];
   const calls: string[] = [];
   const server = createPreviewServer({
-    config: makeConfig(),
+    config: ootdConfig(),
     assets: ASSETS,
     runsDir,
     lookSets: sets,
     listRuns: () => [ootdSourceRecord(sourceRunId, sourcePath)],
     refreshReport: () => undefined,
+    generateOotdPlan: async (input) => {
+      planCalls.push(input.config.relay.visionModel ?? '');
+      return { proposals: ootdPlanList(), analysis: '利落的成套穿搭' };
+    },
     generateOotdShot: async (input) => {
-      calls.push(input.scene.id);
-      return ootdShotOutcome(input.scene.id, input.sourceRunId, await ootdTestJpeg(60, 90, '#00aa00'));
+      const id = input.plan?.id ?? input.scene?.id ?? 'unknown';
+      calls.push(id);
+      return ootdShotOutcome(id, input.sourceRunId, await ootdTestJpeg(60, 90, '#00aa00'), input.plan?.title);
     },
   });
   await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
@@ -4304,21 +4343,68 @@ test('OOTD create is idempotent, generates three scenes and serves a downloadabl
     const setId: string = created.json.set.id;
     assert.match(setId, /^lookset-[a-z0-9]+$/);
     assert.equal(created.json.set.kind, 'ootd');
-    assert.equal(created.json.set.shots.length, 3);
+    assert.equal(created.json.set.mode, 'plan');
+    assert.equal(created.json.set.shots.length, 0);
+    assert.equal(created.json.set.proposals.length, 0);
+    assert.equal(planCalls.length, 0, '只建草稿不调用视觉模型');
+    assert.equal(calls.length, 0, '只建草稿不生成图片');
 
+    const beforePlan = await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, {
+      planIds: ['plan-1', 'plan-2'],
+    });
+    assert.equal(beforePlan.status, 400);
+    assert.match(beforePlan.json.error, /方案/);
+
+    const planned = await jsonRequest(port, 'POST', `/api/looksets/${setId}/plan`);
+    assert.equal(planned.status, 200, JSON.stringify(planned.json));
+    const planDone = await waitLookSet(port, setId);
+    assert.equal(planDone.job.status, 'succeeded');
+    assert.equal(planDone.proposals.length, 4);
+    assert.deepEqual(planDone.proposals.map((plan: any) => plan.id), ['plan-1', 'plan-2', 'plan-3', 'plan-4']);
+    assert.equal(planDone.analysis, '利落的成套穿搭');
+    assert.ok(planDone.planBatchId);
+    assert.equal(planCalls.length, 1);
+    assert.equal(calls.length, 0);
+
+    const badSelection = await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, {
+      planIds: ['plan-1'],
+    });
+    assert.equal(badSelection.status, 400);
+    const unknownSelection = await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, {
+      planIds: ['plan-1', 'plan-9'],
+    });
+    assert.equal(unknownSelection.status, 400);
+
+    const rendered = await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, {
+      planIds: ['plan-4', 'plan-1', 'plan-3'],
+    });
+    assert.equal(rendered.status, 200, JSON.stringify(rendered.json));
+    assert.equal(rendered.json.set.shots.length, 3);
     const done = await waitLookSet(port, setId);
     assert.equal(done.job.status, 'succeeded');
-    assert.deepEqual(calls, ['street', 'cafe', 'studio']);
+    assert.deepEqual(calls, ['plan-1', 'plan-3', 'plan-4'], '按方案原顺序生成');
+    assert.deepEqual(done.shots.map((shot: any) => shot.planId), ['plan-1', 'plan-3', 'plan-4']);
+    assert.deepEqual(done.shots.map((shot: any) => shot.slot), ['shot-1', 'shot-3', 'shot-4']);
+    assert.deepEqual(done.shots.map((shot: any) => shot.title), ['拍摄方案 1', '拍摄方案 3', '拍摄方案 4']);
     assert.deepEqual(done.shots.map((shot: any) => shot.status), ['succeeded', 'succeeded', 'succeeded']);
-    assert.equal(done.shots[0].url, `/media/lookset/${setId}/shot-street`);
     assert.equal(done.cardUrl, `/media/lookset/${setId}/card`);
     assert.equal(done.cardDownloadUrl, `/media/lookset/${setId}/card?download=1`);
+    assert.equal(done.costs.shotCny, 0.05);
 
-    // 同一源 run 再次创建直接返回已有搭配集，不重复扣费。
+    const lockedPlan = await jsonRequest(port, 'POST', `/api/looksets/${setId}/plan`);
+    assert.equal(lockedPlan.status, 409);
+    const lockedRender = await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, {
+      planIds: ['plan-1', 'plan-2'],
+    });
+    assert.equal(lockedRender.status, 409);
+
+    // 同一源 run 再次创建直接返回已有搭配集，不重复调用模型或生图。
     const again = await jsonRequest(port, 'POST', '/api/looksets/ootd', { sourceRunId });
     assert.equal(again.status, 200);
     assert.equal(again.json.set.id, setId);
-    assert.deepEqual(calls, ['street', 'cafe', 'studio']);
+    assert.equal(again.json.set.shots.length, 3);
+    assert.equal(planCalls.length, 1);
+    assert.deepEqual(calls, ['plan-1', 'plan-3', 'plan-4']);
 
     const listed = await jsonRequest(port, 'GET', '/api/looksets?kind=ootd');
     assert.equal(listed.status, 200);
@@ -4334,7 +4420,7 @@ test('OOTD create is idempotent, generates three scenes and serves a downloadabl
     assert.match(String(source.headers.get('cache-control')), /no-store/);
     assert.deepEqual(Buffer.from(await source.arrayBuffer()), sourceBytes);
 
-    const shot = await fetch(`${base}/media/lookset/${setId}/shot-cafe`);
+    const shot = await fetch(`${base}/media/lookset/${setId}/shot-1`);
     assert.equal(shot.status, 200);
     assert.equal(shot.headers.get('content-type'), 'image/jpeg');
 
@@ -4344,7 +4430,7 @@ test('OOTD create is idempotent, generates three scenes and serves a downloadabl
     assert.equal(card.headers.get('content-disposition'), null);
     const cardBytes = Buffer.from(await card.arrayBuffer());
     assert.ok(cardBytes.length > 0);
-    assert.ok(existsSync(join(dir, 'sets', setId, 'card-v2.png')));
+    assert.ok(existsSync(join(dir, 'sets', setId, 'card-v3.png')));
 
     const download = await fetch(`${base}/media/lookset/${setId}/card?download=1`);
     assert.equal(download.status, 200);
@@ -4360,7 +4446,7 @@ test('OOTD create is idempotent, generates three scenes and serves a downloadabl
   }
 });
 
-test('OOTD retry only regenerates failed scenes and refuses a partial card', async () => {
+test('OOTD retry only regenerates failed selected shots and refuses a partial card', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'm0-ootd-retry-'));
   const runsDir = join(dir, 'runs');
   const sourceRunId = 'ootd-source-retry';
@@ -4369,18 +4455,20 @@ test('OOTD retry only regenerates failed scenes and refuses a partial card', asy
   writeFileSync(sourcePath, await ootdTestJpeg(60, 90, '#0000cc'));
   const sets = new LookSetStore(join(dir, 'sets'));
   const calls: string[] = [];
-  let failCafe = true;
+  let failSecond = true;
   const server = createPreviewServer({
-    config: makeConfig(),
+    config: ootdConfig(),
     assets: ASSETS,
     runsDir,
     lookSets: sets,
     listRuns: () => [ootdSourceRecord(sourceRunId, sourcePath)],
     refreshReport: () => undefined,
+    generateOotdPlan: async () => ({ proposals: ootdPlanList() }),
     generateOotdShot: async (input) => {
-      calls.push(input.scene.id);
-      if (input.scene.id === 'cafe' && failCafe) throw new Error('咖啡馆场景生成失败');
-      return ootdShotOutcome(input.scene.id, input.sourceRunId, await ootdTestJpeg(60, 90, '#00aa00'));
+      const id = input.plan?.id ?? 'unknown';
+      calls.push(id);
+      if (id === 'plan-2' && failSecond) throw new Error('第二张生成失败');
+      return ootdShotOutcome(id, input.sourceRunId, await ootdTestJpeg(60, 90, '#00aa00'), input.plan?.title);
     },
   });
   await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
@@ -4390,28 +4478,35 @@ test('OOTD retry only regenerates failed scenes and refuses a partial card', asy
     const created = await jsonRequest(port, 'POST', '/api/looksets/ootd', { sourceRunId });
     assert.equal(created.status, 200, JSON.stringify(created.json));
     const setId: string = created.json.set.id;
+    await jsonRequest(port, 'POST', `/api/looksets/${setId}/plan`);
+    await waitLookSet(port, setId);
+    const rendered = await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, {
+      planIds: ['plan-1', 'plan-2', 'plan-3'],
+    });
+    assert.equal(rendered.status, 200, JSON.stringify(rendered.json));
     const failed = await waitLookSet(port, setId);
     assert.equal(failed.job.status, 'failed');
-    assert.deepEqual(calls, ['street', 'cafe', 'studio']);
+    assert.deepEqual(calls, ['plan-1', 'plan-2', 'plan-3']);
     assert.deepEqual(failed.shots.map((shot: any) => shot.status), ['succeeded', 'failed', 'succeeded']);
-    assert.match(failed.shots[1].error, /咖啡馆场景生成失败/);
+    assert.match(failed.shots[1].error, /第二张生成失败/);
     assert.equal(failed.cardUrl, undefined);
     assert.equal((await fetch(`${base}/media/lookset/${setId}/card`)).status, 409);
 
-    failCafe = false;
+    failSecond = false;
     const retried = await jsonRequest(port, 'POST', `/api/looksets/${setId}/retry`);
     assert.equal(retried.status, 200, JSON.stringify(retried.json));
     const done = await waitLookSet(port, setId);
     assert.equal(done.job.status, 'succeeded');
-    assert.deepEqual(calls, ['street', 'cafe', 'studio', 'cafe']);
+    assert.deepEqual(calls, ['plan-1', 'plan-2', 'plan-3', 'plan-2']);
     assert.deepEqual(done.shots.map((shot: any) => shot.status), ['succeeded', 'succeeded', 'succeeded']);
     assert.equal((await fetch(`${base}/media/lookset/${setId}/card`)).status, 200);
+    assert.ok(existsSync(join(dir, 'sets', setId, 'card-v3.png')));
 
     // 全部成功后再重试是空操作，不再调用厂商。
     const noop = await jsonRequest(port, 'POST', `/api/looksets/${setId}/retry`);
     assert.equal(noop.status, 200);
     assert.equal(noop.json.set.id, setId);
-    assert.deepEqual(calls, ['street', 'cafe', 'studio', 'cafe']);
+    assert.deepEqual(calls, ['plan-1', 'plan-2', 'plan-3', 'plan-2']);
     assert.equal((await jsonRequest(port, 'POST', '/api/looksets/lookset-missing/retry')).status, 404);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -4433,18 +4528,20 @@ test('OOTD rejects a retry while the same set job is still running', async () =>
   });
   let blocked = false;
   const server = createPreviewServer({
-    config: makeConfig(),
+    config: ootdConfig(),
     assets: ASSETS,
     runsDir,
     lookSets: sets,
     listRuns: () => [ootdSourceRecord(sourceRunId, sourcePath)],
     refreshReport: () => undefined,
+    generateOotdPlan: async () => ({ proposals: ootdPlanList() }),
     generateOotdShot: async (input) => {
+      const id = input.plan?.id ?? 'unknown';
       if (!blocked) {
         blocked = true;
         await gate;
       }
-      return ootdShotOutcome(input.scene.id, input.sourceRunId, await ootdTestJpeg(60, 90, '#00aa00'));
+      return ootdShotOutcome(id, input.sourceRunId, await ootdTestJpeg(60, 90, '#00aa00'), input.plan?.title);
     },
   });
   await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
@@ -4453,12 +4550,350 @@ test('OOTD rejects a retry while the same set job is still running', async () =>
     const created = await jsonRequest(port, 'POST', '/api/looksets/ootd', { sourceRunId });
     assert.equal(created.status, 200, JSON.stringify(created.json));
     const setId: string = created.json.set.id;
+    await jsonRequest(port, 'POST', `/api/looksets/${setId}/plan`);
+    await waitLookSet(port, setId);
+    const render = await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, {
+      planIds: ['plan-1', 'plan-2'],
+    });
+    assert.equal(render.status, 200, JSON.stringify(render.json));
     const conflict = await jsonRequest(port, 'POST', `/api/looksets/${setId}/retry`);
     assert.equal(conflict.status, 409, JSON.stringify(conflict.json));
     assert.match(conflict.json.error, /正在生成/);
     release();
     const done = await waitLookSet(port, setId);
     assert.equal(done.job.status, 'succeeded');
+  } finally {
+    release();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('OOTD replan keeps the previous proposals when the new batch fails and changes batch on success', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-ootd-replan-'));
+  const runsDir = join(dir, 'runs');
+  const sourceRunId = 'ootd-source-replan';
+  mkdirSync(join(runsDir, sourceRunId), { recursive: true });
+  const sourcePath = join(runsDir, sourceRunId, 'result.jpg');
+  writeFileSync(sourcePath, await ootdTestJpeg(60, 90, '#884422'));
+  const sets = new LookSetStore(join(dir, 'sets'));
+  let planAttempt = 0;
+  const server = createPreviewServer({
+    config: ootdConfig(),
+    assets: ASSETS,
+    runsDir,
+    lookSets: sets,
+    listRuns: () => [ootdSourceRecord(sourceRunId, sourcePath)],
+    refreshReport: () => undefined,
+    generateOotdPlan: async () => {
+      planAttempt += 1;
+      if (planAttempt === 2) throw new Error('视觉模型暂时不可用');
+      const list = ootdPlanList().map((plan) => ({ ...plan, title: `第${planAttempt}批 ${plan.title}` }));
+      return { proposals: list };
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const created = await jsonRequest(port, 'POST', '/api/looksets/ootd', { sourceRunId });
+    const setId: string = created.json.set.id;
+    await jsonRequest(port, 'POST', `/api/looksets/${setId}/plan`);
+    const first = await waitLookSet(port, setId);
+    assert.equal(first.job.status, 'succeeded');
+    assert.match(first.proposals[0].title, /第1批/);
+    const firstBatch = first.planBatchId;
+
+    await jsonRequest(port, 'POST', `/api/looksets/${setId}/plan`);
+    const failed = await waitLookSet(port, setId);
+    assert.equal(failed.job.status, 'failed');
+    assert.match(failed.job.error, /视觉模型暂时不可用/);
+    assert.equal(failed.proposals[0].title, first.proposals[0].title);
+    assert.equal(failed.planBatchId, firstBatch);
+
+    await jsonRequest(port, 'POST', `/api/looksets/${setId}/plan`);
+    const second = await waitLookSet(port, setId);
+    assert.equal(second.job.status, 'succeeded');
+    assert.match(second.proposals[0].title, /第3批/);
+    assert.notEqual(second.planBatchId, firstBatch);
+    assert.equal(second.shots.length, 0);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('legacy OOTD sets keep the old fixed-scene flow, card cache and retry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-ootd-legacy-'));
+  const sets = new LookSetStore(join(dir, 'sets'));
+  const created = sets.createOotd({ sourceRunId: 'legacy-source', sourceImage: await ootdTestJpeg(60, 90, '#0000cc') });
+  sets.writeSlot(created.id, 'shot-street', await ootdTestJpeg(60, 90, '#00aa00'));
+  sets.writeSlot(created.id, 'shot-studio', await ootdTestJpeg(60, 90, '#cccc00'));
+  const { mode: _mode, ...legacyBase } = created;
+  sets.save({
+    ...legacyBase,
+    shots: [
+      { sceneId: 'street', slot: 'shot-street', status: 'succeeded', runId: 'old-street' },
+      { sceneId: 'cafe', slot: 'shot-cafe', status: 'failed', error: '旧版失败' },
+      { sceneId: 'studio', slot: 'shot-studio', status: 'succeeded', runId: 'old-studio' },
+    ],
+  } as never);
+  const calls: string[] = [];
+  const server = createPreviewServer({
+    config: ootdConfig(),
+    assets: ASSETS,
+    runsDir: join(dir, 'runs'),
+    lookSets: sets,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    generateOotdShot: async (input) => {
+      const id = input.scene?.id ?? 'unknown';
+      calls.push(id);
+      return ootdShotOutcome(id, input.sourceRunId, await ootdTestJpeg(60, 90, '#00aa00'), input.scene?.label);
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  const base = `http://${WEB_HOST}:${port}`;
+  try {
+    const got = await jsonRequest(port, 'GET', `/api/looksets/${created.id}`);
+    assert.equal(got.status, 200);
+    assert.equal(got.json.set.mode, 'legacy');
+    assert.deepEqual(got.json.set.shots.map((shot: any) => shot.title), ['街头漫步', '咖啡馆', '棚拍']);
+    assert.equal(got.json.set.cardUrl, undefined);
+    assert.equal((await jsonRequest(port, 'POST', `/api/looksets/${created.id}/plan`)).status, 400);
+    assert.equal(
+      (await jsonRequest(port, 'POST', `/api/looksets/${created.id}/render`, { planIds: ['plan-1', 'plan-2'] })).status,
+      400,
+    );
+
+    const retried = await jsonRequest(port, 'POST', `/api/looksets/${created.id}/retry`);
+    assert.equal(retried.status, 200, JSON.stringify(retried.json));
+    const done = await waitLookSet(port, created.id);
+    assert.equal(done.job.status, 'succeeded');
+    assert.deepEqual(calls, ['cafe']);
+    assert.deepEqual(done.shots.map((shot: any) => shot.status), ['succeeded', 'succeeded', 'succeeded']);
+    const card = await fetch(`${base}/media/lookset/${created.id}/card`);
+    assert.equal(card.status, 200);
+    assert.ok(existsSync(join(dir, 'sets', created.id, 'card-v2.png')));
+    assert.equal(existsSync(join(dir, 'sets', created.id, 'card-v3.png')), false);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('OOTD render and retry attach the saved face detail as the Image 2 identity reference', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-ootd-face-'));
+  const runsDir = join(dir, 'runs');
+  const models = new ModelStore(dir, ASSETS, null);
+  const portrait = await ootdTestJpeg(120, 240, '#884466');
+  const model = await models.add({ name: '面部细节模特' }, portrait);
+  await models.saveSourceFaceDetail(model.id, [250, 100, 750, 600]);
+  const faceBytes = readFileSync(models.resolveSourceFaceDetail(model.id)!);
+  const sourceRunId = 'ootd-face-source';
+  mkdirSync(join(runsDir, sourceRunId), { recursive: true });
+  const sourcePath = join(runsDir, sourceRunId, 'result.jpg');
+  writeFileSync(sourcePath, await ootdTestJpeg(60, 90, '#0000cc'));
+  const sets = new LookSetStore(join(dir, 'sets'));
+  const seen: Array<{ id: string; source?: string; bytes?: Buffer }> = [];
+  let failSecond = true;
+  const server = createPreviewServer({
+    config: ootdConfig(),
+    assets: ASSETS,
+    models,
+    runsDir,
+    lookSets: sets,
+    listRuns: () => [{ ...ootdSourceRecord(sourceRunId, sourcePath), personId: model.id, personName: '面部细节模特' }],
+    refreshReport: () => undefined,
+    generateOotdPlan: async () => ({ proposals: ootdPlanList() }),
+    generateOotdShot: async (input) => {
+      const id = input.plan?.id ?? 'unknown';
+      seen.push({ id, source: input.identity?.source, bytes: input.identity?.bytes });
+      if (id === 'plan-2' && failSecond) throw new Error('第二张第一次失败');
+      return ootdShotOutcome(id, input.sourceRunId, await ootdTestJpeg(60, 90, '#00aa00'), input.plan?.title);
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const created = await jsonRequest(port, 'POST', '/api/looksets/ootd', { sourceRunId });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    const setId: string = created.json.set.id;
+    assert.equal(created.json.set.personName, '面部细节模特');
+    assert.equal(Object.hasOwn(created.json.set, 'personId'), false, 'personId 不对前端暴露');
+    const manifest = JSON.parse(readFileSync(join(dir, 'sets', setId, 'manifest.json'), 'utf8')) as Record<string, unknown>;
+    assert.equal(manifest.personId, model.id);
+
+    await jsonRequest(port, 'POST', `/api/looksets/${setId}/plan`);
+    await waitLookSet(port, setId);
+    const rendered = await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, {
+      planIds: ['plan-1', 'plan-2'],
+    });
+    assert.equal(rendered.status, 200, JSON.stringify(rendered.json));
+    const failed = await waitLookSet(port, setId);
+    assert.equal(failed.job.status, 'failed');
+    assert.deepEqual(seen.map((entry) => entry.id).sort(), ['plan-1', 'plan-2']);
+    for (const entry of seen) {
+      assert.equal(entry.source, 'face-detail');
+      assert.deepEqual(entry.bytes, faceBytes);
+    }
+    assert.equal(Object.hasOwn(failed, 'personId'), false);
+
+    failSecond = false;
+    const retried = await jsonRequest(port, 'POST', `/api/looksets/${setId}/retry`);
+    assert.equal(retried.status, 200, JSON.stringify(retried.json));
+    const done = await waitLookSet(port, setId);
+    assert.equal(done.job.status, 'succeeded');
+    const retriedEntries = seen.slice(2);
+    assert.equal(retriedEntries.length, 1);
+    assert.equal(retriedEntries[0]!.id, 'plan-2');
+    assert.equal(retriedEntries[0]!.source, 'face-detail');
+    assert.deepEqual(retriedEntries[0]!.bytes, faceBytes);
+
+    // 面部细节只作为请求参考图，不写进搭配集目录。
+    const setDir = join(dir, 'sets', setId);
+    const files = readdirSync(setDir).sort();
+    assert.deepEqual(files, ['manifest.json', 'shot-1.jpg', 'shot-2.jpg', 'source.jpg']);
+    for (const file of files) {
+      assert.equal(readFileSync(join(setDir, file)).equals(faceBytes), false, `${file} 不应保存面部细节图`);
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('OOTD falls back to a portrait headshot crop for identity and omits identity when no headshot can be made', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-ootd-face-fallback-'));
+  const runsDir = join(dir, 'runs');
+  const models = new ModelStore(dir, ASSETS, null);
+  const portraitModel = await models.add(
+    { name: '竖图无面部细节' },
+    await ootdTestJpeg(120, 240, '#336699'),
+  );
+  const expectedCrop = await cropIdentityHeadshot(readFileSync(models.resolveReference(portraitModel.id)!));
+  assert.equal(expectedCrop.cropped, true);
+  const landscapeModel = await models.add(
+    { name: '横图无面部细节' },
+    await ootdTestJpeg(240, 120, '#663399'),
+  );
+  assert.equal((await cropIdentityHeadshot(readFileSync(models.resolveReference(landscapeModel.id)!))).cropped, false);
+
+  const sourceRunPortrait = 'ootd-fallback-portrait';
+  const sourceRunLandscape = 'ootd-fallback-landscape';
+  const records: RunRecord[] = [];
+  for (const [runId, color, personId] of [
+    [sourceRunPortrait, '#cc0000', portraitModel.id],
+    [sourceRunLandscape, '#00cc00', landscapeModel.id],
+  ] as const) {
+    mkdirSync(join(runsDir, runId), { recursive: true });
+    const path = join(runsDir, runId, 'result.jpg');
+    writeFileSync(path, await ootdTestJpeg(60, 90, color));
+    records.push({ ...ootdSourceRecord(runId, path), personId });
+  }
+  const sets = new LookSetStore(join(dir, 'sets'));
+  const seen: Array<{ runId: string; source?: string; bytes?: Buffer }> = [];
+  const server = createPreviewServer({
+    config: ootdConfig(),
+    assets: ASSETS,
+    models,
+    runsDir,
+    lookSets: sets,
+    listRuns: () => records,
+    refreshReport: () => undefined,
+    generateOotdPlan: async () => ({ proposals: ootdPlanList() }),
+    generateOotdShot: async (input) => {
+      const id = input.plan?.id ?? 'unknown';
+      seen.push({ runId: input.sourceRunId, source: input.identity?.source, bytes: input.identity?.bytes });
+      return ootdShotOutcome(id, input.sourceRunId, await ootdTestJpeg(60, 90, '#00aa00'), input.plan?.title);
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    for (const sourceRunId of [sourceRunPortrait, sourceRunLandscape]) {
+      const created = await jsonRequest(port, 'POST', '/api/looksets/ootd', { sourceRunId });
+      assert.equal(created.status, 200, JSON.stringify(created.json));
+      const setId: string = created.json.set.id;
+      await jsonRequest(port, 'POST', `/api/looksets/${setId}/plan`);
+      await waitLookSet(port, setId);
+      const rendered = await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, {
+        planIds: ['plan-1', 'plan-2'],
+      });
+      assert.equal(rendered.status, 200, JSON.stringify(rendered.json));
+      const done = await waitLookSet(port, setId);
+      assert.equal(done.job.status, 'succeeded');
+    }
+
+    const portraitSeen = seen.filter((entry) => entry.runId === sourceRunPortrait);
+    assert.equal(portraitSeen.length, 2);
+    for (const entry of portraitSeen) {
+      assert.equal(entry.source, 'headshot-crop');
+      assert.deepEqual(entry.bytes, expectedCrop.bytes);
+    }
+    const landscapeSeen = seen.filter((entry) => entry.runId === sourceRunLandscape);
+    assert.equal(landscapeSeen.length, 2);
+    for (const entry of landscapeSeen) {
+      assert.equal(entry.source, undefined);
+      assert.equal(entry.bytes, undefined);
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('legacy OOTD retry resolves the model from the source run record when the set has no personId', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-ootd-legacy-face-'));
+  const models = new ModelStore(dir, ASSETS, null);
+  const model = await models.add({ name: '旧集合找回模特' }, await ootdTestJpeg(120, 240, '#224488'));
+  await models.saveSourceFaceDetail(model.id, [250, 100, 750, 600]);
+  const faceBytes = readFileSync(models.resolveSourceFaceDetail(model.id)!);
+  const sets = new LookSetStore(join(dir, 'sets'));
+  const created = sets.createOotd({
+    sourceRunId: 'legacy-face-source',
+    sourceImage: await ootdTestJpeg(60, 90, '#0000cc'),
+  });
+  assert.equal(Object.hasOwn(created, 'personId'), false);
+  sets.writeSlot(created.id, 'shot-street', await ootdTestJpeg(60, 90, '#00aa00'));
+  sets.writeSlot(created.id, 'shot-studio', await ootdTestJpeg(60, 90, '#cccc00'));
+  const { mode: _mode, ...legacyBase } = created;
+  sets.save({
+    ...legacyBase,
+    shots: [
+      { sceneId: 'street', slot: 'shot-street', status: 'succeeded', runId: 'old-street' },
+      { sceneId: 'cafe', slot: 'shot-cafe', status: 'failed', error: '旧版失败' },
+      { sceneId: 'studio', slot: 'shot-studio', status: 'succeeded', runId: 'old-studio' },
+    ],
+  } as never);
+  const seen: Array<{ source?: string; bytes?: Buffer }> = [];
+  const server = createPreviewServer({
+    config: ootdConfig(),
+    assets: ASSETS,
+    models,
+    runsDir: join(dir, 'runs'),
+    lookSets: sets,
+    listRuns: () => [
+      { ...ootdSourceRecord('legacy-face-source', join(dir, 'runs', 'legacy-face-source', 'result.jpg')), personId: model.id },
+    ],
+    refreshReport: () => undefined,
+    generateOotdShot: async (input) => {
+      const id = input.scene?.id ?? 'unknown';
+      seen.push({ source: input.identity?.source, bytes: input.identity?.bytes });
+      return ootdShotOutcome(id, input.sourceRunId, await ootdTestJpeg(60, 90, '#00aa00'), input.scene?.label);
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const retried = await jsonRequest(port, 'POST', `/api/looksets/${created.id}/retry`);
+    assert.equal(retried.status, 200, JSON.stringify(retried.json));
+    const done = await waitLookSet(port, created.id);
+    assert.equal(done.job.status, 'succeeded');
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]!.source, 'face-detail');
+    assert.deepEqual(seen[0]!.bytes, faceBytes);
+    assert.equal(Object.hasOwn(done, 'personId'), false);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
@@ -4887,7 +5322,7 @@ test('prebuy render reuses the candidate image, retries only failed looks and bl
   }
 });
 
-test('OOTD requests all three scenes concurrently', async () => {
+test('OOTD requests all selected shots concurrently', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'm0-ootd-concurrent-'));
   const runsDir = join(dir, 'runs');
   const sourceRunId = 'ootd-source-concurrent';
@@ -4901,16 +5336,18 @@ test('OOTD requests all three scenes concurrently', async () => {
     releaseAll = resolve;
   });
   const server = createPreviewServer({
-    config: makeConfig(),
+    config: ootdConfig(),
     assets: ASSETS,
     runsDir,
     lookSets: sets,
     listRuns: () => [ootdSourceRecord(sourceRunId, sourcePath)],
     refreshReport: () => undefined,
+    generateOotdPlan: async () => ({ proposals: ootdPlanList() }),
     generateOotdShot: async (input) => {
-      started.push(input.scene.id);
+      const id = input.plan?.id ?? 'unknown';
+      started.push(id);
       await gate;
-      return ootdShotOutcome(input.scene.id, input.sourceRunId, await ootdTestJpeg(60, 90, '#00aa00'));
+      return ootdShotOutcome(id, input.sourceRunId, await ootdTestJpeg(60, 90, '#00aa00'), input.plan?.title);
     },
   });
   await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
@@ -4919,12 +5356,18 @@ test('OOTD requests all three scenes concurrently', async () => {
     const created = await jsonRequest(port, 'POST', '/api/looksets/ootd', { sourceRunId });
     assert.equal(created.status, 200, JSON.stringify(created.json));
     const setId: string = created.json.set.id;
+    await jsonRequest(port, 'POST', `/api/looksets/${setId}/plan`);
+    await waitLookSet(port, setId);
+    const rendered = await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, {
+      planIds: ['plan-1', 'plan-2', 'plan-3'],
+    });
+    assert.equal(rendered.status, 200, JSON.stringify(rendered.json));
     // 第一张还没返回时，三张都必须已经发起请求（并发而不是串行）。
     const deadline = Date.now() + 1000;
     while (started.length < 3 && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    assert.deepEqual(started, ['street', 'cafe', 'studio']);
+    assert.deepEqual(started, ['plan-1', 'plan-2', 'plan-3']);
     releaseAll();
     const done = await waitLookSet(port, setId);
     assert.equal(done.job.status, 'succeeded');

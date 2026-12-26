@@ -19,9 +19,13 @@ export type LookSetItemStatus = 'waiting' | 'running' | 'succeeded' | 'failed' |
 export type LookSetJobStatus = 'running' | 'succeeded' | 'failed' | 'cancelled';
 export type LookSlot = 'look-1' | 'look-2' | 'look-3';
 export type OotdSceneId = 'street' | 'cafe' | 'studio';
-export type ShotSlot = 'shot-street' | 'shot-cafe' | 'shot-studio';
+export type PlanShotSlot = 'shot-1' | 'shot-2' | 'shot-3' | 'shot-4';
+export type ShotSlot = PlanShotSlot | 'shot-street' | 'shot-cafe' | 'shot-studio';
 
 export const OOTD_SCENE_IDS: readonly OotdSceneId[] = ['street', 'cafe', 'studio'];
+export const OOTD_PLAN_COUNT = 4;
+export const OOTD_MIN_SHOTS = 2;
+export const OOTD_MAX_SHOTS = 4;
 
 export interface CandidateGarment {
   /** 细分品类 id；空串表示尚未识别/填写，需要用户手动选择。 */
@@ -55,7 +59,36 @@ export interface PrebuyLook {
   error?: string;
 }
 
+export interface OotdPlanComposition {
+  framing: string;
+  subjectScale: string;
+  cameraAngle: string;
+  lensLook: string;
+}
+
+export interface OotdPlanShot {
+  id: string;
+  slot: PlanShotSlot;
+  title: string;
+  /** 画册里用的拉丁短标签。 */
+  labelEn: string;
+  scene: string;
+  pose: string;
+  composition: OotdPlanComposition;
+  lighting: string;
+  /** 给生图模型的英文摄影说明；人物/服装锁定由服务端固定追加。 */
+  prompt: string;
+}
+
 export interface OotdShot {
+  planId: string;
+  slot: ShotSlot;
+  status: LookSetItemStatus;
+  runId?: string;
+  error?: string;
+}
+
+export interface LegacyOotdShot {
   sceneId: OotdSceneId;
   slot: ShotSlot;
   status: LookSetItemStatus;
@@ -65,7 +98,7 @@ export interface OotdShot {
 
 export interface LookSetJob {
   id: string;
-  operation: 'render' | 'shots';
+  operation: 'plan' | 'render' | 'shots';
   status: LookSetJobStatus;
   startedAt: string;
   finishedAt?: string;
@@ -94,11 +127,34 @@ export interface PrebuySet extends LookSetBase {
   looks: PrebuyLook[];
 }
 
-export interface OotdSet extends LookSetBase {
+export interface OotdPlanSet extends LookSetBase {
   kind: 'ootd';
+  mode: 'plan';
   sourceRunId: string;
   personName?: string;
+  /** 生成源试衣结果的模特 id，用于多拍时找回模特的面部细节参考；不对外输出。 */
+  personId?: string;
+  planBatchId?: string;
+  proposals: OotdPlanShot[];
+  analysis?: string;
   shots: OotdShot[];
+  cardKey?: string;
+}
+
+export interface LegacyOotdSet extends LookSetBase {
+  kind: 'ootd';
+  mode?: undefined;
+  sourceRunId: string;
+  personName?: string;
+  /** 旧搭配集通常没有；有则用于找回模特的面部细节参考。 */
+  personId?: string;
+  shots: LegacyOotdShot[];
+}
+
+export type OotdSet = OotdPlanSet | LegacyOotdSet;
+
+export function isOotdPlanSet(set: LookSet): set is OotdPlanSet {
+  return set.kind === 'ootd' && (set as { mode?: unknown }).mode === 'plan';
 }
 
 export type LookSet = PrebuySet | OotdSet;
@@ -109,10 +165,15 @@ const SLOT_FILES: Readonly<Record<string, string>> = {
   'look-1': 'look-1.jpg',
   'look-2': 'look-2.jpg',
   'look-3': 'look-3.jpg',
+  'shot-1': 'shot-1.jpg',
+  'shot-2': 'shot-2.jpg',
+  'shot-3': 'shot-3.jpg',
+  'shot-4': 'shot-4.jpg',
   'shot-street': 'shot-street.jpg',
   'shot-cafe': 'shot-cafe.jpg',
   'shot-studio': 'shot-studio.jpg',
   card: 'card-v2.png',
+  'card-plan': 'card-v3.png',
 };
 
 const LOOKSET_ID = /^lookset-[a-z0-9]{6,40}$/;
@@ -135,6 +196,13 @@ export function lookSlotForIndex(index: number): LookSlot {
 
 export function shotSlotForScene(sceneId: OotdSceneId): ShotSlot {
   return `shot-${sceneId}`;
+}
+
+export function shotSlotForPlan(index: number): PlanShotSlot {
+  if (!Number.isInteger(index) || index < 0 || index >= OOTD_PLAN_COUNT) {
+    throw new Error(`无效的多拍方案序号：${index}`);
+  }
+  return `shot-${index + 1}` as PlanShotSlot;
 }
 
 function newLookSetId(): string {
@@ -205,22 +273,26 @@ export class LookSetStore {
     return set;
   }
 
-  createOotd(input: { sourceRunId: string; sourceImage: Buffer; personName?: string }): OotdSet {
+  createOotd(input: {
+    sourceRunId: string;
+    sourceImage: Buffer;
+    personName?: string;
+    personId?: string;
+  }): OotdPlanSet {
     const id = newLookSetId();
     const timestamp = this.now().toISOString();
-    const set: OotdSet = {
+    const set: OotdPlanSet = {
       version: LOOKSET_VERSION,
       id,
       kind: 'ootd',
+      mode: 'plan',
       createdAt: timestamp,
       updatedAt: timestamp,
       sourceRunId: input.sourceRunId,
       ...(input.personName ? { personName: input.personName } : {}),
-      shots: OOTD_SCENE_IDS.map((sceneId) => ({
-        sceneId,
-        slot: shotSlotForScene(sceneId),
-        status: 'waiting' as const,
-      })),
+      ...(input.personId ? { personId: input.personId } : {}),
+      proposals: [],
+      shots: [],
     };
     this.writeSlot(id, 'source', input.sourceImage);
     this.save(set);
@@ -296,18 +368,26 @@ export class LookSetStore {
         ...set,
         job: { ...set.job, status: 'failed', finishedAt: timestamp, error: message },
       };
-      if (next.kind === 'prebuy') {
-        next.looks = next.looks.map((look) =>
+      if (set.kind === 'prebuy') {
+        (next as PrebuySet).looks = set.looks.map((look) =>
           look.status === 'waiting' || look.status === 'running'
             ? { ...look, status: 'failed', error: message }
             : look,
         );
-      } else {
-        next.shots = next.shots.map((shot) =>
-          shot.status === 'waiting' || shot.status === 'running'
-            ? { ...shot, status: 'failed', error: message }
-            : shot,
-        );
+      } else if (set.job.operation !== 'plan') {
+        if (isOotdPlanSet(set)) {
+          (next as OotdPlanSet).shots = set.shots.map((shot) =>
+            shot.status === 'waiting' || shot.status === 'running'
+              ? { ...shot, status: 'failed', error: message }
+              : shot,
+          );
+        } else {
+          (next as LegacyOotdSet).shots = set.shots.map((shot) =>
+            shot.status === 'waiting' || shot.status === 'running'
+              ? { ...shot, status: 'failed', error: message }
+              : shot,
+          );
+        }
       }
       this.save(next);
       changed += 1;

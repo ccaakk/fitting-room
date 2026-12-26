@@ -6827,6 +6827,18 @@
 
   let tryonPollTimer = null;
   let tryonPollBusy = false;
+  /** 结果区展示序号：showResult / restoreLatestResult 各自递增，作废旧的历史恢复请求。 */
+  let resultViewSeq = 0;
+
+  /** 任务是否拿到了可展示的成功图（任务成功但记录失败/无图不算）。 */
+  function hasDisplayableResult(job) {
+    return Boolean(
+      job
+      && job.status === 'succeeded'
+      && job.result?.resultUrl
+      && job.result.record?.status === 'succeeded',
+    );
+  }
 
   /** 用服务端任务快照替换本地状态，并让进度区/按钮/结果区跟着当前任务状态走。 */
   function applyTryonJobs(jobs) {
@@ -6850,15 +6862,46 @@
     state.handledTryonJobId = job.id;
     // boot() 恢复上次已完成的任务时 refresh=false：只显示结果，不当成“刚完成”来提醒。
     const live = options.refresh !== false;
-    if (job.status === 'succeeded' && job.result) {
-      showResult(job.result);
+    if (hasDisplayableResult(job)) {
+      // 刷新恢复只展示缩略图，实时完成仍看原图。
+      const restored = options.restored === true;
+      showResult(job.result, { thumbnail: restored, restored });
       if (live) announceTryonDone(true);
     } else {
-      const message = job.error || '试衣失败';
+      const message = job.error || job.result?.record?.error || '试衣失败';
       showError(message);
       if (live) announceTryonDone(false, message);
     }
     if (live) void refreshHistory();
+  }
+
+  /**
+   * 刷新后结果区恢复：展示历史里最新一张成功图（640 缩略图）。
+   * 首屏历史里没有成功项但还有更早记录时，再按状态筛选取一条；只用于展示，不写回历史列表。
+   */
+  async function restoreLatestResult() {
+    const seq = ++resultViewSeq;
+    const usable = (item) => item && item.status === 'succeeded' && Boolean(item.resultUrl);
+    let item = state.history.find(usable);
+    if (!item && state.historyHasMore && state.historyCounts.ok > 0) {
+      try {
+        const response = await apiFetch('/api/history?limit=1&status=succeeded');
+        if (seq !== resultViewSeq) return;
+        if (response.ok) {
+          const data = await response.json().catch(() => ({}));
+          if (seq !== resultViewSeq) return;
+          item = (Array.isArray(data.items) ? data.items : []).find(usable);
+        }
+      } catch {
+        // 恢复失败保持静默：不覆盖当前错误提示，历史区自己的错误处理照常。
+      }
+      if (seq !== resultViewSeq) return;
+    }
+    if (!item) return;
+    showResult(
+      { record: item, resultUrl: item.resultUrl, downloadUrl: item.downloadUrl },
+      { thumbnail: true, restored: true },
+    );
   }
 
   /** 有任务在跑时每 2 秒拉一次任务状态；没有任务时停表。 */
@@ -7006,10 +7049,12 @@
     }
   });
 
-  function showResult(data) {
+  function showResult(data, options = {}) {
+    resultViewSeq += 1;
     const record = data.record;
     if (data.resultUrl) {
-      resultImg.src = data.resultUrl;
+      // 刷新恢复只加载 640 缩略图；点图灯箱会再请求 1024，原图仍留给链接与下载。
+      resultImg.src = options.thumbnail ? withImageWidth(data.resultUrl, 640) : data.resultUrl;
       resultLink.href = data.resultUrl;
       resultDownload.href = data.downloadUrl ?? `${data.resultUrl}?download=1`;
       resultDownload.hidden = false;
@@ -7020,6 +7065,9 @@
       resultEl.hidden = true;
     }
     resultMeta.textContent = '';
+    if (options.restored) {
+      resultMeta.append(el('div', 'hint', `最近一次成功结果 · ${formatDateTime(record.startedAt)}`));
+    }
     if (record.status === 'succeeded') {
       const stageLabel = record.stageCount > 1 ? ` · 分 ${record.stageCount} 步` : '';
       resultMeta.append(el('div', null, `成功 · ${(record.durationMs / 1000).toFixed(1)} 秒${stageLabel} · ${costLabel(record.estimatedCostCny, record.actualCostCny)}`));
@@ -7052,8 +7100,10 @@
   // ---------- 一套多拍 / OOTD 画册 ----------
 
   const ootdModal = $('ootd-modal');
-  const OOTD_SCENE_LABELS = { street: '街头漫步', cafe: '咖啡馆', studio: '棚拍' };
   let ootdPollTimer = null;
+  let ootdSelected = new Set();
+  let ootdSelectedBatch = '';
+  let ootdBusy = false;
 
   function stopOotdPolling() {
     if (ootdPollTimer) clearTimeout(ootdPollTimer);
@@ -7068,6 +7118,85 @@
     return '等待中';
   }
 
+  function resetOotdSelection(set) {
+    if (!set || set.mode !== 'plan') {
+      ootdSelected = new Set();
+      ootdSelectedBatch = '';
+      return;
+    }
+    if ((set.planBatchId || '') !== ootdSelectedBatch) {
+      ootdSelected = new Set();
+      ootdSelectedBatch = set.planBatchId || '';
+    }
+    const valid = new Set((set.proposals || []).map((plan) => plan.id));
+    for (const id of [...ootdSelected]) {
+      if (!valid.has(id)) ootdSelected.delete(id);
+    }
+  }
+
+  function renderOotdProposals(set, options) {
+    const { locked, busy } = options;
+    const proposalsEl = $('ootd-proposals');
+    const replanBtn = $('ootd-replan');
+    const renderBtn = $('ootd-render');
+    const selectStatus = $('ootd-select-status');
+    proposalsEl.textContent = '';
+    const shots = set.shots || [];
+    const selectedCount = [...ootdSelected].length;
+    for (const plan of set.proposals || []) {
+      const selected = locked
+        ? shots.some((shot) => shot.planId === plan.id)
+        : ootdSelected.has(plan.id);
+      const card = el('label', `ootd-proposal${selected ? ' is-selected' : ''}${locked ? ' is-locked' : ''}`);
+      const head = el('div', 'ootd-proposal-head');
+      const checkbox = el('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = selected;
+      checkbox.disabled = locked || busy;
+      checkbox.addEventListener('change', () => {
+        if (locked || busy) return;
+        if (checkbox.checked) ootdSelected.add(plan.id);
+        else ootdSelected.delete(plan.id);
+        renderOotd();
+      });
+      head.append(checkbox, el('span', 'ootd-proposal-title', plan.title), el('span', 'ootd-proposal-label', plan.labelEn));
+      card.append(head);
+      const meta = el('dl', 'ootd-proposal-meta');
+      const rows = [
+        ['场景', plan.scene],
+        ['姿势', plan.pose],
+        ['景别', plan.composition?.framing],
+        ['人物占比', plan.composition?.subjectScale],
+        ['机位', plan.composition?.cameraAngle],
+        ['构图', plan.composition?.lensLook],
+        ['光线', plan.lighting],
+      ];
+      for (const [name, value] of rows) {
+        if (!value) continue;
+        meta.append(el('dt', null, name), el('dd', null, value));
+      }
+      card.append(meta);
+      const details = el('details', 'ootd-proposal-prompt');
+      details.append(el('summary', null, '查看生图提示词'));
+      details.append(el('p', null, plan.prompt));
+      card.append(details);
+      proposalsEl.append(card);
+    }
+    replanBtn.hidden = locked;
+    replanBtn.disabled = busy;
+    renderBtn.hidden = locked;
+    if (locked) {
+      selectStatus.textContent = '已开始生成，本次方案和选择已锁定；失败项可点“重试未完成”。';
+      renderBtn.disabled = true;
+      return;
+    }
+    renderBtn.disabled = busy || selectedCount < 2 || selectedCount > 4;
+    renderBtn.textContent = `开始生成（${selectedCount} 张）`;
+    if (busy) selectStatus.textContent = '正在处理…';
+    else if (selectedCount < 2) selectStatus.textContent = '请至少选择 2 张拍摄方案';
+    else selectStatus.textContent = `已选 ${selectedCount} 张 · 每张约 ${money(set.costs?.shotCny ?? 0)}`;
+  }
+
   function renderOotd() {
     const grid = $('ootd-grid');
     const note = $('ootd-note');
@@ -7076,31 +7205,87 @@
     const statusEl = $('ootd-status');
     const preview = $('ootd-card-preview');
     const previewImg = $('ootd-card-img');
+    const sourcePreview = $('ootd-source-preview');
+    const sourceImg = $('ootd-source-img');
+    const planActions = $('ootd-plan-actions');
+    const planBtn = $('ootd-plan-btn');
+    const planCost = $('ootd-plan-cost');
+    const analysis = $('ootd-analysis');
+    const proposalsSection = $('ootd-proposals-section');
     const set = state.ootdSet;
+
+    resetOotdSelection(set);
     grid.textContent = '';
+    grid.hidden = true;
+    sourcePreview.hidden = true;
+    planActions.hidden = true;
+    analysis.hidden = true;
+    proposalsSection.hidden = true;
+    retryBtn.hidden = true;
+    download.hidden = true;
+    download.removeAttribute('href');
+    preview.hidden = true;
+    previewImg.removeAttribute('src');
+    statusEl.textContent = '';
     if (!set) {
-      for (const label of ['原图', '街头漫步', '咖啡馆', '棚拍']) {
-        const cell = el('div', 'ootd-cell');
-        cell.append(el('div', 'ootd-cell-label', label));
-        const placeholder = el('div', 'ootd-placeholder');
-        placeholder.append(el('span', null, '准备中…'));
-        cell.append(placeholder);
-        grid.append(cell);
-      }
-      retryBtn.hidden = true;
-      download.hidden = true;
-      download.removeAttribute('href');
-      preview.hidden = true;
-      previewImg.removeAttribute('src');
-      statusEl.textContent = '';
+      if (!note.textContent) note.hidden = true;
       return;
     }
     note.hidden = true;
+
+    const planMode = set.mode === 'plan';
+    const planningActive = Boolean(
+      set.job?.operation === 'plan' && (set.active || set.job?.status === 'running'),
+    );
+    const hasShots = (set.shots || []).length > 0;
+
+    if (planMode) {
+      if (!hasShots) {
+        sourcePreview.hidden = false;
+        sourceImg.src = thumbUrl(set.sourceUrl);
+        sourceImg.onclick = () => openLightbox(set.sourceUrl);
+      }
+      if (set.analysis) {
+        analysis.hidden = false;
+        analysis.textContent = `AI 穿搭分析：${set.analysis}`;
+      }
+      if (!hasShots && (set.proposals || []).length === 0) {
+        planActions.hidden = false;
+        planBtn.disabled = planningActive || ootdBusy;
+        planCost.textContent = set.costs?.planCny
+          ? `方案分析约 ${money(set.costs.planCny)}（视觉模型，不生成图片）`
+          : '方案分析会调用一次视觉模型';
+        if (planningActive) {
+          note.hidden = false;
+          note.textContent = 'AI 正在看这套穿搭，生成 4 个拍摄方案…';
+        } else if (set.job?.status === 'failed' && set.job?.error) {
+          note.hidden = false;
+          note.textContent = `方案生成失败：${set.job.error}`;
+        }
+      } else if (!hasShots) {
+        proposalsSection.hidden = false;
+        renderOotdProposals(set, { locked: false, busy: planningActive || ootdBusy });
+        if (planningActive) {
+          note.hidden = false;
+          note.textContent = 'AI 正在重新分析这套穿搭，旧方案暂时保留…';
+        } else if (set.job?.status === 'failed' && set.job?.error) {
+          note.hidden = false;
+          note.textContent = `换一批方案失败：${set.job.error}；可以继续使用下面的旧方案，或再试一次。`;
+        }
+      } else {
+        proposalsSection.hidden = false;
+        renderOotdProposals(set, { locked: true, busy: false });
+      }
+    }
+
+    if (!hasShots) return;
+
+    grid.hidden = false;
     const panels = [
       { key: 'source', label: '原图', url: set.sourceUrl, status: 'succeeded' },
       ...set.shots.map((shot) => ({
-        key: shot.sceneId,
-        label: OOTD_SCENE_LABELS[shot.sceneId] || shot.sceneId,
+        key: shot.planId || shot.sceneId,
+        label: shot.title || shot.labelEn || '多拍',
         url: shot.url,
         status: shot.status,
         error: shot.error,
@@ -7132,7 +7317,7 @@
     const doneCount = shots.filter((shot) => shot.status === 'succeeded').length;
     const failedCount = shots.filter((shot) => shot.status === 'failed' || shot.status === 'cancelled').length;
     if (active) statusEl.textContent = `正在生成 ${doneCount}/${shots.length} 张…`;
-    else if (set.job?.status === 'succeeded') statusEl.textContent = '三张多拍已全部完成';
+    else if (set.job?.status === 'succeeded') statusEl.textContent = `已生成 ${shots.length} 张，画册已完成`;
     else if (failedCount > 0) statusEl.textContent = `已完成 ${doneCount}/${shots.length} 张，${failedCount} 张失败`;
     else statusEl.textContent = '';
     retryBtn.hidden = active || failedCount === 0;
@@ -7190,10 +7375,13 @@
     if (!runId) return;
     stopOotdPolling();
     state.ootdSet = undefined;
+    ootdSelected = new Set();
+    ootdSelectedBatch = '';
+    ootdBusy = false;
     setFormError('ootd-error', '');
     const note = $('ootd-note');
     note.hidden = false;
-    note.textContent = '正在创建多拍…';
+    note.textContent = '正在打开多拍…';
     renderOotd();
     openModalEl(ootdModal);
     try {
@@ -7212,8 +7400,61 @@
       renderOotd();
       ensureOotdPolling();
     } catch (error) {
+      note.textContent = '';
       note.hidden = true;
       setFormError('ootd-error', error instanceof Error ? error.message : String(error));
+      renderOotd();
+    }
+  }
+
+  async function requestOotdPlan() {
+    const set = state.ootdSet;
+    if (!set || ootdBusy) return;
+    ootdBusy = true;
+    setFormError('ootd-error', '');
+    renderOotd();
+    try {
+      const response = await apiFetch(`/api/looksets/${encodeURIComponent(set.id)}/plan`, { method: 'POST' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      if (data.budget) {
+        state.budget = data.budget;
+        renderHeader();
+      }
+      state.ootdSet = data.set;
+      ensureOotdPolling();
+    } catch (error) {
+      setFormError('ootd-error', error instanceof Error ? error.message : String(error));
+    } finally {
+      ootdBusy = false;
+      renderOotd();
+    }
+  }
+
+  async function renderOotdSelection() {
+    const set = state.ootdSet;
+    if (!set || ootdBusy || ootdSelected.size < 2 || ootdSelected.size > 4) return;
+    ootdBusy = true;
+    setFormError('ootd-error', '');
+    renderOotd();
+    try {
+      const response = await apiFetch(`/api/looksets/${encodeURIComponent(set.id)}/render`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ planIds: [...ootdSelected] }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      if (data.budget) {
+        state.budget = data.budget;
+        renderHeader();
+      }
+      state.ootdSet = data.set;
+      ensureOotdPolling();
+    } catch (error) {
+      setFormError('ootd-error', error instanceof Error ? error.message : String(error));
+    } finally {
+      ootdBusy = false;
       renderOotd();
     }
   }
@@ -7223,6 +7464,16 @@
       void openOotdForRun(state.resultRunId);
     });
   }
+
+  $('ootd-plan-btn').addEventListener('click', () => {
+    void requestOotdPlan();
+  });
+  $('ootd-replan').addEventListener('click', () => {
+    void requestOotdPlan();
+  });
+  $('ootd-render').addEventListener('click', () => {
+    void renderOotdSelection();
+  });
 
   $('ootd-retry').addEventListener('click', async () => {
     const set = state.ootdSet;
@@ -7982,7 +8233,7 @@
         if (succeeded) {
           const ootdBtn = el('button', 'history-ootd', '一套多拍');
           ootdBtn.type = 'button';
-          ootdBtn.title = '用这次结果生成街头、咖啡馆、棚拍三张多拍并合成画册';
+          ootdBtn.title = '用这次结果让 AI 分析穿搭，生成 4 个拍摄方案，选 2–4 张后生成并合成画册';
           ootdBtn.addEventListener('click', () => {
             void openOotdForRun(item.runId);
           });
@@ -9464,9 +9715,14 @@
       updateStart();
       ensurePosePolling();
       // 后台试衣任务：进行中的恢复进度并继续轮询，刚完成的直接显示结果。
+      resultViewSeq += 1;
       applyTryonJobs(Array.isArray(data.tryonJobs) ? data.tryonJobs : []);
       const latestJob = latestTryonJob();
-      if (latestJob && latestJob.status !== 'running') finishTryonJob(latestJob, { refresh: false });
+      if (latestJob && latestJob.status !== 'running') {
+        finishTryonJob(latestJob, { refresh: false, restored: true });
+      }
+      // 没有最新任务的成功图（无任务、任务失败或仍在运行）时，用历史里最近一张成功图占位。
+      if (!hasDisplayableResult(latestJob)) void restoreLatestResult();
       ensureTryonPolling();
     } catch (error) {
       // 右栏底部的 #error 在手机上要滚很远才看得到，启动失败改用顶部横幅 + 重试。

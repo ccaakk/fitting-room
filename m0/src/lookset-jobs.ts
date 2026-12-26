@@ -1,7 +1,7 @@
 import { describeError, redactUrlsInText } from './http.ts';
 import type { LookSetItemStatus } from './looksets.ts';
 
-export type LookSetJobOperation = 'render' | 'shots';
+export type LookSetJobOperation = 'plan' | 'render' | 'shots';
 export type LookSetJobItemStatus = LookSetItemStatus;
 
 export interface LookSetJobRunItem {

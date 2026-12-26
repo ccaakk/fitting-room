@@ -8,6 +8,7 @@ import {
   isLookSetId,
   lookSetSlotFile,
   type CandidateGarment,
+  type OotdPlanSet,
   type OotdSet,
   type PrebuySet,
 } from '../src/looksets.ts';
@@ -52,7 +53,7 @@ test('lookset store creates a prebuy set with its candidate image and persists i
   }
 });
 
-test('lookset store creates an OOTD set and finds it by source run', () => {
+test('lookset store creates an OOTD draft without shots and finds it by source run', () => {
   const root = tempRoot();
   try {
     const store = new LookSetStore(root, { now: fixedClock('2026-12-26T10:00:00.000Z') });
@@ -63,18 +64,41 @@ test('lookset store creates an OOTD set and finds it by source run', () => {
     });
 
     assert.equal(set.kind, 'ootd');
+    assert.equal(set.mode, 'plan');
     assert.equal(set.sourceRunId, 'run-abc');
     assert.equal(set.personName, '小缪');
-    assert.deepEqual(
-      set.shots.map((shot) => shot.sceneId),
-      ['street', 'cafe', 'studio'],
-    );
-    assert.ok(set.shots.every((shot) => shot.status === 'waiting'));
+    assert.deepEqual(set.proposals, []);
+    assert.deepEqual(set.shots, []);
 
     const found = store.findOotdBySourceRun('run-abc') as OotdSet;
     assert.equal(found.id, set.id);
     assert.equal(readFileSync(store.slotPath(set.id, 'source'), 'utf8'), 'source-bytes');
     assert.equal(store.findOotdBySourceRun('run-missing'), undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('lookset store keeps the model personId on OOTD drafts only when given', () => {
+  const root = tempRoot();
+  try {
+    const store = new LookSetStore(root, { now: fixedClock('2026-12-26T10:00:00.000Z') });
+    const withPerson = store.createOotd({
+      sourceRunId: 'run-with-person',
+      personId: 'model-abc',
+      sourceImage: Buffer.from('source-bytes'),
+    });
+    assert.equal(withPerson.personId, 'model-abc');
+    const reloaded = store.get(withPerson.id) as OotdPlanSet;
+    assert.equal(reloaded.personId, 'model-abc');
+
+    const withoutPerson = store.createOotd({
+      sourceRunId: 'run-without-person',
+      sourceImage: Buffer.from('source-bytes'),
+    });
+    assert.equal(Object.hasOwn(withoutPerson, 'personId'), false);
+    const manifest = JSON.parse(readFileSync(join(root, withoutPerson.id, 'manifest.json'), 'utf8')) as Record<string, unknown>;
+    assert.equal(Object.hasOwn(manifest, 'personId'), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -90,7 +114,10 @@ test('lookset store only accepts safe ids and allowlisted slots', () => {
     assert.equal(lookSetSlotFile('candidate'), 'candidate.jpg');
     assert.equal(lookSetSlotFile('look-2'), 'look-2.jpg');
     assert.equal(lookSetSlotFile('shot-cafe'), 'shot-cafe.jpg');
+    assert.equal(lookSetSlotFile('shot-1'), 'shot-1.jpg');
+    assert.equal(lookSetSlotFile('shot-4'), 'shot-4.jpg');
     assert.equal(lookSetSlotFile('card'), 'card-v2.png');
+    assert.equal(lookSetSlotFile('card-plan'), 'card-v3.png');
     assert.equal(lookSetSlotFile('../../secret'), undefined);
     assert.equal(lookSetSlotFile('manifest'), undefined);
 
@@ -138,9 +165,10 @@ test('lookset store marks stale running jobs and items as failed', () => {
   const root = tempRoot();
   try {
     const store = new LookSetStore(root, { now: fixedClock('2026-12-26T11:00:00.000Z') });
-    const set = store.createOotd({ sourceRunId: 'run-1', sourceImage: Buffer.from('x') });
+    const created = store.createOotd({ sourceRunId: 'run-1', sourceImage: Buffer.from('x') });
+    const { mode: _mode, ...legacyBase } = created;
     store.save({
-      ...set,
+      ...legacyBase,
       job: {
         id: 'job-1',
         operation: 'shots',
@@ -148,20 +176,54 @@ test('lookset store marks stale running jobs and items as failed', () => {
         startedAt: '2026-12-26T10:00:00.000Z',
       },
       shots: [
-        { sceneId: 'street', status: 'succeeded', runId: 'shot-1' },
-        { sceneId: 'cafe', status: 'running', runId: 'shot-2' },
-        { sceneId: 'studio', status: 'waiting' },
+        { sceneId: 'street', slot: 'shot-street', status: 'succeeded', runId: 'shot-1' },
+        { sceneId: 'cafe', slot: 'shot-cafe', status: 'running', runId: 'shot-2' },
+        { sceneId: 'studio', slot: 'shot-studio', status: 'waiting' },
       ],
     } as OotdSet);
 
     assert.equal(store.markStaleJobs(), 1);
-    const reloaded = store.get(set.id) as OotdSet;
+    const reloaded = store.get(created.id) as OotdSet;
     assert.equal(reloaded.job?.status, 'failed');
     assert.match(reloaded.job?.error ?? '', /重启/);
     assert.equal(reloaded.shots[0]!.status, 'succeeded');
     assert.equal(reloaded.shots[1]!.status, 'failed');
     assert.equal(reloaded.shots[2]!.status, 'failed');
     assert.equal(store.markStaleJobs(), 0, '已处理过的任务不再重复标记');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('lookset store marks a stale plan job failed without touching proposals or shots', () => {
+  const root = tempRoot();
+  try {
+    const store = new LookSetStore(root, { now: fixedClock('2026-12-26T11:00:00.000Z') });
+    const set = store.createOotd({ sourceRunId: 'run-plan', sourceImage: Buffer.from('x') });
+    store.save({
+      ...set,
+      proposals: [
+        {
+          id: 'plan-1',
+          slot: 'shot-1',
+          title: '街头',
+          labelEn: 'STREET',
+          scene: '街道',
+          pose: '走路',
+          composition: { framing: '全身', subjectScale: '居中', cameraAngle: '平视', lensLook: '街拍' },
+          lighting: '日光',
+          prompt: 'A natural street photograph of the person walking toward the camera in soft daylight.',
+        },
+      ],
+      job: { id: 'job-plan', operation: 'plan', status: 'running', startedAt: '2026-12-26T10:00:00.000Z' },
+    });
+
+    assert.equal(store.markStaleJobs(), 1);
+    const reloaded = store.get(set.id) as OotdPlanSet;
+    assert.equal(reloaded.job?.status, 'failed');
+    assert.equal(reloaded.mode, 'plan');
+    assert.equal(reloaded.proposals.length, 1);
+    assert.deepEqual(reloaded.shots, []);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

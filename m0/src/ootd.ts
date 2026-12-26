@@ -4,14 +4,16 @@ import { ROOT, relayEstimateCostCny, type AppConfig, type RelayConfig } from './
 import { describeError, redactUrlsDeep, redactUrlsInText } from './http.ts';
 import { normalizeResultImage } from './image-prep.ts';
 import { appendLedger, ensureRunsDir, RUNS_DIR } from './ledger.ts';
-import type { OotdSceneId } from './looksets.ts';
+import type { OotdPlanShot, OotdSceneId } from './looksets.ts';
 import { buildPoseStyleRequest, composePrompt, downloadGenerated, REAL_PHOTO_LINES } from './pose-gen.ts';
 import {
   actualRelayCost,
   BODY_LOCK_LINE,
   FACE_IDENTITY_SUFFIX,
+  faceIdentitySuffixForReference,
   runRelayRequest,
   sanitizeRelayRequest,
+  tryonSmallFaceLine,
 } from './providers/relay-media.ts';
 import { RunBlockedError } from './run-service.ts';
 import type { RunRecorder } from './run-store.ts';
@@ -61,11 +63,51 @@ const OOTD_SUBJECT_LINES = [
   'Background architecture or furniture may appear only as part of the requested setting; do not add any hand-held props or new accessories.',
 ];
 
+/** 多拍身份参考：只接受已保存的面部细节或从原图裁出的头肩照（都只取五官，不带原服装/姿势）。 */
+export interface OotdIdentityReference {
+  bytes: Buffer;
+  mime: string;
+  source: 'face-detail' | 'headshot-crop';
+}
+
+/** 带面部细节参考时的身份约束：Image 2 只供五官，姿势/表情/发型/服装都按 Image 1。 */
+const OOTD_IDENTITY_LINES = [
+  'Image 2 is a close-up facial-detail reference of the same person, supplied as a facial-features reference only — not a body, pose, hair or outfit reference. Copy only the facial features — face shape, facial structure, freckles, moles, skin texture, age and skin tone — from Image 2. Never take its pose, head angle, gaze, expression, hairstyle, hair colour, body, limbs, clothing, outfit, accessories, framing, lighting or background from Image 2.',
+  "Keep the head angle, gaze, expression, hairstyle and hair colour from Image 1, and keep the body pose and outfit from Image 1; only the facial features come from Image 2. If matching the facial features from Image 2 conflicts with Image 1's pose, head angle, gaze or expression, keep Image 1 and approximate the facial features — never change the pose, head angle, gaze, expression or limb positions to match Image 2.",
+  'Image 1 is the only source for the outfit, shoes, accessories, pose, body and scene; never copy, blend or replace them with anything from Image 2.',
+];
+
+const OOTD_IDENTITY_BODY_LINE =
+  `${BODY_LOCK_LINE} Image 2 is not a body reference; never take body proportions, pose, outfit, framing, lighting or background from it.`;
+
+/** 方案版多拍可能拍特写，不能限定「full-body shot」里脸小。 */
+const OOTD_IDENTITY_PLAN_FACE_LINE =
+  'Copy every facial feature faithfully from Image 2 instead of inventing a generic face, whether the face is small in the frame or shown close-up, while keeping the head angle, gaze, expression and pose from Image 1.';
+
+const OOTD_IDENTITY_OUTFIT_LOCK =
+  'KEEP THE EXACT OUTFIT: Keep the same hairstyle, hair colour, body proportions, outfit, shoes, accessories, layering, colors, patterns, logos, fabric details and overall styling exactly as shown in Image 1. Do not add, remove, replace, recolor or restyle any garment, shoe or accessory.';
+
+const OOTD_IDENTITY_FACE_SUFFIX = faceIdentitySuffixForReference(2, { headshot: true });
+
 /**
  * 多拍提示词：只允许改姿势、背景、光线和拍摄感，人物和整套服装必须原样保留。
+ * 传 identity 时附上 Image 2 面部细节参考：五官按 Image 2，姿势/表情/发型/服装仍按 Image 1。
  * 不复用姿势生成里的 studio 分支（那会把衣服换成白 T 恤），也不复用试衣提示词（会锁死背景）。
  */
-export function buildOotdPrompt(scene: OotdScene): string {
+export function buildOotdPrompt(scene: OotdScene, identity?: OotdIdentityReference): string {
+  if (identity) {
+    const lines = [
+      'Edit Image 1. Image 1 is a finished full-body outfit photo of exactly one person and the only source for the pose, head angle, gaze, expression, hairstyle, hair colour, body proportions, outfit, shoes, accessories and scene.',
+      OOTD_IDENTITY_OUTFIT_LOCK,
+      ...OOTD_IDENTITY_LINES,
+      `CHANGE ONLY THE POSE, BACKGROUND, LIGHTING AND PHOTOGRAPHIC TREATMENT: ${scene.prompt}`,
+      'Keep the entire body from head to toe inside the frame, with the full outfit and shoes visible.',
+      OOTD_IDENTITY_BODY_LINE,
+      ...REAL_PHOTO_LINES,
+      tryonSmallFaceLine(2),
+    ];
+    return composePrompt(lines, '', OOTD_IDENTITY_FACE_SUFFIX, OOTD_SUBJECT_LINES);
+  }
   const lines = [
     'Edit Image 1. Image 1 is a finished full-body outfit photo of exactly one person and is the only source for who the person is and what they are wearing.',
     'KEEP THE EXACT OUTFIT: Keep the same person, face, facial features, hair, hairstyle, skin tone, body proportions, outfit, shoes, accessories, layering, colors, patterns, logos, fabric details and overall styling exactly as shown in Image 1. Do not add, remove, replace, recolor or restyle any garment, shoe or accessory.',
@@ -77,25 +119,85 @@ export function buildOotdPrompt(scene: OotdScene): string {
   return composePrompt(lines, '', FACE_IDENTITY_SUFFIX, OOTD_SUBJECT_LINES);
 }
 
+/**
+ * AI 方案的多拍提示词：场景、姿势、景别、人物占比、机位和构图都来自方案，
+ * 不再强制全身入镜；人物和整套服装的锁定仍由服务端固定追加并且优先级最高。
+ * 传 identity 时附上 Image 2 面部细节参考：五官按 Image 2，姿势/表情/发型/服装仍按 Image 1。
+ */
+export function buildOotdPlanPrompt(
+  plan: Pick<OotdPlanShot, 'prompt'>,
+  identity?: OotdIdentityReference,
+): string {
+  if (identity) {
+    const lines = [
+      'Edit Image 1. Image 1 is a finished outfit photo of exactly one person and the only source for the pose, head angle, gaze, expression, hairstyle, hair colour, body proportions, outfit, shoes, accessories and scene.',
+      OOTD_IDENTITY_OUTFIT_LOCK,
+      ...OOTD_IDENTITY_LINES,
+      `CHANGE ONLY THE POSE, CAMERA, FRAMING, BACKGROUND, LIGHTING AND PHOTOGRAPHIC TREATMENT AS DESCRIBED: ${plan.prompt}`,
+      'Follow the requested shot size, the requested scale and placement of the person within the scene, the requested camera angle and the requested composition. The outfit must remain the subject of the photo and clearly recognizable. Framing or cropping is allowed only as the requested composition requires; every part of the outfit visible in the frame must match Image 1. Do not force a full-body shot when the requested composition is different.',
+      'If any instruction in the photography description conflicts with keeping the facial features as in Image 2 or the pose, head angle, gaze, expression, hairstyle and outfit exactly as in Image 1, the identity, pose and outfit lock always wins.',
+      OOTD_IDENTITY_BODY_LINE,
+      ...REAL_PHOTO_LINES,
+      OOTD_IDENTITY_PLAN_FACE_LINE,
+    ];
+    return composePrompt(lines, '', OOTD_IDENTITY_FACE_SUFFIX, OOTD_SUBJECT_LINES);
+  }
+  const lines = [
+    'Edit Image 1. Image 1 is a finished outfit photo of exactly one person and is the only source for who the person is and what they are wearing.',
+    'KEEP THE EXACT OUTFIT: Keep the same person, face, facial features, hair, hairstyle, skin tone, body proportions, outfit, shoes, accessories, layering, colors, patterns, logos, fabric details and overall styling exactly as shown in Image 1. Do not add, remove, replace, recolor or restyle any garment, shoe or accessory.',
+    `CHANGE ONLY THE POSE, CAMERA, FRAMING, BACKGROUND, LIGHTING AND PHOTOGRAPHIC TREATMENT AS DESCRIBED: ${plan.prompt}`,
+    'Follow the requested shot size, the requested scale and placement of the person within the scene, the requested camera angle and the requested composition. The outfit must remain the subject of the photo and clearly recognizable. Framing or cropping is allowed only as the requested composition requires; every part of the outfit visible in the frame must match Image 1. Do not force a full-body shot when the requested composition is different.',
+    'If any instruction in the photography description conflicts with keeping the person and the outfit exactly as in Image 1, the identity and outfit lock always wins.',
+    BODY_LOCK_LINE,
+    ...REAL_PHOTO_LINES,
+  ];
+  return composePrompt(lines, '', FACE_IDENTITY_SUFFIX, OOTD_SUBJECT_LINES);
+}
+
 export interface OotdSource {
   bytes: Buffer;
   mime: string;
+}
+
+function ootdRequestImages(
+  source: OotdSource,
+  identity?: OotdIdentityReference,
+): Array<{ image: OotdSource; label: string }> {
+  return [
+    { image: source, label: 'source' },
+    ...(identity ? [{ image: identity, label: 'identity' }] : []),
+  ];
 }
 
 export function buildOotdRequest(
   scene: OotdScene,
   source: OotdSource,
   config: RelayConfig,
+  identity?: OotdIdentityReference,
 ): Record<string, unknown> {
-  return buildPoseStyleRequest(buildOotdPrompt(scene), [{ image: source, label: 'source' }], config);
+  return buildPoseStyleRequest(buildOotdPrompt(scene, identity), ootdRequestImages(source, identity), config);
+}
+
+export function buildOotdPlanRequest(
+  plan: Pick<OotdPlanShot, 'prompt'>,
+  source: OotdSource,
+  config: RelayConfig,
+  identity?: OotdIdentityReference,
+): Record<string, unknown> {
+  return buildPoseStyleRequest(buildOotdPlanPrompt(plan, identity), ootdRequestImages(source, identity), config);
 }
 
 export type OotdExecutor = (config: AppConfig, body: Record<string, unknown>) => Promise<ProviderRunResult>;
 
 export interface OotdShotInput {
   sourceRunId: string;
-  scene: OotdScene;
+  /** 旧版固定三场景重试使用。与 plan 二选一。 */
+  scene?: OotdScene;
+  /** 新方案模式使用。 */
+  plan?: OotdPlanShot;
   source: OotdSource;
+  /** 模特面部细节参考图（Image 2）：有则五官按它锁，服装/姿势仍按 Image 1。 */
+  identity?: OotdIdentityReference;
   config: AppConfig;
   execute?: OotdExecutor;
   runsDir?: string;
@@ -129,11 +231,14 @@ function writeJson(path: string, value: unknown): void {
  * 结果只落在 runs 目录，由调用方复制进搭配集；不写模特姿势库。
  */
 export async function runOotdShot(input: OotdShotInput): Promise<OotdShotOutcome> {
-  const { scene, source, config } = input;
+  const { scene, plan, source, config } = input;
+  if (!scene && !plan) throw new Error('缺少多拍场景或方案');
   assertOotdReady(config);
 
   const runsRoot = input.runsDir ?? RUNS_DIR;
-  const runId = makeShotRunId(scene.id);
+  const targetId = plan ? plan.id : scene!.id;
+  const targetLabel = plan ? plan.title : scene!.label;
+  const runId = makeShotRunId(targetId);
   const startedAtMs = Date.now();
   const startedAt = new Date(startedAtMs).toISOString();
   const estimatedCostCny = relayEstimateCostCny(config.relay);
@@ -158,7 +263,9 @@ export async function runOotdShot(input: OotdShotInput): Promise<OotdShotOutcome
   let image: Buffer | undefined;
 
   try {
-    const body = buildOotdRequest(scene, source, config.relay);
+    const body = plan
+      ? buildOotdPlanRequest(plan, source, config.relay, input.identity)
+      : buildOotdRequest(scene!, source, config.relay, input.identity);
     writeJson(join(runDir, 'request.json'), sanitizeRelayRequest(body));
     const execute = input.execute ?? runRelayRequest;
     result = await execute(config, body);
@@ -205,8 +312,8 @@ export async function runOotdShot(input: OotdShotInput): Promise<OotdShotOutcome
     kind: 'shot',
     runId,
     sourceRunId: input.sourceRunId,
-    sceneId: scene.id,
-    label: scene.label,
+    sceneId: targetId,
+    label: targetLabel,
     provider: 'relay',
     startedAt,
     finishedAt: new Date().toISOString(),
@@ -217,7 +324,7 @@ export async function runOotdShot(input: OotdShotInput): Promise<OotdShotOutcome
     providerTaskId: result.providerTaskId,
     resultFile,
     error,
-    estimatedSummary: `OOTD 多拍 ${scene.label} · ${config.relay.model}`,
+    estimatedSummary: `OOTD 多拍 ${targetLabel} · ${config.relay.model}`,
   };
 
   writeJson(join(runDir, 'summary.json'), record);

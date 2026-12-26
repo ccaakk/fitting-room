@@ -187,7 +187,7 @@ export function buildPoseStyleRequest(
   config: RelayConfig,
 ): Record<string, unknown> {
   for (const { image, label } of entries) {
-    const name = label === 'source' ? '原图' : '姿势参考图';
+    const name = label === 'source' ? '原图' : label === 'identity' ? '面部细节参考图' : '姿势参考图';
     if (image.bytes.length === 0) fail(`${name}为空`);
     if (image.bytes.length > RESULT_MAX_BYTES) fail(`${name}超过 10MB 限制`);
   }
