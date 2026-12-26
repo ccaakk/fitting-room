@@ -11,6 +11,7 @@ import { executeCase, AssetUrlResolver } from '../src/runner.ts';
 import {
   assertQuotaAvailable,
   dbRunRecorder,
+  deleteMatchingRuns,
   getRunById,
   listAdminRuns,
   listRuns,
@@ -750,6 +751,104 @@ test('vision and garment runs keep their own kind in lists and admin rows', asyn
     assert.equal(admin.rows.every((row) => row.hasResult === false), true);
     assert.deepEqual(listAdminRuns(ctx.db, { kind: 'vision' }).rows.map((row) => row.runId), ['vision-1']);
     assert.equal(monthlySpendCny(ctx.db, ctx.alice), 0.1);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('deleteMatchingRuns deletes only the matching rows of the current user', async () => {
+  const ctx = await setup();
+  try {
+    const seed = (
+      userId: number,
+      runId: string,
+      startedAt: string,
+      overrides: Partial<RunRecord> = {},
+    ) => {
+      const record = tryonRecord(runId, { startedAt, finishedAt: startedAt, ...overrides });
+      reserveRun(ctx.db, {
+        runId,
+        userId,
+        kind: 'tryon',
+        provider: 'relay',
+        unitCostCny: 0.05,
+        estimatedCostCny: 0.05,
+        startedAt,
+        monthlyCapCny: null,
+      });
+      settleRun(ctx.db, record);
+    };
+    seed(ctx.alice, 'a1', '2026-12-21T00:00:00.000Z', { personName: '林一', personId: 'person-lin' });
+    seed(ctx.alice, 'a2', '2026-12-22T00:00:00.000Z', { personName: '林一', status: 'failed', error: '失败' });
+    seed(ctx.alice, 'a3', '2026-12-23T00:00:00.000Z', { personName: '苏禾' });
+    seed(ctx.alice, 'a6', '2026-06-01T00:00:00.000Z', { personName: '林一' });
+    seed(ctx.bob, 'b1', '2026-12-22T00:00:00.000Z', { personName: '林一' });
+    // 进行中的预留行（reserved）和其它 kind 的记录都不属于历史结果。
+    reserveRun(ctx.db, {
+      runId: 'a4',
+      userId: ctx.alice,
+      kind: 'tryon',
+      provider: 'relay',
+      unitCostCny: 0.05,
+      estimatedCostCny: 0.05,
+      startedAt: '2026-12-24T00:00:00.000Z',
+      monthlyCapCny: null,
+    });
+    const shot: ShotRunRecord = {
+      kind: 'shot',
+      runId: 'a5',
+      sourceRunId: 'a1',
+      sceneId: 'street',
+      provider: 'relay',
+      startedAt: '2026-12-22T00:00:00.000Z',
+      finishedAt: '2026-12-22T00:00:00.000Z',
+      durationMs: 10,
+      status: 'succeeded',
+      estimatedCostCny: 0.05,
+      estimatedSummary: 'shot',
+    };
+    reserveRun(ctx.db, {
+      runId: 'a5',
+      userId: ctx.alice,
+      kind: 'shot',
+      provider: 'relay',
+      unitCostCny: 0.05,
+      estimatedCostCny: 0.05,
+      startedAt: shot.startedAt,
+      monthlyCapCny: null,
+    });
+    settleRun(ctx.db, shot);
+
+    // 空 runIds 什么都不删。
+    assert.deepEqual(deleteMatchingRuns(ctx.db, ctx.alice, { runIds: [] }), []);
+    // 按 runId 单删：只删本用户的这一条；别的用户传同一个 id 删不掉。
+    assert.deepEqual(deleteMatchingRuns(ctx.db, ctx.bob, { runIds: ['a1'] }), []);
+    assert.deepEqual(deleteMatchingRuns(ctx.db, ctx.alice, { kind: 'tryon', excludeReserved: true, runIds: ['a1'] }), ['a1']);
+    assert.equal(getRunById(ctx.db, ctx.alice, 'a1'), undefined);
+
+    // 按模特关键词批量删：只删 alice 命中「林一」的 tryon 非 reserved 行，不动其它 kind。
+    assert.deepEqual(
+      deleteMatchingRuns(ctx.db, ctx.alice, { kind: 'tryon', excludeReserved: true, person: '林一' }).sort(),
+      ['a2', 'a6'],
+    );
+    assert.deepEqual(listRuns(ctx.db, ctx.alice, { kind: 'tryon', excludeReserved: true }).map((row) => row.runId), ['a3']);
+    assert.equal(getRunById(ctx.db, ctx.alice, 'a4')?.status, 'reserved');
+    assert.equal(getRunById(ctx.db, ctx.alice, 'a5')?.runId, 'a5');
+    // 别的用户的记录始终不受影响。
+    assert.equal(getRunById(ctx.db, ctx.bob, 'b1')?.runId, 'b1');
+
+    // 时间范围 + 状态筛选。
+    seed(ctx.alice, 'a7', '2026-12-23T12:00:00.000Z', { status: 'failed', error: '失败' });
+    assert.deepEqual(
+      deleteMatchingRuns(ctx.db, ctx.alice, {
+        kind: 'tryon',
+        excludeReserved: true,
+        status: 'failed',
+        from: '2026-12-23T00:00:00.000Z',
+      }),
+      ['a7'],
+    );
+    assert.deepEqual(listRuns(ctx.db, ctx.alice, { kind: 'tryon', excludeReserved: true }).map((row) => row.runId), ['a3']);
   } finally {
     ctx.cleanup();
   }

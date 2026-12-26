@@ -1542,6 +1542,215 @@ test('history paginates per user and old result images stay reachable past the f
   }
 });
 
+test('hosted history delete removes rows, result dirs and derived OOTD sets per user', async () => {
+  const ctx = await startHosted();
+  try {
+    const jpeg = await sharp({ create: { width: 8, height: 8, channels: 3, background: '#abcdef' } }).jpeg().toBuffer();
+    const insertRun = async (
+      userId: number,
+      runId: string,
+      startedAt: string,
+      extra: {
+        personName?: string;
+        status?: 'succeeded' | 'failed';
+        kind?: 'tryon' | 'shot';
+        withResult?: boolean;
+      } = {},
+    ) => {
+      const dir = join(ctx.dir, 'users', String(userId), 'runs', runId);
+      mkdirSync(dir, { recursive: true });
+      let resultFile: string | undefined;
+      if (extra.withResult) {
+        const file = join(dir, 'result.jpg');
+        writeFileSync(file, jpeg);
+        resultFile = relative(ROOT, file).replaceAll('\\', '/');
+      } else {
+        writeFileSync(join(dir, 'marker.txt'), 'x');
+      }
+      const kind = extra.kind ?? 'tryon';
+      reserveRun(ctx.db, {
+        runId,
+        userId,
+        kind,
+        provider: 'relay',
+        unitCostCny: 0.05,
+        estimatedCostCny: 0.05,
+        startedAt,
+        monthlyCapCny: null,
+      });
+      if (kind === 'shot') {
+        settleRun(ctx.db, {
+          kind: 'shot',
+          runId,
+          sourceRunId: 'source-1',
+          sceneId: 'street',
+          provider: 'relay',
+          startedAt,
+          finishedAt: startedAt,
+          durationMs: 10,
+          status: extra.status ?? 'succeeded',
+          estimatedCostCny: 0.05,
+          estimatedSummary: 'shot',
+        } satisfies ShotRunRecord);
+        return;
+      }
+      settleRun(ctx.db, {
+        kind: 'tryon',
+        runId,
+        caseId: runId,
+        personId: extra.personName ? `person-${extra.personName}` : undefined,
+        personName: extra.personName,
+        provider: 'relay',
+        mode: 'single',
+        startedAt,
+        finishedAt: startedAt,
+        durationMs: 10,
+        status: extra.status ?? 'succeeded',
+        estimatedCostCny: 0.05,
+        estimatedSummary: runId,
+        ...(resultFile ? { resultFile } : {}),
+      });
+    };
+    const aliceRunDir = (runId: string) => join(ctx.dir, 'users', String(ctx.aliceId), 'runs', runId);
+    const bobRunDir = (runId: string) => join(ctx.dir, 'users', String(ctx.bobId), 'runs', runId);
+
+    await insertRun(ctx.aliceId, 'run-a1', '2026-12-21T00:00:00.000Z', { personName: '林一', withResult: true });
+    await insertRun(ctx.aliceId, 'run-a2', '2026-12-22T00:00:00.000Z', { personName: '林一', withResult: true });
+    await insertRun(ctx.aliceId, 'run-a3', '2026-12-23T00:00:00.000Z', { personName: '苏禾', status: 'failed' });
+    await insertRun(ctx.aliceId, 'run-a4', '2026-06-01T00:00:00.000Z', { personName: '林一' });
+    await insertRun(ctx.aliceId, 'run-shot', '2026-12-22T00:00:00.000Z', { personName: '林一', kind: 'shot' });
+    await insertRun(ctx.bobId, 'run-b1', '2026-12-22T00:00:00.000Z', { personName: '林一', withResult: true });
+    // 进行中的 reserved 行不属于历史结果。
+    mkdirSync(aliceRunDir('run-res'), { recursive: true });
+    writeFileSync(join(aliceRunDir('run-res'), 'marker.txt'), 'x');
+    reserveRun(ctx.db, {
+      runId: 'run-res',
+      userId: ctx.aliceId,
+      kind: 'tryon',
+      provider: 'relay',
+      unitCostCny: 0.05,
+      estimatedCostCny: 0.05,
+      startedAt: '2026-12-22T00:00:00.000Z',
+      monthlyCapCny: null,
+    });
+
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
+
+    const boot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
+    assert.deepEqual(boot.json.historyCounts, { all: 4, ok: 3, fail: 1 });
+
+    // 别人的记录删不到：单条 404，批量删 0 条。
+    assert.equal((await call(ctx.port, 'DELETE', '/api/history/run-a1', { cookie: bobCookie })).status, 404);
+    assert.equal(existsSync(aliceRunDir('run-a1')), true);
+    const bobBulk = await call(
+      ctx.port,
+      'DELETE',
+      `/api/history?person=${encodeURIComponent('苏禾')}`,
+      { cookie: bobCookie },
+    );
+    assert.equal(bobBulk.status, 200);
+    assert.deepEqual(bobBulk.json, { deleted: 0, deletedRunIds: [], counts: { all: 0, ok: 0, fail: 0 } });
+    assert.equal(existsSync(aliceRunDir('run-a1')), true);
+    assert.equal(existsSync(aliceRunDir('run-a3')), true);
+    assert.equal(existsSync(bobRunDir('run-b1')), true);
+
+    // 没有筛选条件不能批量删；非法参数 400；缺 X-FR-Client 403。
+    assert.equal((await call(ctx.port, 'DELETE', '/api/history', { cookie: aliceCookie })).status, 400);
+    assert.equal((await call(ctx.port, 'DELETE', '/api/history?status=unknown', { cookie: aliceCookie })).status, 400);
+    assert.equal((await call(ctx.port, 'DELETE', '/api/history?from=not-a-date', { cookie: aliceCookie })).status, 400);
+    assert.equal(
+      (await call(ctx.port, 'DELETE', '/api/history/run-a1', { cookie: aliceCookie, headers: { 'X-FR-Client': '' } })).status,
+      403,
+    );
+
+    // reserved 和 shot 记录不能通过单删接口删掉。
+    for (const runId of ['run-res', 'run-shot', 'nope']) {
+      assert.equal((await call(ctx.port, 'DELETE', `/api/history/${runId}`, { cookie: aliceCookie })).status, 404, runId);
+    }
+    assert.equal(existsSync(aliceRunDir('run-res')), true);
+    assert.equal(existsSync(aliceRunDir('run-shot')), true);
+
+    // 先给 run-a2 生成 OOTD 画册，删历史时要一并清掉。
+    const ootd = await call(ctx.port, 'POST', '/api/looksets/ootd', {
+      cookie: aliceCookie,
+      body: { sourceRunId: 'run-a2' },
+    });
+    assert.equal(ootd.status, 200, JSON.stringify(ootd.json));
+    const ootdSetId: string = ootd.json.set.id;
+    const ootdSetDir = join(ctx.dir, 'users', String(ctx.aliceId), 'sets', ootdSetId);
+    assert.equal(existsSync(join(ootdSetDir, 'manifest.json')), true);
+
+    // 单删 run-a1：返回当前筛选（person=林一）下的计数；行、目录、结果图都没了。
+    const single = await call(
+      ctx.port,
+      'DELETE',
+      `/api/history/run-a1?person=${encodeURIComponent('林一')}`,
+      { cookie: aliceCookie },
+    );
+    assert.equal(single.status, 200);
+    assert.deepEqual(single.json, { ok: true, counts: { all: 2, ok: 2, fail: 0 } });
+    assert.equal(
+      (ctx.db.prepare('SELECT COUNT(*) AS n FROM runs WHERE run_id = ? AND user_id = ?').get('run-a1', ctx.aliceId) as { n: number }).n,
+      0,
+    );
+    assert.equal(existsSync(aliceRunDir('run-a1')), false);
+    assert.equal((await call(ctx.port, 'GET', '/media/run/run-a1/result', { cookie: aliceCookie })).status, 404);
+    const afterSingle = await call(ctx.port, 'GET', '/api/history', { cookie: aliceCookie });
+    assert.deepEqual(afterSingle.json.items.map((item: any) => item.runId), ['run-a3', 'run-a2', 'run-a4']);
+    assert.deepEqual(afterSingle.json.counts, { all: 3, ok: 2, fail: 1 });
+    // 别的画册仍保留（这里删的是 run-a1，不影响挂在 run-a2 上的画册）。
+    assert.equal(existsSync(ootdSetDir), true);
+
+    // 按模特批量删：只删 alice 命中「林一」的 tryon 非 reserved 行（run-a2、run-a4），画册随 run-a2 一起删。
+    const byPerson = await call(
+      ctx.port,
+      'DELETE',
+      `/api/history?person=${encodeURIComponent('林一')}`,
+      { cookie: aliceCookie },
+    );
+    assert.equal(byPerson.status, 200);
+    assert.equal(byPerson.json.deleted, 2);
+    assert.deepEqual([...byPerson.json.deletedRunIds].sort(), ['run-a2', 'run-a4']);
+    assert.deepEqual(byPerson.json.counts, { all: 0, ok: 0, fail: 0 });
+    assert.equal(existsSync(aliceRunDir('run-a2')), false);
+    assert.equal(existsSync(aliceRunDir('run-a4')), false);
+    assert.equal(existsSync(aliceRunDir('run-res')), true);
+    assert.equal(existsSync(aliceRunDir('run-shot')), true);
+    assert.equal(existsSync(bobRunDir('run-b1')), true);
+    assert.equal(existsSync(ootdSetDir), false);
+    assert.deepEqual((await call(ctx.port, 'GET', '/api/looksets?kind=ootd', { cookie: aliceCookie })).json.sets, []);
+
+    // 按时间范围批量删掉剩下的失败记录 run-a3。
+    const byRange = await call(
+      ctx.port,
+      'DELETE',
+      `/api/history?from=${encodeURIComponent('2026-12-01T00:00:00.000Z')}&to=${encodeURIComponent('2026-12-31T23:59:59.999Z')}`,
+      { cookie: aliceCookie },
+    );
+    assert.equal(byRange.status, 200);
+    assert.deepEqual(byRange.json, { deleted: 1, deletedRunIds: ['run-a3'], counts: { all: 0, ok: 0, fail: 0 } });
+    assert.equal(existsSync(aliceRunDir('run-a3')), false);
+    const afterAll = await call(ctx.port, 'GET', '/api/history', { cookie: aliceCookie });
+    assert.deepEqual(afterAll.json.items, []);
+    assert.deepEqual(afterAll.json.counts, { all: 0, ok: 0, fail: 0 });
+    // reserved、shot 行和 bob 的记录都还在。
+    for (const [runId, userId] of [['run-res', ctx.aliceId], ['run-shot', ctx.aliceId], ['run-b1', ctx.bobId]] as const) {
+      assert.equal(
+        (ctx.db.prepare('SELECT COUNT(*) AS n FROM runs WHERE run_id = ? AND user_id = ?').get(runId, userId) as { n: number }).n,
+        1,
+        runId,
+      );
+    }
+    // bob 的历史不受影响。
+    const bobHistory = await call(ctx.port, 'GET', '/api/history', { cookie: bobCookie });
+    assert.deepEqual(bobHistory.json.items.map((item: any) => item.runId), ['run-b1']);
+    assert.deepEqual(bobHistory.json.counts, { all: 1, ok: 1, fail: 0 });
+  } finally {
+    await ctx.close();
+  }
+});
+
 test('static, API and media responses carry hardening and private-cache headers', async () => {
   const ctx = await startHosted();
   try {

@@ -1877,6 +1877,205 @@ test('preview server paginates history with keyset cursor and validates params',
   }
 });
 
+test('preview server deletes history single and by filter with OOTD cascade (local mode)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fr-history-delete-'));
+  const runsDir = join(dir, 'runs');
+  const setsDir = join(dir, 'sets');
+  mkdirSync(runsDir, { recursive: true });
+  const lookSets = new LookSetStore(setsDir);
+  let refreshCount = 0;
+
+  const makeRecord = (
+    runId: string,
+    startedAt: string,
+    extra: {
+      personName?: string;
+      status?: 'succeeded' | 'failed' | 'reserved';
+      kind?: 'tryon' | 'shot';
+      resultFile?: string;
+    } = {},
+  ) =>
+    ({
+      kind: extra.kind ?? 'tryon',
+      runId,
+      caseId: runId,
+      personId: extra.personName ? `person-${extra.personName}` : undefined,
+      personName: extra.personName,
+      provider: 'relay',
+      mode: 'single',
+      startedAt,
+      finishedAt: startedAt,
+      durationMs: 1000,
+      status: extra.status ?? 'succeeded',
+      estimatedCostCny: 0.05,
+      estimatedSummary: '测试',
+      ...(extra.resultFile ? { resultFile: extra.resultFile } : {}),
+    }) as unknown as StoredRunRecord;
+  const runDir = (runId: string) => join(runsDir, runId);
+  const seedRun = (record: StoredRunRecord, extraFile?: string) => {
+    mkdirSync(runDir(record.runId), { recursive: true });
+    const file = extraFile ?? 'marker.txt';
+    writeFileSync(join(runDir(record.runId), file), 'x');
+    records.push(record);
+  };
+  const records: StoredRunRecord[] = [];
+  seedRun(
+    makeRecord('hist-a', '2026-12-21T00:00:00.000Z', {
+      personName: '林一',
+      resultFile: join(runDir('hist-a'), 'result.png'),
+    }),
+    'result.png',
+  );
+  seedRun(
+    makeRecord('hist-b', '2026-12-22T00:00:00.000Z', {
+      personName: '林一',
+      resultFile: join(runDir('hist-b'), 'result.png'),
+    }),
+    'result.png',
+  );
+  seedRun(makeRecord('hist-c', '2026-12-23T00:00:00.000Z', { personName: '苏禾', status: 'failed' }));
+  seedRun(makeRecord('hist-res', '2026-12-22T00:00:00.000Z', { personName: '林一', status: 'reserved' }));
+  seedRun(makeRecord('hist-shot', '2026-12-22T00:00:00.000Z', { personName: '林一', kind: 'shot' }));
+
+  // 两个 OOTD 画册：分别挂在 hist-b 和 hist-c 上。
+  const ootdB = lookSets.createOotd({ sourceRunId: 'hist-b', sourceImage: Buffer.from([1, 2, 3]) });
+  const ootdC = lookSets.createOotd({ sourceRunId: 'hist-c', sourceImage: Buffer.from([1, 2, 3]) });
+
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    runsDir,
+    lookSets,
+    refreshReport: () => {
+      refreshCount += 1;
+    },
+    listRuns: (query = {}) => {
+      // 模拟本地 runs/ 目录是唯一数据源：目录被删后记录就不再出现。
+      let rows = records.filter((item) => existsSync(runDir(item.runId)));
+      if (query.kind) rows = rows.filter((item) => (item.kind ?? 'tryon') === query.kind);
+      if (query.excludeReserved) rows = rows.filter((item) => item.status !== 'reserved');
+      if (query.status === 'succeeded') rows = rows.filter((item) => item.status === 'succeeded');
+      else if (query.status === 'failed') rows = rows.filter((item) => item.status !== 'succeeded');
+      if (query.person) {
+        const needle = query.person.toLowerCase();
+        rows = rows.filter((item) =>
+          `${item.personName ?? ''} ${item.personId ?? ''}`.toLowerCase().includes(needle),
+        );
+      }
+      if (query.from) rows = rows.filter((item) => item.startedAt >= query.from!);
+      if (query.to) rows = rows.filter((item) => item.startedAt <= query.to!);
+      rows = [...rows].sort(
+        (a, b) => b.startedAt.localeCompare(a.startedAt) || b.runId.localeCompare(a.runId),
+      );
+      if (query.before) {
+        rows = rows.filter(
+          (item) =>
+            item.startedAt < query.before!.startedAt ||
+            (item.startedAt === query.before!.startedAt && item.runId < query.before!.runId),
+        );
+      }
+      return query.limit !== undefined ? rows.slice(0, query.limit) : rows;
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const initial = await jsonRequest(port, 'GET', '/api/history');
+    assert.deepEqual(initial.json.counts, { all: 3, ok: 2, fail: 1 });
+
+    // 未知 runId、进行中的 reserved、非 tryon 的 shot 记录都不能删，目录也还在。
+    for (const runId of ['nope', 'hist-res', 'hist-shot']) {
+      const denied = await jsonRequest(port, 'DELETE', `/api/history/${runId}`);
+      assert.equal(denied.status, 404, runId);
+      if (runId !== 'nope') assert.equal(existsSync(runDir(runId)), true);
+    }
+    assert.equal(refreshCount, 0);
+
+    // 单删 hist-b：返回当前筛选（person=林一）下的计数；目录、OOTD 画册一起删掉。
+    const single = await jsonRequest(
+      port,
+      'DELETE',
+      `/api/history/hist-b?person=${encodeURIComponent('林一')}`,
+    );
+    assert.equal(single.status, 200);
+    assert.deepEqual(single.json, { ok: true, counts: { all: 1, ok: 1, fail: 0 } });
+    assert.equal(existsSync(runDir('hist-b')), false);
+    assert.equal(existsSync(runDir('hist-a')), true);
+    assert.equal(refreshCount, 1);
+    assert.equal(lookSets.get(ootdB.id), undefined);
+    assert.equal(existsSync(join(setsDir, ootdB.id)), false);
+    assert.equal(lookSets.get(ootdC.id)?.id, ootdC.id);
+    assert.equal((await jsonRequest(port, 'GET', '/media/run/hist-b/result')).status, 404);
+    const afterSingle = await jsonRequest(port, 'GET', '/api/history');
+    assert.deepEqual(afterSingle.json.items.map((item: { runId: string }) => item.runId), ['hist-c', 'hist-a']);
+    assert.deepEqual(afterSingle.json.counts, { all: 2, ok: 1, fail: 1 });
+
+    // 批量删除必须带至少一个筛选条件；非法参数 400。
+    for (const query of [
+      '',
+      'status=unknown',
+      'from=not-a-date',
+      `from=${encodeURIComponent('2026-12-23T00:00:00.000Z')}&to=${encodeURIComponent('2026-12-22T00:00:00.000Z')}`,
+    ]) {
+      const bad = await jsonRequest(port, 'DELETE', `/api/history${query ? `?${query}` : ''}`);
+      assert.equal(bad.status, 400, query);
+    }
+    assert.equal(refreshCount, 1);
+
+    // 按模特批量删：只删 hist-a；reserved 和 shot 行仍在。
+    const byPerson = await jsonRequest(
+      port,
+      'DELETE',
+      `/api/history?person=${encodeURIComponent('林一')}`,
+    );
+    assert.equal(byPerson.status, 200);
+    assert.deepEqual(byPerson.json, {
+      deleted: 1,
+      deletedRunIds: ['hist-a'],
+      counts: { all: 0, ok: 0, fail: 0 },
+    });
+    assert.equal(existsSync(runDir('hist-a')), false);
+    assert.equal(existsSync(runDir('hist-res')), true);
+    assert.equal(existsSync(runDir('hist-shot')), true);
+    assert.equal(refreshCount, 2);
+    assert.equal(lookSets.get(ootdC.id)?.id, ootdC.id);
+
+    // 按状态批量删：hist-c 是唯一失败记录，它的 OOTD 画册一并删除。
+    const byStatus = await jsonRequest(port, 'DELETE', '/api/history?status=failed');
+    assert.equal(byStatus.status, 200);
+    assert.deepEqual(byStatus.json, {
+      deleted: 1,
+      deletedRunIds: ['hist-c'],
+      counts: { all: 0, ok: 0, fail: 0 },
+    });
+    assert.equal(existsSync(runDir('hist-c')), false);
+    assert.equal(lookSets.get(ootdC.id), undefined);
+    assert.equal(refreshCount, 3);
+
+    // 按时间范围批量删。
+    seedRun(makeRecord('hist-d', '2026-10-05T00:00:00.000Z', { personName: '苏禾' }));
+    const byRange = await jsonRequest(
+      port,
+      'DELETE',
+      `/api/history?from=${encodeURIComponent('2026-10-01T00:00:00.000Z')}&to=${encodeURIComponent('2026-10-31T23:59:59.999Z')}`,
+    );
+    assert.equal(byRange.status, 200);
+    assert.deepEqual(byRange.json.deletedRunIds, ['hist-d']);
+    assert.deepEqual(byRange.json.counts, { all: 0, ok: 0, fail: 0 });
+    assert.equal(existsSync(runDir('hist-d')), false);
+    assert.equal(refreshCount, 4);
+
+    // 删除后 bootstrap / 历史列表看不到任何已删记录；reserved 与 shot 记录仍未受影响。
+    const boot = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.deepEqual(boot.json.historyCounts, { all: 0, ok: 0, fail: 0 });
+    assert.equal(existsSync(runDir('hist-res')), true);
+    assert.equal(existsSync(runDir('hist-shot')), true);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('result download filename sanitizes run id and extension', () => {
   assert.equal(
     resultDownloadFilename({ runId: 'relay-top-1', resultFile: 'runs/relay-top-1/result.png' }),

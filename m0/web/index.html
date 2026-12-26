@@ -293,8 +293,10 @@
               <input type="date" id="history-to" />
             </label>
             <button type="button" id="history-reset" class="ghost small" hidden>清除筛选</button>
+            <button type="button" id="history-batch-delete" class="ghost small danger" disabled>删除筛选结果</button>
           </div>
           <div class="chips" id="history-filters" role="group" aria-label="按状态筛选历史"></div>
+          <div id="history-error" class="error" role="alert" hidden></div>
           <div class="history" id="history"></div>
           <div class="history-foot">
             <button type="button" class="ghost small" id="history-more" hidden>加载更多</button>
@@ -346,10 +348,13 @@
                   <label>试衣模特
                     <select id="prebuy-model"></select>
                   </label>
-                  <label>姿势
-                    <select id="prebuy-pose"></select>
-                  </label>
                 </div>
+                <fieldset class="prebuy-pose-field">
+                  <legend>姿势</legend>
+                  <input type="hidden" id="prebuy-pose" value="" />
+                  <div id="prebuy-pose-strip" class="pose-strip prebuy-pose-strip" role="group" aria-label="选择姿势"></div>
+                  <p id="prebuy-pose-empty" class="hint" hidden>这个模特还没有可用姿势，请先在“试衣”页生成姿势。</p>
+                </fieldset>
                 <p class="hint prebuy-lock-note" id="prebuy-lock-note" hidden>已经开始试衣，候选信息和搭配建议已锁定。</p>
                 <div class="prebuy-actions">
                   <button type="button" id="prebuy-propose" class="primary small">生成 3 套搭配建议</button>

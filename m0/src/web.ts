@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { loadAssets } from './assets.ts';
 import {
   checkMutationGuards,
@@ -104,6 +104,7 @@ import {
   assertQuotaAvailable,
   countRuns as countRunsFromDb,
   dbRunRecorder,
+  deleteMatchingRuns,
   getRunById,
   listAdminRuns,
   listRuns as listRunsFromDb,
@@ -1272,6 +1273,8 @@ interface ServerDeps {
   countRuns?: (query?: CountRunsOptions) => { total: number; succeeded: number; failed: number };
   /** 按 runId 直查一条记录（取结果图用，不受列表分页限制）；托管模式按用户隔离。 */
   getRun?: (runId: string) => StoredRunRecord | undefined;
+  /** 删除历史结果（托管按用户+数据库；本地缺省由 handler 删 runs/<runId> 目录）。返回实际删掉的 runId。 */
+  deleteRuns?: (scope: HistoryDeleteScope) => string[];
   /** 测试时注入假执行函数，默认走真实中转调用。 */
   execute?: (plan: CasePlan, config: AppConfig, assets: AssetMap) => Promise<RunRecord>;
   /** 测试时注入假多步执行函数，默认走真实 relay 链式调用。 */
@@ -1791,6 +1794,15 @@ interface HistoryCounts {
   fail: number;
 }
 
+/** 删除历史结果的范围：runIds 为单条删除；其余字段与列表筛选一致（批量删除）。 */
+interface HistoryDeleteScope {
+  runIds?: string[];
+  person?: string;
+  from?: string;
+  to?: string;
+  status?: 'succeeded' | 'failed';
+}
+
 /** 模特关键词是否命中；本地模式读文件没有 SQL LIKE，这里做同样的模糊匹配。 */
 function historyPersonMatches(record: StoredRunRecord, keyword: string): boolean {
   const needle = keyword.trim().toLowerCase();
@@ -1866,6 +1878,107 @@ function historyPage(
     hasMore: page.length > query.limit,
     counts: historyCounts(deps, query),
   };
+}
+
+/** run 目录名：与保留期清理同样的安全约束，只允许 runs 根目录下的直接子目录。 */
+const SAFE_RUN_DIR_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** 删除 runs/<runId> 目录（结果图、缩略图、请求/响应记录）；越界目录名直接拒绝。 */
+function removeRunDir(runsRoot: string, runId: string): boolean {
+  if (!SAFE_RUN_DIR_ID.test(runId) || runId.includes('..') || runId === 'uploads' || runId === 'samples') {
+    return false;
+  }
+  const root = resolve(runsRoot);
+  const dir = resolve(root, runId);
+  if (dirname(dir) !== root) return false;
+  rmSync(dir, { recursive: true, force: true });
+  return true;
+}
+
+/**
+ * 本地模式（未注入 deleteRuns）删历史结果：runs/ 下每个目录就是一条记录，
+ * 按历史可见性与筛选条件挑出目录删掉，再刷新 report.md。
+ */
+function deleteLocalHistoryRuns(deps: ServerDeps, scope: HistoryDeleteScope): string[] {
+  const records = deps.listRuns ? deps.listRuns({}) : loadRunRecords();
+  const query: HistoryQuery = {
+    limit: 0,
+    person: scope.person,
+    from: scope.from,
+    to: scope.to,
+    status: scope.status,
+  };
+  const idSet = scope.runIds ? new Set(scope.runIds) : undefined;
+  const runsRoot = resolve(deps.runsDir ?? RUNS_DIR);
+  const deleted: string[] = [];
+  for (const record of records) {
+    if (!historyMatches(record, query)) continue;
+    if (idSet && !idSet.has(record.runId)) continue;
+    if (removeRunDir(runsRoot, record.runId)) deleted.push(record.runId);
+  }
+  if (deleted.length > 0) (deps.refreshReport ?? writeReport)();
+  return deleted;
+}
+
+/**
+ * 删除历史结果后清理由它生成的「一套多拍」画册：画册入口（历史卡片 / 结果区按钮）都指向源 run，
+ * 源 run 删掉后画册再无入口，随历史一起删；正在跑的画册任务先取消。
+ * 尽力而为：清理失败只留待保留期处理，不把已经成功的历史删除报成失败。
+ */
+function cascadeOotdForRuns(deps: ServerDeps, runIds: string[]): void {
+  if (runIds.length === 0) return;
+  const ids = new Set(runIds);
+  try {
+    const store = lookSetsOf(deps);
+    for (const set of store.list('ootd')) {
+      if (set.kind !== 'ootd' || !ids.has(set.sourceRunId)) continue;
+      try {
+        looksetJobsOf(deps).cancel(ownerKeyOf(deps), set.id);
+      } catch {
+        // 取消失败不阻止删目录。
+      }
+      try {
+        store.remove(set.id);
+      } catch {
+        // 删不掉时交给保留期清理。
+      }
+    }
+  } catch {
+    // 读画册列表失败同样忽略。
+  }
+}
+
+function deleteHistoryRuns(deps: ServerDeps, scope: HistoryDeleteScope): string[] {
+  const deleted = deps.deleteRuns ? deps.deleteRuns(scope) : deleteLocalHistoryRuns(deps, scope);
+  cascadeOotdForRuns(deps, deleted);
+  return deleted;
+}
+
+/** 删除一条历史结果；URL 上的 person/from/to 只用于返回当前筛选下的计数。 */
+function handleHistoryDelete(res: ServerResponse, runId: string, url: URL, deps: ServerDeps): void {
+  const filter = parseHistoryQuery(url);
+  const record = findRunRecord(deps, runId);
+  // 与历史列表同样的可见性：只删试衣记录且不在进行中；其它 runId 一律当不存在。
+  if (!record || !historyMatches(record, { limit: 0 })) throw new WebError('历史里没有这条记录', 404);
+  deleteHistoryRuns(deps, { runIds: [runId] });
+  const counts = historyCounts(deps, { limit: 0, person: filter.person, from: filter.from, to: filter.to });
+  sendJson(res, 200, { ok: true, counts });
+}
+
+/** 按筛选条件批量删除历史结果；必须至少有一个筛选条件（模特/时间/成功失败）。 */
+function handleHistoryDeleteMatching(res: ServerResponse, url: URL, deps: ServerDeps): void {
+  const filter = parseHistoryQuery(url);
+  if (!filter.person && !filter.from && !filter.to && !filter.status) {
+    throw new WebError('请先设置筛选条件（模特、时间或成功/失败）再批量删除');
+  }
+  const deletedRunIds = deleteHistoryRuns(deps, {
+    person: filter.person,
+    from: filter.from,
+    to: filter.to,
+    status: filter.status,
+  });
+  const counts = historyCounts(deps, { limit: 0, person: filter.person, from: filter.from, to: filter.to });
+  sendJson(res, 200, { deleted: deletedRunIds.length, deletedRunIds, counts });
 }
 
 function bootstrap(deps: ServerDeps): Record<string, unknown> {
@@ -4468,6 +4581,19 @@ function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
         to: query?.to,
       }),
     getRun: (runId) => getRunById(hosted.db, user.id, runId),
+    deleteRuns: (scope) => {
+      const ids = deleteMatchingRuns(hosted.db, user.id, {
+        kind: 'tryon',
+        excludeReserved: true,
+        runIds: scope.runIds,
+        person: scope.person,
+        from: scope.from,
+        to: scope.to,
+        status: scope.status,
+      });
+      for (const id of ids) removeRunDir(paths.runsDir, id);
+      return ids;
+    },
     refreshReport: () => undefined,
     relayUserView: user.isAdmin
       ? undefined
@@ -4988,9 +5114,20 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
       return;
     }
   }
-  if (req.method === 'GET' && path === '/api/history') {
-    const page = historyPage(deps, parseHistoryQuery(url));
-    sendJson(res, 200, { items: page.items, hasMore: page.hasMore, counts: page.counts });
+  if (path === '/api/history') {
+    if (req.method === 'GET') {
+      const page = historyPage(deps, parseHistoryQuery(url));
+      sendJson(res, 200, { items: page.items, hasMore: page.hasMore, counts: page.counts });
+      return;
+    }
+    if (req.method === 'DELETE') {
+      handleHistoryDeleteMatching(res, url, deps);
+      return;
+    }
+  }
+  const historyDeleteMatch = /^\/api\/history\/([^/]+)$/.exec(path);
+  if (historyDeleteMatch && req.method === 'DELETE') {
+    handleHistoryDelete(res, decodeURIComponent(historyDeleteMatch[1]!), url, deps);
     return;
   }
   if (req.method === 'GET' && path === '/api/bootstrap') {

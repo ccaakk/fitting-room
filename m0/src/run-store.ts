@@ -251,8 +251,11 @@ export interface ListRunsOptions {
   excludeReserved?: boolean;
 }
 
-/** 某用户的运行记录，按开始时间倒序；可选按 kind/模特/时间/状态过滤与 keyset 游标分页。 */
-export function listRuns(db: Db, userId: number, options: ListRunsOptions = {}): StoredRunRecord[] {
+/** 运行记录共用筛选条件：用户 + kind / 可见性 / 模特 / 时间 / 状态。 */
+function runFilterWhere(
+  userId: number,
+  options: Omit<ListRunsOptions, 'limit' | 'before'>,
+): { where: string[]; params: Array<string | number> } {
   const where = ['user_id = ?'];
   const params: Array<string | number> = [userId];
   if (options.kind) {
@@ -276,6 +279,12 @@ export function listRuns(db: Db, userId: number, options: ListRunsOptions = {}):
     where.push('started_at <= ?');
     params.push(options.to);
   }
+  return { where, params };
+}
+
+/** 某用户的运行记录，按开始时间倒序；可选按 kind/模特/时间/状态过滤与 keyset 游标分页。 */
+export function listRuns(db: Db, userId: number, options: ListRunsOptions = {}): StoredRunRecord[] {
+  const { where, params } = runFilterWhere(userId, options);
   if (options.before) {
     where.push('(started_at < ? OR (started_at = ? AND run_id < ?))');
     params.push(options.before.startedAt, options.before.startedAt, options.before.runId);
@@ -288,6 +297,36 @@ export function listRuns(db: Db, userId: number, options: ListRunsOptions = {}):
     .all(...params, limit) as unknown as RunRow[];
 
   return rows.map(mapRunRow);
+}
+
+/** 删除条件的复用：ListRunsOptions 去掉分页，另可限定只删这些 runId。 */
+export interface DeleteRunsOptions extends Omit<ListRunsOptions, 'limit' | 'before'> {
+  /** 只删这些 runId（单条删除）；与其它条件取交集。 */
+  runIds?: string[];
+}
+
+/**
+ * 在事务里删除某用户匹配条件的 runs 行，返回被删的 runId（磁盘目录由调用方清理）。
+ * 只动 runs 表，不删文件；kind/状态等可见性由调用方限定。
+ */
+export function deleteMatchingRuns(db: Db, userId: number, options: DeleteRunsOptions = {}): string[] {
+  if (options.runIds && options.runIds.length === 0) return [];
+  const { where, params } = runFilterWhere(userId, options);
+  if (options.runIds) {
+    where.push(`run_id IN (${options.runIds.map(() => '?').join(', ')})`);
+    params.push(...options.runIds);
+  }
+  return transaction(db, () => {
+    const rows = db
+      .prepare(`SELECT run_id FROM runs WHERE ${where.join(' AND ')}`)
+      .all(...params) as unknown as Array<{ run_id: string }>;
+    const del = db.prepare('DELETE FROM runs WHERE run_id = ? AND user_id = ?');
+    const deleted: string[] = [];
+    for (const row of rows) {
+      if (Number(del.run(row.run_id, userId).changes) > 0) deleted.push(row.run_id);
+    }
+    return deleted;
+  });
 }
 
 /** 历史结果总数统计条件：模特与时间范围，不含状态（成功/失败分别计数）。 */

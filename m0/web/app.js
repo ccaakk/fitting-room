@@ -7672,6 +7672,8 @@
   let prebuyDraft;
   let prebuyDraftSeq = 0;
   let prebuyRecognizeTicker = null;
+  /** 买前试搭里尚未提交的模特/姿势选择；同一搭配集轮询时保留，避免被服务端旧值覆盖。 */
+  let prebuyChoice;
 
   function stopPrebuyRecognizeTicker() {
     if (prebuyRecognizeTicker) clearInterval(prebuyRecognizeTicker);
@@ -7762,26 +7764,116 @@
     return withPoses.length > 0 ? withPoses : state.models;
   }
 
+  function ensurePrebuyChoice(set = state.prebuySet) {
+    if (!set) {
+      prebuyChoice = undefined;
+      return undefined;
+    }
+    if (!prebuyChoice || prebuyChoice.setId !== set.id) {
+      prebuyChoice = { setId: set.id, modelId: set.modelId || '', poseId: set.poseId || '' };
+    }
+    return prebuyChoice;
+  }
+
+  function markPrebuyPoseSelected(poseId) {
+    const strip = $('prebuy-pose-strip');
+    const poseInput = $('prebuy-pose');
+    if (poseInput) poseInput.value = poseId || '';
+    if (!strip) return;
+    for (const item of strip.children) {
+      const button = item.querySelector('.pose-pick');
+      if (!button) continue;
+      const selected = Boolean(poseId) && button.dataset.poseId === poseId;
+      item.classList.toggle('selected', selected);
+      button.setAttribute('aria-pressed', String(selected));
+    }
+  }
+
+  function selectPrebuyPose(poseId) {
+    const strip = $('prebuy-pose-strip');
+    const available = strip && [...strip.querySelectorAll('.pose-pick')].some((button) => button.dataset.poseId === poseId);
+    if (!available) return;
+    markPrebuyPoseSelected(poseId);
+    const choice = ensurePrebuyChoice();
+    if (choice) {
+      choice.modelId = $('prebuy-model')?.value || '';
+      choice.poseId = poseId;
+    }
+  }
+
   function fillPrebuyPoses(set) {
     const modelSelect = $('prebuy-model');
-    const poseSelect = $('prebuy-pose');
-    const model = state.models.find((item) => item.id === modelSelect.value);
+    const strip = $('prebuy-pose-strip');
+    if (!strip) return;
+    const choice = ensurePrebuyChoice();
+    const model = state.models.find((item) => item.id === modelSelect?.value);
     const poses = model?.poses ?? [];
-    poseSelect.textContent = '';
-    for (const pose of poses) {
-      const option = document.createElement('option');
-      option.value = pose.id;
-      option.textContent = pose.label;
-      poseSelect.append(option);
+    let wanted = '';
+    if (choice && choice.modelId === model?.id && poses.some((pose) => pose.id === choice.poseId)) {
+      wanted = choice.poseId;
+    } else if (set && set.modelId === model?.id && poses.some((pose) => pose.id === set.poseId)) {
+      wanted = set.poseId;
+    } else {
+      wanted = selectedPose(model)?.id || poses[0]?.id || '';
     }
-    const wanted = set?.modelId === model?.id ? set?.poseId : undefined;
-    const fallback = selectedPose(model)?.id || poses[0]?.id || '';
-    poseSelect.value = poses.some((pose) => pose.id === wanted) ? wanted : fallback;
+    if (choice) {
+      choice.modelId = model?.id || '';
+      choice.poseId = wanted;
+    }
+
+    const signature = model
+      ? JSON.stringify([model.id, poses.map((pose) => [pose.id, pose.mediaUrl, pose.label, pose.customPrompt || ''])])
+      : '';
+    if (strip.dataset.signature !== signature) {
+      const listState = captureListState(strip);
+      strip.textContent = '';
+      for (const pose of poses) {
+        const item = el('div', 'pose-item');
+        const pick = el('button', 'pose-pick');
+        pick.type = 'button';
+        pick.dataset.poseId = pose.id;
+        pick.dataset.focusKey = `prebuy-pose:${model.id}:${pose.id}`;
+        pick.setAttribute('aria-pressed', String(pose.id === wanted));
+        const img = el('img');
+        img.src = pose.mediaUrl;
+        img.alt = '';
+        img.loading = 'lazy';
+        const caption = el('span', 'pose-label', pose.label);
+        if (pose.customPrompt) {
+          caption.title = pose.customPrompt;
+          pick.title = pose.customPrompt;
+        }
+        pick.append(img, caption);
+        pick.addEventListener('click', () => {
+          if (prebuyBusy || prebuyLocked(state.prebuySet)) return;
+          selectPrebuyPose(pose.id);
+        });
+        item.classList.toggle('selected', pose.id === wanted);
+        item.append(pick);
+        strip.append(item);
+      }
+      strip.dataset.signature = signature;
+      restoreListState(strip, listState);
+    }
+    markPrebuyPoseSelected(wanted);
+  }
+
+  function syncPrebuyPoseControls(model) {
+    const strip = $('prebuy-pose-strip');
+    const empty = $('prebuy-pose-empty');
+    const hasPoses = Boolean(model?.poses?.length > 0);
+    const disabled = prebuyLocked(state.prebuySet) || prebuyBusy || !hasPoses;
+    if (strip) {
+      strip.hidden = !hasPoses;
+      for (const button of strip.querySelectorAll('.pose-pick')) button.disabled = disabled;
+    }
+    if (empty) empty.hidden = hasPoses;
   }
 
   function fillPrebuyModels(set) {
     const select = $('prebuy-model');
     const models = prebuyModelChoices();
+    const choice = ensurePrebuyChoice(set);
     select.textContent = '';
     for (const model of models) {
       const option = document.createElement('option');
@@ -7789,8 +7881,13 @@
       option.textContent = model.name;
       select.append(option);
     }
-    const wanted = set?.modelId || state.personId || models[0]?.id || '';
-    select.value = models.some((model) => model.id === wanted) ? wanted : (models[0]?.id || '');
+    const hasModel = (id) => Boolean(id) && models.some((model) => model.id === id);
+    const wanted = [choice?.modelId, set?.modelId, state.personId, models[0]?.id].find(hasModel) || '';
+    select.value = wanted;
+    if (choice && choice.modelId !== wanted) {
+      choice.modelId = wanted;
+      choice.poseId = '';
+    }
     fillPrebuyPoses(set);
   }
 
@@ -7914,13 +8011,14 @@
     patternInput.disabled = locked || prebuyBusy;
 
     const modelSelect = $('prebuy-model');
-    const poseSelect = $('prebuy-pose');
-    if (document.activeElement !== modelSelect && document.activeElement !== poseSelect) {
+    const poseStrip = $('prebuy-pose-strip');
+    const focusInPoses = Boolean(poseStrip && document.activeElement && poseStrip.contains(document.activeElement));
+    if (document.activeElement !== modelSelect && !focusInPoses) {
       fillPrebuyModels(set);
     }
     const model = state.models.find((item) => item.id === modelSelect.value);
     modelSelect.disabled = locked || prebuyBusy || prebuyModelChoices().length === 0;
-    poseSelect.disabled = locked || prebuyBusy || !(model?.poses?.length > 0);
+    syncPrebuyPoseControls(model);
 
     const candidateImg = $('prebuy-candidate-img');
     candidateImg.src = thumbUrl(set.candidateUrl);
@@ -8247,6 +8345,11 @@
   const prebuyModelSelect = $('prebuy-model');
   if (prebuyModelSelect) {
     prebuyModelSelect.addEventListener('change', () => {
+      const choice = ensurePrebuyChoice();
+      if (choice) {
+        choice.modelId = prebuyModelSelect.value;
+        choice.poseId = '';
+      }
       fillPrebuyPoses(undefined);
     });
   }
@@ -8396,6 +8499,7 @@
     prebuyTryCandidateBtn.addEventListener('click', async () => {
       const set = state.prebuySet;
       if (!set || prebuyBusy) return;
+      const draft = readPrebuyDraft();
       setFormError('prebuy-error', '');
       prebuyBusy = true;
       prebuyBusyKind = 'render';
@@ -8406,8 +8510,8 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             candidateOnly: true,
-            modelId: $('prebuy-model').value || '',
-            poseId: $('prebuy-pose').value || '',
+            modelId: draft.modelId,
+            poseId: draft.poseId,
           }),
         });
         const data = await response.json().catch(() => ({}));
@@ -8430,7 +8534,10 @@
 
   // ---------- 历史结果 ----------
 
-  // ---------- 历史结果 ----------
+  const historyBatchDeleteBtn = $('history-batch-delete');
+  /** 正在提交单条删除的 runId（按钮禁用防重复点击）与批量删除锁。 */
+  const historyDeleting = new Set();
+  let historyBulkBusy = false;
 
   function historyStatusOf(item) {
     return item.status === 'succeeded' ? 'ok' : 'fail';
@@ -8460,6 +8567,7 @@
       });
       historyFiltersEl.append(chip);
     }
+    syncHistoryDeleteButton();
   }
 
   function renderHistory() {
@@ -8533,6 +8641,14 @@
           meta.append(ootdBtn);
         }
       }
+      const deleteBtn = el('button', 'history-delete', '删除');
+      deleteBtn.type = 'button';
+      deleteBtn.title = '删除这条历史记录（结果图和多拍画册也会一起删除）';
+      deleteBtn.disabled = historyDeleting.has(item.runId);
+      deleteBtn.addEventListener('click', () => {
+        void deleteHistoryItem(item);
+      });
+      meta.append(deleteBtn);
       card.append(meta);
       historyEl.append(card);
     }
@@ -8558,6 +8674,141 @@
   function syncHistoryToolbar() {
     const reset = $('history-reset');
     if (reset) reset.hidden = !hasHistoryFilter();
+    syncHistoryDeleteButton();
+  }
+
+  /** 把当前筛选（模特/日期/状态）写进查询参数；status 只在拉列表或批量删时带上。 */
+  function appendHistoryFilterParams(params, withStatus) {
+    if (state.historyPerson) params.set('person', state.historyPerson);
+    const from = historyDateToIso(state.historyFrom, false);
+    const to = historyDateToIso(state.historyTo, true);
+    if (from) params.set('from', from);
+    if (to) params.set('to', to);
+    if (withStatus) {
+      if (state.historyFilter === 'ok') params.set('status', 'succeeded');
+      else if (state.historyFilter === 'fail') params.set('status', 'failed');
+    }
+    return params;
+  }
+
+  /** 当前筛选（含成功/失败）命中的记录数：来自服务端总数，与批量删除/按钮条数一致。 */
+  function historyMatchCount() {
+    const counts = state.historyCounts ?? { all: 0, ok: 0, fail: 0 };
+    if (state.historyFilter === 'ok') return counts.ok;
+    if (state.historyFilter === 'fail') return counts.fail;
+    return counts.all;
+  }
+
+  /** 批量删除按钮：没设筛选条件时禁用；有筛选时显示命中的条数。 */
+  function syncHistoryDeleteButton() {
+    const btn = historyBatchDeleteBtn;
+    if (!btn) return;
+    const filtered = hasHistoryFilter();
+    const count = historyMatchCount();
+    btn.disabled = historyBulkBusy || !filtered || count <= 0;
+    btn.textContent = filtered ? `删除筛选结果（${count}）` : '删除筛选结果';
+    btn.title = filtered ? '删除当前筛选条件下的全部历史记录' : '先按模特、日期或成功/失败筛选，再批量删除';
+  }
+
+  /** 批量删除确认文案里的筛选范围。 */
+  function historyFilterSummary() {
+    const parts = [];
+    if (state.historyPerson) parts.push(`模特含“${state.historyPerson}”`);
+    if (state.historyFrom || state.historyTo) {
+      parts.push(`时间 ${state.historyFrom || '最早'} 至 ${state.historyTo || '今天'}`);
+    }
+    if (state.historyFilter === 'ok') parts.push('仅成功');
+    else if (state.historyFilter === 'fail') parts.push('仅失败');
+    return parts.join('、');
+  }
+
+  function setHistoryError(message) {
+    setFormError('history-error', message);
+  }
+
+  /** 删除成功后把结果区从被删记录上移开：换回剩余最近一张成功图，没有就收起。 */
+  function releaseResultFromDeletedRuns(runIds) {
+    if (!state.resultRunId || !runIds.includes(state.resultRunId)) return;
+    state.resultRunId = undefined;
+    resultOotd.hidden = true;
+    resultEl.hidden = true;
+    resultDownload.hidden = true;
+    resultDownload.removeAttribute('href');
+    resultImg.removeAttribute('src');
+    void restoreLatestResult();
+  }
+
+  /** 本地移掉已删记录并同步服务端返回的计数（传 null 表示计数未知，交给调用方重新拉取）。 */
+  function applyHistoryRemoval(runIds, counts) {
+    const removed = new Set(runIds);
+    state.history = state.history.filter((item) => !removed.has(item.runId));
+    if (counts) state.historyCounts = normalizeHistoryCounts(counts);
+    releaseResultFromDeletedRuns(runIds);
+    renderHistory();
+  }
+
+  /** 删除一条历史结果：结果图、记录文件以及由它生成的多拍画册都会一起删除。 */
+  async function deleteHistoryItem(item) {
+    if (historyDeleting.has(item.runId)) return;
+    const label = item.caseId || item.runId;
+    if (!window.confirm(`确定删除历史记录“${label}”？\n结果图和相关文件、以及由它生成的多拍画册都会一起从本机删除，删除后不可恢复。`)) return;
+    historyDeleting.add(item.runId);
+    setHistoryError('');
+    renderHistory();
+    try {
+      const query = appendHistoryFilterParams(new URLSearchParams(), false).toString();
+      const response = await apiFetch(`/api/history/${encodeURIComponent(item.runId)}${query ? `?${query}` : ''}`, {
+        method: 'DELETE',
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const error = new Error(data.error || `删除失败 HTTP ${response.status}`);
+        error.status = response.status;
+        throw error;
+      }
+      applyHistoryRemoval([item.runId], data.counts);
+      if (srStatus) srStatus.textContent = '已删除这条历史记录。';
+    } catch (error) {
+      if (error && error.status === 404) {
+        // 已经被删掉（别的标签页或保留期清理）：本地也移掉并重新同步列表。
+        applyHistoryRemoval([item.runId], null);
+        setHistoryError('这条记录已经不存在，列表已刷新。');
+        void loadHistory();
+      } else {
+        setHistoryError(`删除失败：${error instanceof Error ? error.message : String(error)}`);
+      }
+    } finally {
+      historyDeleting.delete(item.runId);
+      renderHistory();
+    }
+  }
+
+  /** 按当前筛选条件批量删除全部命中的历史结果（服务端跨分页删除）。 */
+  async function deleteHistoryMatching() {
+    if (historyBulkBusy || !hasHistoryFilter()) return;
+    const count = historyMatchCount();
+    if (count <= 0) return;
+    const summary = historyFilterSummary();
+    if (!window.confirm(`确定删除${summary ? `${summary}的 ` : ''}${count} 条历史记录？\n结果图和相关文件、以及由它们生成的多拍画册都会一起从本机删除，删除后不可恢复。`)) return;
+    historyBulkBusy = true;
+    setHistoryError('');
+    syncHistoryDeleteButton();
+    try {
+      const params = appendHistoryFilterParams(new URLSearchParams(), true);
+      const response = await apiFetch(`/api/history?${params.toString()}`, { method: 'DELETE' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `删除失败 HTTP ${response.status}`);
+      state.historyCounts = normalizeHistoryCounts(data.counts);
+      await loadHistory();
+      const deletedRunIds = Array.isArray(data.deletedRunIds) ? data.deletedRunIds : [];
+      releaseResultFromDeletedRuns(deletedRunIds);
+      if (srStatus) srStatus.textContent = `已删除 ${Number(data.deleted) || 0} 条历史记录。`;
+    } catch (error) {
+      setHistoryError(`删除失败：${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      historyBulkBusy = false;
+      syncHistoryDeleteButton();
+    }
   }
 
   /** 服务端返回的 { all, ok, fail }；缺失或异常时归零。 */
@@ -8576,13 +8827,7 @@
     const params = new URLSearchParams();
     params.set('limit', String(HISTORY_PAGE_SIZE));
     // 模特与时间范围交给服务端过滤，保证总数与分页都基于全部记录。
-    if (state.historyPerson) params.set('person', state.historyPerson);
-    const from = historyDateToIso(state.historyFrom, false);
-    const to = historyDateToIso(state.historyTo, true);
-    if (from) params.set('from', from);
-    if (to) params.set('to', to);
-    if (state.historyFilter === 'ok') params.set('status', 'succeeded');
-    else if (state.historyFilter === 'fail') params.set('status', 'failed');
+    appendHistoryFilterParams(params, true);
     if (append) {
       const last = state.history[state.history.length - 1];
       if (last) {
@@ -8670,6 +8915,12 @@
   if (historyMoreBtn) {
     historyMoreBtn.addEventListener('click', () => {
       void loadHistory(true);
+    });
+  }
+
+  if (historyBatchDeleteBtn) {
+    historyBatchDeleteBtn.addEventListener('click', () => {
+      void deleteHistoryMatching();
     });
   }
 
