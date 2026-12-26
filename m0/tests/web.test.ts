@@ -4424,18 +4424,25 @@ test('OOTD creates a draft, plans four shots, renders the selected subset and se
     assert.equal(shot.status, 200);
     assert.equal(shot.headers.get('content-type'), 'image/jpeg');
 
-    const card = await fetch(`${base}/media/lookset/${setId}/card`);
-    assert.equal(card.status, 200);
-    assert.equal(card.headers.get('content-type'), 'image/png');
-    assert.equal(card.headers.get('content-disposition'), null);
-    const cardBytes = Buffer.from(await card.arrayBuffer());
-    assert.ok(cardBytes.length > 0);
-    assert.ok(existsSync(join(dir, 'sets', setId, 'card-v3.png')));
+    const cardPreview = await fetch(`${base}/media/lookset/${setId}/card`);
+    assert.equal(cardPreview.status, 200);
+    assert.equal(cardPreview.headers.get('content-type'), 'image/jpeg');
+    assert.equal(cardPreview.headers.get('cache-control'), 'private, no-store');
+    assert.equal(cardPreview.headers.get('content-disposition'), null);
+    const cardPreviewBytes = Buffer.from(await cardPreview.arrayBuffer());
+    assert.equal((await sharp(cardPreviewBytes).metadata()).width, 640);
+    const cardPath = join(dir, 'sets', setId, 'card-v3.png');
+    assert.ok(existsSync(cardPath));
+    assert.ok(existsSync(join(dir, 'sets', setId, 'card-v3.png.thumb-640.jpg')));
+    const cardOriginalBytes = readFileSync(cardPath);
+    assert.ok(!cardPreviewBytes.equals(cardOriginalBytes));
 
     const download = await fetch(`${base}/media/lookset/${setId}/card?download=1`);
     assert.equal(download.status, 200);
+    assert.equal(download.headers.get('content-type'), 'image/png');
     assert.equal(download.headers.get('content-disposition'), `attachment; filename="ootd-${setId}.png"`);
-    assert.deepEqual(Buffer.from(await download.arrayBuffer()), cardBytes);
+    assert.match(String(download.headers.get('cache-control')), /no-store/);
+    assert.deepEqual(Buffer.from(await download.arrayBuffer()), cardOriginalBytes);
 
     const cardThumb = await fetch(`${base}/media/lookset/${setId}/card?w=640`);
     assert.equal(cardThumb.status, 200);
@@ -4443,8 +4450,8 @@ test('OOTD creates a draft, plans four shots, renders the selected subset and se
     assert.equal(cardThumb.headers.get('cache-control'), 'private, max-age=2592000, immutable');
     const cardThumbBytes = Buffer.from(await cardThumb.arrayBuffer());
     assert.equal((await sharp(cardThumbBytes).metadata()).width, 640);
-    assert.ok(!cardThumbBytes.equals(cardBytes));
-    assert.ok(existsSync(join(dir, 'sets', setId, 'card-v3.png.thumb-640.jpg')));
+    assert.deepEqual(cardThumbBytes, cardPreviewBytes);
+    assert.ok(!cardThumbBytes.equals(cardOriginalBytes));
     const cardThumbAgain = await fetch(`${base}/media/lookset/${setId}/card?w=640`);
     assert.deepEqual(Buffer.from(await cardThumbAgain.arrayBuffer()), cardThumbBytes);
 
@@ -4453,12 +4460,21 @@ test('OOTD creates a draft, plans four shots, renders the selected subset and se
     assert.equal(cardLightbox.headers.get('content-type'), 'image/jpeg');
     assert.equal((await sharp(Buffer.from(await cardLightbox.arrayBuffer())).metadata()).width, 1024);
 
+    const cardPlan = await fetch(`${base}/media/lookset/${setId}/card-plan`);
+    assert.equal(cardPlan.status, 200);
+    assert.equal(cardPlan.headers.get('content-type'), 'image/jpeg');
+    assert.equal(cardPlan.headers.get('cache-control'), 'private, no-store');
+    assert.deepEqual(Buffer.from(await cardPlan.arrayBuffer()), cardPreviewBytes);
+
     const downloadWithWidth = await fetch(`${base}/media/lookset/${setId}/card?download=1&w=640`);
     assert.equal(downloadWithWidth.status, 200);
     assert.equal(downloadWithWidth.headers.get('content-disposition'), `attachment; filename="ootd-${setId}.png"`);
     assert.match(String(downloadWithWidth.headers.get('cache-control')), /no-store/);
-    assert.deepEqual(Buffer.from(await downloadWithWidth.arrayBuffer()), cardBytes);
+    assert.deepEqual(Buffer.from(await downloadWithWidth.arrayBuffer()), cardOriginalBytes);
     assert.equal((await fetch(`${base}/media/lookset/${setId}/card?w=123`)).status, 400);
+    const downloadBadWidth = await fetch(`${base}/media/lookset/${setId}/card?download=1&w=123`);
+    assert.equal(downloadBadWidth.status, 200);
+    assert.deepEqual(Buffer.from(await downloadBadWidth.arrayBuffer()), cardOriginalBytes);
 
     assert.equal((await fetch(`${base}/media/lookset/${setId}/..%2Fmanifest`)).status, 404);
     assert.equal((await fetch(`${base}/media/lookset/${setId}/candidate`)).status, 404);
@@ -4695,10 +4711,18 @@ test('legacy OOTD sets keep the old fixed-scene flow, card cache and retry', asy
     assert.equal(done.job.status, 'succeeded');
     assert.deepEqual(calls, ['cafe']);
     assert.deepEqual(done.shots.map((shot: any) => shot.status), ['succeeded', 'succeeded', 'succeeded']);
-    const card = await fetch(`${base}/media/lookset/${created.id}/card`);
-    assert.equal(card.status, 200);
-    const cardBytes = Buffer.from(await card.arrayBuffer());
-    assert.ok(existsSync(join(dir, 'sets', created.id, 'card-v2.png')));
+    const cardPreview = await fetch(`${base}/media/lookset/${created.id}/card`);
+    assert.equal(cardPreview.status, 200);
+    assert.equal(cardPreview.headers.get('content-type'), 'image/jpeg');
+    assert.equal(cardPreview.headers.get('cache-control'), 'private, no-store');
+    assert.equal(cardPreview.headers.get('content-disposition'), null);
+    const cardPreviewBytes = Buffer.from(await cardPreview.arrayBuffer());
+    assert.equal((await sharp(cardPreviewBytes).metadata()).width, 640);
+    const cardPath = join(dir, 'sets', created.id, 'card-v2.png');
+    assert.ok(existsSync(cardPath));
+    assert.ok(existsSync(join(dir, 'sets', created.id, 'card-v2.png.thumb-640.jpg')));
+    const cardOriginalBytes = readFileSync(cardPath);
+    assert.ok(!cardPreviewBytes.equals(cardOriginalBytes));
     assert.equal(existsSync(join(dir, 'sets', created.id, 'card-v3.png')), false);
     const legacyThumb = await fetch(`${base}/media/lookset/${created.id}/card?w=320`);
     assert.equal(legacyThumb.status, 200);
@@ -4708,7 +4732,7 @@ test('legacy OOTD sets keep the old fixed-scene flow, card cache and retry', asy
     const legacyDownload = await fetch(`${base}/media/lookset/${created.id}/card?download=1&w=320`);
     assert.equal(legacyDownload.status, 200);
     assert.match(String(legacyDownload.headers.get('content-disposition')), /^attachment/);
-    assert.deepEqual(Buffer.from(await legacyDownload.arrayBuffer()), cardBytes);
+    assert.deepEqual(Buffer.from(await legacyDownload.arrayBuffer()), cardOriginalBytes);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });

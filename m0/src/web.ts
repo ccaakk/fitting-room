@@ -1630,20 +1630,26 @@ function readThumbWidth(res: ServerResponse, url: URL): number | undefined | nul
 /**
  * 发送图片：列表请求带 ?w= 时优先发磁盘缓存的缩略图（浏览器可长缓存），
  * 下载或缩略图生成失败时回退原图。
+ * defaultWidth 只用于没有 w 的默认展示地址：内容可能随原图更新而变化，所以不能长缓存。
  */
 async function sendImageWithOptionalThumb(
   res: ServerResponse,
   sourcePath: string,
   url: URL,
-  options: { download?: boolean; downloadFilename?: string } = {},
+  options: { download?: boolean; downloadFilename?: string; defaultWidth?: number } = {},
 ): Promise<void> {
   if (!options.download) {
-    const width = readThumbWidth(res, url);
-    if (width === null) return;
+    const explicitWidth = readThumbWidth(res, url);
+    if (explicitWidth === null) return;
+    const width = explicitWidth ?? options.defaultWidth;
     if (width !== undefined) {
       const thumbPath = await ensureThumb(sourcePath, width);
       if (thumbPath) {
-        sendFile(res, thumbPath, { cacheControl: THUMB_CACHE_CONTROL });
+        sendFile(
+          res,
+          thumbPath,
+          explicitWidth !== undefined ? { cacheControl: THUMB_CACHE_CONTROL } : { noStore: true },
+        );
         return;
       }
     }
@@ -3115,6 +3121,9 @@ function handleLookSetGet(res: ServerResponse, setId: string, deps: ServerDeps):
   sendJson(res, 200, { set: lookSetPayload(set, store, deps), budget: budgetOf(deps) });
 }
 
+/** 画册默认展示缩略图宽度（与页面内联预览一致）；灯箱会显式请求 1024。 */
+const OOTD_CARD_DEFAULT_WIDTH = 640;
+
 /** 画册按需合成并缓存；旧数据用旧四格模板，新数据按选中方案动态排版。 */
 async function serveOotdCard(
   res: ServerResponse,
@@ -3171,6 +3180,7 @@ async function serveOotdCard(
     await sendImageWithOptionalThumb(res, cardPath, url, {
       download,
       downloadFilename: `ootd-${set.id}.png`,
+      defaultWidth: OOTD_CARD_DEFAULT_WIDTH,
     });
     return;
   }
@@ -3198,6 +3208,7 @@ async function serveOotdCard(
   await sendImageWithOptionalThumb(res, cardPath, url, {
     download,
     downloadFilename: `ootd-${set.id}.png`,
+    defaultWidth: OOTD_CARD_DEFAULT_WIDTH,
   });
 }
 
@@ -3754,7 +3765,12 @@ async function serveLookSetMedia(
     sendText(res, 404, '图片不存在');
     return;
   }
-  await sendImageWithOptionalThumb(res, store.slotPath(setId, slot), url);
+  await sendImageWithOptionalThumb(
+    res,
+    store.slotPath(setId, slot),
+    url,
+    slot === 'card-plan' ? { defaultWidth: OOTD_CARD_DEFAULT_WIDTH } : {},
+  );
 }
 
 /** 任务按 owner 隔离：托管模式每个用户一份，本地模式共用 local。 */

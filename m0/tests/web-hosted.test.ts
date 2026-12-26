@@ -2650,8 +2650,14 @@ test('hosted OOTD sets and media are isolated per user and quota is preflighted'
 
     const ownCard = await call(ctx.port, 'GET', `/media/lookset/${setId}/card?download=1`, { cookie: aliceCookie });
     assert.equal(ownCard.status, 200);
+    assert.equal(ownCard.headers['content-type'], 'image/png');
     assert.equal(ownCard.headers['content-disposition'], `attachment; filename="ootd-${setId}.png"`);
     assert.match(String(ownCard.headers['cache-control']), /no-store/);
+    const ownCardPreview = await call(ctx.port, 'GET', `/media/lookset/${setId}/card`, { cookie: aliceCookie });
+    assert.equal(ownCardPreview.status, 200);
+    assert.equal(ownCardPreview.headers['content-type'], 'image/jpeg');
+    assert.equal(ownCardPreview.headers['cache-control'], 'private, no-store');
+    assert.equal(ownCardPreview.headers['content-disposition'], undefined);
     const ownCardThumb = await call(ctx.port, 'GET', `/media/lookset/${setId}/card?w=640`, { cookie: aliceCookie });
     assert.equal(ownCardThumb.status, 200);
     assert.equal(ownCardThumb.headers['content-type'], 'image/jpeg');
