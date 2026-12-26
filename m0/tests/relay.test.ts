@@ -26,6 +26,7 @@ import {
   sanitizeRelayRequest,
   sniffImageMime,
   toDataUrl,
+  TRYON_COSTUME_HANDS_LINE,
 } from '../src/providers/relay-media.ts';
 import type { TestCase } from '../src/types.ts';
 import type { AppConfig, RelayConfig } from '../src/config.ts';
@@ -577,6 +578,16 @@ test('costume replaces the outfit and hair with costume wording and releases the
     single,
     /Image 2: a costume in "红色"\. Replace the person's outfit and hair with this costume — clothing, footwear, socks, headwear, jewelry, scarf, tie and the wig\/hairstyle shown in its reference image\. Keep the person's body natural and unchanged\. Keep every part of the look shown in its reference image — do not drop its lower-body garments, legwear, shoes, headwear or hair\./,
   );
+  // 整套参考图是无人穿着的整套单品图：只取整套，人物头/手臂/手来自 Image 1。
+  assert.match(single, /The costume reference photo is an outfit-only photo with no person, head, hands or body; the person's head, arms and hands come from Image 1\./);
+  // 手臂和双手来自 Image 1，不能被裙摆/荷叶边/袖子/披风盖住或吞掉；放在锁脸后缀前，靠近末尾提高权重。
+  assert.ok(single.includes(TRYON_COSTUME_HANDS_LINE));
+  assert.match(single, /Hands and arms come from Image 1 only/);
+  assert.match(single, /all five fingers/);
+  assert.match(single, /never cover, hide, crop, clip, shorten, duplicate or merge the hands or fingers/);
+  assert.match(single, /never let an arm end in a ruffle, hem, cuff or sleeve without the hand visible/);
+  assert.ok(single.indexOf(TRYON_COSTUME_HANDS_LINE) > single.indexOf('Keep the same real body'));
+  assert.ok(single.indexOf(TRYON_COSTUME_HANDS_LINE) < single.indexOf('Hairstyle and hair colour follow the costume reference image'));
   assert.doesNotMatch(single, /this dress/);
   assert.doesNotMatch(single, /legs and footwear visible/);
   // 发型跟随整套参考图，脸仍锁死。
@@ -599,6 +610,8 @@ test('costume replaces the outfit and hair with costume wording and releases the
     withBag,
     /Image 2: a costume in "红色"\. Replace the person's outfit and hair with this costume — clothing, footwear, socks, headwear, jewelry, scarf, tie and the wig\/hairstyle shown in its reference image\. Keep the person's body natural and unchanged\. Keep every part of the look shown in its reference image — do not drop its lower-body garments, legwear, shoes, headwear or hair\. Keep any bag or glasses that are applied from their own reference images\./,
   );
+  assert.match(withBag, /The costume reference photo is an outfit-only photo with no person, head, hands or body; the person's head, arms and hands come from Image 1\./);
+  assert.ok(withBag.includes(TRYON_COSTUME_HANDS_LINE));
   assert.doesNotMatch(withBag, /Replace the person's entire outfit with this dress/);
   assert.doesNotMatch(withBag, /this dress/);
 
@@ -609,6 +622,8 @@ test('costume replaces the outfit and hair with costume wording and releases the
   assert.match(dress, /Replace the person's entire outfit with this dress/);
   assert.doesNotMatch(dress, /Hairstyle and hair colour follow the costume/);
   assert.match(dress, /expression and hairstyle exactly as in Image 1/);
+  assert.doesNotMatch(dress, /Hands and arms come from Image 1 only/);
+  assert.doesNotMatch(dress, /outfit-only photo/);
 });
 
 test('costume with old shape attributes gets no blueprint and no shape text in try-on', async () => {

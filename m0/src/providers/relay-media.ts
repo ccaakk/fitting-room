@@ -560,7 +560,7 @@ function describeGarmentBase(
     const keepAccessories = separateAccessoriesSelected
       ? ' Keep any bag or glasses that are applied from their own reference images.'
       : '';
-    return `Image ${imageNo}: ${detail ?? 'a costume'}. Replace the person's outfit and hair with this costume — clothing, footwear, socks, headwear, jewelry, scarf, tie and the wig/hairstyle shown in its reference image. Keep the person's body natural and unchanged. Keep every part of the look shown in its reference image — do not drop its lower-body garments, legwear, shoes, headwear or hair.${keepAccessories}`;
+    return `Image ${imageNo}: ${detail ?? 'a costume'}. Replace the person's outfit and hair with this costume — clothing, footwear, socks, headwear, jewelry, scarf, tie and the wig/hairstyle shown in its reference image. Keep the person's body natural and unchanged. Keep every part of the look shown in its reference image — do not drop its lower-body garments, legwear, shoes, headwear or hair.${keepAccessories} The costume reference photo is an outfit-only photo with no person, head, hands or body; the person's head, arms and hands come from Image 1.`;
   }
   if (has('dresses')) {
     // 同时选了鞋时，鞋由自己的参考图应用；选了袜子但没选鞋时不穿鞋，不能再要求保留原来的鞋。
@@ -699,6 +699,10 @@ export const TRYON_EDIT_SCOPE_LINE =
 /** 整套造型的试衣范围：头发不锁，假发/发型是整套造型的一部分。 */
 export const TRYON_EDIT_SCOPE_COSTUME_LINE =
   "This is a clothing edit, not a face edit: treat the person's face as a locked, read-only region. Do not redraw, reshape, beautify or restyle the face while fitting the costume; the costume's wig or hairstyle is part of the costume and comes from its reference image.";
+
+/** 整套造型参考图是无人穿着的整套单品图（没有头、手和身体）：手臂和双手只来自 Image 1，不能被裙摆/荷叶边/袖子/披风盖住或吞掉。 */
+export const TRYON_COSTUME_HANDS_LINE =
+  "Hands and arms come from Image 1 only: the costume reference photo shows the outfit on its own, with no person, head, hands or body — take only the costume from it. Keep both arms, wrists, hands and fingers in the same positions as in Image 1, fully visible and separate from the costume: where a hand is visible in Image 1, it must stay fully visible in the result with a natural wrist and all five fingers. Draw the costume's skirt, hem, ruffles, tiers, sleeves, cuffs, cape, wings and other parts around the hands — never over them: never cover, hide, crop, clip, shorten, duplicate or merge the hands or fingers into the fabric, and never let an arm end in a ruffle, hem, cuff or sleeve without the hand visible.";
 
 /** 全身照里脸很小，明确要求逐项复制而不是生成一张通用脸。 */
 export const TRYON_SMALL_FACE_LINE =
@@ -995,6 +999,7 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
     ...carryBlock,
     tryonSmallFaceLine(identityImageNo),
     bodyLine,
+    ...(costumeSelected ? [TRYON_COSTUME_HANDS_LINE] : []),
     faceLine,
     sceneLock,
   ].join('\n');
@@ -1052,7 +1057,7 @@ function continuationGarmentLine(
     const keepAccessories = separateAccessoriesSelected
       ? ' Keep any bag or glasses that are applied from their own reference images.'
       : '';
-    return `Image ${imageNo}: ${detail ?? 'a costume'}. Replace the clothing, accessories and hair currently worn in Image 1 with this costume — including its footwear, headwear, jewelry and wig/hairstyle — and do not keep the previously worn accessories. Keep every part of the look shown in its reference image — do not drop its lower-body garments, legwear, shoes, headwear or hair.${keepAccessories}`;
+    return `Image ${imageNo}: ${detail ?? 'a costume'}. Replace the clothing, accessories and hair currently worn in Image 1 with this costume — including its footwear, headwear, jewelry and wig/hairstyle — and do not keep the previously worn accessories. Keep every part of the look shown in its reference image — do not drop its lower-body garments, legwear, shoes, headwear or hair.${keepAccessories} The costume reference photo is an outfit-only photo with no person, head, hands or body; the person's head, arms and hands come from Image 1.`;
   }
   if (has('dresses')) {
     const keepLegs = footwear === 'selected'
@@ -1323,6 +1328,7 @@ export function buildRelayContinuationPrompt(
     ...carryBlock,
     tryonSmallFaceLine(identityImageNo),
     bodyLine,
+    ...(costumeSelected ? [TRYON_COSTUME_HANDS_LINE] : []),
     faceLine,
     [
       'SCENE, POSE AND EXISTING OUTFIT LOCK — HIGHEST PRIORITY.',

@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   buildRelayContinuationPrompt,
   prepareRelayStageShape,
+  TRYON_COSTUME_HANDS_LINE,
 } from '../src/providers/relay-media.ts';
 import type { Category, TestCase } from '../src/types.ts';
 
@@ -200,12 +201,29 @@ test('continuation prompt replaces the outfit and hair with a costume using cost
     prompt,
     /Image 2: a costume in "红色"\. Replace the clothing, accessories and hair currently worn in Image 1 with this costume — including its footwear, headwear, jewelry and wig\/hairstyle — and do not keep the previously worn accessories\. Keep every part of the look shown in its reference image — do not drop its lower-body garments, legwear, shoes, headwear or hair\./,
   );
+  // 整套参考图没有人物/手：人物头、手臂和手来自 Image 1，手不能被裙摆等盖住或吞掉。
+  assert.match(prompt, /The costume reference photo is an outfit-only photo with no person, head, hands or body; the person's head, arms and hands come from Image 1\./);
+  assert.ok(prompt.includes(TRYON_COSTUME_HANDS_LINE));
+  assert.match(prompt, /Hands and arms come from Image 1 only/);
+  assert.match(prompt, /all five fingers/);
   assert.doesNotMatch(prompt, /with this dress/);
   // 续接的整套造型同样放开原发型，只锁脸。
   assert.match(prompt, /Hairstyle and hair colour follow the costume reference image, not Image 3\./);
   assert.doesNotMatch(prompt, /expression and hairstyle exactly as in Image 3/);
   assert.match(prompt, /the hairstyle, hair colour and any wig come from the costume reference image/);
   assert.match(prompt, /while fitting the costume; the costume's wig or hairstyle is part of the costume/);
+
+  // 非整套续接不加手部保护句。
+  const topOnly = makeCase([garment('tops', 'a white shirt')]);
+  const topPrompt = buildRelayContinuationPrompt(topOnly, undefined, {
+    priorGarmentCount: 1,
+    priorUpperCount: 1,
+    priorLegwearCount: 0,
+    priorShoeCount: 0,
+    priorCategories: ['bottoms'],
+  });
+  assert.doesNotMatch(topPrompt, /Hands and arms come from Image 1 only/);
+  assert.doesNotMatch(topPrompt, /outfit-only photo/);
 });
 
 test('continuation prompt with a headshot identity reference keeps the pose and body on Image 1', () => {
