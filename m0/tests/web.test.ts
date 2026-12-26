@@ -4344,7 +4344,7 @@ test('OOTD create is idempotent, generates three scenes and serves a downloadabl
     assert.equal(card.headers.get('content-disposition'), null);
     const cardBytes = Buffer.from(await card.arrayBuffer());
     assert.ok(cardBytes.length > 0);
-    assert.ok(existsSync(join(dir, 'sets', setId, 'card.png')));
+    assert.ok(existsSync(join(dir, 'sets', setId, 'card-v2.png')));
 
     const download = await fetch(`${base}/media/lookset/${setId}/card?download=1`);
     assert.equal(download.status, 200);
@@ -4882,6 +4882,173 @@ test('prebuy render reuses the candidate image, retries only failed looks and bl
     assert.match(stale.json.error, /衣柜/);
     assert.equal(executed.length, 4);
   } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('OOTD requests all three scenes concurrently', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-ootd-concurrent-'));
+  const runsDir = join(dir, 'runs');
+  const sourceRunId = 'ootd-source-concurrent';
+  mkdirSync(join(runsDir, sourceRunId), { recursive: true });
+  const sourcePath = join(runsDir, sourceRunId, 'result.jpg');
+  writeFileSync(sourcePath, await ootdTestJpeg(60, 90, '#222222'));
+  const sets = new LookSetStore(join(dir, 'sets'));
+  const started: string[] = [];
+  let releaseAll!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseAll = resolve;
+  });
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    runsDir,
+    lookSets: sets,
+    listRuns: () => [ootdSourceRecord(sourceRunId, sourcePath)],
+    refreshReport: () => undefined,
+    generateOotdShot: async (input) => {
+      started.push(input.scene.id);
+      await gate;
+      return ootdShotOutcome(input.scene.id, input.sourceRunId, await ootdTestJpeg(60, 90, '#00aa00'));
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const created = await jsonRequest(port, 'POST', '/api/looksets/ootd', { sourceRunId });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    const setId: string = created.json.set.id;
+    // 第一张还没返回时，三张都必须已经发起请求（并发而不是串行）。
+    const deadline = Date.now() + 1000;
+    while (started.length < 3 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.deepEqual(started, ['street', 'cafe', 'studio']);
+    releaseAll();
+    const done = await waitLookSet(port, setId);
+    assert.equal(done.job.status, 'succeeded');
+    assert.deepEqual(done.shots.map((shot: any) => shot.status), ['succeeded', 'succeeded', 'succeeded']);
+  } finally {
+    releaseAll();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('prebuy render requests all pending looks concurrently', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-prebuy-concurrent-'));
+  const runsDir = join(dir, 'runs');
+  const models = new ModelStore(join(dir, 'models'), ASSETS, null);
+  const model = models.get('modelFemale')!;
+  const pose = model.poses[0]!;
+  const wardrobe = new WardrobeStore(join(dir, 'wardrobe'));
+  const jeans = await wardrobe.add({ subcategory: 'jeans', brand: 'Levi' }, { front: await tinyJpeg() });
+  const sneakers = await wardrobe.add({ subcategory: 'sneakers', brand: 'Nike' }, { front: await tinyJpeg() });
+  const cap = await wardrobe.add({ subcategory: 'cap', brand: 'NewEra' }, { front: await tinyJpeg() });
+  const sets = new LookSetStore(join(dir, 'sets'));
+  const proposals = [
+    {
+      id: 'proposal-1',
+      title: '基础',
+      reason: '日常',
+      source: 'model' as const,
+      items: [
+        { itemId: jeans.id, variantId: 'main' },
+        { itemId: sneakers.id, variantId: 'main' },
+      ],
+    },
+    {
+      id: 'proposal-2',
+      title: '配饰',
+      reason: '点睛',
+      source: 'rules' as const,
+      items: [
+        { itemId: jeans.id, variantId: 'main' },
+        { itemId: sneakers.id, variantId: 'main' },
+        { itemId: cap.id, variantId: 'main' },
+      ],
+    },
+    {
+      id: 'proposal-3',
+      title: '帽衫',
+      reason: '休闲',
+      source: 'rules' as const,
+      items: [
+        { itemId: jeans.id, variantId: 'main' },
+        { itemId: cap.id, variantId: 'main' },
+        { itemId: sneakers.id, variantId: 'main' },
+      ],
+    },
+  ];
+  const started: string[] = [];
+  let releaseAll!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseAll = resolve;
+  });
+  let runCounter = 0;
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models,
+    wardrobe,
+    lookSets: sets,
+    runsDir,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    recognizeCandidate: async () => ({
+      candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', pattern: '纯色', source: 'vision' },
+    }),
+    proposePrebuy: async () => ({ proposals }),
+    execute: async (plan) => {
+      runCounter += 1;
+      const runId = `prebuy-concurrent-run-${runCounter}`;
+      started.push(plan.testCase.id);
+      await gate;
+      const runDir = join(runsDir, runId);
+      mkdirSync(runDir, { recursive: true });
+      const resultFile = join(runDir, 'result.png');
+      writeFileSync(resultFile, await tinyJpeg('#00aa00'));
+      return {
+        kind: 'tryon',
+        runId,
+        caseId: plan.testCase.id,
+        provider: 'relay',
+        mode: 'single',
+        startedAt: '2026-12-25T00:00:00.000Z',
+        finishedAt: '2026-12-25T00:00:10.000Z',
+        durationMs: 10_000,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        resultFile,
+        estimatedSummary: '买前试搭',
+      };
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const created = await jsonRequest(port, 'POST', '/api/looksets/prebuy', { dataUrl: await jpegDataUrl('#ffffff') });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    const setId: string = created.json.set.id;
+    assert.equal((await jsonRequest(port, 'POST', `/api/looksets/${setId}/proposals`)).status, 200);
+    const rendered = await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, {
+      modelId: model.id,
+      poseId: pose.id,
+    });
+    assert.equal(rendered.status, 200, JSON.stringify(rendered.json));
+    // 第一套还没返回时，三套都必须已经发起请求（并发而不是串行）。
+    const deadline = Date.now() + 1000;
+    while (started.length < 3 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(started.length, 3);
+    releaseAll();
+    const done = await waitLookSet(port, setId);
+    assert.equal(done.job.status, 'succeeded');
+    assert.deepEqual(done.looks.map((look: any) => look.status), ['succeeded', 'succeeded', 'succeeded']);
+  } finally {
+    releaseAll();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
   }

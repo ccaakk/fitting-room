@@ -147,7 +147,7 @@
         <div class="prebuy-entry">
           <div class="prebuy-entry-text">
             <strong>买前试搭</strong>
-            <p class="hint">看中一件还没买的衣服？上传图片，自动识别品类和颜色，从你的衣柜配出 3 套完整搭配并试穿；候选衣服只用于本次，不存入衣柜。</p>
+            <p class="hint">看中一件还没买的衣服？选择图片后点“开始识别”，自动识别品类和颜色，从你的衣柜配出 3 套完整搭配并试穿；候选衣服只用于本次，不存入衣柜。</p>
           </div>
           <button type="button" id="prebuy-open" class="ghost small">开始买前试搭</button>
         </div>
@@ -573,17 +573,20 @@
         <h2 id="prebuy-title">买前试搭</h2>
         <button type="button" class="ghost" data-close="prebuy-modal">关闭</button>
       </div>
-      <p class="hint">上传一件还没买的衣服，自动识别品类和颜色，再从“我的衣柜”（永久衣柜，不含临时衣柜）里配出 3 套完整搭配并试穿。候选衣服只用于本次试搭，不会存入衣柜；关闭弹窗不会中断后台试衣，重新打开可继续查看。</p>
+      <p class="hint">选择一件还没买的衣服图片，点“开始识别”后自动识别品类和颜色，再从“我的衣柜”（永久衣柜，不含临时衣柜）里配出 3 套完整搭配并试穿。候选衣服只用于本次试搭，不会存入衣柜；关闭弹窗不会中断后台试衣，重新打开可继续查看。</p>
       <div class="prebuy-source">
         <label class="upload-btn">
           <input type="file" id="prebuy-file" accept="image/jpeg,image/png,image/webp" hidden />
           选择候选衣服图
         </label>
+        <button type="button" id="prebuy-recognize" class="primary small" disabled>开始识别</button>
         <button type="button" id="prebuy-new" class="ghost small" hidden>换一件</button>
         <span id="prebuy-file-name" class="muted"></span>
       </div>
+      <div id="prebuy-preview" class="prebuy-preview" hidden></div>
+      <p id="prebuy-recognize-status" class="hint prebuy-recognize-status" role="status" aria-live="polite" hidden></p>
       <div id="prebuy-error" class="error" role="alert" hidden></div>
-      <div id="prebuy-empty" class="prebuy-empty hint">还没有进行中的买前试搭，先上传一张候选衣服图片。</div>
+      <div id="prebuy-empty" class="prebuy-empty hint">先选择候选衣服图片，再点“开始识别”。</div>
       <div id="prebuy-body" hidden>
         <div class="prebuy-summary">
           <div class="prebuy-candidate">

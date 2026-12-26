@@ -7261,6 +7261,69 @@
   let prebuyPollTimer = null;
   let prebuyBusy = false;
   let prebuyBusyKind = '';
+  /** 待识别的候选衣服本地草稿 { dataUrl, filename, startedAt }；点“开始识别”才上传。 */
+  let prebuyDraft;
+  let prebuyDraftSeq = 0;
+  let prebuyRecognizeTicker = null;
+
+  function stopPrebuyRecognizeTicker() {
+    if (prebuyRecognizeTicker) clearInterval(prebuyRecognizeTicker);
+    prebuyRecognizeTicker = null;
+  }
+
+  function prebuyRecognizeStatusText() {
+    const seconds = Math.max(0, Math.floor((Date.now() - (prebuyDraft?.startedAt || Date.now())) / 1000));
+    return `正在识别候选衣服，已等待 ${seconds} 秒…`;
+  }
+
+  /** 只更新“开始识别”下方的计时状态，供识别中每秒刷新。 */
+  function renderPrebuyRecognizeStatus() {
+    const statusEl = $('prebuy-recognize-status');
+    if (!statusEl) return;
+    statusEl.textContent = '';
+    if (!(prebuyBusy && prebuyBusyKind === 'recognize')) {
+      statusEl.hidden = true;
+      return;
+    }
+    const spinner = el('span', 'spinner inline');
+    spinner.setAttribute('aria-hidden', 'true');
+    statusEl.append(spinner, el('span', null, prebuyRecognizeStatusText()));
+    statusEl.hidden = false;
+  }
+
+  function startPrebuyRecognizeTicker() {
+    stopPrebuyRecognizeTicker();
+    prebuyRecognizeTicker = setInterval(() => {
+      renderPrebuyRecognizeStatus();
+    }, 1000);
+  }
+
+  /** 候选衣服本地预览与“开始识别”按钮，风格对齐照片导入；每次重渲染都要调用，不能只靠 DOM 状态。 */
+  function renderPrebuyDraft() {
+    const preview = $('prebuy-preview');
+    const nameEl = $('prebuy-file-name');
+    const recognizeBtn = $('prebuy-recognize');
+    const fileInput = $('prebuy-file');
+    const recognizing = prebuyBusy && prebuyBusyKind === 'recognize';
+    if (preview) {
+      preview.textContent = '';
+      preview.hidden = !prebuyDraft;
+      if (prebuyDraft) {
+        const img = el('img');
+        img.src = prebuyDraft.dataUrl;
+        img.alt = '候选衣服预览';
+        preview.append(img);
+      }
+    }
+    if (nameEl) nameEl.textContent = prebuyDraft?.filename || '';
+    if (recognizeBtn) {
+      recognizeBtn.disabled = prebuyBusy || !prebuyDraft;
+      recognizeBtn.textContent = recognizing ? '识别中…' : '开始识别';
+      recognizeBtn.classList.toggle('is-loading', recognizing);
+    }
+    if (fileInput) fileInput.disabled = prebuyBusy;
+    renderPrebuyRecognizeStatus();
+  }
 
   function stopPrebuyPolling() {
     if (prebuyPollTimer) clearTimeout(prebuyPollTimer);
@@ -7404,18 +7467,21 @@
     const empty = $('prebuy-empty');
     const body = $('prebuy-body');
     const newBtn = $('prebuy-new');
+    renderPrebuyDraft();
+    newBtn.disabled = prebuyBusy;
+    newBtn.hidden = !set && !prebuyDraft;
     if (!set) {
-      empty.textContent = prebuyBusy
-        ? (state.prebuyBusyLabel || '正在加载…')
-        : '还没有进行中的买前试搭，先上传一张候选衣服图片。';
+      empty.textContent = prebuyBusy && prebuyBusyKind === 'recognize'
+        ? '正在识别候选衣服，识别完成后会在这里显示结果。'
+        : prebuyBusy
+          ? (state.prebuyBusyLabel || '正在加载…')
+          : '先选择候选衣服图片，再点“开始识别”。';
       empty.hidden = false;
       body.hidden = true;
-      newBtn.hidden = true;
       return;
     }
     empty.hidden = true;
     body.hidden = false;
-    newBtn.hidden = false;
 
     const locked = prebuyLocked(set);
     const candidate = set.candidate || {};
@@ -7446,8 +7512,8 @@
 
     const note = $('prebuy-recognition-note');
     note.classList.remove('is-warn');
-    if (prebuyBusy && prebuyBusyKind === 'upload') {
-      note.textContent = '正在上传并识别候选衣服，可能需要几十秒…';
+    if (prebuyBusy && prebuyBusyKind === 'recognize') {
+      note.textContent = '正在识别候选衣服，可能需要几十秒…';
     } else if (prebuyBusy && prebuyBusyKind === 'propose') {
       note.textContent = '正在生成搭配建议…';
     } else if (candidate.source === 'vision' && set.recognition?.status === 'succeeded') {
@@ -7517,7 +7583,7 @@
     renderBtn.textContent = started ? '重试未完成' : '开始试衣';
     const renderStatus = $('prebuy-render-status');
     if (prebuyBusy && prebuyBusyKind === 'render') renderStatus.textContent = '正在提交试衣…';
-    else if (active) renderStatus.textContent = '后台正在逐套试衣，关闭弹窗不会中断';
+    else if (active) renderStatus.textContent = '后台正在同时生成试衣，关闭弹窗不会中断';
     else if (failedCount > 0) renderStatus.textContent = `有 ${failedCount} 套未完成，已完成的不会重跑`;
     else if (proposals.length > 0 && prebuyModelChoices().length === 0) renderStatus.textContent = '还没有可用模特，请先在主页面导入模特';
     else renderStatus.textContent = '';
@@ -7639,16 +7705,36 @@
       if (!file) return;
       input.value = '';
       setFormError('prebuy-error', '');
-      prebuyBusy = true;
-      prebuyBusyKind = 'upload';
-      renderPrebuy();
-      $('prebuy-file-name').textContent = file.name;
+      const seq = ++prebuyDraftSeq;
       try {
+        // 选图只做本地预览，点“开始识别”才会上传并调用视觉模型。
         const dataUrl = await readImageForUpload(file, 1600);
+        if (seq !== prebuyDraftSeq) return;
+        prebuyDraft = { dataUrl, filename: file.name, startedAt: 0 };
+        renderPrebuy();
+      } catch (error) {
+        if (seq !== prebuyDraftSeq) return;
+        setFormError('prebuy-error', error instanceof Error ? error.message : String(error));
+      }
+    });
+  }
+
+  const prebuyRecognizeBtn = $('prebuy-recognize');
+  if (prebuyRecognizeBtn) {
+    prebuyRecognizeBtn.addEventListener('click', async () => {
+      const draft = prebuyDraft;
+      if (!draft || prebuyBusy) return;
+      setFormError('prebuy-error', '');
+      prebuyBusy = true;
+      prebuyBusyKind = 'recognize';
+      draft.startedAt = Date.now();
+      startPrebuyRecognizeTicker();
+      renderPrebuy();
+      try {
         const response = await apiFetch('/api/looksets/prebuy', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ dataUrl }),
+          body: JSON.stringify({ dataUrl: draft.dataUrl }),
         });
         const data = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
@@ -7658,9 +7744,12 @@
         }
         state.prebuySet = data.set;
         state.prebuyWarning = '';
+        prebuyDraft = undefined;
       } catch (error) {
+        // 失败时保留草稿和预览，直接再点“开始识别”即可重试，不用重新选图。
         setFormError('prebuy-error', error instanceof Error ? error.message : String(error));
       } finally {
+        stopPrebuyRecognizeTicker();
         prebuyBusy = false;
         prebuyBusyKind = '';
         renderPrebuy();
@@ -7671,11 +7760,14 @@
   const prebuyNewBtn = $('prebuy-new');
   if (prebuyNewBtn) {
     prebuyNewBtn.addEventListener('click', () => {
+      if (prebuyBusy) return;
       stopPrebuyPolling();
+      stopPrebuyRecognizeTicker();
+      prebuyDraft = undefined;
+      prebuyDraftSeq += 1;
       state.prebuySet = undefined;
       state.prebuyWarning = '';
       setFormError('prebuy-error', '');
-      $('prebuy-file-name').textContent = '';
       renderPrebuy();
     });
   }

@@ -2730,7 +2730,8 @@ function startOotdJob(
           throw error;
         }
       },
-      { onUpdate: (job) => persistOotdJob(store, set.id, job) },
+      // 三个场景同时请求生图，总耗时接近最慢的一张。
+      { onUpdate: (job) => persistOotdJob(store, set.id, job), concurrency: scenes.length },
     );
   } catch (error) {
     if (error instanceof LookSetJobConflictError) throw new WebError(error.message, 409);
@@ -2813,7 +2814,7 @@ function handleLookSetGet(res: ServerResponse, setId: string, deps: ServerDeps):
   sendJson(res, 200, { set: lookSetPayload(set, store, deps), budget: budgetOf(deps) });
 }
 
-/** 画册按需合成并缓存为 card.png；缺任何一张多拍都返回 409，不输出残缺画册。 */
+/** 画册按需合成并缓存为 card-v2.png；缺任何一张多拍都返回 409，不输出残缺画册。 */
 async function serveOotdCard(
   res: ServerResponse,
   store: LookSetStore,
@@ -3140,7 +3141,8 @@ function startPrebuyRenderJob(
           throw error;
         }
       },
-      { onUpdate: (job) => persistPrebuyJob(store, set.id, job) },
+      // 待生成的几套同时请求生图，总耗时接近最慢的一套。
+      { onUpdate: (job) => persistPrebuyJob(store, set.id, job), concurrency: preparedLooks.length },
     );
   } catch (error) {
     if (error instanceof LookSetJobConflictError) throw new WebError(error.message, 409);

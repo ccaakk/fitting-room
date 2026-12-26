@@ -112,7 +112,7 @@ const SLOT_FILES: Readonly<Record<string, string>> = {
   'shot-street': 'shot-street.jpg',
   'shot-cafe': 'shot-cafe.jpg',
   'shot-studio': 'shot-studio.jpg',
-  card: 'card.png',
+  card: 'card-v2.png',
 };
 
 const LOOKSET_ID = /^lookset-[a-z0-9]{6,40}$/;

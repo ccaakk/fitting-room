@@ -9,6 +9,13 @@ ENV NODE_ENV=production
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
+# 画册和版型蓝图用 SVG 文本渲染标签，slim 镜像默认没有字体，不装会显示成方框/缺字。
+# fonts-dejavu-core 覆盖画册用到的全部拉丁字符和 ·（画册标签刻意不用中文）。
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends fontconfig fonts-dejavu-core \
+  && fc-cache -f \
+  && rm -rf /var/lib/apt/lists/*
+
 # 只带运行时需要的文件；.env、settings.local.json、本机数据都不进镜像（见 .dockerignore）。
 COPY tsconfig.json assets.json ./
 COPY src ./src

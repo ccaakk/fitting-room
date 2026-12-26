@@ -31,6 +31,8 @@ export type LookSetJobRunner = (item: LookSetJobRunItem) => Promise<LookSetJobRu
 export interface LookSetJobRunOptions {
   /** 每次条目状态变化时回调（用于同步写 manifest）；回调异常不影响任务执行。 */
   onUpdate?: (job: LookSetJobRun) => void;
+  /** 同时执行的条目数，默认 1（串行）；超过条目数时按条目数算。 */
+  concurrency?: number;
 }
 
 /** 完成后的任务保留多久供前端拉取最终结果。 */
@@ -62,7 +64,7 @@ interface LookSetJobEntry {
 
 /**
  * 内存里的搭配集后台任务表：按 owner 分组，每个搭配集只保留最新一个任务。
- * 任务由 start 立即返回并在后台逐项执行；进程重启后任务表丢失，manifest 中的残留状态由 store 标记为失败。
+ * 任务由 start 立即返回并在后台按 concurrency 并发执行；进程重启后任务表丢失，manifest 中的残留状态由 store 标记为失败。
  */
 export class LookSetJobRegistry {
   private readonly owners = new Map<string, Map<string, LookSetJobEntry>>();
@@ -99,7 +101,7 @@ export class LookSetJobRegistry {
     };
     const entry: LookSetJobEntry = { job, cancelled: false, onUpdate: options.onUpdate };
     bySet.set(setId, entry);
-    void this.run(entry, runner);
+    void this.run(entry, runner, options.concurrency ?? 1);
     return snapshot(job);
   }
 
@@ -116,7 +118,7 @@ export class LookSetJobRegistry {
     return Boolean(this.owners.get(ownerKey)?.get(setId)?.job.active);
   }
 
-  /** 取消任务：正在跑的这张跑完后，剩余条目标 cancelled 并结束。 */
+  /** 取消任务：正在跑的几张跑完后，剩余条目标 cancelled 并结束。 */
   cancel(ownerKey: string, setId: string): void {
     const entry = this.owners.get(ownerKey)?.get(setId);
     if (!entry || !entry.job.active) return;
@@ -153,42 +155,71 @@ export class LookSetJobRegistry {
     }
   }
 
-  private async run(entry: LookSetJobEntry, runner: LookSetJobRunner): Promise<void> {
+  private async run(entry: LookSetJobEntry, runner: LookSetJobRunner, concurrency: number): Promise<void> {
     const { job } = entry;
-    for (let index = 0; index < job.items.length; index += 1) {
-      const item = job.items[index]!;
-      if (entry.cancelled) {
-        for (let rest = index; rest < job.items.length; rest += 1) {
-          const pending = job.items[rest]!;
-          if (pending.status === 'waiting' || pending.status === 'running') pending.status = 'cancelled';
+    const total = job.items.length;
+    const limit = Math.min(Math.max(1, Math.floor(concurrency) || 1), total || 1);
+    let cursor = 0;
+    let fatalError: string | undefined;
+
+    const failWaiting = (message: string): void => {
+      for (const item of job.items) {
+        if (item.status !== 'waiting') continue;
+        item.status = 'failed';
+        item.error = message;
+      }
+    };
+
+    // 每个 worker 在第一次 await 前完成取项、置 running 并调用 runner，保证按条目顺序启动。
+    const worker = async (): Promise<void> => {
+      while (!entry.cancelled && !fatalError) {
+        const index = cursor;
+        if (index >= total) return;
+        cursor += 1;
+        const item = job.items[index]!;
+        // cancel() 可能刚把等待中的条目改成 cancelled，不能覆盖。
+        if (item.status !== 'waiting') continue;
+        item.status = 'running';
+        this.notify(entry);
+        try {
+          const result = await runner(item);
+          if (result && result.runId !== undefined) item.runId = result.runId;
+          item.status = 'succeeded';
+        } catch (error) {
+          item.status = 'failed';
+          item.error = redactUrlsInText(describeError(error));
+          if (isLookSetJobFatal(error)) {
+            fatalError = item.error;
+            failWaiting(fatalError);
+          }
         }
         this.notify(entry);
-        break;
       }
-      item.status = 'running';
-      this.notify(entry);
-      try {
-        const result = await runner(item);
-        if (result && result.runId !== undefined) item.runId = result.runId;
-        item.status = 'succeeded';
-      } catch (error) {
-        item.status = 'failed';
-        item.error = redactUrlsInText(describeError(error));
-        if (isLookSetJobFatal(error)) {
-          for (let rest = index + 1; rest < job.items.length; rest += 1) {
-            const pending = job.items[rest]!;
-            pending.status = 'failed';
-            pending.error = item.error;
+    };
+
+    try {
+      await Promise.all(Array.from({ length: limit }, () => worker()));
+    } catch {
+      // worker 不应抛出（runner 错误已在内部记录）；意外抛出也由 finally 收尾，不再向外冒泡。
+    } finally {
+      // 兜底：任何残留条目都要收尾，任务不能永远停在 active。
+      for (const item of job.items) {
+        if (item.status === 'waiting') {
+          if (entry.cancelled) {
+            item.status = 'cancelled';
+          } else {
+            item.status = 'failed';
+            item.error = fatalError ?? '任务已中断';
           }
-          this.notify(entry);
-          break;
+        } else if (item.status === 'running') {
+          item.status = 'failed';
+          item.error = fatalError ?? '任务已中断';
         }
       }
+      job.active = false;
+      job.finishedAt = new Date(this.now()).toISOString();
       this.notify(entry);
     }
-    job.active = false;
-    job.finishedAt = new Date(this.now()).toISOString();
-    this.notify(entry);
   }
 }
 

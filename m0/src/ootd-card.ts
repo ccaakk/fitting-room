@@ -59,7 +59,7 @@ function labelSvg(label: string, cell: OotdCardCell): string {
   const width = label.length * 12 + 28;
   return [
     `<rect x="${x}" y="${y}" width="${width}" height="34" rx="17" fill="#111111" fill-opacity="0.72"/>`,
-    `<text x="${x + 14}" y="${y + 23}" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="600" letter-spacing="1.2" fill="#ffffff">${label}</text>`,
+    `<text x="${x + 14}" y="${y + 23}" font-family="Arial, Helvetica, 'DejaVu Sans', sans-serif" font-size="16" font-weight="600" letter-spacing="1.2" fill="#ffffff">${label}</text>`,
   ].join('');
 }
 
@@ -68,8 +68,8 @@ function buildOverlaySvg(): string {
   const titleY = margin + Math.round(header * 0.68);
   return [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`,
-    `<text x="${margin}" y="${titleY}" font-family="Arial, Helvetica, sans-serif" font-size="30" font-weight="700" letter-spacing="4" fill="#1b1a18">MUSE · OOTD</text>`,
-    `<text x="${width - margin}" y="${titleY}" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="15" letter-spacing="2" fill="#7a756c">ONE LOOK · FOUR SHOTS</text>`,
+    `<text x="${margin}" y="${titleY}" font-family="Arial, Helvetica, 'DejaVu Sans', sans-serif" font-size="30" font-weight="700" letter-spacing="4" fill="#1b1a18">MUSE · OOTD</text>`,
+    `<text x="${width - margin}" y="${titleY}" text-anchor="end" font-family="Arial, Helvetica, 'DejaVu Sans', sans-serif" font-size="15" letter-spacing="2" fill="#7a756c">ONE LOOK · FOUR SHOTS</text>`,
     ...cells.map((cell) => labelSvg(cell.label, cell)),
     '</svg>',
   ].join('');

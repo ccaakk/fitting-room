@@ -3746,7 +3746,8 @@ body.auth-locked .layout {
   font-size: 12px;
 }
 
-.photo-import-preview {
+.photo-import-preview,
+.prebuy-preview {
   display: inline-block;
   position: relative;
   max-width: 100%;
@@ -3754,7 +3755,8 @@ body.auth-locked .layout {
   vertical-align: top;
 }
 
-.photo-import-preview img {
+.photo-import-preview img,
+.prebuy-preview img {
   display: block;
   max-width: 100%;
   max-height: 260px;
@@ -3763,7 +3765,8 @@ body.auth-locked .layout {
   background: var(--well);
 }
 
-.photo-import-status {
+.photo-import-status,
+.prebuy-recognize-status {
   display: flex;
   align-items: center;
   gap: 8px;

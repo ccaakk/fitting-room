@@ -369,7 +369,7 @@ function sleevePath(side: -1 | 1, geometry: ShapeGeometry): string {
 
 function captionSvg(): string {
   return (
-    `<text x="${CX}" y="944" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" ` +
+    `<text x="${CX}" y="944" text-anchor="middle" font-family="Arial, Helvetica, 'DejaVu Sans', sans-serif" ` +
     `font-size="24" font-weight="700" letter-spacing="2" fill="${OUTLINE_COLOR}">OUTLINE GUIDE - NOT FABRIC</text>`
   );
 }
@@ -728,7 +728,7 @@ export async function buildShapeBlueprintSheet(panels: ShapeBlueprintPanel[]): P
     });
     labels.push(
       `<text x="${column * SHEET_CELL_WIDTH + 24}" y="${row * SHEET_CELL_HEIGHT + 38}" ` +
-        `font-family="Arial, Helvetica, sans-serif" font-size="40" font-weight="700" fill="#b91c1c">${panel.key}</text>`,
+        `font-family="Arial, Helvetica, 'DejaVu Sans', sans-serif" font-size="40" font-weight="700" fill="#b91c1c">${panel.key}</text>`,
     );
   }
   const guides = Array.from({ length: rows }, (_, row) =>
