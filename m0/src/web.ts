@@ -125,6 +125,45 @@ import {
   type RelaySettingsStoreLike,
 } from './settings.ts';
 import { RUNS_DIR } from './ledger.ts';
+import { describeError } from './http.ts';
+import { LookSetJobConflictError, LookSetJobRegistry, markLookSetJobFatal, type LookSetJobRun } from './lookset-jobs.ts';
+import {
+  isLookSetId,
+  LookSetStore,
+  lookSetSlotFile,
+  lookSlotForIndex,
+  OOTD_SCENE_IDS,
+  shotSlotForScene,
+  type CandidateGarment,
+  type LookSet,
+  type LookSetKind,
+  type LookSlot,
+  type OotdSceneId,
+  type OotdSet,
+  type PrebuyLook,
+  type PrebuyProposal,
+  type PrebuySet,
+} from './looksets.ts';
+import {
+  buildPrebuyCatalog,
+  generatePrebuyProposals,
+  isCandidateReady,
+  isCompleteOutfit,
+  PrebuyFeasibilityError,
+  runCandidateRecognition,
+  type CandidateRecognitionInput,
+  type CandidateRecognitionOutcome,
+  type ProposalGenerationInput,
+  type ProposalGenerationOutcome,
+} from './prebuy.ts';
+import { composeOotdCard } from './ootd-card.ts';
+import {
+  assertOotdReady,
+  findOotdScene,
+  runOotdShot,
+  type OotdShotInput,
+  type OotdShotOutcome,
+} from './ootd.ts';
 import { startDailySchedule } from './retention.ts';
 import {
   createUserModelStore,
@@ -146,13 +185,16 @@ import {
   type UserRecord,
 } from './users.ts';
 import {
+  MAX_TRYON_GARMENTS,
+  TryonRuleError,
+  validateTryonCategories,
+} from './tryon-rules.ts';
+import {
   categoryOfSubcategory,
   describeGarmentDetail,
   findSubcategory,
   findWardrobeVariant,
   GARMENT_TAXONOMY,
-  isDressCompanionCategory,
-  isCostumeCompanionCategory,
   isFrontShapeStale,
   isWardrobeScope,
   isWardrobeSlot,
@@ -186,12 +228,10 @@ export const WEB_HOST = '127.0.0.1';
 export const WEB_PORT = 5173;
 export const WEB_DIR = join(ROOT, 'web');
 export const UPLOADS_DIR = join(RUNS_DIR, 'uploads');
+/** 本地模式的搭配集目录；托管模式按用户在 DATA_DIR/users/<id>/sets 下。 */
+export const LOOKSETS_DIR = join(ROOT, 'sets');
 /** 请求体上限：衣柜导入最多 6 张图，Base64 膨胀后留足余量。 */
 const MAX_BODY_BYTES = 30 * 1024 * 1024;
-/** 单品图（内置 + 衣柜 + 上传）合计最多 9 件，不包含姿势人物图、版型蓝图和身份原图。 */
-const MAX_TRYON_GARMENTS = 9;
-/** 袜子叠穿最多 2 件（例如连裤丝袜 + 短袜），按筒长自动决定内外层。 */
-const MAX_LAYERED_SOCKS = 2;
 /** 历史结果分页：默认每页条数、单页上限与模特关键词长度上限。 */
 const HISTORY_PAGE_SIZE = 20;
 const HISTORY_MAX_LIMIT = 100;
@@ -237,6 +277,12 @@ export interface UploadPayload {
   filename?: string;
   /** 细分 id；服务端据此反推大类。 */
   subcategory: string;
+  /** 仅服务端内部使用：已归一化的图片文件路径（买前试搭复用候选图），客户端无法传入。 */
+  preparedFile?: string;
+  /** 仅服务端内部使用：候选图在提示词里的展示名。 */
+  preparedLabel?: string;
+  /** 仅服务端内部使用：资源备注。 */
+  preparedNote?: string;
 }
 
 export interface OuterwearWearSelection {
@@ -426,32 +472,17 @@ export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, mod
     };
   }
 
-  const total = garmentIds.length + wardrobeIds.length + (upload ? 1 : 0);
-  if (total === 0) throw new WebError('请至少选择或上传 1 件衣服');
-  if (total > MAX_TRYON_GARMENTS) throw new WebError(`最多同时选择 ${MAX_TRYON_GARMENTS} 件衣服`);
-
-  // 连衣裙 / 整套造型可以和配饰（含袜子）、鞋同选，不能和上装/外套/下装/整套搭配或另一件整身衣服一起选；衣柜条目和上传图都按细分反推。
+  // 连衣裙 / 整套造型 / 袜子 / 上限规则和搭配建议共用，避免两处规则漂移。
   const categories: Category[] = [
     ...garmentIds.map((id) => WEB_GARMENTS.find((garment) => garment.id === id)!.category),
     ...wardrobeIds.map((id) => wardrobe!.get(id)!.category),
     ...(upload ? [categoryOfSubcategory(upload.subcategory)] : []),
   ];
-  // 整套造型已包含衣服、鞋袜、帽子、首饰、围巾、领带和假发；只能另外搭配包和眼镜。
-  const costumeCount = categories.filter((category) => category === 'costume').length;
-  const costumeBlockingCount = categories.filter(
-    (category) => category !== 'costume' && !isCostumeCompanionCategory(category),
-  ).length;
-  if (costumeCount > 1 || (costumeCount > 0 && costumeBlockingCount > 0)) {
-    throw new WebError('整套造型只能另外搭配包和眼镜，不能和衣服、鞋袜、帽子、首饰、围巾、领带或另一套整套造型一起选');
-  }
-  const dressCount = categories.filter((category) => category === 'dresses').length;
-  const dressBlockingCount = categories.filter((category) => !isDressCompanionCategory(category)).length;
-  if (dressCount > 0 && dressBlockingCount > 1) {
-    throw new WebError('连衣裙只能搭配配饰、袜子和鞋，不能和上装、下装或其他整身衣服一起选');
-  }
-  const sockCount = categories.filter((category) => category === 'socks').length;
-  if (sockCount > MAX_LAYERED_SOCKS) {
-    throw new WebError(`袜子最多叠穿 ${MAX_LAYERED_SOCKS} 件`);
+  try {
+    validateTryonCategories(categories);
+  } catch (error) {
+    if (error instanceof TryonRuleError) throw new WebError(error.message);
+    throw error;
   }
 
   // 本次上装/外套层次：前端会发送完整分配；旧客户端省略时按可穿层次自动求解。
@@ -971,37 +1002,52 @@ export async function buildTryonCase(
 
   let uploadFile: string | undefined;
   if (selection.upload) {
-    let raw: Buffer;
-    let filenameSource: string | undefined;
-    if (selection.upload.assetId) {
-      if (!productImports) {
-        throw new ProductImportError('IMPORT_EXPIRED', 410, '解析结果已失效，请重新解析或手动上传图片', {
-          fallback: 'manual',
-        });
-      }
-      raw = productImports.resolveForTryon(productImportOwner, selection.upload.assetId);
-      filenameSource = selection.upload.filename ?? 'link-import';
-    } else if (selection.upload.dataUrl) {
-      raw = decodeUploadDataUrl(selection.upload.dataUrl);
-      filenameSource = selection.upload.filename;
+    let absolute: string;
+    let assetNote: string;
+    let garmentLabel: string;
+    if (selection.upload.preparedFile) {
+      // 服务端内部已归一化的图片（买前试搭候选图）：直接复制快照，不再解码或重新归一化。
+      mkdirSync(uploadsDir, { recursive: true });
+      absolute = join(uploadsDir, `${webId}-candidate.jpg`);
+      copyFileSync(selection.upload.preparedFile, absolute);
+      uploadFile = absolute;
+      assetNote = selection.upload.preparedNote ?? '买前试搭候选衣服图';
+      garmentLabel = selection.upload.preparedLabel ?? `候选衣服（${findSubcategory(selection.upload.subcategory)?.name ?? '衣服'}）`;
     } else {
-      throw new WebError('上传图片缺少 dataUrl');
+      let raw: Buffer;
+      let filenameSource: string | undefined;
+      if (selection.upload.assetId) {
+        if (!productImports) {
+          throw new ProductImportError('IMPORT_EXPIRED', 410, '解析结果已失效，请重新解析或手动上传图片', {
+            fallback: 'manual',
+          });
+        }
+        raw = productImports.resolveForTryon(productImportOwner, selection.upload.assetId);
+        filenameSource = selection.upload.filename ?? 'link-import';
+      } else if (selection.upload.dataUrl) {
+        raw = decodeUploadDataUrl(selection.upload.dataUrl);
+        filenameSource = selection.upload.filename;
+      } else {
+        throw new WebError('上传图片缺少 dataUrl');
+      }
+      // 上传图放在 uploadsDir（本地是 runs/uploads，托管是该用户的 runs/uploads）。
+      mkdirSync(uploadsDir, { recursive: true });
+      let normalized: Buffer;
+      try {
+        normalized = await normalizeUploadImage(raw);
+      } catch (error) {
+        throw new WebError((error as Error).message);
+      }
+      const filename = `${webId}-${safeFilename(filenameSource).replace(/\.[^.]+$/, '')}.jpg`;
+      absolute = join(uploadsDir, filename);
+      writeFileSync(absolute, normalized);
+      uploadFile = absolute;
+      assetNote = '网页上传的衣服图';
+      garmentLabel = `上传图片（${findSubcategory(selection.upload.subcategory)!.name}）`;
     }
-    // 上传图放在 uploadsDir（本地是 runs/uploads，托管是该用户的 runs/uploads）。
-    mkdirSync(uploadsDir, { recursive: true });
-    let normalized: Buffer;
-    try {
-      normalized = await normalizeUploadImage(raw);
-    } catch (error) {
-      throw new WebError((error as Error).message);
-    }
-    const filename = `${webId}-${safeFilename(filenameSource).replace(/\.[^.]+$/, '')}.jpg`;
-    const absolute = join(uploadsDir, filename);
-    writeFileSync(absolute, normalized);
-    uploadFile = absolute;
 
     const assetId = `${webId}-upload`;
-    assetCopy[assetId] = { file: toRootRelative(absolute), note: '网页上传的衣服图' };
+    assetCopy[assetId] = { file: toRootRelative(absolute), note: assetNote };
     const subcategory = findSubcategory(selection.upload.subcategory)!;
     const wearStyle = outerwearWearStyleOf(selection, 'upload');
     const carryStyle = bagCarryStyleOf(selection, 'upload');
@@ -1013,7 +1059,7 @@ export async function buildTryonCase(
       asset: assetId,
       categories: [subcategory.category],
       subcategory: subcategory.id,
-      label: `上传图片（${subcategory.name}）${styleLabel ? ` · ${styleLabel}` : ''}`,
+      label: `${garmentLabel}${styleLabel ? ` · ${styleLabel}` : ''}`,
       detail: describeGarmentDetail(selection.upload.subcategory),
       ...(wearStyle ? { wearStyle } : {}),
       ...(carryStyle ? { carryStyle } : {}),
@@ -1240,6 +1286,16 @@ interface ServerDeps {
   poseJobs?: PoseJobRegistry;
   /** 试衣后台任务表；本地模式自动按 deps 创建，托管模式由 scopedDeps 传入基础 deps 共享的那份。 */
   tryonJobs?: TryonJobRegistry;
+  /** 搭配集存储；本地模式默认 m0/sets，托管模式按用户注入。 */
+  lookSets?: LookSetStore;
+  /** 搭配集后台任务表；本地模式自动创建，托管模式由 scopedDeps 共享。 */
+  looksetJobs?: LookSetJobRegistry;
+  /** 测试时注入假多拍生成函数，默认走真实中转调用。 */
+  generateOotdShot?: (input: OotdShotInput) => Promise<OotdShotOutcome>;
+  /** 测试时注入假候选识别函数，默认走真实视觉模型调用。 */
+  recognizeCandidate?: (input: CandidateRecognitionInput) => Promise<CandidateRecognitionOutcome>;
+  /** 测试时注入假搭配建议函数，默认走真实文本模型 + 规则兜底。 */
+  proposePrebuy?: (input: ProposalGenerationInput) => Promise<ProposalGenerationOutcome>;
   /** 测试时注入空实现，避免改写真实 runs/report.md。 */
   refreshReport?: () => unknown;
   /** 商品链接解析服务；false 表示显式关闭（仍可手动上传）。未注入时按开关创建默认实例。 */
@@ -2476,6 +2532,809 @@ function tryonJobsOf(deps: ServerDeps): TryonJobRegistry {
   return deps.tryonJobs ?? tryonJobsFor(deps);
 }
 
+/** 搭配集存储：本地模式按 deps 复用一个默认目录的实例，首次创建时把上次残留任务标成失败。 */
+const lookSetsCache = new WeakMap<ServerDeps, LookSetStore>();
+
+function lookSetsOf(deps: ServerDeps): LookSetStore {
+  if (deps.lookSets) return deps.lookSets;
+  let store = lookSetsCache.get(deps);
+  if (!store) {
+    store = new LookSetStore(LOOKSETS_DIR);
+    store.markStaleJobs();
+    lookSetsCache.set(deps, store);
+  }
+  return store;
+}
+
+/** 搭配集后台任务表：与姿势/试衣任务表同样的复用方式。 */
+const looksetJobsCache = new WeakMap<ServerDeps, LookSetJobRegistry>();
+
+function looksetJobsFor(deps: ServerDeps): LookSetJobRegistry {
+  let registry = looksetJobsCache.get(deps);
+  if (!registry) {
+    registry = new LookSetJobRegistry();
+    looksetJobsCache.set(deps, registry);
+  }
+  return registry;
+}
+
+function looksetJobsOf(deps: ServerDeps): LookSetJobRegistry {
+  return deps.looksetJobs ?? looksetJobsFor(deps);
+}
+
+function findRunRecord(deps: ServerDeps, runId: string): StoredRunRecord | undefined {
+  if (deps.getRun) return deps.getRun(runId);
+  return (deps.listRuns?.() ?? loadRunRecords()).find((item) => item.runId === runId);
+}
+
+/** 买前试搭建议里的单件衣服：补上名称、配色和正面图地址，供前端直接展示缩略图。 */
+function prebuyItemPayload(deps: ServerDeps, entry: { itemId: string; variantId: string }): Record<string, unknown> {
+  const item = deps.wardrobe?.get(entry.itemId);
+  if (!item) return { ...entry, missing: true };
+  const variant = findWardrobeVariant(item, entry.variantId);
+  const version = item.updatedAt ?? '';
+  return {
+    ...entry,
+    name: wardrobeDisplayName(item),
+    category: item.category,
+    subcategory: item.subcategory,
+    subcategoryName: findSubcategory(item.subcategory)?.name,
+    ...(variant
+      ? {
+          color: variant.color,
+          pattern: variant.pattern,
+          variantLabel: wardrobeVariantLabel(variant, item.variants.indexOf(variant)),
+        }
+      : {}),
+    image: variant
+      ? wardrobeImageUrl(item.id, 'front', variant.id, version, true)
+      : wardrobeImageUrl(item.id, 'front', undefined, version, false),
+  };
+}
+
+function lookSetPayload(set: LookSet, store: LookSetStore, deps: ServerDeps): Record<string, unknown> {
+  const base = {
+    id: set.id,
+    kind: set.kind,
+    createdAt: set.createdAt,
+    updatedAt: set.updatedAt,
+    active: looksetJobsOf(deps).isActive(ownerKeyOf(deps), set.id),
+    ...(set.job ? { job: set.job } : {}),
+  };
+  if (set.kind === 'ootd') {
+    const shots = set.shots.map((shot) => ({
+      ...shot,
+      ...(shot.status === 'succeeded' && store.hasSlot(set.id, shot.slot)
+        ? { url: `/media/lookset/${set.id}/${shot.slot}` }
+        : {}),
+    }));
+    const complete = shots.every((shot) => shot.url);
+    return {
+      ...base,
+      sourceRunId: set.sourceRunId,
+      ...(set.personName ? { personName: set.personName } : {}),
+      sourceUrl: `/media/lookset/${set.id}/source`,
+      shots,
+      ...(complete
+        ? {
+            cardUrl: `/media/lookset/${set.id}/card`,
+            cardDownloadUrl: `/media/lookset/${set.id}/card?download=1`,
+          }
+        : {}),
+    };
+  }
+  return {
+    ...base,
+    candidate: set.candidate,
+    ...(set.modelId ? { modelId: set.modelId } : {}),
+    ...(set.poseId ? { poseId: set.poseId } : {}),
+    ...(set.recognition ? { recognition: set.recognition } : {}),
+    candidateUrl: `/media/lookset/${set.id}/candidate`,
+    proposals: set.proposals.map((proposal) => ({
+      ...proposal,
+      items: proposal.items.map((entry) => prebuyItemPayload(deps, entry)),
+    })),
+    looks: set.looks.map((look) => ({
+      ...look,
+      ...(look.status === 'succeeded' && store.hasSlot(set.id, look.slot)
+        ? { url: `/media/lookset/${set.id}/${look.slot}` }
+        : {}),
+    })),
+  };
+}
+
+/** 托管模式入队前按本次要生成的张数做额度预检；本地模式只记录不设上限。 */
+function assertLookSetQuota(deps: ServerDeps, count: number): void {
+  if (!deps.currentUser || !deps.budget) return;
+  const estimate = count * relayEstimateCostCny(deps.config.relay);
+  assertQuotaAvailable(deps.budget().reservedCny, estimate, deps.currentUser.monthlyCapCny);
+}
+
+function persistOotdJob(store: LookSetStore, setId: string, job: LookSetJobRun): void {
+  store.update(setId, (current) => {
+    if (current.kind !== 'ootd') return current;
+    const byScene = new Map(job.items.map((item) => [item.key, item]));
+    const shots = current.shots.map((shot) => {
+      const item = byScene.get(shot.sceneId);
+      if (!item) return shot;
+      return {
+        sceneId: shot.sceneId,
+        slot: shot.slot,
+        status: item.status,
+        ...(item.runId ? { runId: item.runId } : {}),
+        ...(item.error ? { error: item.error } : {}),
+      };
+    });
+    const failed = job.items.find((item) => item.status === 'failed');
+    const cancelled = job.items.some((item) => item.status === 'cancelled');
+    const status = job.active ? 'running' : failed ? 'failed' : cancelled ? 'cancelled' : 'succeeded';
+    return {
+      ...current,
+      shots,
+      job: {
+        id: job.id,
+        operation: 'shots',
+        status,
+        startedAt: job.startedAt,
+        ...(job.finishedAt ? { finishedAt: job.finishedAt } : {}),
+        ...(failed?.error ? { error: failed.error } : {}),
+      },
+    };
+  });
+}
+
+function pendingOotdScenes(set: OotdSet, store: LookSetStore): OotdSceneId[] {
+  return OOTD_SCENE_IDS.filter((sceneId) => {
+    const shot = set.shots.find((item) => item.sceneId === sceneId);
+    return !shot || shot.status !== 'succeeded' || !store.hasSlot(set.id, shot.slot);
+  });
+}
+
+function startOotdJob(
+  deps: ServerDeps,
+  store: LookSetStore,
+  set: OotdSet,
+  scenes: OotdSceneId[],
+): LookSetJobRun {
+  try {
+    return looksetJobsOf(deps).start(
+      ownerKeyOf(deps),
+      set.id,
+      'shots',
+      scenes.map(String),
+      async (item) => {
+        const sceneId = item.key as OotdSceneId;
+        const scene = findOotdScene(sceneId);
+        if (!scene) throw new Error(`未知的多拍场景：${sceneId}`);
+        const sourceBytes = readFileSync(store.slotPath(set.id, 'source'));
+        try {
+          const generate = deps.generateOotdShot ?? runOotdShot;
+          const outcome = await generate({
+            sourceRunId: set.sourceRunId,
+            scene,
+            source: { bytes: sourceBytes, mime: 'image/jpeg' },
+            config: deps.config,
+            ...(deps.runsDir ? { runsDir: deps.runsDir } : {}),
+            ...(deps.recorder ? { recorder: deps.recorder } : {}),
+          });
+          if (outcome.record.status !== 'succeeded' || !outcome.image) {
+            throw new Error(outcome.record.error || '多拍生成失败');
+          }
+          store.writeSlot(set.id, shotSlotForScene(sceneId), outcome.image);
+          return { runId: outcome.record.runId };
+        } catch (error) {
+          // 额度不足或凭证缺失时剩余场景必然也失败，直接短路，不再调用厂商。
+          if (error instanceof QuotaExceededError || error instanceof RunBlockedError) {
+            throw markLookSetJobFatal(error);
+          }
+          throw error;
+        }
+      },
+      { onUpdate: (job) => persistOotdJob(store, set.id, job) },
+    );
+  } catch (error) {
+    if (error instanceof LookSetJobConflictError) throw new WebError(error.message, 409);
+    throw error;
+  }
+}
+
+async function handleOotdCreate(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
+  const body = asObject(await readBody(req));
+  const sourceRunId = typeof body.sourceRunId === 'string' ? body.sourceRunId.trim() : '';
+  if (!sourceRunId) throw new WebError('缺少 sourceRunId');
+  const store = lookSetsOf(deps);
+  const record = findRunRecord(deps, sourceRunId);
+  if (!record || record.kind !== 'tryon') throw new WebError('试衣结果不存在', 404);
+  if (record.status !== 'succeeded' || !record.resultFile) {
+    throw new WebError('这次试衣没有可用的结果图，无法生成多拍', 410);
+  }
+  const resultFile = safeRunFile(resolve(ROOT, record.resultFile), deps.runsDir ?? RUNS_DIR);
+  if (!resultFile || !existsSync(resultFile)) throw new WebError('结果图文件不存在', 410);
+
+  const existing = store.findOotdBySourceRun(sourceRunId);
+  if (existing) {
+    sendJson(res, 200, { set: lookSetPayload(existing, store, deps), budget: budgetOf(deps) });
+    return;
+  }
+
+  assertOotdReady(deps.config);
+  assertLookSetQuota(deps, OOTD_SCENE_IDS.length);
+  const set = store.createOotd({
+    sourceRunId,
+    sourceImage: readFileSync(resultFile),
+    ...(record.personName ? { personName: record.personName } : {}),
+  });
+  startOotdJob(deps, store, set, [...OOTD_SCENE_IDS]);
+  sendJson(res, 200, {
+    set: lookSetPayload(store.get(set.id) ?? set, store, deps),
+    budget: budgetOf(deps),
+  });
+}
+
+function handleOotdRetry(res: ServerResponse, setId: string, deps: ServerDeps): void {
+  const store = lookSetsOf(deps);
+  const set = isLookSetId(setId) ? store.get(setId) : undefined;
+  if (!set || set.kind !== 'ootd') throw new WebError('搭配集不存在', 404);
+  if (looksetJobsOf(deps).isActive(ownerKeyOf(deps), set.id)) {
+    throw new WebError('这个搭配集正在生成，等它完成后再试', 409);
+  }
+  const pending = pendingOotdScenes(set, store);
+  if (pending.length === 0) {
+    sendJson(res, 200, { set: lookSetPayload(set, store, deps), budget: budgetOf(deps) });
+    return;
+  }
+  assertOotdReady(deps.config);
+  assertLookSetQuota(deps, pending.length);
+  startOotdJob(deps, store, set, pending);
+  sendJson(res, 200, {
+    set: lookSetPayload(store.get(set.id) ?? set, store, deps),
+    budget: budgetOf(deps),
+  });
+}
+
+function handleLookSetList(res: ServerResponse, url: URL, deps: ServerDeps): void {
+  const kindRaw = (url.searchParams.get('kind') ?? '').trim();
+  let kind: LookSetKind | undefined;
+  if (kindRaw) {
+    if (kindRaw !== 'prebuy' && kindRaw !== 'ootd') throw new WebError('kind 只允许 prebuy 或 ootd');
+    kind = kindRaw;
+  }
+  const store = lookSetsOf(deps);
+  sendJson(res, 200, {
+    sets: store.list(kind).map((set) => lookSetPayload(set, store, deps)),
+    budget: budgetOf(deps),
+  });
+}
+
+function handleLookSetGet(res: ServerResponse, setId: string, deps: ServerDeps): void {
+  const store = lookSetsOf(deps);
+  const set = isLookSetId(setId) ? store.get(setId) : undefined;
+  if (!set) throw new WebError('搭配集不存在', 404);
+  sendJson(res, 200, { set: lookSetPayload(set, store, deps), budget: budgetOf(deps) });
+}
+
+/** 画册按需合成并缓存为 card.png；缺任何一张多拍都返回 409，不输出残缺画册。 */
+async function serveOotdCard(
+  res: ServerResponse,
+  store: LookSetStore,
+  set: LookSet,
+  url: URL,
+): Promise<void> {
+  if (set.kind !== 'ootd') {
+    sendText(res, 404, '没有这个图片');
+    return;
+  }
+  if (!store.hasSlot(set.id, 'source')) {
+    sendText(res, 409, '原图缺失，暂时不能合成画册');
+    return;
+  }
+  const shots = {} as Record<OotdSceneId, Buffer>;
+  for (const sceneId of OOTD_SCENE_IDS) {
+    const slot = shotSlotForScene(sceneId);
+    const shot = set.shots.find((item) => item.sceneId === sceneId);
+    if (!shot || shot.status !== 'succeeded' || !store.hasSlot(set.id, slot)) {
+      sendText(res, 409, '还有多拍图片没有生成，暂时不能合成画册');
+      return;
+    }
+    shots[sceneId] = readFileSync(store.slotPath(set.id, slot));
+  }
+  const cardPath = store.slotPath(set.id, 'card');
+  if (!existsSync(cardPath)) {
+    try {
+      const png = await composeOotdCard({ source: readFileSync(store.slotPath(set.id, 'source')), shots });
+      store.writeSlot(set.id, 'card', png);
+    } catch (error) {
+      sendText(res, 500, `合成画册失败：${describeError(error)}`);
+      return;
+    }
+  }
+  if (url.searchParams.get('download') === '1') {
+    sendFile(res, cardPath, { downloadFilename: `ootd-${set.id}.png`, noStore: true });
+    return;
+  }
+  sendFile(res, cardPath, { noStore: true });
+}
+
+// ---------- 买前试搭：候选识别、手动修改、搭配建议 ----------
+
+function prebuyLocked(set: Extract<LookSet, { kind: 'prebuy' }>, deps: ServerDeps): boolean {
+  return (
+    set.looks.length > 0 ||
+    set.job?.status === 'running' ||
+    looksetJobsOf(deps).isActive(ownerKeyOf(deps), set.id)
+  );
+}
+
+async function handlePrebuyCreate(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
+  const body = asObject(await readBody(req));
+  const dataUrl = typeof body.dataUrl === 'string' ? body.dataUrl : '';
+  if (!dataUrl) throw new WebError('请上传候选衣服图片');
+  let raw: Buffer;
+  try {
+    raw = decodeUploadDataUrl(dataUrl);
+  } catch (error) {
+    throw new WebError(describeError(error), 400);
+  }
+  let normalized: Buffer;
+  try {
+    normalized = await normalizeUploadImage(raw);
+  } catch (error) {
+    throw new WebError(`候选衣服图片无法识别：${describeError(error)}`, 400);
+  }
+
+  const recognize = deps.recognizeCandidate ?? runCandidateRecognition;
+  const outcome = await recognize({
+    image: normalized,
+    config: deps.config,
+    ...(deps.runsDir ? { runsDir: deps.runsDir } : {}),
+    ...(deps.recorder ? { recorder: deps.recorder } : {}),
+  });
+  const recognized =
+    outcome.candidate && outcome.candidate.category && findSubcategory(outcome.candidate.subcategory)
+      ? outcome.candidate
+      : undefined;
+  const candidate: CandidateGarment = recognized
+    ? { ...recognized, source: 'vision' }
+    : { subcategory: '', category: '', source: 'manual' };
+  const store = lookSetsOf(deps);
+  const created = store.createPrebuy({ candidate, candidateImage: normalized });
+  const recognition = recognized
+    ? ({ status: 'succeeded' } as const)
+    : {
+        status: outcome.skipped ? ('skipped' as const) : ('failed' as const),
+        ...(outcome.error ? { error: outcome.error } : {}),
+      };
+  const saved = store.update(created.id, (current) =>
+    current.kind === 'prebuy' ? { ...current, recognition } : current,
+  );
+  sendJson(res, 200, { set: lookSetPayload(saved, store, deps), budget: budgetOf(deps) });
+}
+
+function candidateTextPatch(value: unknown, field: string): string | undefined | null {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== 'string') throw new WebError(`${field} 必须是字符串`);
+  const trimmed = value.trim().replace(/\s+/g, ' ').slice(0, 40);
+  return trimmed || null;
+}
+
+async function handleLookSetPatch(
+  req: IncomingMessage,
+  res: ServerResponse,
+  setId: string,
+  deps: ServerDeps,
+): Promise<void> {
+  const store = lookSetsOf(deps);
+  const set = isLookSetId(setId) ? store.get(setId) : undefined;
+  if (!set) throw new WebError('搭配集不存在', 404);
+  if (set.kind !== 'prebuy') throw new WebError('只有买前试搭支持修改候选信息', 400);
+  if (prebuyLocked(set, deps)) throw new WebError('已经开始试衣，不能再修改候选衣服', 409);
+
+  const body = asObject(await readBody(req));
+  let subcategory = set.candidate.subcategory;
+  let category = set.candidate.category;
+  let color = set.candidate.color;
+  let pattern = set.candidate.pattern;
+  let candidateChanged = false;
+
+  if (body.subcategory !== undefined) {
+    if (typeof body.subcategory !== 'string') throw new WebError('subcategory 必须是字符串');
+    const found = findSubcategory(body.subcategory.trim());
+    if (!found) throw new WebError('请选择有效的衣服品类');
+    subcategory = found.id;
+    category = found.category;
+    candidateChanged = true;
+  }
+  const colorPatch = candidateTextPatch(body.color, 'color');
+  if (colorPatch !== undefined) {
+    color = colorPatch ?? undefined;
+    candidateChanged = true;
+  }
+  const patternPatch = candidateTextPatch(body.pattern, 'pattern');
+  if (patternPatch !== undefined) {
+    pattern = patternPatch ?? undefined;
+    candidateChanged = true;
+  }
+
+  let modelId = set.modelId;
+  let poseId = set.poseId;
+  let selectionChanged = false;
+  if (body.modelId !== undefined) {
+    if (typeof body.modelId !== 'string') throw new WebError('modelId 必须是字符串');
+    const requested = body.modelId.trim();
+    if (requested) {
+      const models = requireModels(deps);
+      if (!models.get(requested)) throw new WebError('请选择一个有效的模特');
+      if (poseId && !models.getPose(requested, poseId)) poseId = undefined;
+    }
+    modelId = requested || undefined;
+    selectionChanged = true;
+  }
+  if (body.poseId !== undefined) {
+    if (typeof body.poseId !== 'string') throw new WebError('poseId 必须是字符串');
+    const requested = body.poseId.trim();
+    if (requested) {
+      const models = requireModels(deps);
+      const owner = modelId ? models.get(modelId) : undefined;
+      if (!owner || !models.getPose(owner.id, requested)) throw new WebError('这个姿势不属于所选模特');
+      poseId = requested;
+    } else {
+      poseId = undefined;
+    }
+    selectionChanged = true;
+  }
+
+  if (!candidateChanged && !selectionChanged) {
+    sendJson(res, 200, { set: lookSetPayload(set, store, deps), budget: budgetOf(deps) });
+    return;
+  }
+  const nextCandidate: CandidateGarment = {
+    subcategory,
+    category,
+    ...(color ? { color } : {}),
+    ...(pattern ? { pattern } : {}),
+    source: candidateChanged ? 'manual' : set.candidate.source,
+    ...(candidateChanged ? {} : set.candidate.confidence !== undefined ? { confidence: set.candidate.confidence } : {}),
+  };
+  const updated = store.update(setId, (current) => {
+    if (current.kind !== 'prebuy') return current;
+    const { modelId: _oldModel, poseId: _oldPose, ...rest } = current;
+    return {
+      ...rest,
+      candidate: nextCandidate,
+      ...(modelId ? { modelId } : {}),
+      ...(poseId ? { poseId } : {}),
+    };
+  });
+  sendJson(res, 200, { set: lookSetPayload(updated, store, deps), budget: budgetOf(deps) });
+}
+
+async function handlePrebuyProposals(res: ServerResponse, setId: string, deps: ServerDeps): Promise<void> {
+  const store = lookSetsOf(deps);
+  const set = isLookSetId(setId) ? store.get(setId) : undefined;
+  if (!set) throw new WebError('搭配集不存在', 404);
+  if (set.kind !== 'prebuy') throw new WebError('只有买前试搭支持生成搭配建议', 400);
+  if (prebuyLocked(set, deps)) throw new WebError('已经开始试衣，不能再重新生成搭配建议', 409);
+  if (!isCandidateReady(set.candidate)) throw new WebError('请先选择候选衣服的品类');
+
+  const catalog = buildPrebuyCatalog(requireWardrobe(deps).list('permanent'));
+  const propose = deps.proposePrebuy ?? generatePrebuyProposals;
+  let outcome: ProposalGenerationOutcome;
+  try {
+    outcome = await propose({
+      candidate: set.candidate,
+      catalog,
+      config: deps.config,
+      ...(deps.runsDir ? { runsDir: deps.runsDir } : {}),
+      ...(deps.recorder ? { recorder: deps.recorder } : {}),
+    });
+  } catch (error) {
+    if (error instanceof PrebuyFeasibilityError) {
+      throw new WebError(error.message, error.status, { missing: error.missing });
+    }
+    throw error;
+  }
+  const updated = store.update(setId, (current) =>
+    current.kind === 'prebuy' ? { ...current, proposals: outcome.proposals, looks: [] } : current,
+  );
+  sendJson(res, 200, {
+    set: lookSetPayload(updated, store, deps),
+    ...(outcome.warning ? { warning: outcome.warning } : {}),
+    budget: budgetOf(deps),
+  });
+}
+
+// ---------- 买前试搭：批量试衣 ----------
+
+const PREBUY_LOOK_COUNT = 3;
+
+function candidateGarmentLabel(candidate: CandidateGarment): string {
+  const parts = [findSubcategory(candidate.subcategory)?.name ?? '衣服'];
+  if (candidate.color) parts.push(candidate.color);
+  if (candidate.pattern) parts.push(candidate.pattern);
+  return `候选衣服（${parts.join(' · ')}）`;
+}
+
+function persistPrebuyJob(store: LookSetStore, setId: string, job: LookSetJobRun): void {
+  store.update(setId, (current) => {
+    if (current.kind !== 'prebuy') return current;
+    const byProposal = new Map(job.items.map((item) => [item.key, item]));
+    const looks = current.looks.map((look) => {
+      const item = byProposal.get(look.proposalId);
+      if (!item) return look;
+      return {
+        proposalId: look.proposalId,
+        slot: look.slot,
+        status: item.status,
+        ...(item.runId ? { runId: item.runId } : {}),
+        ...(item.error ? { error: item.error } : {}),
+      };
+    });
+    const failed = job.items.find((item) => item.status === 'failed');
+    const cancelled = job.items.some((item) => item.status === 'cancelled');
+    const status = job.active ? 'running' : failed ? 'failed' : cancelled ? 'cancelled' : 'succeeded';
+    return {
+      ...current,
+      looks,
+      job: {
+        id: job.id,
+        operation: 'render',
+        status,
+        startedAt: job.startedAt,
+        ...(job.finishedAt ? { finishedAt: job.finishedAt } : {}),
+        ...(failed?.error ? { error: failed.error } : {}),
+      },
+    };
+  });
+}
+
+interface PreparedLook {
+  proposalId: string;
+  slot: LookSlot;
+  prepared: PreparedTryon;
+}
+
+function startPrebuyRenderJob(
+  deps: ServerDeps,
+  store: LookSetStore,
+  set: PrebuySet,
+  preparedLooks: PreparedLook[],
+): LookSetJobRun {
+  const byProposal = new Map(preparedLooks.map((look) => [look.proposalId, look]));
+  try {
+    return looksetJobsOf(deps).start(
+      ownerKeyOf(deps),
+      set.id,
+      'render',
+      preparedLooks.map((look) => look.proposalId),
+      async (item) => {
+        const look = byProposal.get(item.key);
+        if (!look) throw new Error(`未知的搭配建议：${item.key}`);
+        try {
+          let record: RunRecord;
+          if (look.prepared.chain) {
+            const executeChain = deps.executeTryonChain ?? executeTryonChain;
+            record = await executeChain(look.prepared.chain, deps.config, {
+              ...(deps.runsDir ? { runsDir: deps.runsDir } : {}),
+              ...(deps.recorder ? { recorder: deps.recorder } : {}),
+              ...(deps.allowedRoots ? { allowedRoots: deps.allowedRoots } : {}),
+            });
+          } else {
+            const execute = deps.execute ?? runCaseChecked;
+            record = await execute(look.prepared.plan!, deps.config, look.prepared.assets);
+          }
+          if (record.status !== 'succeeded' || !record.resultFile) {
+            throw new Error(record.error || '试衣失败');
+          }
+          const resultFile = safeRunFile(resolve(ROOT, record.resultFile), deps.runsDir ?? RUNS_DIR);
+          if (!resultFile || !existsSync(resultFile)) throw new Error('试衣结果图文件不存在');
+          const jpeg = await sharp(readFileSync(resultFile)).jpeg({ quality: 92 }).toBuffer();
+          store.writeSlot(set.id, look.slot, jpeg);
+          (deps.refreshReport ?? writeReport)();
+          return { runId: record.runId };
+        } catch (error) {
+          // 额度不足或凭证缺失时剩余套必然也失败，直接短路，不再调用厂商。
+          if (error instanceof QuotaExceededError || error instanceof RunBlockedError) {
+            throw markLookSetJobFatal(error);
+          }
+          throw error;
+        }
+      },
+      { onUpdate: (job) => persistPrebuyJob(store, set.id, job) },
+    );
+  } catch (error) {
+    if (error instanceof LookSetJobConflictError) throw new WebError(error.message, 409);
+    throw error;
+  }
+}
+
+async function handlePrebuyRender(
+  req: IncomingMessage,
+  res: ServerResponse,
+  setId: string,
+  deps: ServerDeps,
+): Promise<void> {
+  const body = asObject(await readBody(req));
+  const store = lookSetsOf(deps);
+  const set = isLookSetId(setId) ? store.get(setId) : undefined;
+  if (!set) throw new WebError('搭配集不存在', 404);
+  if (set.kind !== 'prebuy') throw new WebError('只有买前试搭支持批量试衣', 400);
+  if (looksetJobsOf(deps).isActive(ownerKeyOf(deps), set.id)) {
+    throw new WebError('这个搭配集正在生成，等它完成后再试', 409);
+  }
+  if (!isCandidateReady(set.candidate)) throw new WebError('请先选择候选衣服的品类');
+  if (set.proposals.length === 0) throw new WebError('请先生成搭配建议');
+
+  let proposalIds: string[] | undefined;
+  if (body.proposalIds !== undefined) {
+    if (!Array.isArray(body.proposalIds) || body.proposalIds.some((id) => typeof id !== 'string')) {
+      throw new WebError('proposalIds 必须是字符串数组');
+    }
+    proposalIds = [...new Set(body.proposalIds as string[])];
+    if (proposalIds.length === 0) throw new WebError('请至少选择一套搭配');
+    const unknown = proposalIds.filter((id) => !set.proposals.some((proposal) => proposal.id === id));
+    if (unknown.length > 0) throw new WebError(`搭配建议不存在：${unknown.join('、')}`);
+  }
+  const selected = set.proposals
+    .slice(0, PREBUY_LOOK_COUNT)
+    .filter((proposal) => !proposalIds || proposalIds.includes(proposal.id));
+
+  const modelId =
+    typeof body.modelId === 'string' && body.modelId.trim() ? body.modelId.trim() : set.modelId;
+  if (!modelId) throw new WebError('请选择一个有效的模特');
+  const models = requireModels(deps);
+  const model = models.get(modelId);
+  if (!model) throw new WebError('请选择一个有效的模特');
+  let poseId: string | undefined;
+  if (body.poseId !== undefined && body.poseId !== null) {
+    if (typeof body.poseId !== 'string') throw new WebError('poseId 必须是字符串');
+    poseId = body.poseId.trim() || undefined;
+  } else {
+    poseId = set.poseId;
+  }
+  if (poseId && !models.getPose(model.id, poseId)) throw new WebError('这个姿势不属于所选模特');
+
+  // 已成功的套（且图片仍在）绝不重跑；只补缺失/失败的。
+  const pending: Array<{ proposal: PrebuyProposal; slot: LookSlot }> = [];
+  for (const proposal of selected) {
+    const index = set.proposals.indexOf(proposal);
+    const existing = set.looks.find((look) => look.proposalId === proposal.id);
+    if (existing?.status === 'succeeded' && store.hasSlot(set.id, existing.slot)) continue;
+    pending.push({ proposal, slot: lookSlotForIndex(index) });
+  }
+  if (pending.length === 0) {
+    sendJson(res, 200, { set: lookSetPayload(set, store, deps), budget: budgetOf(deps) });
+    return;
+  }
+
+  // 入队前再次校验衣柜单品、配色、品类规则和完整度；缺失整批阻断，不预留、不调用。
+  const wardrobe = requireWardrobe(deps);
+  const missingItemIds = new Set<string>();
+  const missingVariants: Array<{ itemId: string; variantId: string }> = [];
+  for (const { proposal } of pending) {
+    for (const entry of proposal.items) {
+      const item = wardrobe.get(entry.itemId);
+      if (!item) {
+        missingItemIds.add(entry.itemId);
+        continue;
+      }
+      const variant = findWardrobeVariant(item, entry.variantId);
+      if (!variant || variant.id !== entry.variantId) missingVariants.push(entry);
+    }
+  }
+  if (missingItemIds.size > 0 || missingVariants.length > 0) {
+    const parts: string[] = [];
+    if (missingItemIds.size > 0) parts.push(`已不在衣柜里：${[...missingItemIds].join('、')}`);
+    if (missingVariants.length > 0) {
+      parts.push(`配色已不存在：${missingVariants.map((entry) => `${entry.itemId}/${entry.variantId}`).join('、')}`);
+    }
+    throw new WebError(`搭配引用的衣柜单品已失效（${parts.join('；')}），请重新生成搭配建议`, 400, {
+      code: 'PREBUY_WARDROBE_MISSING',
+      ...(missingItemIds.size > 0 ? { missingWardrobeIds: [...missingItemIds] } : {}),
+      ...(missingVariants.length > 0 ? { missingWardrobeVariants: missingVariants } : {}),
+    });
+  }
+  for (const { proposal } of pending) {
+    const categories: Category[] = [
+      set.candidate.category as Category,
+      ...proposal.items.map((entry) => wardrobe.get(entry.itemId)!.category),
+    ];
+    let rulesOk = true;
+    try {
+      validateTryonCategories(categories);
+    } catch {
+      rulesOk = false;
+    }
+    if (!rulesOk || !isCompleteOutfit(set.candidate.category as Category, categories)) {
+      throw new WebError('搭配建议已失效，请重新生成搭配建议', 400);
+    }
+  }
+
+  const candidatePath = store.slotPath(set.id, 'candidate');
+  if (!existsSync(candidatePath)) throw new WebError('候选衣服图片不存在，请重新上传', 410);
+  const candidateLabel = candidateGarmentLabel(set.candidate);
+
+  const preparedLooks: PreparedLook[] = [];
+  let totalEstimateCny = 0;
+  for (const { proposal, slot } of pending) {
+    const selection: TryonSelection = {
+      personId: model.id,
+      ...(poseId ? { poseId } : {}),
+      garmentIds: [],
+      wardrobeIds: proposal.items.map((entry) => entry.itemId),
+      wardrobeVariants: Object.fromEntries(proposal.items.map((entry) => [entry.itemId, entry.variantId])),
+      upload: {
+        subcategory: set.candidate.subcategory,
+        preparedFile: candidatePath,
+        preparedLabel: candidateLabel,
+        preparedNote: '买前试搭候选衣服图',
+      },
+    };
+    const prepared = await prepareTryonSelection(selection, deps);
+    totalEstimateCny += prepared.estimateCny;
+    preparedLooks.push({ proposalId: proposal.id, slot, prepared });
+  }
+  // 批量额度预检：所有待生成套的预估费用之和，不足时整批不开始。
+  if (deps.currentUser && deps.budget) {
+    assertQuotaAvailable(deps.budget().reservedCny, totalEstimateCny, deps.currentUser.monthlyCapCny);
+  }
+
+  const pendingIds = new Set(preparedLooks.map((look) => look.proposalId));
+  const updated = store.update(set.id, (current) => {
+    if (current.kind !== 'prebuy') return current;
+    const byProposal = new Map<string, PrebuyLook>();
+    for (const look of current.looks) {
+      if (pendingIds.has(look.proposalId)) continue;
+      if (look.status === 'succeeded' && store.hasSlot(set.id, look.slot)) byProposal.set(look.proposalId, look);
+    }
+    for (const look of preparedLooks) {
+      byProposal.set(look.proposalId, { proposalId: look.proposalId, slot: look.slot, status: 'waiting' });
+    }
+    const looks = current.proposals
+      .slice(0, PREBUY_LOOK_COUNT)
+      .map((proposal) => byProposal.get(proposal.id))
+      .filter((look): look is PrebuyLook => Boolean(look));
+    const { modelId: _oldModel, poseId: _oldPose, ...rest } = current;
+    return {
+      ...rest,
+      candidate: current.candidate,
+      modelId: model.id,
+      ...(poseId ? { poseId } : {}),
+      looks,
+    };
+  });
+
+  startPrebuyRenderJob(deps, store, updated as PrebuySet, preparedLooks);
+  sendJson(res, 200, {
+    set: lookSetPayload(store.get(set.id) ?? updated, store, deps),
+    budget: budgetOf(deps),
+  });
+}
+
+async function serveLookSetMedia(
+  res: ServerResponse,
+  setId: string,
+  slot: string,
+  deps: ServerDeps,
+  url: URL,
+): Promise<void> {
+  const store = lookSetsOf(deps);
+  const set = isLookSetId(setId) ? store.get(setId) : undefined;
+  if (!set || !lookSetSlotFile(slot)) {
+    sendText(res, 404, '没有这个图片');
+    return;
+  }
+  if (slot === 'card') {
+    await serveOotdCard(res, store, set, url);
+    return;
+  }
+  if (!store.hasSlot(setId, slot)) {
+    sendText(res, 404, '图片不存在');
+    return;
+  }
+  await sendImageWithOptionalThumb(res, store.slotPath(setId, slot), url);
+}
+
 /** 任务按 owner 隔离：托管模式每个用户一份，本地模式共用 local。 */
 function ownerKeyOf(deps: ServerDeps): string {
   return deps.currentUser ? `user:${deps.currentUser.id}` : 'local';
@@ -2780,15 +3639,12 @@ interface PreparedTryon {
   plan?: CasePlan;
   chain?: TryonChainPlan;
   assets: AssetMap;
+  /** 本次试衣（含多步链）的预估费用；批量预检时汇总用。 */
+  estimateCny: number;
 }
 
-/**
- * 试衣前的同步准备：校验选择、把上传图/商品链接图落盘、生成用例、检查凭证，并做月度额度预检。
- * 都在入队前完成，所以商品链接临时图 30 分钟过期不影响后台执行。
- */
-async function prepareTryon(req: IncomingMessage, deps: ServerDeps): Promise<PreparedTryon> {
-  const body = await readBody(req);
-  const selection = parseTryonSelection(body, deps.wardrobe, deps.models);
+/** 把已经校验好的选择准备成可执行用例（落盘上传图、生成用例、检查凭证），不做额度预检。 */
+async function prepareTryonSelection(selection: TryonSelection, deps: ServerDeps): Promise<PreparedTryon> {
   const built = await buildTryonCase(
     selection,
     deps.assets,
@@ -2805,16 +3661,27 @@ async function prepareTryon(req: IncomingMessage, deps: ServerDeps): Promise<Pre
     throw new WebError(`用例未就绪：${errors.join('；')}`);
   }
   checkRunPrerequisites(chain.stages.map((stage) => stage.plan), deps.config, built.assets);
+  if (chain.split) return { chain, assets: built.assets, estimateCny: chain.totalEstimatedCostCny };
+  return { plan: chain.stages[0]!.plan, assets: built.assets, estimateCny: chain.totalEstimatedCostCny };
+}
+
+/**
+ * 试衣前的同步准备：校验选择、把上传图/商品链接图落盘、生成用例、检查凭证，并做月度额度预检。
+ * 都在入队前完成，所以商品链接临时图 30 分钟过期不影响后台执行。
+ */
+async function prepareTryon(req: IncomingMessage, deps: ServerDeps): Promise<PreparedTryon> {
+  const body = await readBody(req);
+  const selection = parseTryonSelection(body, deps.wardrobe, deps.models);
+  const prepared = await prepareTryonSelection(selection, deps);
   // 托管模式入队前按总预估额度预检；多步按全部步骤之和判断，后台 reserve 还会再查一次。
   if (deps.currentUser && deps.budget) {
     assertQuotaAvailable(
       deps.budget().reservedCny,
-      chain.totalEstimatedCostCny,
+      prepared.estimateCny,
       deps.currentUser.monthlyCapCny,
     );
   }
-  if (chain.split) return { chain, assets: built.assets };
-  return { plan: chain.stages[0]!.plan, assets: built.assets };
+  return prepared;
 }
 
 /** 把准备好的试衣入队到后台执行；同一用户已有进行中的任务时转成 409。 */
@@ -3025,6 +3892,7 @@ function adminUserPayload(hosted: HostedConfig, user: UserRecord): Record<string
 interface UserStores {
   models: ModelStore;
   wardrobe: WardrobeStore;
+  lookSets: LookSetStore;
 }
 
 /**
@@ -3041,11 +3909,14 @@ function userStoresFor(deps: ServerDeps, hosted: HostedConfig, userId: number): 
   }
   let stores = byUser.get(userId);
   if (!stores) {
+    const lookSets = new LookSetStore(userPaths(hosted.dataDir, userId).setsDir);
+    lookSets.markStaleJobs();
     stores = {
       models: createUserModelStore(hosted.db, hosted.dataDir, userId, deps.assets),
       wardrobe: deps.wardrobeStores
         ? deps.wardrobeStores.get(userId)
         : createUserWardrobeStore(hosted.db, hosted.dataDir, userId),
+      lookSets,
     };
     byUser.set(userId, stores);
   }
@@ -3061,7 +3932,7 @@ function userStoresFor(deps: ServerDeps, hosted: HostedConfig, userId: number): 
 function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
   const hosted = deps.hosted!;
   const paths = userPaths(hosted.dataDir, user.id);
-  const { models, wardrobe } = userStoresFor(deps, hosted, user.id);
+  const { models, wardrobe, lookSets } = userStoresFor(deps, hosted, user.id);
   const recorder = dbRunRecorder(hosted.db, user.id, user.monthlyCapCny);
   const allowedRoots = [paths.root];
   const override = deps.settings?.load() ?? {};
@@ -3082,8 +3953,10 @@ function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
     // 基础 deps 共享同一份任务表，每个用户按 ownerKeyOf（user:<id>）隔离。
     poseJobs: poseJobsFor(deps),
     tryonJobs: tryonJobsFor(deps),
+    looksetJobs: looksetJobsFor(deps),
     models,
     wardrobe,
+    lookSets,
     uploadsDir: paths.uploadsDir,
     runsDir: paths.runsDir,
     allowedRoots,
@@ -3323,8 +4196,8 @@ function parseAdminRunsFilter(url: URL): AdminRunFilter {
     throw new WebError(`搜索关键词不能超过 ${ADMIN_RUNS_QUERY_MAX_LENGTH} 个字符`);
   }
   const kindRaw = (params.get('kind') ?? '').trim();
-  if (kindRaw && kindRaw !== 'tryon' && kindRaw !== 'pose' && kindRaw !== 'vision' && kindRaw !== 'garment') {
-    throw new WebError('kind 只允许 tryon、pose、vision 或 garment');
+  if (kindRaw && kindRaw !== 'tryon' && kindRaw !== 'pose' && kindRaw !== 'vision' && kindRaw !== 'garment' && kindRaw !== 'shot') {
+    throw new WebError('kind 只允许 tryon、pose、vision、garment 或 shot');
   }
   const statusRaw = (params.get('status') ?? '').trim();
   if (statusRaw && statusRaw !== 'succeeded' && statusRaw !== 'failed' && statusRaw !== 'reserved') {
@@ -3335,7 +4208,7 @@ function parseAdminRunsFilter(url: URL): AdminRunFilter {
     maxLimit: ADMIN_RUNS_MAX_LIMIT,
   });
   const filter: AdminRunFilter = { q, limit };
-  if (kindRaw === 'tryon' || kindRaw === 'pose' || kindRaw === 'vision' || kindRaw === 'garment') {
+  if (kindRaw === 'tryon' || kindRaw === 'pose' || kindRaw === 'vision' || kindRaw === 'garment' || kindRaw === 'shot') {
     filter.kind = kindRaw;
   }
   if (statusRaw === 'succeeded' || statusRaw === 'failed' || statusRaw === 'reserved') filter.status = statusRaw;
@@ -3492,6 +4365,16 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
     await serveRunResult(res, decodeURIComponent(match[1]!), deps, url);
     return;
   }
+  if (req.method === 'GET' && path.startsWith('/media/lookset/')) {
+    const rest = path.slice('/media/lookset/'.length);
+    const match = /^([^/]+)\/([^/]+)$/.exec(rest);
+    if (!match) {
+      sendText(res, 404, '没有这个资源');
+      return;
+    }
+    await serveLookSetMedia(res, decodeURIComponent(match[1]!), decodeURIComponent(match[2]!), deps, url);
+    return;
+  }
   if (req.method === 'GET' && path.startsWith('/media/wardrobe/')) {
     const rest = path.slice('/media/wardrobe/'.length);
     const match = /^([^/]+)\/([^/]+)$/.exec(rest);
@@ -3641,6 +4524,44 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
     await handleTryonJobStart(req, res, deps);
     return;
   }
+  if (req.method === 'POST' && path === '/api/looksets/ootd') {
+    await handleOotdCreate(req, res, deps);
+    return;
+  }
+  if (req.method === 'POST' && path === '/api/looksets/prebuy') {
+    await handlePrebuyCreate(req, res, deps);
+    return;
+  }
+  if (req.method === 'GET' && path === '/api/looksets') {
+    handleLookSetList(res, url, deps);
+    return;
+  }
+  if (path.startsWith('/api/looksets/')) {
+    const retryMatch = /^\/api\/looksets\/([^/]+)\/retry$/.exec(path);
+    if (retryMatch && req.method === 'POST') {
+      handleOotdRetry(res, decodeURIComponent(retryMatch[1]!), deps);
+      return;
+    }
+    const proposalsMatch = /^\/api\/looksets\/([^/]+)\/proposals$/.exec(path);
+    if (proposalsMatch && req.method === 'POST') {
+      await handlePrebuyProposals(res, decodeURIComponent(proposalsMatch[1]!), deps);
+      return;
+    }
+    const renderMatch = /^\/api\/looksets\/([^/]+)\/render$/.exec(path);
+    if (renderMatch && req.method === 'POST') {
+      await handlePrebuyRender(req, res, decodeURIComponent(renderMatch[1]!), deps);
+      return;
+    }
+    const getMatch = /^\/api\/looksets\/([^/]+)$/.exec(path);
+    if (getMatch && req.method === 'GET') {
+      handleLookSetGet(res, decodeURIComponent(getMatch[1]!), deps);
+      return;
+    }
+    if (getMatch && req.method === 'PATCH') {
+      await handleLookSetPatch(req, res, decodeURIComponent(getMatch[1]!), deps);
+      return;
+    }
+  }
   if (req.method === 'POST' && path === '/api/product-imports') {
     await handleProductImport(req, res, deps);
     return;
@@ -3783,7 +4704,8 @@ function sendError(res: ServerResponse, error: unknown): void {
     error instanceof ModelError ||
     error instanceof RelaySettingsError ||
     error instanceof UserError ||
-    error instanceof QuotaExceededError
+    error instanceof QuotaExceededError ||
+    error instanceof LookSetJobConflictError
       ? error.status
       : 500;
   const message = error instanceof Error ? error.message : String(error);

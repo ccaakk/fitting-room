@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { openDb } from '../src/db.ts';
+import { LookSetStore } from '../src/looksets.ts';
 import {
   nextRetentionDelay,
   pruneExpiredRuns,
@@ -165,6 +166,48 @@ test('pruneExpiredRuns 删除过期记录、run 目录和上传图，保留近�
       },
       { runsDeleted: 0, dirsDeleted: 0, orphansDeleted: 0, uploadsDeleted: 0, errors: 0 },
     );
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('pruneExpiredRuns 清理过期搭配集，保留近期和运行中的搭配集', async () => {
+  const ctx = await setup();
+  try {
+    const paths = userPaths(ctx.dataDir, ctx.userId);
+    const candidate = {
+      subcategory: 'tshirt',
+      category: 'tops' as const,
+      color: '黑色',
+      source: 'vision' as const,
+    };
+    const oldSet = new LookSetStore(paths.setsDir, { now: () => OLD }).createPrebuy({
+      candidate,
+      candidateImage: Buffer.from('old'),
+    });
+    const recentSet = new LookSetStore(paths.setsDir, { now: () => RECENT }).createPrebuy({
+      candidate,
+      candidateImage: Buffer.from('recent'),
+    });
+    const runningStore = new LookSetStore(paths.setsDir, { now: () => OLD });
+    const runningSet = runningStore.createPrebuy({ candidate, candidateImage: Buffer.from('running') });
+    runningStore.save({
+      ...runningSet,
+      job: {
+        id: 'job-running',
+        operation: 'render',
+        status: 'running',
+        startedAt: OLD.toISOString(),
+      },
+    });
+
+    const result = pruneExpiredRuns(ctx.db, ctx.dataDir, { now: NOW });
+
+    assert.equal(result.setsDeleted, 1);
+    assert.equal(result.errors, 0);
+    assert.equal(existsSync(join(paths.setsDir, oldSet.id)), false);
+    assert.equal(existsSync(join(paths.setsDir, recentSet.id)), true);
+    assert.equal(existsSync(join(paths.setsDir, runningSet.id)), true);
   } finally {
     ctx.cleanup();
   }

@@ -143,6 +143,14 @@
           <p class="hint">临时上传不存入衣柜，只用于本次试衣。也可以把图片拖到这里，或直接粘贴。</p>
           <div id="upload-preview" class="upload-preview" hidden></div>
         </div>
+
+        <div class="prebuy-entry">
+          <div class="prebuy-entry-text">
+            <strong>买前试搭</strong>
+            <p class="hint">看中一件还没买的衣服？上传图片，自动识别品类和颜色，从你的衣柜配出 3 套完整搭配并试穿；候选衣服只用于本次，不存入衣柜。</p>
+          </div>
+          <button type="button" id="prebuy-open" class="ghost small">开始买前试搭</button>
+        </div>
       </div>
 
       <div class="combo-dock" id="combo-dock">
@@ -227,6 +235,7 @@
         <a id="result-link" target="_blank" rel="noopener"><img id="result-img" alt="试衣结果" /></a>
         <div class="result-actions">
           <a id="result-download" class="download-link" download hidden>下载原图</a>
+          <button type="button" id="result-ootd" class="ghost small" hidden>一套多拍</button>
         </div>
         <div class="result-meta" id="result-meta"></div>
       </div>
@@ -535,6 +544,107 @@
     </div>
   </div>
 
+  <!-- 一套多拍 / OOTD 画册 -->
+  <div id="ootd-modal" class="modal" hidden>
+    <div class="modal-card ootd-modal-card" role="dialog" aria-modal="true" aria-labelledby="ootd-title">
+      <div class="modal-head">
+        <h2 id="ootd-title">一套多拍 · OOTD 画册</h2>
+        <button type="button" class="ghost" data-close="ootd-modal">关闭</button>
+      </div>
+      <p class="hint">从这次试衣结果生成街头、咖啡馆、棚拍三张多拍，再和原图拼成 2×2 画册。人物和整套穿搭保持不变，只改姿势、背景和光线；每张按一次生图计费，关闭弹窗不会中断后台生成。</p>
+      <p class="hint" id="ootd-note" role="status" hidden></p>
+      <div id="ootd-error" class="error" role="alert" hidden></div>
+      <div class="ootd-grid" id="ootd-grid"></div>
+      <div class="ootd-card-preview" id="ootd-card-preview" hidden>
+        <img id="ootd-card-img" alt="OOTD 画册预览" />
+      </div>
+      <div class="ootd-foot">
+        <span class="muted" id="ootd-status" role="status"></span>
+        <button type="button" class="primary small" id="ootd-retry" hidden>重试未完成</button>
+        <a id="ootd-download" class="download-link" download hidden>下载画册</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- 买前试搭 -->
+  <div id="prebuy-modal" class="modal" hidden>
+    <div class="modal-card prebuy-card" role="dialog" aria-modal="true" aria-labelledby="prebuy-title">
+      <div class="modal-head">
+        <h2 id="prebuy-title">买前试搭</h2>
+        <button type="button" class="ghost" data-close="prebuy-modal">关闭</button>
+      </div>
+      <p class="hint">上传一件还没买的衣服，自动识别品类和颜色，再从“我的衣柜”（永久衣柜，不含临时衣柜）里配出 3 套完整搭配并试穿。候选衣服只用于本次试搭，不会存入衣柜；关闭弹窗不会中断后台试衣，重新打开可继续查看。</p>
+      <div class="prebuy-source">
+        <label class="upload-btn">
+          <input type="file" id="prebuy-file" accept="image/jpeg,image/png,image/webp" hidden />
+          选择候选衣服图
+        </label>
+        <button type="button" id="prebuy-new" class="ghost small" hidden>换一件</button>
+        <span id="prebuy-file-name" class="muted"></span>
+      </div>
+      <div id="prebuy-error" class="error" role="alert" hidden></div>
+      <div id="prebuy-empty" class="prebuy-empty hint">还没有进行中的买前试搭，先上传一张候选衣服图片。</div>
+      <div id="prebuy-body" hidden>
+        <div class="prebuy-summary">
+          <div class="prebuy-candidate">
+            <img id="prebuy-candidate-img" alt="候选衣服" />
+          </div>
+          <div class="prebuy-fields">
+            <p class="hint" id="prebuy-recognition-note" role="status"></p>
+            <div class="form-grid">
+              <label>细分品类
+                <select id="prebuy-subcategory"></select>
+              </label>
+              <label>大类
+                <span id="prebuy-category" class="prebuy-readonly">—</span>
+              </label>
+              <label>颜色
+                <input id="prebuy-color" maxlength="40" placeholder="例如 白色" autocomplete="off" />
+              </label>
+              <label>图案
+                <input id="prebuy-pattern" maxlength="40" placeholder="可选，例如 条纹" autocomplete="off" />
+              </label>
+            </div>
+            <div class="form-grid prebuy-model-row">
+              <label>试衣模特
+                <select id="prebuy-model"></select>
+              </label>
+              <label>姿势
+                <select id="prebuy-pose"></select>
+              </label>
+            </div>
+            <p class="hint prebuy-lock-note" id="prebuy-lock-note" hidden>已经开始试衣，候选信息和搭配建议已锁定。</p>
+            <div class="prebuy-actions">
+              <button type="button" id="prebuy-propose" class="primary small">生成 3 套搭配建议</button>
+              <span class="muted" id="prebuy-propose-status" role="status"></span>
+            </div>
+            <p class="hint" id="prebuy-cost-hint"></p>
+          </div>
+        </div>
+
+        <section class="prebuy-section" id="prebuy-proposals-section" hidden>
+          <div class="prebuy-section-head">
+            <h3>搭配建议</h3>
+            <span class="muted" id="prebuy-proposals-status" role="status"></span>
+          </div>
+          <div id="prebuy-proposals" class="prebuy-proposals"></div>
+          <div class="prebuy-render-foot">
+            <span class="muted" id="prebuy-render-status" role="status"></span>
+            <button type="button" id="prebuy-render" class="primary small" hidden>开始试衣</button>
+          </div>
+        </section>
+
+        <section class="prebuy-section" id="prebuy-looks-section" hidden>
+          <div class="prebuy-section-head">
+            <h3>试衣结果</h3>
+            <span class="muted" id="prebuy-looks-status" role="status"></span>
+          </div>
+          <div id="prebuy-looks" class="prebuy-looks"></div>
+        </section>
+      </div>
+    </div>
+  </div>
+
   <!-- 衣柜条目详情 -->
   <div id="detail-modal" class="modal" hidden>
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="detail-title">
@@ -677,6 +787,7 @@
           <option value="">全部类型</option>
           <option value="tryon">试衣</option>
           <option value="pose">姿势</option>
+          <option value="shot">多拍</option>
           <option value="vision">视觉识别</option>
           <option value="garment">单品图</option>
         </select>

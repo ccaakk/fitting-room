@@ -26,6 +26,7 @@ export interface UserPaths {
   wardrobeDir: string;
   runsDir: string;
   uploadsDir: string;
+  setsDir: string;
 }
 
 export function userPaths(dataDir: string, userId: number): UserPaths {
@@ -36,6 +37,7 @@ export function userPaths(dataDir: string, userId: number): UserPaths {
     wardrobeDir: join(root, 'wardrobe'),
     runsDir: join(root, 'runs'),
     uploadsDir: join(root, 'runs', 'uploads'),
+    setsDir: join(root, 'sets'),
   };
 }
 

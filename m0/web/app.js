@@ -111,6 +111,14 @@
     tryonJobs: [],
     /** 已处理过结束状态的任务 id，避免轮询/启动时重复提示。 */
     handledTryonJobId: undefined,
+    /** 当前结果区展示的试衣 runId；没有成功结果时为 undefined。 */
+    resultRunId: undefined,
+    /** 一套多拍弹窗当前打开的搭配集。 */
+    ootdSet: undefined,
+    /** 买前试搭弹窗当前打开的搭配集。 */
+    prebuySet: undefined,
+    /** 买前试搭弹窗提示（模型兜底等）。 */
+    prebuyWarning: '',
     detailId: undefined,
     /** 姿势生成弹窗的临时状态，不持久化。 */
     poseSelection: new Set(),
@@ -158,6 +166,7 @@
   const resultImg = $('result-img');
   const resultLink = $('result-link');
   const resultDownload = $('result-download');
+  const resultOotd = $('result-ootd');
   const resultMeta = $('result-meta');
   const historyEl = $('history');
   const lightbox = $('lightbox');
@@ -7029,6 +7038,8 @@
       state.budget = data.budget;
       renderHeader();
     }
+    state.resultRunId = data.resultUrl && record.status === 'succeeded' ? record.runId : undefined;
+    resultOotd.hidden = !state.resultRunId;
   }
 
   resultImg.addEventListener('click', (event) => {
@@ -7037,6 +7048,749 @@
     event.preventDefault();
     openLightbox(resultImg.src);
   });
+
+  // ---------- 一套多拍 / OOTD 画册 ----------
+
+  const ootdModal = $('ootd-modal');
+  const OOTD_SCENE_LABELS = { street: '街头漫步', cafe: '咖啡馆', studio: '棚拍' };
+  let ootdPollTimer = null;
+
+  function stopOotdPolling() {
+    if (ootdPollTimer) clearTimeout(ootdPollTimer);
+    ootdPollTimer = null;
+  }
+
+  function ootdStatusLabel(status) {
+    if (status === 'succeeded') return '已完成';
+    if (status === 'failed') return '失败';
+    if (status === 'running') return '生成中…';
+    if (status === 'cancelled') return '已取消';
+    return '等待中';
+  }
+
+  function renderOotd() {
+    const grid = $('ootd-grid');
+    const note = $('ootd-note');
+    const retryBtn = $('ootd-retry');
+    const download = $('ootd-download');
+    const statusEl = $('ootd-status');
+    const preview = $('ootd-card-preview');
+    const previewImg = $('ootd-card-img');
+    const set = state.ootdSet;
+    grid.textContent = '';
+    if (!set) {
+      for (const label of ['原图', '街头漫步', '咖啡馆', '棚拍']) {
+        const cell = el('div', 'ootd-cell');
+        cell.append(el('div', 'ootd-cell-label', label));
+        const placeholder = el('div', 'ootd-placeholder');
+        placeholder.append(el('span', null, '准备中…'));
+        cell.append(placeholder);
+        grid.append(cell);
+      }
+      retryBtn.hidden = true;
+      download.hidden = true;
+      download.removeAttribute('href');
+      preview.hidden = true;
+      previewImg.removeAttribute('src');
+      statusEl.textContent = '';
+      return;
+    }
+    note.hidden = true;
+    const panels = [
+      { key: 'source', label: '原图', url: set.sourceUrl, status: 'succeeded' },
+      ...set.shots.map((shot) => ({
+        key: shot.sceneId,
+        label: OOTD_SCENE_LABELS[shot.sceneId] || shot.sceneId,
+        url: shot.url,
+        status: shot.status,
+        error: shot.error,
+      })),
+    ];
+    for (const panel of panels) {
+      const cell = el('div', `ootd-cell is-${panel.status}`);
+      cell.append(el('div', 'ootd-cell-label', panel.label));
+      if (panel.url) {
+        const img = el('img');
+        img.src = thumbUrl(panel.url);
+        img.alt = panel.label;
+        img.addEventListener('click', () => openLightbox(panel.url));
+        cell.append(img);
+        cell.append(el('div', 'ootd-cell-status', '已完成'));
+      } else {
+        const placeholder = el('div', 'ootd-placeholder');
+        if (panel.status === 'waiting' || panel.status === 'running') placeholder.append(el('div', 'spinner'));
+        placeholder.append(el('span', null, ootdStatusLabel(panel.status)));
+        cell.append(placeholder);
+      }
+      if (panel.status === 'failed') {
+        cell.append(el('div', 'ootd-cell-error', panel.error || '生成失败'));
+      }
+      grid.append(cell);
+    }
+    const active = Boolean(set.active || set.job?.status === 'running');
+    const shots = set.shots || [];
+    const doneCount = shots.filter((shot) => shot.status === 'succeeded').length;
+    const failedCount = shots.filter((shot) => shot.status === 'failed' || shot.status === 'cancelled').length;
+    if (active) statusEl.textContent = `正在生成 ${doneCount}/${shots.length} 张…`;
+    else if (set.job?.status === 'succeeded') statusEl.textContent = '三张多拍已全部完成';
+    else if (failedCount > 0) statusEl.textContent = `已完成 ${doneCount}/${shots.length} 张，${failedCount} 张失败`;
+    else statusEl.textContent = '';
+    retryBtn.hidden = active || failedCount === 0;
+    if (set.cardUrl) {
+      preview.hidden = false;
+      previewImg.src = `${set.cardUrl}?v=${encodeURIComponent(set.updatedAt || '')}`;
+      download.href = set.cardDownloadUrl;
+      download.hidden = false;
+    } else {
+      preview.hidden = true;
+      previewImg.removeAttribute('src');
+      download.hidden = true;
+      download.removeAttribute('href');
+    }
+  }
+
+  function ensureOotdPolling() {
+    const set = state.ootdSet;
+    if (!set || !(set.active || set.job?.status === 'running')) {
+      stopOotdPolling();
+      return;
+    }
+    if (ootdPollTimer) return;
+    ootdPollTimer = setTimeout(() => {
+      ootdPollTimer = null;
+      void pollOotd();
+    }, 1500);
+  }
+
+  async function pollOotd() {
+    const current = state.ootdSet;
+    if (!current) return;
+    if (ootdModal.hidden) {
+      stopOotdPolling();
+      return;
+    }
+    try {
+      const response = await apiFetch(`/api/looksets/${encodeURIComponent(current.id)}`);
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.set && state.ootdSet?.id === current.id) {
+        state.ootdSet = data.set;
+        if (data.budget) {
+          state.budget = data.budget;
+          renderHeader();
+        }
+        renderOotd();
+      }
+    } catch {
+      // 网络抖动：下一次轮询再试。
+    }
+    ensureOotdPolling();
+  }
+
+  async function openOotdForRun(runId) {
+    if (!runId) return;
+    stopOotdPolling();
+    state.ootdSet = undefined;
+    setFormError('ootd-error', '');
+    const note = $('ootd-note');
+    note.hidden = false;
+    note.textContent = '正在创建多拍…';
+    renderOotd();
+    openModalEl(ootdModal);
+    try {
+      const response = await apiFetch('/api/looksets/ootd', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sourceRunId: runId }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      if (data.budget) {
+        state.budget = data.budget;
+        renderHeader();
+      }
+      state.ootdSet = data.set;
+      renderOotd();
+      ensureOotdPolling();
+    } catch (error) {
+      note.hidden = true;
+      setFormError('ootd-error', error instanceof Error ? error.message : String(error));
+      renderOotd();
+    }
+  }
+
+  if (resultOotd) {
+    resultOotd.addEventListener('click', () => {
+      void openOotdForRun(state.resultRunId);
+    });
+  }
+
+  $('ootd-retry').addEventListener('click', async () => {
+    const set = state.ootdSet;
+    if (!set || set.active) return;
+    const retryBtn = $('ootd-retry');
+    setFormError('ootd-error', '');
+    retryBtn.disabled = true;
+    try {
+      const response = await apiFetch(`/api/looksets/${encodeURIComponent(set.id)}/retry`, { method: 'POST' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      if (data.budget) {
+        state.budget = data.budget;
+        renderHeader();
+      }
+      state.ootdSet = data.set;
+      renderOotd();
+      ensureOotdPolling();
+    } catch (error) {
+      setFormError('ootd-error', error instanceof Error ? error.message : String(error));
+    } finally {
+      retryBtn.disabled = false;
+    }
+  });
+
+  const ootdPreviewImg = $('ootd-card-img');
+  if (ootdPreviewImg) {
+    ootdPreviewImg.addEventListener('click', () => {
+      if (ootdPreviewImg.src) openLightbox(ootdPreviewImg.src);
+    });
+  }
+
+  // ---------- 买前试搭 ----------
+
+  const prebuyModal = $('prebuy-modal');
+  let prebuyPollTimer = null;
+  let prebuyBusy = false;
+  let prebuyBusyKind = '';
+
+  function stopPrebuyPolling() {
+    if (prebuyPollTimer) clearTimeout(prebuyPollTimer);
+    prebuyPollTimer = null;
+  }
+
+  function prebuyStatusLabel(status) {
+    if (status === 'succeeded') return '已完成';
+    if (status === 'failed') return '失败';
+    if (status === 'running') return '试衣中…';
+    if (status === 'cancelled') return '已取消';
+    return '等待中';
+  }
+
+  function prebuyLocked(set) {
+    return Boolean(
+      set && (set.active || set.job?.status === 'running' || (set.looks && set.looks.length > 0)),
+    );
+  }
+
+  function prebuyModelChoices() {
+    const withPoses = state.models.filter((model) => model.poses && model.poses.length > 0);
+    return withPoses.length > 0 ? withPoses : state.models;
+  }
+
+  function fillPrebuyPoses(set) {
+    const modelSelect = $('prebuy-model');
+    const poseSelect = $('prebuy-pose');
+    const model = state.models.find((item) => item.id === modelSelect.value);
+    const poses = model?.poses ?? [];
+    poseSelect.textContent = '';
+    for (const pose of poses) {
+      const option = document.createElement('option');
+      option.value = pose.id;
+      option.textContent = pose.label;
+      poseSelect.append(option);
+    }
+    const wanted = set?.modelId === model?.id ? set?.poseId : undefined;
+    const fallback = selectedPose(model)?.id || poses[0]?.id || '';
+    poseSelect.value = poses.some((pose) => pose.id === wanted) ? wanted : fallback;
+  }
+
+  function fillPrebuyModels(set) {
+    const select = $('prebuy-model');
+    const models = prebuyModelChoices();
+    select.textContent = '';
+    for (const model of models) {
+      const option = document.createElement('option');
+      option.value = model.id;
+      option.textContent = model.name;
+      select.append(option);
+    }
+    const wanted = set?.modelId || state.personId || models[0]?.id || '';
+    select.value = models.some((model) => model.id === wanted) ? wanted : (models[0]?.id || '');
+    fillPrebuyPoses(set);
+  }
+
+  function renderPrebuyProposals(set) {
+    const container = $('prebuy-proposals');
+    container.textContent = '';
+    const proposals = set.proposals || [];
+    const candidate = set.candidate || {};
+    const candidateSub = subcategoryOf(candidate.subcategory);
+    const candidateParts = ['候选', candidateSub?.name || '衣服'];
+    if (candidate.color) candidateParts.push(candidate.color);
+    if (candidate.pattern) candidateParts.push(candidate.pattern);
+    proposals.forEach((proposal, index) => {
+      const card = el('div', 'prebuy-proposal');
+      const head = el('div', 'prebuy-proposal-head');
+      head.append(el('strong', 'prebuy-proposal-title', proposal.title || `搭配 ${index + 1}`));
+      head.append(
+        el(
+          'span',
+          `badge ${proposal.source === 'model' ? 'prebuy-ai' : 'prebuy-rules'}`,
+          proposal.source === 'model' ? 'AI 建议' : '基础搭配建议',
+        ),
+      );
+      card.append(head);
+      if (proposal.reason) card.append(el('p', 'prebuy-proposal-reason', proposal.reason));
+      const items = el('div', 'prebuy-proposal-items');
+      const candidateItem = el('div', 'prebuy-item prebuy-item-candidate');
+      const candidateImg = el('img');
+      candidateImg.src = thumbUrl(set.candidateUrl);
+      candidateImg.alt = '候选衣服';
+      candidateImg.loading = 'lazy';
+      candidateItem.append(candidateImg, el('span', 'prebuy-item-name', candidateParts.join(' · ')));
+      items.append(candidateItem);
+      for (const entry of proposal.items || []) {
+        const item = el('div', `prebuy-item${entry.missing ? ' is-missing' : ''}`);
+        if (entry.image) {
+          const img = el('img');
+          img.src = thumbUrl(entry.image);
+          img.alt = entry.name || '';
+          img.loading = 'lazy';
+          item.append(img);
+        } else {
+          item.append(el('div', 'prebuy-item-placeholder', '缺'));
+        }
+        const label = entry.missing
+          ? '已不在衣柜'
+          : [entry.name || entry.itemId, entry.variantLabel].filter(Boolean).join(' · ');
+        item.append(el('span', 'prebuy-item-name', label));
+        items.append(item);
+      }
+      card.append(items);
+      container.append(card);
+    });
+  }
+
+  function renderPrebuyLooks(set) {
+    const container = $('prebuy-looks');
+    container.textContent = '';
+    const proposals = set.proposals || [];
+    const looks = set.looks || [];
+    for (const look of looks) {
+      const proposal = proposals.find((item) => item.id === look.proposalId);
+      const cell = el('div', `ootd-cell is-${look.status}`);
+      cell.append(el('div', 'ootd-cell-label', proposal?.title || look.slot));
+      if (look.url) {
+        const img = el('img');
+        img.src = thumbUrl(look.url);
+        img.alt = proposal?.title || '试衣结果';
+        img.addEventListener('click', () => openLightbox(look.url));
+        cell.append(img);
+        cell.append(el('div', 'ootd-cell-status', '已完成'));
+      } else {
+        const placeholder = el('div', 'ootd-placeholder');
+        if (look.status === 'waiting' || look.status === 'running') placeholder.append(el('div', 'spinner'));
+        placeholder.append(el('span', null, prebuyStatusLabel(look.status)));
+        cell.append(placeholder);
+      }
+      if (look.status === 'failed' || look.status === 'cancelled') {
+        cell.append(el('div', 'ootd-cell-error', look.error || '试衣失败'));
+      }
+      container.append(cell);
+    }
+  }
+
+  function renderPrebuy() {
+    const set = state.prebuySet;
+    const empty = $('prebuy-empty');
+    const body = $('prebuy-body');
+    const newBtn = $('prebuy-new');
+    if (!set) {
+      empty.textContent = prebuyBusy
+        ? (state.prebuyBusyLabel || '正在加载…')
+        : '还没有进行中的买前试搭，先上传一张候选衣服图片。';
+      empty.hidden = false;
+      body.hidden = true;
+      newBtn.hidden = true;
+      return;
+    }
+    empty.hidden = true;
+    body.hidden = false;
+    newBtn.hidden = false;
+
+    const locked = prebuyLocked(set);
+    const candidate = set.candidate || {};
+    const subSelect = $('prebuy-subcategory');
+    fillSubcategorySelect(subSelect, { placeholder: '请选择细分品类', selected: candidate.subcategory || '' });
+    subSelect.disabled = locked || prebuyBusy;
+    const sub = subcategoryOf(subSelect.value);
+    $('prebuy-category').textContent = sub ? (sub.groupName || sub.name) : '—';
+
+    const colorInput = $('prebuy-color');
+    const patternInput = $('prebuy-pattern');
+    if (document.activeElement !== colorInput) colorInput.value = candidate.color || '';
+    if (document.activeElement !== patternInput) patternInput.value = candidate.pattern || '';
+    colorInput.disabled = locked || prebuyBusy;
+    patternInput.disabled = locked || prebuyBusy;
+
+    const modelSelect = $('prebuy-model');
+    const poseSelect = $('prebuy-pose');
+    if (document.activeElement !== modelSelect && document.activeElement !== poseSelect) {
+      fillPrebuyModels(set);
+    }
+    const model = state.models.find((item) => item.id === modelSelect.value);
+    modelSelect.disabled = locked || prebuyBusy || prebuyModelChoices().length === 0;
+    poseSelect.disabled = locked || prebuyBusy || !(model?.poses?.length > 0);
+
+    const candidateImg = $('prebuy-candidate-img');
+    candidateImg.src = thumbUrl(set.candidateUrl);
+
+    const note = $('prebuy-recognition-note');
+    note.classList.remove('is-warn');
+    if (prebuyBusy && prebuyBusyKind === 'upload') {
+      note.textContent = '正在上传并识别候选衣服，可能需要几十秒…';
+    } else if (prebuyBusy && prebuyBusyKind === 'propose') {
+      note.textContent = '正在生成搭配建议…';
+    } else if (candidate.source === 'vision' && set.recognition?.status === 'succeeded') {
+      note.textContent = '已自动识别候选衣服，可手动修改下面的品类、颜色和图案。候选衣服不会存入衣柜。';
+    } else if (set.recognition?.status === 'skipped') {
+      note.classList.add('is-warn');
+      note.textContent = `${set.recognition.error || '视觉模型未配置'}，请手动选择品类并填写颜色。候选衣服不会存入衣柜。`;
+    } else if (set.recognition?.status === 'failed') {
+      note.classList.add('is-warn');
+      note.textContent = `自动识别失败${set.recognition.error ? `（${set.recognition.error}）` : ''}，请手动选择品类并填写颜色。候选衣服不会存入衣柜。`;
+    } else {
+      note.textContent = '请确认候选衣服的品类、颜色和图案。候选衣服不会存入衣柜。';
+    }
+
+    $('prebuy-lock-note').hidden = !locked;
+    const proposeBtn = $('prebuy-propose');
+    proposeBtn.hidden = locked;
+    proposeBtn.disabled = prebuyBusy || !subSelect.value;
+    $('prebuy-propose-status').textContent = prebuyBusy && prebuyBusyKind === 'propose' ? '正在生成搭配建议…' : '';
+
+    const unit = unitCostCny();
+    const costParts = [];
+    if (unit !== undefined) costParts.push(`每套试衣预估 ${money(unit)}，3 套约 ${money(unit * 3)}（按实际扣费结算）`);
+    costParts.push('生成搭配建议会调用一次视觉模型做纯文本推荐，失败时自动用基础规则兜底');
+    $('prebuy-cost-hint').textContent = costParts.join('；');
+
+    const proposals = set.proposals || [];
+    const looks = set.looks || [];
+    const started = Boolean(set.job) || looks.length > 0;
+    $('prebuy-proposals-section').hidden = proposals.length === 0;
+    const proposalsStatus = $('prebuy-proposals-status');
+    if (state.prebuyWarning) {
+      proposalsStatus.textContent = state.prebuyWarning;
+      proposalsStatus.classList.add('is-warn');
+    } else {
+      proposalsStatus.classList.remove('is-warn');
+      proposalsStatus.textContent = proposals.length > 0
+        ? (started ? '搭配已锁定' : '不满意可重新生成（会再产生一次文本模型费用）')
+        : '';
+    }
+    renderPrebuyProposals(set);
+
+    $('prebuy-looks-section').hidden = looks.length === 0;
+    renderPrebuyLooks(set);
+
+    const active = Boolean(set.active || set.job?.status === 'running');
+    const doneCount = looks.filter((look) => look.status === 'succeeded').length;
+    const failedCount = looks.filter((look) => look.status === 'failed' || look.status === 'cancelled').length;
+    const looksStatus = $('prebuy-looks-status');
+    if (active) looksStatus.textContent = `正在试衣 ${doneCount}/${looks.length}…`;
+    else if (looks.length > 0 && doneCount === looks.length) looksStatus.textContent = `${doneCount} 套试衣已全部完成`;
+    else if (failedCount > 0) looksStatus.textContent = `已完成 ${doneCount}/${looks.length}，${failedCount} 套失败`;
+    else looksStatus.textContent = '';
+
+    const pendingLooks = proposals.filter((proposal) => {
+      const look = looks.find((item) => item.proposalId === proposal.id);
+      return !look || look.status !== 'succeeded' || !look.url;
+    });
+    const renderBtn = $('prebuy-render');
+    const canRender = proposals.length > 0
+      && pendingLooks.length > 0
+      && !active
+      && !prebuyBusy
+      && prebuyModelChoices().length > 0;
+    renderBtn.hidden = !canRender;
+    renderBtn.disabled = !canRender;
+    renderBtn.textContent = started ? '重试未完成' : '开始试衣';
+    const renderStatus = $('prebuy-render-status');
+    if (prebuyBusy && prebuyBusyKind === 'render') renderStatus.textContent = '正在提交试衣…';
+    else if (active) renderStatus.textContent = '后台正在逐套试衣，关闭弹窗不会中断';
+    else if (failedCount > 0) renderStatus.textContent = `有 ${failedCount} 套未完成，已完成的不会重跑`;
+    else if (proposals.length > 0 && prebuyModelChoices().length === 0) renderStatus.textContent = '还没有可用模特，请先在主页面导入模特';
+    else renderStatus.textContent = '';
+  }
+
+  function ensurePrebuyPolling() {
+    const set = state.prebuySet;
+    if (!set || !(set.active || set.job?.status === 'running')) {
+      stopPrebuyPolling();
+      return;
+    }
+    if (prebuyPollTimer) return;
+    prebuyPollTimer = setTimeout(() => {
+      prebuyPollTimer = null;
+      void pollPrebuy();
+    }, 1500);
+  }
+
+  async function pollPrebuy() {
+    const current = state.prebuySet;
+    if (!current) return;
+    if (prebuyModal.hidden) {
+      stopPrebuyPolling();
+      return;
+    }
+    try {
+      const response = await apiFetch(`/api/looksets/${encodeURIComponent(current.id)}`);
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.set && state.prebuySet?.id === current.id) {
+        const wasActive = Boolean(current.active || current.job?.status === 'running');
+        state.prebuySet = data.set;
+        if (data.budget) {
+          state.budget = data.budget;
+          renderHeader();
+        }
+        renderPrebuy();
+        if (wasActive && !(data.set.active || data.set.job?.status === 'running')) {
+          void loadHistory();
+        }
+      }
+    } catch {
+      // 网络抖动：下一次轮询再试。
+    }
+    ensurePrebuyPolling();
+  }
+
+  async function refreshPrebuySet() {
+    const current = state.prebuySet;
+    if (!current) return;
+    try {
+      const response = await apiFetch(`/api/looksets/${encodeURIComponent(current.id)}`);
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.set && state.prebuySet?.id === current.id) {
+        state.prebuySet = data.set;
+        if (data.budget) {
+          state.budget = data.budget;
+          renderHeader();
+        }
+        renderPrebuy();
+      }
+    } catch {
+      // 忽略：继续轮询或展示已有数据。
+    }
+  }
+
+  async function openPrebuyModal() {
+    if (!prebuyModal) return;
+    setFormError('prebuy-error', '');
+    openModalEl(prebuyModal);
+    if (state.prebuySet) {
+      renderPrebuy();
+      await refreshPrebuySet();
+      ensurePrebuyPolling();
+      return;
+    }
+    prebuyBusy = true;
+    state.prebuyBusyLabel = '正在恢复上次的买前试搭…';
+    renderPrebuy();
+    try {
+      const response = await apiFetch('/api/looksets?kind=prebuy');
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      const sets = Array.isArray(data.sets) ? data.sets : [];
+      state.prebuySet = sets[0];
+      if (data.budget) {
+        state.budget = data.budget;
+        renderHeader();
+      }
+    } catch (error) {
+      setFormError('prebuy-error', error instanceof Error ? error.message : String(error));
+    } finally {
+      prebuyBusy = false;
+      state.prebuyBusyLabel = '';
+      renderPrebuy();
+      ensurePrebuyPolling();
+    }
+  }
+
+  const prebuyOpenBtn = $('prebuy-open');
+  if (prebuyOpenBtn) {
+    prebuyOpenBtn.addEventListener('click', () => {
+      void openPrebuyModal();
+    });
+  }
+
+  const prebuyCandidateImg = $('prebuy-candidate-img');
+  if (prebuyCandidateImg) {
+    prebuyCandidateImg.addEventListener('click', () => {
+      const url = state.prebuySet?.candidateUrl;
+      if (url) openLightbox(url);
+    });
+  }
+
+  const prebuyFileInput = $('prebuy-file');
+  if (prebuyFileInput) {
+    prebuyFileInput.addEventListener('change', async (event) => {
+      const input = event.target;
+      const file = input.files && input.files[0];
+      if (!file) return;
+      input.value = '';
+      setFormError('prebuy-error', '');
+      prebuyBusy = true;
+      prebuyBusyKind = 'upload';
+      renderPrebuy();
+      $('prebuy-file-name').textContent = file.name;
+      try {
+        const dataUrl = await readImageForUpload(file, 1600);
+        const response = await apiFetch('/api/looksets/prebuy', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dataUrl }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        if (data.budget) {
+          state.budget = data.budget;
+          renderHeader();
+        }
+        state.prebuySet = data.set;
+        state.prebuyWarning = '';
+      } catch (error) {
+        setFormError('prebuy-error', error instanceof Error ? error.message : String(error));
+      } finally {
+        prebuyBusy = false;
+        prebuyBusyKind = '';
+        renderPrebuy();
+      }
+    });
+  }
+
+  const prebuyNewBtn = $('prebuy-new');
+  if (prebuyNewBtn) {
+    prebuyNewBtn.addEventListener('click', () => {
+      stopPrebuyPolling();
+      state.prebuySet = undefined;
+      state.prebuyWarning = '';
+      setFormError('prebuy-error', '');
+      $('prebuy-file-name').textContent = '';
+      renderPrebuy();
+    });
+  }
+
+  const prebuySubSelect = $('prebuy-subcategory');
+  if (prebuySubSelect) {
+    prebuySubSelect.addEventListener('change', () => {
+      const sub = subcategoryOf(prebuySubSelect.value);
+      $('prebuy-category').textContent = sub ? (sub.groupName || sub.name) : '—';
+      const proposeBtn = $('prebuy-propose');
+      if (!prebuyLocked(state.prebuySet)) proposeBtn.disabled = prebuyBusy || !prebuySubSelect.value;
+    });
+  }
+
+  const prebuyModelSelect = $('prebuy-model');
+  if (prebuyModelSelect) {
+    prebuyModelSelect.addEventListener('change', () => {
+      fillPrebuyPoses(undefined);
+    });
+  }
+
+  function readPrebuyDraft() {
+    return {
+      subcategory: $('prebuy-subcategory').value,
+      color: $('prebuy-color').value.trim(),
+      pattern: $('prebuy-pattern').value.trim(),
+      modelId: $('prebuy-model').value || '',
+      poseId: $('prebuy-pose').value || '',
+    };
+  }
+
+  async function patchPrebuyFields(setId, draft) {
+    if (!draft.subcategory) throw new Error('请先选择候选衣服的细分品类');
+    const response = await apiFetch(`/api/looksets/${encodeURIComponent(setId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(draft),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    if (data.budget) {
+      state.budget = data.budget;
+      renderHeader();
+    }
+    return data.set;
+  }
+
+  const prebuyProposeBtn = $('prebuy-propose');
+  if (prebuyProposeBtn) {
+    prebuyProposeBtn.addEventListener('click', async () => {
+      const set = state.prebuySet;
+      if (!set || prebuyBusy) return;
+      const draft = readPrebuyDraft();
+      setFormError('prebuy-error', '');
+      prebuyBusy = true;
+      prebuyBusyKind = 'propose';
+      state.prebuyWarning = '';
+      renderPrebuy();
+      try {
+        state.prebuySet = await patchPrebuyFields(set.id, draft);
+        const response = await apiFetch(`/api/looksets/${encodeURIComponent(set.id)}/proposals`, { method: 'POST' });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        if (data.budget) {
+          state.budget = data.budget;
+          renderHeader();
+        }
+        state.prebuySet = data.set;
+        state.prebuyWarning = typeof data.warning === 'string' ? data.warning : '';
+      } catch (error) {
+        setFormError('prebuy-error', error instanceof Error ? error.message : String(error));
+      } finally {
+        prebuyBusy = false;
+        prebuyBusyKind = '';
+        renderPrebuy();
+      }
+    });
+  }
+
+  const prebuyRenderBtn = $('prebuy-render');
+  if (prebuyRenderBtn) {
+    prebuyRenderBtn.addEventListener('click', async () => {
+      const set = state.prebuySet;
+      if (!set || prebuyBusy) return;
+      const looks = set.looks || [];
+      const body = looks.length > 0
+        ? {}
+        : { modelId: $('prebuy-model').value || '', poseId: $('prebuy-pose').value || '' };
+      setFormError('prebuy-error', '');
+      prebuyBusy = true;
+      prebuyBusyKind = 'render';
+      renderPrebuy();
+      try {
+        const response = await apiFetch(`/api/looksets/${encodeURIComponent(set.id)}/render`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        if (data.budget) {
+          state.budget = data.budget;
+          renderHeader();
+        }
+        state.prebuySet = data.set;
+      } catch (error) {
+        setFormError('prebuy-error', error instanceof Error ? error.message : String(error));
+      } finally {
+        prebuyBusy = false;
+        prebuyBusyKind = '';
+        renderPrebuy();
+        ensurePrebuyPolling();
+      }
+    });
+  }
 
   // ---------- 历史结果 ----------
 
@@ -7133,6 +7887,15 @@
         download.setAttribute('download', '');
         download.title = '下载完整分辨率的原图';
         meta.append(download);
+        if (succeeded) {
+          const ootdBtn = el('button', 'history-ootd', '一套多拍');
+          ootdBtn.type = 'button';
+          ootdBtn.title = '用这次结果生成街头、咖啡馆、棚拍三张多拍并合成画册';
+          ootdBtn.addEventListener('click', () => {
+            void openOotdForRun(item.runId);
+          });
+          meta.append(ootdBtn);
+        }
       }
       card.append(meta);
       historyEl.append(card);
@@ -7832,6 +8595,7 @@
     if (kind === 'pose') return '姿势';
     if (kind === 'vision') return '视觉识别';
     if (kind === 'garment') return '单品图';
+    if (kind === 'shot') return '多拍';
     return '试衣';
   }
 

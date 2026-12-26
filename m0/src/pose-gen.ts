@@ -37,7 +37,7 @@ function fail(message: string): never {
 }
 
 /** 去 AI 味：要求真实相机直出质感，明确拒绝塑料皮肤、磨皮、HDR 等。 */
-const REAL_PHOTO_LINES = [
+export const REAL_PHOTO_LINES = [
   'Make it look like an unedited real photo straight out of a camera, not AI-generated: natural skin with visible pores, fine texture and small imperfections, slight natural asymmetry, individual hair strands.',
   'No beauty filter, no airbrushed or plastic or waxy skin, no glowing complexion, no over-sharpening, no HDR, no oversaturated colors, no perfectly symmetrical face or exaggeratedly perfect features.',
 ];
@@ -65,7 +65,7 @@ const CUSTOM_PROP_LINES = [
  * 提示词按「先说改什么 → 再说保持什么 → 最后锁脸」的顺序拼装。
  * 锁脸后缀永远压在最后一行：脸是最容易漂移的部分，模型对末尾指令最敏感。
  */
-function composePrompt(
+export function composePrompt(
   lines: string[],
   extra: string,
   faceSuffix = FACE_IDENTITY_SUFFIX,
@@ -181,7 +181,7 @@ export function buildPoseRequest(
 }
 
 /** 按协议组装请求体，images 的顺序就是提示词里的 Image 1、Image 2…… */
-function buildPoseStyleRequest(
+export function buildPoseStyleRequest(
   prompt: string,
   entries: Array<{ image: PoseSource; label: string }>,
   config: RelayConfig,

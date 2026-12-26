@@ -119,8 +119,8 @@ export type StoredRunRecord = Omit<RunRecord, 'kind' | 'status'> & {
   status: StoredRunStatus;
 };
 
-/** 一次付费调用的类型：试衣、姿势生成、照片视觉解析、单品图重生成。 */
-export type RunKind = 'tryon' | 'pose' | 'vision' | 'garment';
+/** 一次付费调用的类型：试衣、姿势生成、照片视觉解析、单品图重生成、OOTD 多拍。 */
+export type RunKind = 'tryon' | 'pose' | 'vision' | 'garment' | 'shot';
 
 export interface ProviderRunResult {
   status: RunStatus;
@@ -214,6 +214,27 @@ export interface PoseRunRecord {
   status: RunStatus;
   estimatedCostCny: number;
   /** 中转返回的实际扣费（元）；没有时（gemini 协议等）由 estimatedCostCny 兜底。 */
+  actualCostCny?: number;
+  providerTaskId?: string;
+  resultFile?: string;
+  error?: string;
+  estimatedSummary: string;
+}
+
+/** OOTD 多拍一次场景生成的记录；独立于模特姿势库，和试衣记录共用账本。 */
+export interface ShotRunRecord {
+  kind: 'shot';
+  runId: string;
+  sourceRunId: string;
+  sceneId: string;
+  label?: string;
+  provider: 'relay';
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  status: RunStatus;
+  estimatedCostCny: number;
+  /** 中转返回的实际扣费（元）；没有时由 estimatedCostCny 兜底。 */
   actualCostCny?: number;
   providerTaskId?: string;
   resultFile?: string;

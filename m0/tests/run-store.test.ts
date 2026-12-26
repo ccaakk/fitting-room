@@ -21,7 +21,7 @@ import {
   settleRun,
 } from '../src/run-store.ts';
 import type { AppConfig } from '../src/config.ts';
-import type { AssetMap, PoseRunRecord, ProviderRunResult, RunRecord, WardrobeRunRecord } from '../src/types.ts';
+import type { AssetMap, PoseRunRecord, ProviderRunResult, RunRecord, ShotRunRecord, WardrobeRunRecord } from '../src/types.ts';
 import { createUserWithPassword } from '../src/users.ts';
 
 function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
@@ -412,6 +412,57 @@ test('listRuns reconstructs records from summary_json including pose records', a
     assert.equal(all.length, 1);
     assert.equal(all[0]!.kind, 'pose');
     assert.equal(listRuns(ctx.db, ctx.alice, { kind: 'tryon' }).length, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('listRuns reconstructs shot records and filters by shot kind', async () => {
+  const ctx = await setup();
+  try {
+    const shotRecord: ShotRunRecord = {
+      kind: 'shot',
+      runId: 'shot-1',
+      sourceRunId: 'run-source',
+      sceneId: 'street',
+      provider: 'relay',
+      startedAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+      durationMs: 10,
+      status: 'succeeded',
+      estimatedCostCny: 0.05,
+      resultFile: 'runs/shot-1/result.jpg',
+      estimatedSummary: 'OOTD 多拍：街头',
+    };
+    reserveRun(ctx.db, {
+      runId: shotRecord.runId,
+      userId: ctx.alice,
+      kind: 'shot',
+      provider: 'relay',
+      unitCostCny: 0.05,
+      estimatedCostCny: 0.05,
+      startedAt: shotRecord.startedAt,
+      monthlyCapCny: null,
+    });
+    settleRun(ctx.db, shotRecord);
+    const shots = listRuns(ctx.db, ctx.alice, { kind: 'shot' });
+    assert.equal(shots.length, 1);
+    assert.equal(shots[0]!.kind, 'shot');
+    assert.equal((shots[0] as unknown as ShotRunRecord).sourceRunId, 'run-source');
+    assert.equal(listRuns(ctx.db, ctx.alice, { kind: 'tryon' }).length, 0);
+
+    reserveRun(ctx.db, {
+      runId: 'shot-reserved',
+      userId: ctx.alice,
+      kind: 'shot',
+      provider: 'relay',
+      unitCostCny: 0.05,
+      estimatedCostCny: 0.05,
+      startedAt: new Date().toISOString(),
+      monthlyCapCny: null,
+    });
+    const reserved = listRuns(ctx.db, ctx.alice, { kind: 'shot' }).find((row) => row.runId === 'shot-reserved');
+    assert.equal(reserved?.kind, 'shot', '没有 summary_json 时也要保留 shot 类型');
   } finally {
     ctx.cleanup();
   }

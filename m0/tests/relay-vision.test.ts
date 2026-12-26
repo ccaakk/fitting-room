@@ -4,6 +4,7 @@ import test from 'node:test';
 import type { AppConfig } from '../src/config.ts';
 import {
   buildChatCompletionsUrl,
+  buildTextChatBody,
   buildVisionChatBody,
   extractChatContent,
   runChatCompletionStream,
@@ -63,6 +64,26 @@ function sseData(value: unknown): string {
 test('buildChatCompletionsUrl joins the relay root with /v1/chat/completions', () => {
   assert.equal(buildChatCompletionsUrl('https://api.lk888.ai'), 'https://api.lk888.ai/v1/chat/completions');
   assert.equal(buildChatCompletionsUrl('https://proxy.example/fitting/'), 'https://proxy.example/fitting/v1/chat/completions');
+});
+
+test('buildTextChatBody sends a text-only message without image parts', () => {
+  const body = buildTextChatBody({ model: 'gemini-2.5-flash', prompt: '帮我选三套搭配' });
+  assert.equal(body.model, 'gemini-2.5-flash');
+  assert.equal(body.temperature, 0);
+  assert.deepEqual(body.response_format, { type: 'json_object' });
+  const messages = body.messages as Array<{ role: string; content: unknown }>;
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0]!.role, 'user');
+  assert.equal(messages[0]!.content, '帮我选三套搭配');
+
+  const noJson = buildTextChatBody({ model: 'm', prompt: 'p', jsonMode: false });
+  assert.equal('response_format' in noJson, false);
+  const streamed = buildTextChatBody(
+    { model: 'm', prompt: 'p' },
+    { stream: true, includeUsage: true },
+  );
+  assert.equal(streamed.stream, true);
+  assert.deepEqual(streamed.stream_options, { include_usage: true });
 });
 
 test('buildVisionChatBody sends prompt and image data URL as OpenAI-compatible content parts', () => {

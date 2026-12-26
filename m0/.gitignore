@@ -2,6 +2,7 @@ node_modules/
 .env
 settings.local.json
 runs/
+/sets/
 # 本机数据目录只在 m0 顶层忽略；fixtures/models 是内置模特样图，要提交。
 /wardrobe/
 /models/

@@ -1,0 +1,210 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import {
+  LookSetStore,
+  isLookSetId,
+  lookSetSlotFile,
+  type CandidateGarment,
+  type OotdSet,
+  type PrebuySet,
+} from '../src/looksets.ts';
+
+function tempRoot(): string {
+  return mkdtempSync(join(tmpdir(), 'fitting-looksets-'));
+}
+
+const candidate: CandidateGarment = {
+  subcategory: 'tshirt',
+  category: 'tops',
+  color: '黑色',
+  pattern: '纯色',
+  source: 'vision',
+};
+
+function fixedClock(iso: string): () => Date {
+  return () => new Date(iso);
+}
+
+test('lookset store creates a prebuy set with its candidate image and persists it', () => {
+  const root = tempRoot();
+  try {
+    const store = new LookSetStore(root, { now: fixedClock('2026-12-26T10:00:00.000Z') });
+    const set = store.createPrebuy({ candidate, candidateImage: Buffer.from('candidate-bytes') });
+
+    assert.match(set.id, /^lookset-[a-z0-9]+$/);
+    assert.equal(set.kind, 'prebuy');
+    assert.equal(set.candidate.subcategory, 'tshirt');
+    assert.equal(set.candidate.category, 'tops');
+    assert.equal(set.candidate.source, 'vision');
+    assert.deepEqual(set.proposals, []);
+    assert.deepEqual(set.looks, []);
+    assert.equal(set.createdAt, '2026-12-26T10:00:00.000Z');
+
+    const reloaded = new LookSetStore(root).get(set.id) as PrebuySet;
+    assert.equal(reloaded.kind, 'prebuy');
+    assert.equal(reloaded.candidate.color, '黑色');
+    assert.equal(readFileSync(store.slotPath(set.id, 'candidate'), 'utf8'), 'candidate-bytes');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('lookset store creates an OOTD set and finds it by source run', () => {
+  const root = tempRoot();
+  try {
+    const store = new LookSetStore(root, { now: fixedClock('2026-12-26T10:00:00.000Z') });
+    const set = store.createOotd({
+      sourceRunId: 'run-abc',
+      personName: '小缪',
+      sourceImage: Buffer.from('source-bytes'),
+    });
+
+    assert.equal(set.kind, 'ootd');
+    assert.equal(set.sourceRunId, 'run-abc');
+    assert.equal(set.personName, '小缪');
+    assert.deepEqual(
+      set.shots.map((shot) => shot.sceneId),
+      ['street', 'cafe', 'studio'],
+    );
+    assert.ok(set.shots.every((shot) => shot.status === 'waiting'));
+
+    const found = store.findOotdBySourceRun('run-abc') as OotdSet;
+    assert.equal(found.id, set.id);
+    assert.equal(readFileSync(store.slotPath(set.id, 'source'), 'utf8'), 'source-bytes');
+    assert.equal(store.findOotdBySourceRun('run-missing'), undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('lookset store only accepts safe ids and allowlisted slots', () => {
+  const root = tempRoot();
+  try {
+    const store = new LookSetStore(root);
+    assert.equal(isLookSetId('lookset-abc123'), true);
+    assert.equal(isLookSetId('../escape'), false);
+    assert.equal(isLookSetId('lookset-abc/../../x'), false);
+    assert.equal(lookSetSlotFile('candidate'), 'candidate.jpg');
+    assert.equal(lookSetSlotFile('look-2'), 'look-2.jpg');
+    assert.equal(lookSetSlotFile('shot-cafe'), 'shot-cafe.jpg');
+    assert.equal(lookSetSlotFile('card'), 'card.png');
+    assert.equal(lookSetSlotFile('../../secret'), undefined);
+    assert.equal(lookSetSlotFile('manifest'), undefined);
+
+    assert.throws(() => store.slotPath('../escape', 'candidate'), /无效的搭配集 ID/);
+    assert.throws(() => store.slotPath('lookset-abc123', '../secret'), /无效的图片槽位/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('lookset store updates manifests atomically and advances updatedAt', () => {
+  const root = tempRoot();
+  try {
+    let now = '2026-12-26T10:00:00.000Z';
+    const store = new LookSetStore(root, { now: () => new Date(now) });
+    const set = store.createPrebuy({ candidate, candidateImage: Buffer.from('x') });
+
+    now = '2026-12-26T10:01:00.000Z';
+    const updated = store.update(set.id, (current) => {
+      assert.equal(current.kind, 'prebuy');
+      return {
+        ...current,
+        proposals: [
+          {
+            id: 'proposal-1',
+            title: '通勤',
+            reason: '黑白配',
+            source: 'model',
+            items: [{ itemId: 'wd-1', variantId: 'main' }],
+          },
+        ],
+      } as PrebuySet;
+    });
+    assert.equal(updated.updatedAt, '2026-12-26T10:01:00.000Z');
+    assert.equal(store.get(set.id)?.kind, 'prebuy');
+    const reloaded = store.get(set.id) as PrebuySet;
+    assert.equal(reloaded.proposals.length, 1);
+    assert.equal(reloaded.proposals[0]!.reason, '黑白配');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('lookset store marks stale running jobs and items as failed', () => {
+  const root = tempRoot();
+  try {
+    const store = new LookSetStore(root, { now: fixedClock('2026-12-26T11:00:00.000Z') });
+    const set = store.createOotd({ sourceRunId: 'run-1', sourceImage: Buffer.from('x') });
+    store.save({
+      ...set,
+      job: {
+        id: 'job-1',
+        operation: 'shots',
+        status: 'running',
+        startedAt: '2026-12-26T10:00:00.000Z',
+      },
+      shots: [
+        { sceneId: 'street', status: 'succeeded', runId: 'shot-1' },
+        { sceneId: 'cafe', status: 'running', runId: 'shot-2' },
+        { sceneId: 'studio', status: 'waiting' },
+      ],
+    } as OotdSet);
+
+    assert.equal(store.markStaleJobs(), 1);
+    const reloaded = store.get(set.id) as OotdSet;
+    assert.equal(reloaded.job?.status, 'failed');
+    assert.match(reloaded.job?.error ?? '', /重启/);
+    assert.equal(reloaded.shots[0]!.status, 'succeeded');
+    assert.equal(reloaded.shots[1]!.status, 'failed');
+    assert.equal(reloaded.shots[2]!.status, 'failed');
+    assert.equal(store.markStaleJobs(), 0, '已处理过的任务不再重复标记');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('lookset store lists valid sets newest first and skips corrupt directories', () => {
+  const root = tempRoot();
+  try {
+    let now = '2026-12-26T10:00:00.000Z';
+    const store = new LookSetStore(root, { now: () => new Date(now) });
+    const first = store.createPrebuy({ candidate, candidateImage: Buffer.from('a') });
+    now = '2026-12-26T10:05:00.000Z';
+    const second = store.createOotd({ sourceRunId: 'run-2', sourceImage: Buffer.from('b') });
+
+    mkdirSync(join(root, 'lookset-corrupt'), { recursive: true });
+    writeFileSync(join(root, 'lookset-corrupt', 'manifest.json'), '{bad json', 'utf8');
+    mkdirSync(join(root, 'not-a-set'), { recursive: true });
+
+    const all = store.list();
+    assert.deepEqual(
+      all.map((item) => item.id),
+      [second.id, first.id],
+    );
+    assert.deepEqual(
+      store.list('prebuy').map((item) => item.id),
+      [first.id],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('lookset store removes a set and reports missing updates', () => {
+  const root = tempRoot();
+  try {
+    const store = new LookSetStore(root);
+    const set = store.createPrebuy({ candidate, candidateImage: Buffer.from('a') });
+    assert.equal(existsSync(join(root, set.id)), true);
+    store.remove(set.id);
+    assert.equal(existsSync(join(root, set.id)), false);
+    assert.equal(store.get(set.id), undefined);
+    assert.throws(() => store.update(set.id, (current) => current), /不存在/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

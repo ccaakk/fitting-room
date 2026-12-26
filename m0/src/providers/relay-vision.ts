@@ -48,6 +48,33 @@ export function buildVisionChatBody(
   return body;
 }
 
+export interface TextChatBodyInput {
+  model: string;
+  prompt: string;
+  /** 默认 true；部分中转不支持 response_format 时传 false 重试。 */
+  jsonMode?: boolean;
+  maxTokens?: number;
+}
+
+/** 纯文本 chat/completions 请求体：不携带图片，其余参数与视觉调用保持一致。 */
+export function buildTextChatBody(
+  input: TextChatBodyInput,
+  options: VisionChatBodyOptions = {},
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    model: input.model,
+    messages: [{ role: 'user', content: input.prompt }],
+    temperature: 0,
+    max_tokens: input.maxTokens ?? 2000,
+  };
+  if (input.jsonMode !== false) body.response_format = { type: 'json_object' };
+  if (options.stream) {
+    body.stream = true;
+    if (options.includeUsage) body.stream_options = { include_usage: true };
+  }
+  return body;
+}
+
 function contentText(content: unknown): string | undefined {
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {

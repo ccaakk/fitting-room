@@ -1,6 +1,6 @@
 import type { Db } from './db.ts';
 import { transaction } from './db.ts';
-import type { PoseRunRecord, RunKind, RunRecord, StoredRunRecord, StoredRunStatus, WardrobeRunRecord } from './types.ts';
+import type { PoseRunRecord, RunKind, RunRecord, ShotRunRecord, StoredRunRecord, StoredRunStatus, WardrobeRunRecord } from './types.ts';
 
 /** 超过月度额度时抛出；status 映射为 HTTP 403。 */
 export class QuotaExceededError extends Error {
@@ -35,7 +35,7 @@ export interface ReserveRunInput extends RunReservation {
  */
 export interface RunRecorder {
   reserve(input: RunReservation): void;
-  settle(record: RunRecord | PoseRunRecord | WardrobeRunRecord): void;
+  settle(record: RunRecord | PoseRunRecord | WardrobeRunRecord | ShotRunRecord): void;
 }
 
 /** 当前 UTC 自然月的 ISO 起止；started_at 都是 ISO 字符串，可直接按字典序比较。 */
@@ -109,7 +109,7 @@ export function reserveRun(db: Db, input: ReserveRunInput): void {
 }
 
 /** 结算一次调用：把完整记录写进 summary_json，并把状态/结果文件等列更新到位。 */
-export function settleRun(db: Db, record: RunRecord | PoseRunRecord | WardrobeRunRecord): void {
+export function settleRun(db: Db, record: RunRecord | PoseRunRecord | WardrobeRunRecord | ShotRunRecord): void {
   db.prepare(
     `UPDATE runs SET status = ?, finished_at = ?, duration_ms = ?, result_file = ?, error = ?,
        estimated_cost_cny = ?, actual_cost_cny = ?, summary_json = ?
@@ -178,7 +178,7 @@ export interface KeysetCursor {
 
 /** runs 表的 kind 列 → 已知调用类型；未知值按试衣处理（兼容旧记录）。 */
 function rowKind(kind: string): RunKind {
-  if (kind === 'pose' || kind === 'vision' || kind === 'garment') return kind;
+  if (kind === 'pose' || kind === 'vision' || kind === 'garment' || kind === 'shot') return kind;
   return 'tryon';
 }
 
@@ -348,7 +348,7 @@ export function dbRunRecorder(db: Db, userId: number, monthlyCapCny: number | nu
     reserve(input: RunReservation): void {
       reserveRun(db, { ...input, userId, monthlyCapCny });
     },
-    settle(record: RunRecord | PoseRunRecord | WardrobeRunRecord): void {
+    settle(record: RunRecord | PoseRunRecord | WardrobeRunRecord | ShotRunRecord): void {
       settleRun(db, record);
     },
   };

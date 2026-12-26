@@ -2,6 +2,7 @@ import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { Db } from './db.ts';
 import { transaction } from './db.ts';
+import { isLookSetId, LookSetStore } from './looksets.ts';
 import { userPaths } from './user-data.ts';
 
 /** 生成记录（试衣/姿势）的保留月数：超过的自然月记录连同结果图一起清理。 */
@@ -69,6 +70,7 @@ export interface RetentionResult {
   dirsDeleted: number;
   orphansDeleted: number;
   uploadsDeleted: number;
+  setsDeleted: number;
   errors: number;
 }
 
@@ -99,13 +101,14 @@ export function pruneExpiredRuns(db: Db, dataDir: string, options: RetentionOpti
     dirsDeleted: 0,
     orphansDeleted: 0,
     uploadsDeleted: 0,
+    setsDeleted: 0,
     errors: 0,
   };
 
   let expired: ExpiredRunRow[];
   try {
     expired = db
-      .prepare(`SELECT run_id, user_id FROM runs WHERE kind IN ('tryon', 'pose', 'vision', 'garment') AND started_at < ?`)
+      .prepare(`SELECT run_id, user_id FROM runs WHERE kind IN ('tryon', 'pose', 'vision', 'garment', 'shot') AND started_at < ?`)
       .all(result.cutoff) as unknown as ExpiredRunRow[];
   } catch (error) {
     result.errors += 1;
@@ -229,10 +232,52 @@ export function pruneExpiredRuns(db: Db, dataDir: string, options: RetentionOpti
         log(`[retention] 扫描临时上传目录失败 ${paths.uploadsDir}：${describeError(error)}`);
       }
     }
+
+    // 搭配集：按 manifest 的 updatedAt 判断，运行中的任务不删；损坏目录按目录 mtime 清理。
+    try {
+      const sets = new LookSetStore(paths.setsDir);
+      for (const set of sets.list()) {
+        if (set.job?.status === 'running') continue;
+        const updatedMs = Date.parse(set.updatedAt);
+        if (!Number.isFinite(updatedMs) || updatedMs >= cutoffMs) continue;
+        const dir = join(paths.setsDir, set.id);
+        try {
+          remove(dir);
+          result.setsDeleted += 1;
+        } catch (error) {
+          result.errors += 1;
+          log(`[retention] 删除搭配集失败 ${dir}：${describeError(error)}`);
+        }
+      }
+      for (const entry of readdirSync(paths.setsDir, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !isLookSetId(entry.name)) continue;
+        if (sets.get(entry.name)) continue;
+        const dir = join(paths.setsDir, entry.name);
+        let mtimeMs: number;
+        try {
+          mtimeMs = statSync(dir).mtimeMs;
+        } catch {
+          continue;
+        }
+        if (mtimeMs >= cutoffMs) continue;
+        try {
+          remove(dir);
+          result.setsDeleted += 1;
+        } catch (error) {
+          result.errors += 1;
+          log(`[retention] 删除损坏搭配集失败 ${dir}：${describeError(error)}`);
+        }
+      }
+    } catch (error) {
+      if (!isNotFound(error)) {
+        result.errors += 1;
+        log(`[retention] 扫描搭配集目录失败 ${paths.setsDir}：${describeError(error)}`);
+      }
+    }
   }
 
   log(
-    `[retention] 清理 ${months} 个月前的生成记录：runs=${result.runsDeleted} dirs=${result.dirsDeleted} orphanDirs=${result.orphansDeleted} uploads=${result.uploadsDeleted} errors=${result.errors}（cutoff=${result.cutoff}）`,
+    `[retention] 清理 ${months} 个月前的生成记录：runs=${result.runsDeleted} dirs=${result.dirsDeleted} orphanDirs=${result.orphansDeleted} uploads=${result.uploadsDeleted} sets=${result.setsDeleted} errors=${result.errors}（cutoff=${result.cutoff}）`,
   );
   return result;
 }

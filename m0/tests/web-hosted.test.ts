@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { request, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -11,7 +11,8 @@ import { ROOT, type AppConfig } from '../src/config.ts';
 import { openDb } from '../src/db.ts';
 import { reserveRun, settleRun } from '../src/run-store.ts';
 import { readHostedEnv } from '../src/server.ts';
-import type { AssetMap, PoseRunRecord, RunRecord } from '../src/types.ts';
+import type { AssetMap, PoseRunRecord, RunRecord, ShotRunRecord } from '../src/types.ts';
+import type { OotdShotInput } from '../src/ootd.ts';
 import { createUserWithPassword, getUserByUsername } from '../src/users.ts';
 import { createUserWardrobeStore } from '../src/user-data.ts';
 import { createPreviewServer, WEB_HOST, type HostedConfig } from '../src/web.ts';
@@ -2484,5 +2485,327 @@ test('hosted photo check respects the monthly cap and blocks when vision is unco
     assert.equal(boot.json.me.monthlySpendCny, 0);
   } finally {
     await noVision.close();
+  }
+});
+
+async function seedHostedTryonResult(
+  ctx: HostedCtx,
+  userId: number,
+  runId: string,
+  color = '#00aa00',
+): Promise<string> {
+  const resultDir = join(ctx.dir, 'users', String(userId), 'runs', runId);
+  mkdirSync(resultDir, { recursive: true });
+  const resultPath = join(resultDir, 'result.jpg');
+  writeFileSync(
+    resultPath,
+    await sharp({ create: { width: 60, height: 90, channels: 3, background: color } }).jpeg().toBuffer(),
+  );
+  const startedAt = new Date().toISOString();
+  reserveRun(ctx.db, {
+    runId,
+    userId,
+    kind: 'tryon',
+    provider: 'relay',
+    unitCostCny: 0.05,
+    estimatedCostCny: 0.05,
+    startedAt,
+    monthlyCapCny: null,
+  });
+  settleRun(ctx.db, {
+    kind: 'tryon',
+    runId,
+    caseId: 'hosted-ootd-source',
+    provider: 'relay',
+    mode: 'single',
+    startedAt,
+    finishedAt: startedAt,
+    durationMs: 10,
+    status: 'succeeded',
+    estimatedCostCny: 0.05,
+    estimatedSummary: 'hosted ootd source',
+    resultFile: resultPath,
+  });
+  return resultPath;
+}
+
+test('hosted OOTD sets and media are isolated per user and quota is preflighted', async () => {
+  const calls: string[] = [];
+  const extraDeps = {
+    generateOotdShot: async (input: OotdShotInput) => {
+      calls.push(input.scene.id);
+      const now = new Date().toISOString();
+      const record: ShotRunRecord = {
+        kind: 'shot',
+        runId: `hosted-shot-${input.scene.id}`,
+        sourceRunId: input.sourceRunId,
+        sceneId: input.scene.id,
+        provider: 'relay',
+        startedAt: now,
+        finishedAt: now,
+        durationMs: 1,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        estimatedSummary: 'hosted ootd shot',
+      };
+      const image = await sharp({ create: { width: 60, height: 90, channels: 3, background: '#336699' } })
+        .jpeg()
+        .toBuffer();
+      return { record, image };
+    },
+  };
+  const ctx = await startHosted({ extraDeps });
+  try {
+    const adminCookie = await login(ctx.port, 'admin', 'admin-password-1');
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
+
+    await seedHostedTryonResult(ctx, ctx.aliceId, 'run-alice-ootd');
+    await seedHostedTryonResult(ctx, ctx.bobId, 'run-bob-ootd');
+
+    const created = await call(ctx.port, 'POST', '/api/looksets/ootd', {
+      cookie: aliceCookie,
+      body: { sourceRunId: 'run-alice-ootd' },
+    });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    const setId: string = created.json.set.id;
+    assert.ok(existsSync(join(ctx.dir, 'users', String(ctx.aliceId), 'sets', setId, 'manifest.json')));
+
+    const startedAt = Date.now();
+    let set: any;
+    for (;;) {
+      set = (await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie: aliceCookie })).json.set;
+      if (set?.job && set.job.status !== 'running') break;
+      if (Date.now() - startedAt > 3000) throw new Error('等待托管多拍任务结束超时');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(set.job.status, 'succeeded');
+    assert.deepEqual(calls, ['street', 'cafe', 'studio']);
+
+    // 其他用户看不到搭配集、列表和媒体。
+    assert.equal((await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie: bobCookie })).status, 404);
+    assert.deepEqual((await call(ctx.port, 'GET', '/api/looksets?kind=ootd', { cookie: bobCookie })).json.sets, []);
+    assert.equal((await call(ctx.port, 'GET', `/media/lookset/${setId}/source`, { cookie: bobCookie })).status, 404);
+    assert.equal((await call(ctx.port, 'GET', `/media/lookset/${setId}/card`, { cookie: bobCookie })).status, 404);
+    const bobSteal = await call(ctx.port, 'POST', '/api/looksets/ootd', {
+      cookie: bobCookie,
+      body: { sourceRunId: 'run-alice-ootd' },
+    });
+    assert.equal(bobSteal.status, 404);
+    assert.deepEqual(calls, ['street', 'cafe', 'studio']);
+
+    const ownCard = await call(ctx.port, 'GET', `/media/lookset/${setId}/card?download=1`, { cookie: aliceCookie });
+    assert.equal(ownCard.status, 200);
+    assert.equal(ownCard.headers['content-disposition'], `attachment; filename="ootd-${setId}.png"`);
+    assert.match(String(ownCard.headers['cache-control']), /no-store/);
+
+    // 超额度的用户在建集之前就被拒绝，不产生多拍调用。
+    const cap = await call(ctx.port, 'PATCH', `/api/admin/users/${ctx.bobId}`, {
+      cookie: adminCookie,
+      body: { monthlyCapCny: 0.01 },
+    });
+    assert.equal(cap.status, 200);
+    const overCap = await call(ctx.port, 'POST', '/api/looksets/ootd', {
+      cookie: bobCookie,
+      body: { sourceRunId: 'run-bob-ootd' },
+    });
+    assert.equal(overCap.status, 403, JSON.stringify(overCap.json));
+    assert.match(overCap.json.error, /本月额度不足/);
+    assert.deepEqual(calls, ['street', 'cafe', 'studio']);
+    assert.deepEqual((await call(ctx.port, 'GET', '/api/looksets?kind=ootd', { cookie: bobCookie })).json.sets, []);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('hosted prebuy sets and candidate media are isolated per user', async () => {
+  const extraDeps = {
+    recognizeCandidate: async () => ({
+      candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', source: 'vision' },
+    }),
+  };
+  const ctx = await startHosted({ extraDeps });
+  try {
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
+
+    const created = await call(ctx.port, 'POST', '/api/looksets/prebuy', {
+      cookie: aliceCookie,
+      body: { dataUrl: await jpegDataUrl() },
+    });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    const setId: string = created.json.set.id;
+    assert.ok(existsSync(join(ctx.dir, 'users', String(ctx.aliceId), 'sets', setId, 'candidate.jpg')));
+
+    assert.equal((await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie: bobCookie })).status, 404);
+    assert.equal((await call(ctx.port, 'GET', `/media/lookset/${setId}/candidate`, { cookie: bobCookie })).status, 404);
+    assert.equal(
+      (await call(ctx.port, 'PATCH', `/api/looksets/${setId}`, { cookie: bobCookie, body: { color: '黑色' } })).status,
+      404,
+    );
+    assert.equal((await call(ctx.port, 'POST', `/api/looksets/${setId}/proposals`, { cookie: bobCookie })).status, 404);
+    assert.deepEqual((await call(ctx.port, 'GET', '/api/looksets?kind=prebuy', { cookie: bobCookie })).json.sets, []);
+
+    const own = await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie: aliceCookie });
+    assert.equal(own.status, 200);
+    assert.equal(own.json.set.candidate.subcategory, 'tshirt');
+    const ownMedia = await call(ctx.port, 'GET', `/media/lookset/${setId}/candidate`, { cookie: aliceCookie });
+    assert.equal(ownMedia.status, 200);
+    assert.match(String(ownMedia.headers['cache-control']), /no-store/);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('hosted prebuy render is isolated per user and preflights the whole batch against quota', async () => {
+  const executed: Array<{ caseId: string; notes?: string }> = [];
+  let proposals: Array<Record<string, unknown>> = [];
+  let ctx: HostedCtx;
+  const extraDeps = {
+    recognizeCandidate: async () => ({
+      candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', source: 'vision' },
+    }),
+    proposePrebuy: async () => ({ proposals }),
+    execute: async (plan: { testCase: { id: string; notes?: string } }): Promise<RunRecord> => {
+      executed.push({ caseId: plan.testCase.id, notes: plan.testCase.notes });
+      const runId = `hosted-prebuy-run-${executed.length}`;
+      const runDir = join(ctx.dir, 'users', String(ctx.aliceId), 'runs', runId);
+      mkdirSync(runDir, { recursive: true });
+      const resultFile = join(runDir, 'result.jpg');
+      writeFileSync(
+        resultFile,
+        await sharp({ create: { width: 8, height: 12, channels: 3, background: '#00aa00' } }).jpeg().toBuffer(),
+      );
+      const now = new Date().toISOString();
+      return {
+        kind: 'tryon',
+        runId,
+        caseId: plan.testCase.id,
+        provider: 'relay',
+        mode: 'single',
+        startedAt: now,
+        finishedAt: now,
+        durationMs: 1,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        estimatedSummary: '托管买前试搭',
+        resultFile,
+      };
+    },
+  };
+  ctx = await startHosted({ extraDeps });
+  try {
+    const adminCookie = await login(ctx.port, 'admin', 'admin-password-1');
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
+
+    const addItem = async (subcategory: string, color: string) => {
+      const created = await call(ctx.port, 'POST', '/api/wardrobe', {
+        cookie: aliceCookie,
+        body: { subcategory, color, images: { front: await jpegDataUrl('#336699') } },
+      });
+      assert.equal(created.status, 200, JSON.stringify(created.json));
+      return {
+        itemId: created.json.item.id as string,
+        variantId: created.json.item.variants[0].id as string,
+      };
+    };
+    const jeans = await addItem('jeans', '蓝色');
+    const sneakers = await addItem('sneakers', '白色');
+    const cap = await addItem('cap', '黑色');
+    proposals = [
+      {
+        id: 'proposal-1',
+        title: '基础',
+        reason: '日常',
+        source: 'rules',
+        items: [jeans, sneakers],
+      },
+      {
+        id: 'proposal-2',
+        title: '配饰',
+        reason: '点睛',
+        source: 'rules',
+        items: [jeans, sneakers, cap],
+      },
+      {
+        id: 'proposal-3',
+        title: '配饰二',
+        reason: '换一顶',
+        source: 'rules',
+        items: [jeans, sneakers, cap],
+      },
+    ];
+
+    const created = await call(ctx.port, 'POST', '/api/looksets/prebuy', {
+      cookie: aliceCookie,
+      body: { dataUrl: await jpegDataUrl() },
+    });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    const setId: string = created.json.set.id;
+    assert.equal((await call(ctx.port, 'POST', `/api/looksets/${setId}/proposals`, { cookie: aliceCookie })).status, 200);
+
+    // 其他用户不能读取、修改、生成建议或触发布料试衣。
+    assert.equal((await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie: bobCookie })).status, 404);
+    assert.equal(
+      (await call(ctx.port, 'POST', `/api/looksets/${setId}/proposals`, { cookie: bobCookie })).status,
+      404,
+    );
+    assert.equal(
+      (await call(ctx.port, 'POST', `/api/looksets/${setId}/render`, {
+        cookie: bobCookie,
+        body: { modelId: 'modelFemale' },
+      })).status,
+      404,
+    );
+    assert.equal(executed.length, 0);
+
+    // 3 套合计约 ¥0.15：上限 ¥0.10 时在入队前整批拒绝，不产生任何调用。
+    const capPatch = await call(ctx.port, 'PATCH', `/api/admin/users/${ctx.aliceId}`, {
+      cookie: adminCookie,
+      body: { monthlyCapCny: 0.1 },
+    });
+    assert.equal(capPatch.status, 200);
+    const overCap = await call(ctx.port, 'POST', `/api/looksets/${setId}/render`, {
+      cookie: aliceCookie,
+      body: { modelId: 'modelFemale' },
+    });
+    assert.equal(overCap.status, 403, JSON.stringify(overCap.json));
+    assert.match(overCap.json.error, /本月额度不足/);
+    assert.equal(executed.length, 0);
+    assert.deepEqual(
+      (await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie: aliceCookie })).json.set.looks,
+      [],
+    );
+
+    const raised = await call(ctx.port, 'PATCH', `/api/admin/users/${ctx.aliceId}`, {
+      cookie: adminCookie,
+      body: { monthlyCapCny: 1 },
+    });
+    assert.equal(raised.status, 200);
+    const rendered = await call(ctx.port, 'POST', `/api/looksets/${setId}/render`, {
+      cookie: aliceCookie,
+      body: { modelId: 'modelFemale' },
+    });
+    assert.equal(rendered.status, 200, JSON.stringify(rendered.json));
+    const startedAt = Date.now();
+    let set: any;
+    for (;;) {
+      set = (await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie: aliceCookie })).json.set;
+      if (set?.job && set.job.status !== 'running') break;
+      if (Date.now() - startedAt > 3000) throw new Error('等待托管买前试搭任务结束超时');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(set.job.status, 'succeeded');
+    assert.deepEqual(set.looks.map((look: any) => look.status), ['succeeded', 'succeeded', 'succeeded']);
+    assert.equal(executed.length, 3);
+    assert.ok(existsSync(join(ctx.dir, 'users', String(ctx.aliceId), 'sets', setId, 'look-1.jpg')));
+    assert.equal(
+      (await call(ctx.port, 'GET', `/media/lookset/${setId}/look-1`, { cookie: aliceCookie })).status,
+      200,
+    );
+    assert.equal((await call(ctx.port, 'GET', `/media/lookset/${setId}/look-1`, { cookie: bobCookie })).status, 404);
+  } finally {
+    await ctx.close();
   }
 });
