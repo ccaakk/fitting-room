@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
+  <div class="app-header">
   <header class="topbar">
     <div class="topbar-title">
       <div class="brand">
@@ -37,13 +38,22 @@
       <button type="button" id="relay-settings-open" class="ghost small">模型设置</button>
     </div>
   </header>
+  <nav id="view-nav" class="view-nav" aria-label="主导航">
+    <a id="nav-tryon" class="view-nav-item" href="#/tryon" data-view="tryon" aria-current="page">试衣</a>
+    <a id="nav-wardrobe" class="view-nav-item" href="#/wardrobe" data-view="wardrobe">衣柜</a>
+    <a id="nav-works" class="view-nav-item" href="#/works" data-view="works">作品</a>
+    <a id="nav-prebuy" class="view-nav-item" href="#/prebuy" data-view="prebuy">买前试搭</a>
+  </nav>
+  </div>
 
   <div id="boot-error" class="boot-error" role="alert" hidden>
     <span id="boot-error-text"></span>
     <button type="button" id="boot-retry" class="ghost small">重试</button>
   </div>
 
-  <main class="layout">
+  <main id="views" class="views">
+    <section id="view-tryon" class="view" data-view="tryon" aria-label="试衣" tabindex="-1">
+    <div class="layout">
     <section class="panel panel-compose">
       <div class="section-head">
         <h2><span class="step-no">01</span>选择模特</h2>
@@ -81,21 +91,11 @@
       </div>
 
       <div id="tab-wardrobe" role="tabpanel" aria-labelledby="tab-btn-wardrobe-permanent" hidden>
-        <div class="wardrobe-toolbar">
-          <input type="search" id="wardrobe-search" placeholder="搜索品牌、型号、颜色、备注" aria-label="搜索衣柜" />
-          <button type="button" id="wardrobe-batch-toggle" class="ghost small">批量管理</button>
-          <button type="button" id="wardrobe-photo-import" class="ghost small" disabled>从照片导入</button>
-          <button type="button" id="wardrobe-import" class="primary small">导入衣服</button>
-        </div>
-        <p id="wardrobe-policy" class="hint wardrobe-policy" hidden>加入后保留 7 天，到期自动清理，可提前“存到我的衣柜”。</p>
-        <div id="batch-bar" class="batch-bar" hidden>
-          <label class="batch-select-all">
-            <input type="checkbox" id="batch-select-all" />
-            全选已加载
-          </label>
-          <span class="muted" id="batch-count">已选 0 件</span>
-          <button type="button" id="batch-delete" class="ghost small danger" disabled>删除选中</button>
-        </div>
+        <p class="hint quick-wardrobe-note" id="quick-wardrobe-query-note" hidden>
+          衣柜正按“<span id="quick-wardrobe-query-text"></span>”搜索，快速挑选也会受影响。
+          <button type="button" class="ghost small" id="quick-wardrobe-query-clear">清除搜索</button>
+        </p>
+        <p class="hint quick-wardrobe-selected" id="quick-wardrobe-selected" hidden></p>
         <div class="chips" id="wardrobe-filters" role="group" aria-label="按大类筛选"></div>
         <div class="chips wardrobe-subfilters" id="wardrobe-subfilters" role="group" aria-label="按细分品类筛选" hidden></div>
         <div id="wardrobe-error" class="error" hidden></div>
@@ -103,7 +103,7 @@
         <div class="wardrobe-foot">
           <button type="button" class="ghost small" id="wardrobe-more" hidden>加载更多</button>
         </div>
-        <p class="hint" id="wardrobe-empty" hidden>衣柜还是空的，点“导入衣服”添加第一件。</p>
+        <p class="hint" id="wardrobe-empty" hidden>衣柜还是空的，去“衣柜”页导入第一件。</p>
       </div>
 
       <div class="upload-block">
@@ -142,14 +142,6 @@
           </div>
           <p class="hint">临时上传不存入衣柜，只用于本次试衣。也可以把图片拖到这里，或直接粘贴。</p>
           <div id="upload-preview" class="upload-preview" hidden></div>
-        </div>
-
-        <div class="prebuy-entry">
-          <div class="prebuy-entry-text">
-            <strong>买前试搭</strong>
-            <p class="hint">看中一件还没买的衣服？选择图片后点“开始识别”，自动识别品类和颜色，从你的衣柜配出 3 套完整搭配并试穿；候选衣服默认只用于本次试搭，需要时可加入临时衣柜（保留 7 天）。</p>
-          </div>
-          <button type="button" id="prebuy-open" class="ghost small">开始买前试搭</button>
         </div>
       </div>
 
@@ -216,7 +208,7 @@
       </div>
     </section>
 
-    <section class="panel">
+    <section id="result-panel" class="panel panel-result">
       <h2>试衣结果</h2>
       <div id="progress" class="progress" hidden>
         <div class="spinner"></div>
@@ -238,25 +230,159 @@
         </div>
         <div class="result-meta" id="result-meta"></div>
       </div>
+    </section>
+    </div>
+    </section>
 
-      <h2>历史结果</h2>
-      <p class="hint">生成记录只保留最近 3 个月，请及时下载原图。点图片可放大查看。</p>
-      <div class="history-toolbar">
-        <input type="search" id="history-search" placeholder="搜索模特名" autocomplete="off" aria-label="按模特名搜索历史" />
-        <label class="history-date">
-          <span>从</span>
-          <input type="date" id="history-from" />
-        </label>
-        <label class="history-date">
-          <span>到</span>
-          <input type="date" id="history-to" />
-        </label>
-        <button type="button" id="history-reset" class="ghost small" hidden>清除筛选</button>
+    <section id="view-wardrobe" class="view" data-view="wardrobe" aria-label="衣柜" tabindex="-1" hidden>
+      <div class="view-inner">
+        <div class="view-head">
+          <h2>衣柜</h2>
+          <a id="manage-tryon-link" class="ghost small" href="#/tryon" hidden>去试衣</a>
+        </div>
+        <section class="panel wardrobe-manage-panel" aria-label="衣柜管理">
+          <div class="tabs" id="manage-scope-tabs" role="tablist" aria-label="衣柜范围">
+            <button type="button" class="tab scope-tab active" id="manage-tab-permanent" role="tab" aria-selected="true" aria-controls="manage-wardrobe-panel" data-scope="permanent">我的衣柜 <span id="manage-wardrobe-count"></span></button>
+            <button type="button" class="tab scope-tab" id="manage-tab-temporary" role="tab" aria-selected="false" aria-controls="manage-wardrobe-panel" data-scope="temporary">临时衣柜 <span id="manage-temporary-wardrobe-count"></span></button>
+          </div>
+          <div id="manage-wardrobe-panel" role="tabpanel" aria-labelledby="manage-tab-permanent">
+            <div class="wardrobe-toolbar">
+              <input type="search" id="wardrobe-search" placeholder="搜索品牌、型号、颜色、备注" aria-label="搜索衣柜" />
+              <button type="button" id="wardrobe-batch-toggle" class="ghost small">批量管理</button>
+              <button type="button" id="wardrobe-photo-import" class="ghost small" disabled>从照片导入</button>
+              <button type="button" id="wardrobe-import" class="primary small">导入衣服</button>
+            </div>
+            <p id="manage-wardrobe-policy" class="hint wardrobe-policy" hidden>加入后保留 7 天，到期自动清理，可提前“存到我的衣柜”。</p>
+            <div id="batch-bar" class="batch-bar" hidden>
+              <label class="batch-select-all">
+                <input type="checkbox" id="batch-select-all" />
+                全选已加载
+              </label>
+              <span class="muted" id="batch-count">已选 0 件</span>
+              <button type="button" id="batch-delete" class="ghost small danger" disabled>删除选中</button>
+            </div>
+            <div class="chips" id="manage-wardrobe-filters" role="group" aria-label="按大类筛选"></div>
+            <div class="chips wardrobe-subfilters" id="manage-wardrobe-subfilters" role="group" aria-label="按细分品类筛选" hidden></div>
+            <div id="manage-wardrobe-error" class="error" hidden></div>
+            <div class="card-grid garments" id="manage-wardrobe-grid"></div>
+            <div class="wardrobe-foot">
+              <button type="button" class="ghost small" id="manage-wardrobe-more" hidden>加载更多</button>
+            </div>
+            <p class="hint" id="manage-wardrobe-empty" hidden>衣柜还是空的，点“导入衣服”添加第一件。</p>
+          </div>
+        </section>
       </div>
-      <div class="chips" id="history-filters" role="group" aria-label="按状态筛选历史"></div>
-      <div class="history" id="history"></div>
-      <div class="history-foot">
-        <button type="button" class="ghost small" id="history-more" hidden>加载更多</button>
+    </section>
+
+    <section id="view-works" class="view" data-view="works" aria-label="作品" tabindex="-1" hidden>
+      <div class="view-inner">
+        <div class="view-head">
+          <h2>作品</h2>
+        </div>
+        <section class="panel" aria-label="历史结果">
+          <h2>历史结果</h2>
+          <p class="hint">生成记录只保留最近 3 个月，请及时下载原图。点图片可放大查看。</p>
+          <div class="history-toolbar">
+            <input type="search" id="history-search" placeholder="搜索模特名" autocomplete="off" aria-label="按模特名搜索历史" />
+            <label class="history-date">
+              <span>从</span>
+              <input type="date" id="history-from" />
+            </label>
+            <label class="history-date">
+              <span>到</span>
+              <input type="date" id="history-to" />
+            </label>
+            <button type="button" id="history-reset" class="ghost small" hidden>清除筛选</button>
+          </div>
+          <div class="chips" id="history-filters" role="group" aria-label="按状态筛选历史"></div>
+          <div class="history" id="history"></div>
+          <div class="history-foot">
+            <button type="button" class="ghost small" id="history-more" hidden>加载更多</button>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <section id="view-prebuy" class="view" data-view="prebuy" aria-label="买前试搭" tabindex="-1" hidden>
+      <div class="view-inner view-inner-narrow">
+        <section id="prebuy-panel" class="panel prebuy-panel" aria-labelledby="prebuy-title">
+          <h2 id="prebuy-title">买前试搭</h2>
+          <p class="hint">选择一件还没买的衣服图片，点“开始识别”后自动识别品类和颜色，再从“我的衣柜”（永久衣柜，不含临时衣柜）里配出 3 套完整搭配并试穿。搭配建议只从“我的衣柜”选；候选衣服默认只用于本次试搭，需要时可点“加入临时衣柜”保存 7 天。切换页面不会中断后台试衣，回到本页可继续查看。</p>
+          <div class="prebuy-source">
+            <label class="upload-btn">
+              <input type="file" id="prebuy-file" accept="image/jpeg,image/png,image/webp" hidden />
+              选择候选衣服图
+            </label>
+            <button type="button" id="prebuy-recognize" class="primary small" disabled>开始识别</button>
+            <button type="button" id="prebuy-new" class="ghost small" hidden>换一件</button>
+            <span id="prebuy-file-name" class="muted"></span>
+          </div>
+          <div id="prebuy-preview" class="prebuy-preview" hidden></div>
+          <p id="prebuy-recognize-status" class="hint prebuy-recognize-status" role="status" aria-live="polite" hidden></p>
+          <div id="prebuy-error" class="error" role="alert" hidden></div>
+          <div id="prebuy-empty" class="prebuy-empty hint">先选择候选衣服图片，再点“开始识别”。</div>
+          <div id="prebuy-body" hidden>
+            <div class="prebuy-summary">
+              <div class="prebuy-candidate">
+                <img id="prebuy-candidate-img" alt="候选衣服" />
+              </div>
+              <div class="prebuy-fields">
+                <p class="hint" id="prebuy-recognition-note" role="status"></p>
+                <div class="form-grid">
+                  <label>细分品类
+                    <select id="prebuy-subcategory"></select>
+                  </label>
+                  <label>大类
+                    <span id="prebuy-category" class="prebuy-readonly">—</span>
+                  </label>
+                  <label>颜色
+                    <input id="prebuy-color" maxlength="40" placeholder="例如 白色" autocomplete="off" />
+                  </label>
+                  <label>图案
+                    <input id="prebuy-pattern" maxlength="40" placeholder="可选，例如 条纹" autocomplete="off" />
+                  </label>
+                </div>
+                <div class="form-grid prebuy-model-row">
+                  <label>试衣模特
+                    <select id="prebuy-model"></select>
+                  </label>
+                  <label>姿势
+                    <select id="prebuy-pose"></select>
+                  </label>
+                </div>
+                <p class="hint prebuy-lock-note" id="prebuy-lock-note" hidden>已经开始试衣，候选信息和搭配建议已锁定。</p>
+                <div class="prebuy-actions">
+                  <button type="button" id="prebuy-propose" class="primary small">生成 3 套搭配建议</button>
+                  <span class="muted" id="prebuy-propose-status" role="status"></span>
+                </div>
+                <div class="prebuy-actions">
+                  <button type="button" id="prebuy-save-wardrobe" class="ghost small" disabled>加入临时衣柜</button>
+                  <span class="muted" id="prebuy-save-status" role="status"></span>
+                </div>
+              </div>
+            </div>
+
+            <section class="prebuy-section" id="prebuy-proposals-section" hidden>
+              <div class="prebuy-section-head">
+                <h3>搭配建议</h3>
+                <span class="muted" id="prebuy-proposals-status" role="status"></span>
+              </div>
+              <div id="prebuy-proposals" class="prebuy-proposals"></div>
+              <div class="prebuy-render-foot">
+                <span class="muted" id="prebuy-render-status" role="status"></span>
+                <button type="button" id="prebuy-render" class="primary small" hidden>开始试衣</button>
+              </div>
+            </section>
+
+            <section class="prebuy-section" id="prebuy-looks-section" hidden>
+              <div class="prebuy-section-head">
+                <h3>试衣结果</h3>
+                <span class="muted" id="prebuy-looks-status" role="status"></span>
+              </div>
+              <div id="prebuy-looks" class="prebuy-looks"></div>
+            </section>
+          </div>
+        </section>
       </div>
     </section>
   </main>
@@ -579,91 +705,6 @@
         <span class="muted" id="ootd-status" role="status"></span>
         <button type="button" class="primary small" id="ootd-retry" hidden>重试未完成</button>
         <a id="ootd-download" class="download-link" download hidden>下载画册</a>
-      </div>
-    </div>
-  </div>
-
-  <!-- 买前试搭 -->
-  <div id="prebuy-modal" class="modal" hidden>
-    <div class="modal-card prebuy-card" role="dialog" aria-modal="true" aria-labelledby="prebuy-title">
-      <div class="modal-head">
-        <h2 id="prebuy-title">买前试搭</h2>
-        <button type="button" class="ghost" data-close="prebuy-modal">关闭</button>
-      </div>
-      <p class="hint">选择一件还没买的衣服图片，点“开始识别”后自动识别品类和颜色，再从“我的衣柜”（永久衣柜，不含临时衣柜）里配出 3 套完整搭配并试穿。搭配建议只从“我的衣柜”选；候选衣服默认只用于本次试搭，需要时可点“加入临时衣柜”保存 7 天。关闭弹窗不会中断后台试衣，重新打开可继续查看。</p>
-      <div class="prebuy-source">
-        <label class="upload-btn">
-          <input type="file" id="prebuy-file" accept="image/jpeg,image/png,image/webp" hidden />
-          选择候选衣服图
-        </label>
-        <button type="button" id="prebuy-recognize" class="primary small" disabled>开始识别</button>
-        <button type="button" id="prebuy-new" class="ghost small" hidden>换一件</button>
-        <span id="prebuy-file-name" class="muted"></span>
-      </div>
-      <div id="prebuy-preview" class="prebuy-preview" hidden></div>
-      <p id="prebuy-recognize-status" class="hint prebuy-recognize-status" role="status" aria-live="polite" hidden></p>
-      <div id="prebuy-error" class="error" role="alert" hidden></div>
-      <div id="prebuy-empty" class="prebuy-empty hint">先选择候选衣服图片，再点“开始识别”。</div>
-      <div id="prebuy-body" hidden>
-        <div class="prebuy-summary">
-          <div class="prebuy-candidate">
-            <img id="prebuy-candidate-img" alt="候选衣服" />
-          </div>
-          <div class="prebuy-fields">
-            <p class="hint" id="prebuy-recognition-note" role="status"></p>
-            <div class="form-grid">
-              <label>细分品类
-                <select id="prebuy-subcategory"></select>
-              </label>
-              <label>大类
-                <span id="prebuy-category" class="prebuy-readonly">—</span>
-              </label>
-              <label>颜色
-                <input id="prebuy-color" maxlength="40" placeholder="例如 白色" autocomplete="off" />
-              </label>
-              <label>图案
-                <input id="prebuy-pattern" maxlength="40" placeholder="可选，例如 条纹" autocomplete="off" />
-              </label>
-            </div>
-            <div class="form-grid prebuy-model-row">
-              <label>试衣模特
-                <select id="prebuy-model"></select>
-              </label>
-              <label>姿势
-                <select id="prebuy-pose"></select>
-              </label>
-            </div>
-            <p class="hint prebuy-lock-note" id="prebuy-lock-note" hidden>已经开始试衣，候选信息和搭配建议已锁定。</p>
-            <div class="prebuy-actions">
-              <button type="button" id="prebuy-propose" class="primary small">生成 3 套搭配建议</button>
-              <span class="muted" id="prebuy-propose-status" role="status"></span>
-            </div>
-            <div class="prebuy-actions">
-              <button type="button" id="prebuy-save-wardrobe" class="ghost small" disabled>加入临时衣柜</button>
-              <span class="muted" id="prebuy-save-status" role="status"></span>
-            </div>
-          </div>
-        </div>
-
-        <section class="prebuy-section" id="prebuy-proposals-section" hidden>
-          <div class="prebuy-section-head">
-            <h3>搭配建议</h3>
-            <span class="muted" id="prebuy-proposals-status" role="status"></span>
-          </div>
-          <div id="prebuy-proposals" class="prebuy-proposals"></div>
-          <div class="prebuy-render-foot">
-            <span class="muted" id="prebuy-render-status" role="status"></span>
-            <button type="button" id="prebuy-render" class="primary small" hidden>开始试衣</button>
-          </div>
-        </section>
-
-        <section class="prebuy-section" id="prebuy-looks-section" hidden>
-          <div class="prebuy-section-head">
-            <h3>试衣结果</h3>
-            <span class="muted" id="prebuy-looks-status" role="status"></span>
-          </div>
-          <div id="prebuy-looks" class="prebuy-looks"></div>
-        </section>
       </div>
     </div>
   </div>

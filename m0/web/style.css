@@ -106,9 +106,66 @@ a:focus-visible,
   border-bottom: 1px solid var(--ink);
   background: rgba(244, 240, 230, 0.92);
   backdrop-filter: blur(8px);
+}
+
+/* ---------- 应用头部：顶栏 + 一级导航（桌面吸顶在顶部；窄屏导航固定到底部 tab） ---------- */
+
+.app-header {
   position: sticky;
   top: 0;
   z-index: 10;
+  background: var(--paper);
+}
+
+.view-nav {
+  display: flex;
+  gap: 28px;
+  padding: 0 28px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(244, 240, 230, 0.92);
+  backdrop-filter: blur(8px);
+}
+
+.view-nav-item {
+  position: relative;
+  padding: 10px 2px 9px;
+  font-size: 14px;
+  letter-spacing: 0.12em;
+  color: var(--muted);
+  text-decoration: none;
+  white-space: nowrap;
+  transition: color 0.15s;
+}
+
+.view-nav-item:hover {
+  color: var(--ink);
+}
+
+.view-nav-item[aria-current="page"] {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.view-nav-item[aria-current="page"]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: var(--accent);
+}
+
+/* 在别的视图里试衣跑完：导航项带一个小红点 + 读屏文字 */
+.view-nav-item.has-news::before {
+  content: "";
+  position: absolute;
+  top: 7px;
+  right: -9px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
 }
 
 .brand {
@@ -206,6 +263,58 @@ a:focus-visible,
     top: 0;
     z-index: 20;
   }
+}
+
+/* ---------- 一级视图：试衣 / 衣柜 / 作品 / 买前试搭（同一时间只显示一个，靠 hidden 切换） ---------- */
+
+.views {
+  display: block;
+}
+
+.view:focus {
+  outline: none;
+}
+
+.view-inner {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 24px 28px 56px;
+}
+
+.view-inner-narrow {
+  max-width: 920px;
+}
+
+.view-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.view-head h2 {
+  margin: 0;
+}
+
+/* 「去试衣」是链接，借用 ghost 小按钮的外观 */
+.view-head a.ghost {
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  padding: 6px 10px;
+  font-size: 13px;
+  color: var(--ink-soft);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.view-head a.ghost:hover {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+.panel-result {
+  align-self: start;
 }
 
 .panel {
@@ -3319,7 +3428,8 @@ button.ghost:disabled {
 /* ---------- 托管模式：登录 / 账号 ---------- */
 
 body.auth-locked .topbar-actions,
-body.auth-locked .layout {
+body.auth-locked .view-nav,
+body.auth-locked .views {
   display: none;
 }
 
@@ -3816,6 +3926,10 @@ body.auth-locked .layout {
   .layout {
     padding: 16px 12px 40px;
     gap: 16px;
+  }
+
+  .view-inner {
+    padding: 16px 12px 40px;
   }
 
   .panel {
@@ -4539,8 +4653,14 @@ html.overlay-open body {
     padding-right: max(12px, env(safe-area-inset-right, 0px));
   }
 
+  .view-inner {
+    padding-left: max(12px, env(safe-area-inset-left, 0px));
+    padding-right: max(12px, env(safe-area-inset-right, 0px));
+  }
+
   #garments,
-  #wardrobe-grid {
+  #wardrobe-grid,
+  #manage-wardrobe-grid {
     max-height: none;
     overflow-y: visible;
   }
@@ -4626,34 +4746,6 @@ html.overlay-open body {
 }
 
 /* 买前试搭 */
-.prebuy-entry {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-top: 14px;
-  padding: 12px 14px;
-  border: 1px dashed var(--line-strong);
-  border-radius: 4px;
-  background: var(--well);
-}
-
-.prebuy-entry-text {
-  min-width: 0;
-}
-
-.prebuy-entry-text .hint {
-  margin: 4px 0 0;
-}
-
-.prebuy-entry button {
-  flex: none;
-}
-
-.prebuy-card {
-  width: min(880px, 100%);
-}
-
 .prebuy-source {
   display: flex;
   align-items: center;
@@ -4883,5 +4975,74 @@ html.overlay-open body {
 @media (max-width: 720px) {
   .prebuy-looks {
     grid-template-columns: 1fr;
+  }
+}
+
+/* ---------- 窄屏（≤900px）：一级导航变成底部 tab 栏 ---------- */
+@media (max-width: 900px) {
+  :root {
+    --tabbar-h: 56px;
+  }
+
+  /* 底部有固定 tab 栏时，顶栏不再吸顶 */
+  .app-header {
+    position: static;
+  }
+
+  .view-nav {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 30;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0;
+    padding: 0;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+    height: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px));
+    border-bottom: 0;
+    border-top: 1px solid var(--line-strong);
+    background: rgba(255, 253, 248, 0.96);
+    box-shadow: 0 -6px 18px rgba(20, 19, 16, 0.1);
+  }
+
+  .view-nav-item {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: var(--tabbar-h);
+    padding: 0 4px;
+    font-size: 13px;
+    letter-spacing: 0.04em;
+  }
+
+  .view-nav-item[aria-current="page"] {
+    color: var(--accent);
+  }
+
+  .view-nav-item[aria-current="page"]::after {
+    left: 20%;
+    right: 20%;
+    top: 0;
+    bottom: auto;
+    height: 2px;
+  }
+
+  .view-nav-item.has-news::before {
+    top: 12px;
+    right: calc(50% - 24px);
+  }
+
+  body {
+    padding-bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* 试衣页底部的「确认组合」栏停在 tab 栏之上，两层不重叠；safe-area 由 tab 栏处理 */
+  .combo-dock {
+    bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px));
+    padding-bottom: 8px;
   }
 }

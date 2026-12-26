@@ -102,6 +102,8 @@
     historyHasMore: false,
     /** 服务端统计的全部/成功/失败总数（不受分页与状态筛选影响）。 */
     historyCounts: { all: 0, ok: 0, fail: 0 },
+    /** 后台任务完成后历史有新增但还没刷新（用户正在别处翻页时延后到进入作品页）。 */
+    historyStale: false,
     /** 历史筛选条件：模特关键词与日期范围（YYYY-MM-DD，本地日期）。 */
     historyPerson: '',
     historyFrom: '',
@@ -146,6 +148,9 @@
   const wardrobeGrid = $('wardrobe-grid');
   const wardrobeFilters = $('wardrobe-filters');
   const wardrobeSubfilters = $('wardrobe-subfilters');
+  const manageWardrobeGrid = $('manage-wardrobe-grid');
+  const manageWardrobeFilters = $('manage-wardrobe-filters');
+  const manageWardrobeSubfilters = $('manage-wardrobe-subfilters');
   const historyFiltersEl = $('history-filters');
   const comboEl = $('combo');
   const comboDock = $('combo-dock');
@@ -189,12 +194,20 @@
 
   /** 试衣在后台跑完时提醒：读屏播报、后台标签页标题、结果区滚入视口并轻提示。 */
   function announceTryonDone(ok, message) {
+    // 在别的视图里跑完：只播报 + 标题提醒，并给「试衣」导航加新结果标记，不滚动当前页面。
+    const away = activeView !== 'tryon';
     if (srStatus) {
-      srStatus.textContent = ok ? '试衣完成，结果已显示。' : `试衣失败：${message || '未知错误'}`;
+      srStatus.textContent = ok
+        ? (away ? '试衣完成，结果在“试衣”页。' : '试衣完成，结果已显示。')
+        : `试衣失败：${message || '未知错误'}`;
     }
     if (document.hidden) {
       document.title = ok ? `✓ 试衣完成 · ${BASE_TITLE}` : `试衣失败 · ${BASE_TITLE}`;
       titleAlertActive = true;
+    }
+    if (away) {
+      markTryonNews();
+      return;
     }
     if (isAnyOverlayOpen()) return;
     const target = ok ? resultEl : errorEl;
@@ -2073,10 +2086,16 @@
   }
 
   function renderWardrobeCounts() {
-    const permanent = $('wardrobe-count');
-    if (permanent) permanent.textContent = state.wardrobeCounts.permanent > 0 ? `(${state.wardrobeCounts.permanent})` : '';
-    const temporary = $('temporary-wardrobe-count');
-    if (temporary) temporary.textContent = state.wardrobeCounts.temporary > 0 ? `(${state.wardrobeCounts.temporary})` : '';
+    const permanentText = state.wardrobeCounts.permanent > 0 ? `(${state.wardrobeCounts.permanent})` : '';
+    const temporaryText = state.wardrobeCounts.temporary > 0 ? `(${state.wardrobeCounts.temporary})` : '';
+    for (const id of ['wardrobe-count', 'manage-wardrobe-count']) {
+      const node = $(id);
+      if (node) node.textContent = permanentText;
+    }
+    for (const id of ['temporary-wardrobe-count', 'manage-temporary-wardrobe-count']) {
+      const node = $(id);
+      if (node) node.textContent = temporaryText;
+    }
   }
 
   function applyWardrobeCounts(counts) {
@@ -2199,16 +2218,22 @@
   }
 
   function showWardrobeError(message) {
-    const node = $('wardrobe-error');
-    node.textContent = message;
-    node.hidden = false;
+    // 衣柜有两个界面（试衣快速挑选 / 衣柜管理），错误可能发生在任一边，两边都写。
+    for (const id of ['wardrobe-error', 'manage-wardrobe-error']) {
+      const node = $(id);
+      if (!node) continue;
+      node.textContent = message;
+      node.hidden = false;
+    }
   }
 
   function clearWardrobeError() {
-    const node = $('wardrobe-error');
-    if (!node) return;
-    node.hidden = true;
-    node.textContent = '';
+    for (const id of ['wardrobe-error', 'manage-wardrobe-error']) {
+      const node = $(id);
+      if (!node) continue;
+      node.hidden = true;
+      node.textContent = '';
+    }
   }
 
   /**
@@ -2235,7 +2260,9 @@
       }
     }
     const more = $('wardrobe-more');
+    const manageMore = $('manage-wardrobe-more');
     if (more) more.disabled = true;
+    if (manageMore) manageMore.disabled = true;
     try {
       const response = await apiFetch(`/api/wardrobe?${params.toString()}`);
       if (seq !== wardrobeSeq) return;
@@ -2259,7 +2286,10 @@
       syncColorOptions();
       view.loading = false;
       // 搜索/筛选/切换范围后回到列表顶部；加载更多保留当前滚动位置。
-      if (reset) wardrobeGrid.scrollTop = 0;
+      if (reset) {
+        wardrobeGrid.scrollTop = 0;
+        if (manageWardrobeGrid) manageWardrobeGrid.scrollTop = 0;
+      }
       renderWardrobe();
     } catch (error) {
       if (seq !== wardrobeSeq) return;
@@ -2268,9 +2298,15 @@
       // 失败也要重绘，避免“加载中”把空状态一直藏住。
       renderWardrobe();
     } finally {
-      if (seq === wardrobeSeq && more) {
-        more.disabled = false;
-        more.hidden = !view.hasMore;
+      if (seq === wardrobeSeq) {
+        if (more) {
+          more.disabled = false;
+          more.hidden = !view.hasMore;
+        }
+        if (manageMore) {
+          manageMore.disabled = false;
+          manageMore.hidden = !view.hasMore;
+        }
       }
     }
   }
@@ -2363,77 +2399,267 @@
     return wrap;
   }
 
-  /** 大类一行；选中具体大类后，下一行出现该组的细分品类（选中「全部」大类时隐藏）。 */
-  function renderWardrobeFilters() {
-    const filterState = captureListState(wardrobeFilters);
-    const subfilterState = captureListState(wardrobeSubfilters);
-    wardrobeFilters.textContent = '';
-    const view = wardrobeView();
-    const options = [{ id: 'all', name: '全部' }, ...state.taxonomy.map((group) => ({ id: group.id, name: group.name }))];
+  /** 往一个 chips 容器里填筛选按钮；试衣快速挑选和衣柜管理各有一组，共用同一份筛选状态。 */
+  function fillWardrobeChips(container, options, activeId, focusPrefix, onPick) {
+    if (!container) return;
+    const saved = captureListState(container);
+    container.textContent = '';
     for (const option of options) {
       const chip = el('button', 'chip', option.name);
       chip.type = 'button';
-      chip.dataset.focusKey = `filter:${option.id}`;
-      const active = view.filter === option.id;
+      chip.dataset.focusKey = `${focusPrefix}:${option.id}`;
+      const active = activeId === option.id;
       chip.classList.toggle('active', active);
       chip.setAttribute('aria-pressed', String(active));
-      chip.addEventListener('click', () => {
-        view.filter = option.id;
-        view.subcategory = 'all';
-        if (state.batchMode) state.batchIds.clear();
-        clearWardrobeError();
-        renderWardrobeFilters();
-        void loadWardrobe(true);
-      });
-      wardrobeFilters.append(chip);
+      chip.addEventListener('click', () => onPick(option.id));
+      container.append(chip);
     }
-    restoreListState(wardrobeFilters, filterState);
+    restoreListState(container, saved);
+  }
 
+  /** 大类一行；选中具体大类后，下一行出现该组的细分品类（选中「全部」大类时隐藏）。 */
+  function renderWardrobeFilters() {
+    const view = wardrobeView();
+    const options = [{ id: 'all', name: '全部' }, ...state.taxonomy.map((group) => ({ id: group.id, name: group.name }))];
     const group = view.filter === 'all' ? undefined : state.taxonomy.find((entry) => entry.id === view.filter);
     const subOptions = group
       ? [{ id: 'all', name: '全部' }, ...group.subcategories.map((sub) => ({ id: sub.id, name: sub.name }))]
       : [];
-    wardrobeSubfilters.textContent = '';
-    wardrobeSubfilters.hidden = subOptions.length === 0;
-    for (const option of subOptions) {
-      const chip = el('button', 'chip', option.name);
-      chip.type = 'button';
-      chip.dataset.focusKey = `subfilter:${option.id}`;
-      const active = view.subcategory === option.id;
-      chip.classList.toggle('active', active);
-      chip.setAttribute('aria-pressed', String(active));
-      chip.addEventListener('click', () => {
-        view.subcategory = option.id;
-        if (state.batchMode) state.batchIds.clear();
-        clearWardrobeError();
-        renderWardrobeFilters();
-        void loadWardrobe(true);
-      });
-      wardrobeSubfilters.append(chip);
+    const pickFilter = (id) => {
+      view.filter = id;
+      view.subcategory = 'all';
+      if (state.batchMode) state.batchIds.clear();
+      clearWardrobeError();
+      renderWardrobeFilters();
+      void loadWardrobe(true);
+    };
+    const pickSub = (id) => {
+      view.subcategory = id;
+      if (state.batchMode) state.batchIds.clear();
+      clearWardrobeError();
+      renderWardrobeFilters();
+      void loadWardrobe(true);
+    };
+    for (const target of [wardrobeFilters, manageWardrobeFilters]) {
+      fillWardrobeChips(target, options, view.filter, 'filter', pickFilter);
     }
-    restoreListState(wardrobeSubfilters, subfilterState);
+    for (const target of [wardrobeSubfilters, manageWardrobeSubfilters]) {
+      if (!target) continue;
+      target.hidden = subOptions.length === 0;
+      fillWardrobeChips(target, subOptions, view.subcategory, 'subfilter', pickSub);
+    }
   }
 
-  function renderWardrobe() {
+  /** 试衣快速挑选里的已选摘要 + 衣柜页的「去试衣」入口共用同一份本次试衣选中数量。 */
+  function updateTryonSelectionCounts() {
+    const count = state.garmentIds.size + state.wardrobeIds.size;
+    const quick = $('quick-wardrobe-selected');
+    if (quick) {
+      quick.hidden = count === 0;
+      quick.textContent = count > 0 ? `本次试衣已选 ${count} 件，可在底部“确认组合”里查看` : '';
+    }
+    const link = $('manage-tryon-link');
+    if (link) {
+      link.hidden = count === 0;
+      link.textContent = count > 0 ? `去试衣 · 已选 ${count} 件` : '去试衣';
+    }
+  }
+
+  /** 试衣快速挑选里提示衣柜页的搜索词正在生效，并提供一键清除。 */
+  function syncQuickQueryNote() {
+    const note = $('quick-wardrobe-query-note');
+    if (!note) return;
+    const query = wardrobeView().query.trim();
+    note.hidden = query === '';
+    const text = $('quick-wardrobe-query-text');
+    if (text) text.textContent = query;
+  }
+
+  /** 卡片上的详情 / 编辑 / 存到我的衣柜按钮；两种界面共用。 */
+  function buildWardrobeCardActions(item) {
+    const actions = el('div', 'card-actions');
+    const info = el('button', 'info-btn', '详情');
+    info.type = 'button';
+    info.disabled = wardrobeLocked();
+    info.dataset.focusKey = `info:${item.id}`;
+    info.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (wardrobeLocked()) return;
+      openDetail(item.id);
+    });
+    const edit = el('button', 'info-btn', '编辑');
+    edit.type = 'button';
+    edit.disabled = wardrobeLocked();
+    edit.dataset.focusKey = `edit:${item.id}`;
+    edit.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (wardrobeLocked()) return;
+      openEditModal(item);
+    });
+    actions.append(info, edit);
+    if (wardrobeScopeOfItem(item) === 'temporary') {
+      const promote = el('button', 'info-btn promote-btn', '存到我的衣柜');
+      promote.type = 'button';
+      promote.disabled = wardrobeLocked();
+      promote.dataset.focusKey = `promote:${item.id}`;
+      promote.addEventListener('click', (event) => {
+        event.stopPropagation();
+        if (wardrobeLocked()) return;
+        void promoteWardrobeItem(item.id);
+      });
+      actions.append(promote);
+    }
+    return actions;
+  }
+
+  /**
+   * 衣柜卡片。mode='pick' 用于试衣快速挑选（点卡片切换本次试衣选中）；
+   * mode='manage' 用于衣柜页（点卡片看详情，批量模式下可勾选），不切换试衣选中。
+   */
+  function buildWardrobeCard(item, mode) {
+    const variants = variantsOfItem(item);
+    const shown = chosenVariantOf(item);
+    const shownLabel = variantLabelOf(shown, variants.indexOf(shown));
+    const batchMode = mode === 'manage' && state.batchMode;
+    const card = el('div', 'card wardrobe-card');
+    if (batchMode) {
+      card.classList.add('batch-mode');
+      const selected = state.batchIds.has(item.id);
+      card.classList.toggle('batch-selected', selected);
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.className = 'batch-check';
+      check.checked = selected;
+      check.disabled = wardrobeLocked();
+      check.dataset.focusKey = `batch:${item.id}`;
+      check.setAttribute('aria-label', `选择 ${item.name}`);
+      check.addEventListener('click', (event) => event.stopPropagation());
+      check.addEventListener('change', () => {
+        if (wardrobeLocked()) {
+          renderWardrobe();
+          return;
+        }
+        if (check.checked) state.batchIds.add(item.id);
+        else state.batchIds.delete(item.id);
+        clearWardrobeError();
+        renderWardrobe();
+      });
+      card.addEventListener('click', () => {
+        if (wardrobeLocked()) return;
+        if (state.batchIds.has(item.id)) state.batchIds.delete(item.id);
+        else state.batchIds.add(item.id);
+        clearWardrobeError();
+        renderWardrobe();
+      });
+      card.append(check);
+    }
+    const img = el('img');
+    img.src = thumbUrl(shown.images.front);
+    img.alt = `${item.name} · ${shownLabel}`;
+    img.loading = 'lazy';
+    const imageWrap = el('div', 'card-image-wrap');
+    const body = el('div', 'card-body');
+    const appearance = [shown.color, shown.pattern].filter(Boolean).join(' · ');
+    body.append(
+      el('div', 'card-name', item.name),
+      el('div', 'card-note', `${item.subcategoryName ?? ''}${appearance ? ` · ${appearance}` : ''}`),
+    );
+    if (wardrobeScopeOfItem(item) === 'temporary' && item.expiresAt) {
+      const expiry = formatWardrobeExpiry(item.expiresAt);
+      if (expiry) body.append(el('div', 'card-note wardrobe-expiry', expiry));
+    }
+    const badges = el('div', 'card-badges');
+    appendGarmentAttributeBadges(badges, item.garmentAttributes);
+    if (shown.frontShapeStale) badges.append(el('span', 'tag tag-warn', '单品图版型未同步'));
+    if (mode === 'manage' && state.wardrobeIds.has(item.id)) {
+      badges.append(el('span', 'tag', '试衣已选'));
+    }
+    if (badges.childElementCount > 0) body.append(badges);
+    const bodyWrap = el('div', 'card-body-wrap');
+    if (batchMode) {
+      imageWrap.append(img);
+      bodyWrap.append(body);
+    } else if (mode === 'pick') {
+      const selectedNow = state.wardrobeIds.has(item.id);
+      card.classList.toggle('selected', selectedNow);
+      // 选择语义放在包住图片的真实 button 上，避免 div[role=button] 里再嵌
+      // “详情/编辑”和配色按钮这种不合法的嵌套交互控件。
+      const selectBtn = el('button', 'card-select');
+      selectBtn.type = 'button';
+      selectBtn.dataset.focusKey = `wardrobe:${item.id}`;
+      selectBtn.setAttribute('aria-pressed', String(selectedNow));
+      selectBtn.setAttribute('aria-label', `${item.name} · ${shownLabel}${selectedNow ? '（已选）' : ''}`);
+      selectBtn.append(img);
+      imageWrap.append(selectBtn);
+      const activate = () => {
+        state.wardrobeVariantChoice.set(item.id, shown.id);
+        if (!toggleSelection('wardrobe', item.id, categoryOfWardrobeItem(item), item.garmentAttributes)) return;
+        renderGarments();
+        renderWardrobe();
+        renderCombo();
+        updateStart();
+      };
+      // 点图片按钮、文字或卡片空白处都能选中；点“详情/编辑/配色”会 stopPropagation，不会误触。
+      card.addEventListener('click', activate);
+      bodyWrap.append(body, buildWardrobeCardActions(item));
+    } else {
+      // 管理界面：点卡片看详情，不切换试衣选中；已用于试衣的条目用徽标提示。
+      const openBtn = el('button', 'card-select');
+      openBtn.type = 'button';
+      openBtn.dataset.focusKey = `manage:${item.id}`;
+      openBtn.setAttribute('aria-label', `${item.name} · ${shownLabel} · 查看详情`);
+      openBtn.append(img);
+      imageWrap.append(openBtn);
+      card.addEventListener('click', () => {
+        if (wardrobeLocked()) return;
+        openDetail(item.id);
+      });
+      bodyWrap.append(body, buildWardrobeCardActions(item));
+    }
+    card.append(imageWrap, bodyWrap);
+    if (!batchMode) {
+      const switcher = buildVariantSwitcher(item, variants, shown);
+      if (switcher) imageWrap.append(switcher);
+    }
+    return card;
+  }
+
+  /** 试衣页「02 选择衣服」里的快速挑选网格：只做选中/取消，不做批量管理。 */
+  function renderPickWardrobeGrid(view, items) {
     const scope = state.wardrobeScope;
-    const view = wardrobeView(scope);
     const listState = captureListState(wardrobeGrid);
-    renderWardrobeCounts();
-    const policy = $('wardrobe-policy');
-    if (policy) policy.hidden = scope !== 'temporary';
     const moreBtn = $('wardrobe-more');
     if (moreBtn) moreBtn.hidden = !view.hasMore;
     wardrobeGrid.textContent = '';
-    const items = visibleWardrobeItems();
-    // 筛选、搜索或标签变化后，不再可见的批量选择直接丢弃。
-    if (state.batchIds.size > 0) {
-      const visibleIds = new Set(items.map((item) => item.id));
-      for (const id of [...state.batchIds]) {
-        if (!visibleIds.has(id)) state.batchIds.delete(id);
-      }
-    }
     const emptyEl = $('wardrobe-empty');
     // 切换范围后的首次拉取还没回来时不显示“衣柜还是空的”，避免闪一下空状态。
+    emptyEl.hidden = view.loading || !(items.length === 0 && view.total === 0);
+    emptyEl.textContent = scope === 'temporary'
+      ? '临时衣柜还是空的，去“衣柜”页导入一件，7 天后自动清理。'
+      : '衣柜还是空的，去“衣柜”页导入第一件。';
+    if (items.length === 0 && view.total > 0) {
+      const hint = view.subcategory !== 'all'
+        ? '这个细分品类下没有匹配的衣服，换个细分品类、大类或关键词试试。'
+        : '没有匹配的衣服，换个关键词或品类试试。';
+      wardrobeGrid.append(el('p', 'hint', hint));
+      restoreListState(wardrobeGrid, listState);
+      return;
+    }
+    for (const item of items) wardrobeGrid.append(buildWardrobeCard(item, 'pick'));
+    restoreListState(wardrobeGrid, listState);
+  }
+
+  /** 衣柜页的管理网格：搜索、筛选、批量、导入的落点，与快速挑选共用同一份数据。 */
+  function renderManageWardrobeGrid(view, items) {
+    if (!manageWardrobeGrid) return;
+    const scope = state.wardrobeScope;
+    const listState = captureListState(manageWardrobeGrid);
+    const policy = $('manage-wardrobe-policy');
+    if (policy) policy.hidden = scope !== 'temporary';
+    const moreBtn = $('manage-wardrobe-more');
+    if (moreBtn) moreBtn.hidden = !view.hasMore;
+    manageWardrobeGrid.textContent = '';
+    const emptyEl = $('manage-wardrobe-empty');
     emptyEl.hidden = view.loading || !(items.length === 0 && view.total === 0);
     emptyEl.textContent = scope === 'temporary'
       ? '临时衣柜还是空的，点“导入衣服”添加一件，7 天后自动清理。'
@@ -2442,134 +2668,31 @@
       const hint = view.subcategory !== 'all'
         ? '这个细分品类下没有匹配的衣服，换个细分品类、大类或关键词试试。'
         : '没有匹配的衣服，换个关键词或品类试试。';
-      wardrobeGrid.append(el('p', 'hint', hint));
-      renderBatchBar();
+      manageWardrobeGrid.append(el('p', 'hint', hint));
+      restoreListState(manageWardrobeGrid, listState);
       return;
     }
-    for (const item of items) {
-      const variants = variantsOfItem(item);
-      const shown = chosenVariantOf(item);
-      const shownLabel = variantLabelOf(shown, variants.indexOf(shown));
-      const card = el('div', 'card wardrobe-card');
-      if (state.batchMode) {
-        card.classList.add('batch-mode');
-        const selected = state.batchIds.has(item.id);
-        card.classList.toggle('batch-selected', selected);
-        const check = document.createElement('input');
-        check.type = 'checkbox';
-        check.className = 'batch-check';
-        check.checked = selected;
-        check.disabled = wardrobeLocked();
-        check.dataset.focusKey = `batch:${item.id}`;
-        check.setAttribute('aria-label', `选择 ${item.name}`);
-        check.addEventListener('click', (event) => event.stopPropagation());
-        check.addEventListener('change', () => {
-          if (wardrobeLocked()) {
-            renderWardrobe();
-            return;
-          }
-          if (check.checked) state.batchIds.add(item.id);
-          else state.batchIds.delete(item.id);
-          clearWardrobeError();
-          renderWardrobe();
-        });
-        card.addEventListener('click', () => {
-          if (wardrobeLocked()) return;
-          if (state.batchIds.has(item.id)) state.batchIds.delete(item.id);
-          else state.batchIds.add(item.id);
-          clearWardrobeError();
-          renderWardrobe();
-        });
-        card.append(check);
+    for (const item of items) manageWardrobeGrid.append(buildWardrobeCard(item, 'manage'));
+    restoreListState(manageWardrobeGrid, listState);
+  }
+
+  /** 衣柜所有界面（试衣快速挑选 + 衣柜管理）的统一刷新入口。 */
+  function renderWardrobe() {
+    const view = wardrobeView(state.wardrobeScope);
+    const items = visibleWardrobeItems();
+    // 筛选、搜索或标签变化后，不再可见的批量选择直接丢弃。
+    if (state.batchIds.size > 0) {
+      const visibleIds = new Set(items.map((item) => item.id));
+      for (const id of [...state.batchIds]) {
+        if (!visibleIds.has(id)) state.batchIds.delete(id);
       }
-      const img = el('img');
-      img.src = thumbUrl(shown.images.front);
-      img.alt = `${item.name} · ${shownLabel}`;
-      img.loading = 'lazy';
-      const imageWrap = el('div', 'card-image-wrap');
-      const body = el('div', 'card-body');
-      const appearance = [shown.color, shown.pattern].filter(Boolean).join(' · ');
-      body.append(
-        el('div', 'card-name', item.name),
-        el('div', 'card-note', `${item.subcategoryName ?? ''}${appearance ? ` · ${appearance}` : ''}`),
-      );
-      if (wardrobeScopeOfItem(item) === 'temporary' && item.expiresAt) {
-        const expiry = formatWardrobeExpiry(item.expiresAt);
-        if (expiry) body.append(el('div', 'card-note wardrobe-expiry', expiry));
-      }
-      const badges = el('div', 'card-badges');
-      appendGarmentAttributeBadges(badges, item.garmentAttributes);
-      if (shown.frontShapeStale) badges.append(el('span', 'tag tag-warn', '单品图版型未同步'));
-      if (badges.childElementCount > 0) body.append(badges);
-      const bodyWrap = el('div', 'card-body-wrap');
-      if (state.batchMode) {
-        imageWrap.append(img);
-        bodyWrap.append(body);
-      } else {
-        const selectedNow = state.wardrobeIds.has(item.id);
-        card.classList.toggle('selected', selectedNow);
-        // 选择语义放在包住图片的真实 button 上，避免 div[role=button] 里再嵌
-        // “详情/编辑”和配色按钮这种不合法的嵌套交互控件。
-        const selectBtn = el('button', 'card-select');
-        selectBtn.type = 'button';
-        selectBtn.dataset.focusKey = `wardrobe:${item.id}`;
-        selectBtn.setAttribute('aria-pressed', String(selectedNow));
-        selectBtn.setAttribute('aria-label', `${item.name} · ${shownLabel}${selectedNow ? '（已选）' : ''}`);
-        selectBtn.append(img);
-        imageWrap.append(selectBtn);
-        const activate = () => {
-          state.wardrobeVariantChoice.set(item.id, shown.id);
-          if (!toggleSelection('wardrobe', item.id, categoryOfWardrobeItem(item), item.garmentAttributes)) return;
-          renderGarments();
-          renderWardrobe();
-          renderCombo();
-          updateStart();
-        };
-        // 点图片按钮、文字或卡片空白处都能选中；点“详情/编辑/配色”会 stopPropagation，不会误触。
-        card.addEventListener('click', activate);
-        const actions = el('div', 'card-actions');
-        const info = el('button', 'info-btn', '详情');
-        info.type = 'button';
-        info.disabled = wardrobeLocked();
-        info.dataset.focusKey = `info:${item.id}`;
-        info.addEventListener('click', (event) => {
-          event.stopPropagation();
-          if (wardrobeLocked()) return;
-          openDetail(item.id);
-        });
-        const edit = el('button', 'info-btn', '编辑');
-        edit.type = 'button';
-        edit.disabled = wardrobeLocked();
-        edit.dataset.focusKey = `edit:${item.id}`;
-        edit.addEventListener('click', (event) => {
-          event.stopPropagation();
-          if (wardrobeLocked()) return;
-          openEditModal(item);
-        });
-        actions.append(info, edit);
-        if (wardrobeScopeOfItem(item) === 'temporary') {
-          const promote = el('button', 'info-btn promote-btn', '存到我的衣柜');
-          promote.type = 'button';
-          promote.disabled = wardrobeLocked();
-          promote.dataset.focusKey = `promote:${item.id}`;
-          promote.addEventListener('click', (event) => {
-            event.stopPropagation();
-            if (wardrobeLocked()) return;
-            void promoteWardrobeItem(item.id);
-          });
-          actions.append(promote);
-        }
-        bodyWrap.append(body, actions);
-      }
-      card.append(imageWrap, bodyWrap);
-      if (!state.batchMode) {
-        const switcher = buildVariantSwitcher(item, variants, shown);
-        if (switcher) imageWrap.append(switcher);
-      }
-      wardrobeGrid.append(card);
     }
-    restoreListState(wardrobeGrid, listState);
+    renderWardrobeCounts();
+    syncQuickQueryNote();
+    renderPickWardrobeGrid(view, items);
+    renderManageWardrobeGrid(view, items);
     renderBatchBar();
+    updateTryonSelectionCounts();
   }
 
   /** 删除或缺失后同步本地状态：试衣选择、批量选择、详情、计数、颜色候选和组合预览。 */
@@ -2736,6 +2859,13 @@
   const wardrobeMoreBtn = $('wardrobe-more');
   if (wardrobeMoreBtn) {
     wardrobeMoreBtn.addEventListener('click', () => {
+      void loadWardrobe(false);
+    });
+  }
+
+  const manageWardrobeMoreBtn = $('manage-wardrobe-more');
+  if (manageWardrobeMoreBtn) {
+    manageWardrobeMoreBtn.addEventListener('click', () => {
       void loadWardrobe(false);
     });
   }
@@ -3749,6 +3879,7 @@
   }
 
   function renderCombo() {
+    updateTryonSelectionCounts();
     renderComboVariants();
     renderUpperLayers();
     renderOuterwearWear();
@@ -3888,14 +4019,61 @@
     state.batchIds.clear();
     clearWardrobeError();
     wardrobeView(next).loading = true;
-    const search = $('wardrobe-search');
-    if (search) search.value = wardrobeView(next).query;
+    syncWardrobeScopeUI();
     renderWardrobeFilters();
     renderWardrobe();
     void loadWardrobe(true);
   }
 
-  const tabButtons = [...document.querySelectorAll('.tab')];
+  /** 管理端范围 tab 与试衣快速挑选的来源 tab 共享 state.wardrobeScope，切换后把两边的选中态对齐。 */
+  function syncWardrobeScopeUI() {
+    const scope = state.wardrobeScope;
+    for (const btn of document.querySelectorAll('.scope-tab')) {
+      const active = btn.dataset.scope === scope;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+      btn.tabIndex = active ? 0 : -1;
+    }
+    const panel = $('manage-wardrobe-panel');
+    const activeManageTab = $(`manage-tab-${scope === 'temporary' ? 'temporary' : 'permanent'}`);
+    if (panel && activeManageTab) panel.setAttribute('aria-labelledby', activeManageTab.id);
+    const search = $('wardrobe-search');
+    if (search && document.activeElement !== search) search.value = wardrobeView(scope).query;
+    // 试衣快速挑选正停在衣柜来源 tab 时，把来源 tab 也切到同一个范围。
+    const wardrobePanel = $('tab-wardrobe');
+    const sourceBtn = $(`tab-btn-wardrobe-${scope === 'temporary' ? 'temporary' : 'permanent'}`);
+    if (wardrobePanel && !wardrobePanel.hidden && sourceBtn && !sourceBtn.classList.contains('active')) {
+      for (const btn of tabButtons) {
+        const active = btn === sourceBtn;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', String(active));
+        btn.tabIndex = active ? 0 : -1;
+      }
+      wardrobePanel.setAttribute('aria-labelledby', sourceBtn.id);
+    }
+  }
+
+  const tabButtons = [...document.querySelectorAll('.tab:not(.scope-tab)')];
+
+  const scopeTabs = [...document.querySelectorAll('.scope-tab')];
+  for (const [index, btn] of scopeTabs.entries()) {
+    btn.tabIndex = btn.classList.contains('active') ? 0 : -1;
+    btn.addEventListener('click', () => {
+      const scope = btn.dataset.scope === 'temporary' ? 'temporary' : 'permanent';
+      if (scope !== state.wardrobeScope) switchWardrobeScope(scope);
+    });
+    btn.addEventListener('keydown', (event) => {
+      let nextIndex;
+      if (event.key === 'ArrowRight' || event.key === 'ArrowDown') nextIndex = (index + 1) % scopeTabs.length;
+      else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') nextIndex = (index - 1 + scopeTabs.length) % scopeTabs.length;
+      else if (event.key === 'Home') nextIndex = 0;
+      else if (event.key === 'End') nextIndex = scopeTabs.length - 1;
+      else return;
+      event.preventDefault();
+      scopeTabs[nextIndex].focus();
+      scopeTabs[nextIndex].click();
+    });
+  }
 
   function activateTab(tab, options = {}) {
     for (const other of tabButtons) {
@@ -3933,11 +4111,27 @@
     wardrobeView().query = event.target.value;
     if (state.batchMode) state.batchIds.clear();
     clearWardrobeError();
+    syncQuickQueryNote();
     clearTimeout(wardrobeSearchTimer);
     wardrobeSearchTimer = setTimeout(() => {
       void loadWardrobe(true);
     }, 250);
   });
+
+  const quickQueryClear = $('quick-wardrobe-query-clear');
+  if (quickQueryClear) {
+    quickQueryClear.addEventListener('click', () => {
+      const view = wardrobeView();
+      view.query = '';
+      if (state.batchMode) state.batchIds.clear();
+      clearWardrobeError();
+      clearTimeout(wardrobeSearchTimer);
+      const search = $('wardrobe-search');
+      if (search) search.value = '';
+      syncQuickQueryNote();
+      void loadWardrobe(true);
+    });
+  }
 
   // ---------- 导入衣柜 ----------
 
@@ -6826,7 +7020,7 @@
       showError(message);
       if (live) announceTryonDone(false, message);
     }
-    if (live) void refreshHistory();
+    if (live) markHistoryStale();
   }
 
   /**
@@ -6903,6 +7097,14 @@
     // 不再立刻隐藏上一次结果：生成中半透明保留，失败时还能看到旧图。
     resultEl.classList.add('is-stale');
     startProgress();
+    // 窄屏单列布局：进度和结果在左栏下面，点完按钮直接滚到「试衣结果」顶部。
+    if (window.matchMedia('(max-width: 900px)').matches) {
+      const panel = $('result-panel');
+      if (panel && typeof panel.scrollIntoView === 'function') {
+        const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        panel.scrollIntoView({ block: 'start', behavior: reduce ? 'auto' : 'smooth' });
+      }
+    }
 
     const pose = selectedPose();
     const upload = buildUploadPayload();
@@ -7461,7 +7663,8 @@
 
   // ---------- 买前试搭 ----------
 
-  const prebuyModal = $('prebuy-modal');
+  /** 进入买前试搭视图时正在恢复上次搭配集，避免来回切换时重复请求。 */
+  let prebuyRestoring = false;
   let prebuyPollTimer = null;
   let prebuyBusy = false;
   let prebuyBusyKind = '';
@@ -7811,9 +8014,9 @@
     renderBtn.textContent = started ? '重试未完成' : '开始试衣';
     const renderStatus = $('prebuy-render-status');
     if (prebuyBusy && prebuyBusyKind === 'render') renderStatus.textContent = '正在提交试衣…';
-    else if (active) renderStatus.textContent = '后台正在同时生成试衣，关闭弹窗不会中断';
+    else if (active) renderStatus.textContent = '后台正在同时生成试衣，切换页面不会中断';
     else if (failedCount > 0) renderStatus.textContent = `有 ${failedCount} 套未完成，已完成的不会重跑`;
-    else if (proposals.length > 0 && prebuyModelChoices().length === 0) renderStatus.textContent = '还没有可用模特，请先在主页面导入模特';
+    else if (proposals.length > 0 && prebuyModelChoices().length === 0) renderStatus.textContent = '还没有可用模特，请先在“试衣”页导入模特';
     else renderStatus.textContent = '';
   }
 
@@ -7833,10 +8036,7 @@
   async function pollPrebuy() {
     const current = state.prebuySet;
     if (!current) return;
-    if (prebuyModal.hidden) {
-      stopPrebuyPolling();
-      return;
-    }
+    // 买前试搭是独立视图：切到别的页面也要继续轮询，任务在后台照常推进。
     try {
       const response = await apiFetch(`/api/looksets/${encodeURIComponent(current.id)}`);
       const data = await response.json().catch(() => ({}));
@@ -7849,7 +8049,7 @@
         }
         renderPrebuy();
         if (wasActive && !(data.set.active || data.set.job?.status === 'running')) {
-          void loadHistory();
+          markHistoryStale();
         }
       }
     } catch {
@@ -7877,16 +8077,21 @@
     }
   }
 
-  async function openPrebuyModal() {
-    if (!prebuyModal) return;
+  /** 进入 #/prebuy 视图时调用：恢复上次的搭配集；识别 / 生图进行中只重绘，不打断。 */
+  async function openPrebuyView() {
     setFormError('prebuy-error', '');
-    openModalEl(prebuyModal);
     if (state.prebuySet) {
       renderPrebuy();
       await refreshPrebuySet();
       ensurePrebuyPolling();
       return;
     }
+    if (prebuyBusy) {
+      renderPrebuy();
+      return;
+    }
+    if (prebuyRestoring) return;
+    prebuyRestoring = true;
     prebuyBusy = true;
     state.prebuyBusyLabel = '正在恢复上次的买前试搭…';
     renderPrebuy();
@@ -7903,18 +8108,12 @@
     } catch (error) {
       setFormError('prebuy-error', error instanceof Error ? error.message : String(error));
     } finally {
+      prebuyRestoring = false;
       prebuyBusy = false;
       state.prebuyBusyLabel = '';
       renderPrebuy();
       ensurePrebuyPolling();
     }
-  }
-
-  const prebuyOpenBtn = $('prebuy-open');
-  if (prebuyOpenBtn) {
-    prebuyOpenBtn.addEventListener('click', () => {
-      void openPrebuyModal();
-    });
   }
 
   const prebuyCandidateImg = $('prebuy-candidate-img');
@@ -8379,6 +8578,15 @@
       });
       row.append(retry);
       historyEl.append(row);
+    }
+  }
+
+  /** 后台跑完任务后标记历史待刷新：作品页正在看且没翻过页就立刻刷，翻过页就等下次进入作品页。 */
+  function markHistoryStale() {
+    state.historyStale = true;
+    if (activeView === 'works' && state.history.length <= HISTORY_PAGE_SIZE) {
+      state.historyStale = false;
+      void refreshHistory();
     }
   }
 
@@ -9663,6 +9871,144 @@
     if (banner) banner.hidden = true;
   }
 
+  // ---------- 视图路由：试衣 / 衣柜 / 作品 / 买前试搭 ----------
+
+  const VIEWS = ['tryon', 'wardrobe', 'works', 'prebuy'];
+  const VIEW_DEFAULT = 'tryon';
+  const viewSections = new Map(VIEWS.map((view) => [view, $(`view-${view}`)]));
+  const viewNavItems = new Map(VIEWS.map((view) => [view, $(`nav-${view}`)]));
+  /** 当前显示的视图；undefined 表示还没初始化路由。 */
+  let activeView;
+  /** bootstrap 成功后才允许视图进入时拉数据（买前试搭恢复、衣柜刷新）。 */
+  let appReady = false;
+  /** 在别的视图里跑完试衣后，给「试衣」导航加个新结果标记。 */
+  let tryonNews = false;
+  const savedViewScroll = new Map();
+
+  function readViewFromHash(hash) {
+    const raw = String(hash || '').replace(/^#\/?/, '');
+    const view = raw.split(/[/?]/)[0];
+    return VIEWS.includes(view) ? view : undefined;
+  }
+
+  function replaceHashForView(view) {
+    const target = `#/${view}`;
+    if (window.location.hash !== target) history.replaceState(null, '', target);
+  }
+
+  function markTryonNews() {
+    if (tryonNews) return;
+    tryonNews = true;
+    const nav = viewNavItems.get('tryon');
+    if (nav) nav.classList.add('has-news');
+  }
+
+  function clearTryonNews() {
+    if (!tryonNews) return;
+    tryonNews = false;
+    const nav = viewNavItems.get('tryon');
+    if (nav) nav.classList.remove('has-news');
+  }
+
+  function syncViewNav() {
+    for (const view of VIEWS) {
+      const nav = viewNavItems.get(view);
+      if (!nav) continue;
+      const active = view === activeView;
+      nav.classList.toggle('active', active);
+      if (active) nav.setAttribute('aria-current', 'page');
+      else nav.removeAttribute('aria-current');
+    }
+  }
+
+  /** 进入视图时补齐“只在可见时才成立”的工作：重新测量、按需刷新数据、恢复轮询。 */
+  function enterView(view, options = {}) {
+    const { initial = false } = options;
+    if (view === 'tryon') {
+      clearTryonNews();
+      // 隐藏时量出的组合条宽度为 0，切回来重新量一次才能正确显示「+N / 展开全部」。
+      scheduleComboOverflowMeasure();
+      return;
+    }
+    if (view === 'wardrobe') {
+      clearTimeout(wardrobeSearchTimer);
+      syncWardrobeScopeUI();
+      if (appReady && !initial) {
+        // 进入衣柜时同步一次：7 天到期、买前试搭加入的临时衣服都能看到。
+        const current = wardrobeView(state.wardrobeScope);
+        current.loading = true;
+        renderWardrobe();
+        void loadWardrobe(true);
+      }
+      return;
+    }
+    if (view === 'works') {
+      if (state.historyStale) {
+        state.historyStale = false;
+        void refreshHistory();
+      }
+      return;
+    }
+    if (view === 'prebuy') {
+      if (appReady) void openPrebuyView();
+    }
+  }
+
+  function activateView(view, options = {}) {
+    const { initial = false, focus = true } = options;
+    const next = VIEWS.includes(view) ? view : VIEW_DEFAULT;
+    const previous = activeView;
+    if (previous === next) return;
+    const overlayOpen = isAnyOverlayOpen();
+    if (previous && !overlayOpen) savedViewScroll.set(previous, window.scrollY);
+    if (previous === 'tryon') closeComboPopovers();
+    if (previous === 'wardrobe' && state.batchMode) {
+      state.batchMode = false;
+      state.batchIds.clear();
+      renderBatchBar();
+      renderWardrobe();
+    }
+    for (const [name, section] of viewSections) {
+      if (section) section.hidden = name !== next;
+    }
+    activeView = next;
+    syncViewNav();
+    if (focus && !overlayOpen) {
+      const section = viewSections.get(next);
+      if (section && typeof section.focus === 'function') section.focus({ preventScroll: true });
+    }
+    if (!overlayOpen) {
+      const top = savedViewScroll.get(next) ?? 0;
+      if (window.scrollY !== top) window.scrollTo(0, top);
+    }
+    enterView(next, { initial });
+  }
+
+  function initViewRouter() {
+    const initial = readViewFromHash(window.location.hash) ?? VIEW_DEFAULT;
+    replaceHashForView(initial);
+    activateView(initial, { focus: false, initial: true });
+    window.addEventListener('hashchange', () => {
+      const view = readViewFromHash(window.location.hash);
+      if (!view) {
+        replaceHashForView(VIEW_DEFAULT);
+        activateView(VIEW_DEFAULT);
+        return;
+      }
+      activateView(view);
+    });
+    for (const nav of viewNavItems.values()) {
+      if (!nav) continue;
+      nav.addEventListener('click', () => {
+        const view = nav.dataset.view;
+        if (view !== activeView) return;
+        // 再点一次当前导航项：回到本页顶部。
+        savedViewScroll.set(view, 0);
+        window.scrollTo(0, 0);
+      });
+    }
+  }
+
   async function boot() {
     if (booting) return;
     booting = true;
@@ -9742,6 +10088,8 @@
       // 没有最新任务的成功图（无任务、任务失败或仍在运行）时，用历史里最近一张成功图占位。
       if (!hasDisplayableResult(latestJob)) void restoreLatestResult();
       ensureTryonPolling();
+      appReady = true;
+      enterView(activeView, { initial: true });
     } catch (error) {
       // 右栏底部的 #error 在手机上要滚很远才看得到，启动失败改用顶部横幅 + 重试。
       showBootError(`读取配置失败：${error instanceof Error ? error.message : String(error)}`);
@@ -9758,5 +10106,6 @@
     });
   }
 
+  initViewRouter();
   boot();
 })();
