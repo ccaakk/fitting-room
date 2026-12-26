@@ -4437,6 +4437,29 @@ test('OOTD creates a draft, plans four shots, renders the selected subset and se
     assert.equal(download.headers.get('content-disposition'), `attachment; filename="ootd-${setId}.png"`);
     assert.deepEqual(Buffer.from(await download.arrayBuffer()), cardBytes);
 
+    const cardThumb = await fetch(`${base}/media/lookset/${setId}/card?w=640`);
+    assert.equal(cardThumb.status, 200);
+    assert.equal(cardThumb.headers.get('content-type'), 'image/jpeg');
+    assert.equal(cardThumb.headers.get('cache-control'), 'private, max-age=2592000, immutable');
+    const cardThumbBytes = Buffer.from(await cardThumb.arrayBuffer());
+    assert.equal((await sharp(cardThumbBytes).metadata()).width, 640);
+    assert.ok(!cardThumbBytes.equals(cardBytes));
+    assert.ok(existsSync(join(dir, 'sets', setId, 'card-v3.png.thumb-640.jpg')));
+    const cardThumbAgain = await fetch(`${base}/media/lookset/${setId}/card?w=640`);
+    assert.deepEqual(Buffer.from(await cardThumbAgain.arrayBuffer()), cardThumbBytes);
+
+    const cardLightbox = await fetch(`${base}/media/lookset/${setId}/card?w=1024`);
+    assert.equal(cardLightbox.status, 200);
+    assert.equal(cardLightbox.headers.get('content-type'), 'image/jpeg');
+    assert.equal((await sharp(Buffer.from(await cardLightbox.arrayBuffer())).metadata()).width, 1024);
+
+    const downloadWithWidth = await fetch(`${base}/media/lookset/${setId}/card?download=1&w=640`);
+    assert.equal(downloadWithWidth.status, 200);
+    assert.equal(downloadWithWidth.headers.get('content-disposition'), `attachment; filename="ootd-${setId}.png"`);
+    assert.match(String(downloadWithWidth.headers.get('cache-control')), /no-store/);
+    assert.deepEqual(Buffer.from(await downloadWithWidth.arrayBuffer()), cardBytes);
+    assert.equal((await fetch(`${base}/media/lookset/${setId}/card?w=123`)).status, 400);
+
     assert.equal((await fetch(`${base}/media/lookset/${setId}/..%2Fmanifest`)).status, 404);
     assert.equal((await fetch(`${base}/media/lookset/${setId}/candidate`)).status, 404);
     assert.equal((await fetch(`${base}/media/lookset/lookset-missing/source`)).status, 404);
@@ -4674,8 +4697,18 @@ test('legacy OOTD sets keep the old fixed-scene flow, card cache and retry', asy
     assert.deepEqual(done.shots.map((shot: any) => shot.status), ['succeeded', 'succeeded', 'succeeded']);
     const card = await fetch(`${base}/media/lookset/${created.id}/card`);
     assert.equal(card.status, 200);
+    const cardBytes = Buffer.from(await card.arrayBuffer());
     assert.ok(existsSync(join(dir, 'sets', created.id, 'card-v2.png')));
     assert.equal(existsSync(join(dir, 'sets', created.id, 'card-v3.png')), false);
+    const legacyThumb = await fetch(`${base}/media/lookset/${created.id}/card?w=320`);
+    assert.equal(legacyThumb.status, 200);
+    assert.equal(legacyThumb.headers.get('content-type'), 'image/jpeg');
+    assert.equal((await sharp(Buffer.from(await legacyThumb.arrayBuffer())).metadata()).width, 320);
+    assert.ok(existsSync(join(dir, 'sets', created.id, 'card-v2.png.thumb-320.jpg')));
+    const legacyDownload = await fetch(`${base}/media/lookset/${created.id}/card?download=1&w=320`);
+    assert.equal(legacyDownload.status, 200);
+    assert.match(String(legacyDownload.headers.get('content-disposition')), /^attachment/);
+    assert.deepEqual(Buffer.from(await legacyDownload.arrayBuffer()), cardBytes);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
@@ -5005,6 +5038,162 @@ test('prebuy recognition failure still creates a set that can be filled manually
     assert.equal(patched.json.set.candidate.subcategory, 'dress');
     assert.equal(patched.json.set.candidate.category, 'dresses');
     assert.equal(patched.json.set.candidate.color, '藏青');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('prebuy candidate can be saved to the temporary wardrobe, updated in place and recreated after expiry', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-prebuy-save-wardrobe-'));
+  let nowMs = Date.parse('2026-01-01T00:00:00.000Z');
+  const wardrobe = new WardrobeStore(join(dir, 'wardrobe'), undefined, () => new Date(nowMs));
+  const permanent = await wardrobe.add({ subcategory: 'jeans', brand: 'Levi' }, { front: await tinyJpeg() });
+  const sets = new LookSetStore(join(dir, 'sets'));
+  const catalogs: ProposalGenerationInput['catalog'][] = [];
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    wardrobe,
+    lookSets: sets,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    recognizeCandidate: async () => ({
+      candidate: {
+        subcategory: 'tshirt',
+        category: 'tops',
+        color: '白色',
+        pattern: '纯色',
+        source: 'vision',
+        confidence: 0.9,
+      },
+    }),
+    proposePrebuy: async (input) => {
+      catalogs.push(input.catalog);
+      return { proposals: [] };
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  const base = `http://${WEB_HOST}:${port}`;
+  try {
+    const created = await jsonRequest(port, 'POST', '/api/looksets/prebuy', { dataUrl: await jpegDataUrl() });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    const setId: string = created.json.set.id;
+
+    const saved = await jsonRequest(port, 'POST', `/api/looksets/${setId}/wardrobe`);
+    assert.equal(saved.status, 200, JSON.stringify(saved.json));
+    assert.equal(saved.json.created, true);
+    const tempId: string = saved.json.item.id;
+    assert.equal(saved.json.item.scope, 'temporary');
+    assert.match(String(saved.json.item.expiresAt), /^2026-01-08T/);
+    assert.equal(saved.json.item.subcategory, 'tshirt');
+    assert.equal(saved.json.item.color, '白色');
+    assert.equal(saved.json.item.pattern, '纯色');
+    assert.deepEqual(saved.json.counts, { permanent: 1, temporary: 1 });
+    assert.equal(saved.json.set.savedWardrobe.itemId, tempId);
+    assert.equal(saved.json.set.savedWardrobe.status, 'temporary');
+    assert.equal(saved.json.set.savedWardrobe.expiresAt, saved.json.item.expiresAt);
+    assert.equal(wardrobe.list('temporary').length, 1);
+    assert.ok(existsSync(join(dir, 'wardrobe', 'images', tempId, 'front.jpg')));
+    const front = await fetch(`${base}${saved.json.item.images.front}`);
+    assert.equal(front.status, 200);
+    assert.equal(front.headers.get('content-type'), 'image/jpeg');
+
+    // 先给临时单品补上额外信息，再改候选并再次保存：同一件更新，不清空额外信息。
+    const edited = await jsonRequest(port, 'PUT', `/api/wardrobe/${tempId}`, {
+      subcategory: 'tshirt',
+      brand: 'Uniqlo',
+      link: 'https://example.com/item',
+      notes: '想买',
+    });
+    assert.equal(edited.status, 200, JSON.stringify(edited.json));
+    const patched = await jsonRequest(port, 'PATCH', `/api/looksets/${setId}`, { color: '黑色', pattern: '条纹' });
+    assert.equal(patched.status, 200, JSON.stringify(patched.json));
+    const savedAgain = await jsonRequest(port, 'POST', `/api/looksets/${setId}/wardrobe`);
+    assert.equal(savedAgain.status, 200, JSON.stringify(savedAgain.json));
+    assert.equal(savedAgain.json.created, false);
+    assert.equal(savedAgain.json.item.id, tempId);
+    assert.equal(savedAgain.json.item.color, '黑色');
+    assert.equal(savedAgain.json.item.pattern, '条纹');
+    assert.equal(savedAgain.json.item.brand, 'Uniqlo');
+    assert.equal(savedAgain.json.item.link, 'https://example.com/item');
+    assert.equal(savedAgain.json.item.notes, '想买');
+    assert.deepEqual(savedAgain.json.counts, { permanent: 1, temporary: 1 });
+    assert.equal(wardrobe.list('temporary').length, 1);
+
+    const proposed = await jsonRequest(port, 'POST', `/api/looksets/${setId}/proposals`);
+    assert.equal(proposed.status, 200, JSON.stringify(proposed.json));
+    assert.equal(catalogs.length, 1);
+    assert.equal(catalogs[0]!.some((entry) => entry.itemId === tempId), false);
+
+    // 开始试衣锁定后仍可保存/更新。
+    sets.update(setId, (current) =>
+      current.kind === 'prebuy'
+        ? { ...current, looks: [{ proposalId: 'proposal-1', slot: 'look-1', status: 'running' }] }
+        : current,
+    );
+    const savedLocked = await jsonRequest(port, 'POST', `/api/looksets/${setId}/wardrobe`);
+    assert.equal(savedLocked.status, 200, JSON.stringify(savedLocked.json));
+    assert.equal(savedLocked.json.created, false);
+    assert.equal(savedLocked.json.item.id, tempId);
+
+    // 临时单品被删后重新点会新建并替换关联。
+    assert.equal((await jsonRequest(port, 'DELETE', `/api/wardrobe/${tempId}`)).status, 200);
+    const afterDelete = await jsonRequest(port, 'GET', `/api/looksets/${setId}`);
+    assert.equal(afterDelete.json.set.savedWardrobe.status, 'missing');
+    const recreated = await jsonRequest(port, 'POST', `/api/looksets/${setId}/wardrobe`);
+    assert.equal(recreated.status, 200, JSON.stringify(recreated.json));
+    assert.equal(recreated.json.created, true);
+    assert.notEqual(recreated.json.item.id, tempId);
+    assert.deepEqual(recreated.json.counts, { permanent: 1, temporary: 1 });
+
+    // 到期后同样按失效处理，重新加入得到新的 7 天。
+    const recreatedId: string = recreated.json.item.id;
+    nowMs = Date.parse('2026-01-09T00:00:00.000Z');
+    const expired = await jsonRequest(port, 'GET', `/api/looksets/${setId}`);
+    assert.equal(expired.json.set.savedWardrobe.status, 'missing');
+    const renewed = await jsonRequest(port, 'POST', `/api/looksets/${setId}/wardrobe`);
+    assert.equal(renewed.status, 200, JSON.stringify(renewed.json));
+    assert.equal(renewed.json.created, true);
+    assert.notEqual(renewed.json.item.id, recreatedId);
+    assert.match(String(renewed.json.item.expiresAt), /^2026-01-16T/);
+
+    // 升为永久后不再新建或改动永久单品。
+    const renewedId: string = renewed.json.item.id;
+    const promoted = await jsonRequest(port, 'POST', `/api/wardrobe/${renewedId}/promote`);
+    assert.equal(promoted.status, 200, JSON.stringify(promoted.json));
+    const afterPromote = await jsonRequest(port, 'GET', `/api/looksets/${setId}`);
+    assert.equal(afterPromote.json.set.savedWardrobe.status, 'permanent');
+    assert.equal(afterPromote.json.set.savedWardrobe.expiresAt, undefined);
+    const savedAfterPromote = await jsonRequest(port, 'POST', `/api/looksets/${setId}/wardrobe`);
+    assert.equal(savedAfterPromote.status, 200, JSON.stringify(savedAfterPromote.json));
+    assert.equal(savedAfterPromote.json.created, false);
+    assert.equal(savedAfterPromote.json.item.id, renewedId);
+    assert.equal(savedAfterPromote.json.item.scope, 'permanent');
+    assert.deepEqual(savedAfterPromote.json.counts, { permanent: 2, temporary: 0 });
+    assert.equal(wardrobe.list('permanent').length, 2);
+    assert.ok(wardrobe.get(permanent.id));
+
+    // 错误：未选品类、候选图缺失、非 prebuy、不存在的 set 都不应改变衣柜。
+    const beforeBad = wardrobe.counts();
+    const noCategory = sets.createPrebuy({
+      candidate: { subcategory: '', category: '', source: 'manual' },
+      candidateImage: await tinyJpeg(),
+    });
+    const blocked = await jsonRequest(port, 'POST', `/api/looksets/${noCategory.id}/wardrobe`);
+    assert.equal(blocked.status, 400);
+    assert.match(blocked.json.error, /请先选择/);
+    const noImage = sets.createPrebuy({
+      candidate: { subcategory: 'tshirt', category: 'tops', source: 'manual' },
+      candidateImage: await tinyJpeg(),
+    });
+    rmSync(join(dir, 'sets', noImage.id, 'candidate.jpg'));
+    assert.equal((await jsonRequest(port, 'POST', `/api/looksets/${noImage.id}/wardrobe`)).status, 410);
+    const ootd = sets.createOotd({ sourceRunId: 'save-ootd', sourceImage: await tinyJpeg() });
+    assert.equal((await jsonRequest(port, 'POST', `/api/looksets/${ootd.id}/wardrobe`)).status, 400);
+    assert.equal((await jsonRequest(port, 'POST', '/api/looksets/lookset-missing/wardrobe')).status, 404);
+    assert.deepEqual(wardrobe.counts(), beforeBad);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });

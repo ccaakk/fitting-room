@@ -59,6 +59,12 @@ export interface PrebuyLook {
   error?: string;
 }
 
+/** 候选衣服存入临时衣柜后的关联；重复点击时据此更新同一件单品而不是新建。 */
+export interface PrebuySavedWardrobe {
+  itemId: string;
+  savedAt: string;
+}
+
 export interface OotdPlanComposition {
   framing: string;
   subjectScale: string;
@@ -125,6 +131,7 @@ export interface PrebuySet extends LookSetBase {
   };
   proposals: PrebuyProposal[];
   looks: PrebuyLook[];
+  savedWardrobe?: PrebuySavedWardrobe;
 }
 
 export interface OotdPlanSet extends LookSetBase {

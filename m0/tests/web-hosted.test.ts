@@ -2652,6 +2652,10 @@ test('hosted OOTD sets and media are isolated per user and quota is preflighted'
     assert.equal(ownCard.status, 200);
     assert.equal(ownCard.headers['content-disposition'], `attachment; filename="ootd-${setId}.png"`);
     assert.match(String(ownCard.headers['cache-control']), /no-store/);
+    const ownCardThumb = await call(ctx.port, 'GET', `/media/lookset/${setId}/card?w=640`, { cookie: aliceCookie });
+    assert.equal(ownCardThumb.status, 200);
+    assert.equal(ownCardThumb.headers['content-type'], 'image/jpeg');
+    assert.equal(ownCardThumb.headers['cache-control'], 'private, max-age=2592000, immutable');
 
     // 超额度的用户仍可打开草稿，但方案分析按视觉费用预检后被拒绝。
     const cap = await call(ctx.port, 'PATCH', `/api/admin/users/${ctx.bobId}`, {
@@ -2695,13 +2699,26 @@ test('hosted prebuy sets and candidate media are isolated per user', async () =>
     const setId: string = created.json.set.id;
     assert.ok(existsSync(join(ctx.dir, 'users', String(ctx.aliceId), 'sets', setId, 'candidate.jpg')));
 
+    // 候选可以存进本人的临时衣柜。
+    const saved = await call(ctx.port, 'POST', `/api/looksets/${setId}/wardrobe`, { cookie: aliceCookie });
+    assert.equal(saved.status, 200, JSON.stringify(saved.json));
+    const tempId: string = saved.json.item.id;
+    assert.equal(saved.json.item.scope, 'temporary');
+    assert.equal(saved.json.set.savedWardrobe.itemId, tempId);
+    assert.ok(existsSync(join(ctx.dir, 'users', String(ctx.aliceId), 'wardrobe', 'images', tempId, 'front.jpg')));
+    const aliceTemp = await call(ctx.port, 'GET', '/api/wardrobe?scope=temporary', { cookie: aliceCookie });
+    assert.deepEqual(aliceTemp.json.items.map((item: { id: string }) => item.id), [tempId]);
+
     assert.equal((await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie: bobCookie })).status, 404);
     assert.equal((await call(ctx.port, 'GET', `/media/lookset/${setId}/candidate`, { cookie: bobCookie })).status, 404);
     assert.equal(
       (await call(ctx.port, 'PATCH', `/api/looksets/${setId}`, { cookie: bobCookie, body: { color: '黑色' } })).status,
       404,
     );
+    assert.equal((await call(ctx.port, 'POST', `/api/looksets/${setId}/wardrobe`, { cookie: bobCookie })).status, 404);
     assert.equal((await call(ctx.port, 'POST', `/api/looksets/${setId}/proposals`, { cookie: bobCookie })).status, 404);
+    assert.deepEqual((await call(ctx.port, 'GET', '/api/wardrobe?scope=temporary', { cookie: bobCookie })).json.items, []);
+    assert.equal((await call(ctx.port, 'GET', `/media/wardrobe/${tempId}/front`, { cookie: bobCookie })).status, 404);
     assert.deepEqual((await call(ctx.port, 'GET', '/api/looksets?kind=prebuy', { cookie: bobCookie })).json.sets, []);
 
     const own = await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie: aliceCookie });

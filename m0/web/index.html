@@ -147,7 +147,7 @@
         <div class="prebuy-entry">
           <div class="prebuy-entry-text">
             <strong>买前试搭</strong>
-            <p class="hint">看中一件还没买的衣服？选择图片后点“开始识别”，自动识别品类和颜色，从你的衣柜配出 3 套完整搭配并试穿；候选衣服只用于本次，不存入衣柜。</p>
+            <p class="hint">看中一件还没买的衣服？选择图片后点“开始识别”，自动识别品类和颜色，从你的衣柜配出 3 套完整搭配并试穿；候选衣服默认只用于本次试搭，需要时可加入临时衣柜（保留 7 天）。</p>
           </div>
           <button type="button" id="prebuy-open" class="ghost small">开始买前试搭</button>
         </div>
@@ -211,7 +211,6 @@
           </div>
         </div>
         <div class="combo-dock-foot">
-          <p class="hint" id="cost-hint"></p>
           <button id="start" class="primary" disabled>开始试衣</button>
         </div>
       </div>
@@ -466,7 +465,7 @@
           </label>
           <p class="hint" id="model-studio-cost"></p>
         </div>
-        <p class="hint">不勾选时只保存原照片：保存后原图直接作为第一个姿势试衣，不生成棚拍套图；导入前的全身校验仍会产生一次视觉模型费用。</p>
+        <p class="hint">不勾选时只保存原照片：保存后原图直接作为第一个姿势试衣，不生成棚拍套图。</p>
         <div id="model-import-error" class="error" hidden></div>
         <button type="submit" class="primary" id="model-import-submit">保存到我的模特</button>
       </form>
@@ -521,7 +520,7 @@
       </div>
       <section class="import-pose" aria-labelledby="pose-import-title">
         <h3 class="import-pose-title" id="pose-import-title">或者：从手机导入照片</h3>
-        <p class="hint">拍照或从相册选一张，校验通过后成为该模特的新姿势，可用来试衣、可删除，也不改动原始全身照。要求画面主体人物能从头到脚辨认即可：半身照、截掉头部或腿脚的照片不行；发梢/鞋底贴边、长裤长裙遮脚、手插兜、背面、多人同框、镜中倒影都不影响。校验会调用视觉模型并计一次视觉费用，不通过或无法确认时不会导入。请确认是同一位模特本人。</p>
+        <p class="hint">拍照或从相册选一张，校验通过后成为该模特的新姿势，可用来试衣、可删除，也不改动原始全身照。要求画面主体人物能从头到脚辨认即可：半身照、截掉头部或腿脚的照片不行；发梢/鞋底贴边、长裤长裙遮脚、手插兜、背面、多人同框、镜中倒影都不影响。校验会调用视觉模型，不通过或无法确认时不会导入。请确认是同一位模特本人。</p>
         <p class="hint" id="pose-import-studio-note" hidden>棚拍模特的导入照片不会变成白底，也不会替换已有的白底默认姿势，只作为额外姿势并列显示。</p>
         <label class="import-pose-picker">选择或拍摄照片
           <input type="file" id="pose-import-file" accept="image/*" />
@@ -551,7 +550,7 @@
         <h2 id="ootd-title">一套多拍 · OOTD 画册</h2>
         <button type="button" class="ghost" data-close="ootd-modal">关闭</button>
       </div>
-      <p class="hint">先让 AI 看这套穿搭生成 4 个拍摄方案，由 AI 决定每张的场景、景别、人物占比、构图和光线；你从中选 2–4 张后再生成图片，最后和原图拼成画册。人物和整套穿搭保持不变；方案分析按一次视觉模型计费，每张图按一次生图计费。关闭弹窗不会中断后台任务。</p>
+      <p class="hint">先让 AI 看这套穿搭生成 4 个拍摄方案，由 AI 决定每张的场景、景别、人物占比、构图和光线；你从中选 2–4 张后再生成图片，最后和原图拼成画册。人物和整套穿搭保持不变。关闭弹窗不会中断后台任务。</p>
       <p class="hint" id="ootd-note" role="status" hidden></p>
       <div id="ootd-error" class="error" role="alert" hidden></div>
       <div class="ootd-source-preview" id="ootd-source-preview" hidden>
@@ -559,7 +558,6 @@
       </div>
       <div class="ootd-plan-actions" id="ootd-plan-actions" hidden>
         <button type="button" class="primary small" id="ootd-plan-btn">AI 分析穿搭，生成 4 个拍摄方案</button>
-        <span class="muted" id="ootd-plan-cost"></span>
       </div>
       <div class="ootd-analysis" id="ootd-analysis" hidden></div>
       <div id="ootd-proposals-section" hidden>
@@ -592,7 +590,7 @@
         <h2 id="prebuy-title">买前试搭</h2>
         <button type="button" class="ghost" data-close="prebuy-modal">关闭</button>
       </div>
-      <p class="hint">选择一件还没买的衣服图片，点“开始识别”后自动识别品类和颜色，再从“我的衣柜”（永久衣柜，不含临时衣柜）里配出 3 套完整搭配并试穿。候选衣服只用于本次试搭，不会存入衣柜；关闭弹窗不会中断后台试衣，重新打开可继续查看。</p>
+      <p class="hint">选择一件还没买的衣服图片，点“开始识别”后自动识别品类和颜色，再从“我的衣柜”（永久衣柜，不含临时衣柜）里配出 3 套完整搭配并试穿。搭配建议只从“我的衣柜”选；候选衣服默认只用于本次试搭，需要时可点“加入临时衣柜”保存 7 天。关闭弹窗不会中断后台试衣，重新打开可继续查看。</p>
       <div class="prebuy-source">
         <label class="upload-btn">
           <input type="file" id="prebuy-file" accept="image/jpeg,image/png,image/webp" hidden />
@@ -640,7 +638,10 @@
               <button type="button" id="prebuy-propose" class="primary small">生成 3 套搭配建议</button>
               <span class="muted" id="prebuy-propose-status" role="status"></span>
             </div>
-            <p class="hint" id="prebuy-cost-hint"></p>
+            <div class="prebuy-actions">
+              <button type="button" id="prebuy-save-wardrobe" class="ghost small" disabled>加入临时衣柜</button>
+              <span class="muted" id="prebuy-save-status" role="status"></span>
+            </div>
           </div>
         </div>
 

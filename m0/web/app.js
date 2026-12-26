@@ -156,7 +156,6 @@
   const comboExpandToggle = $('combo-expand-toggle');
   const comboOverflowCount = $('combo-overflow-count');
   const startBtn = $('start');
-  const costHint = $('cost-hint');
   const progressEl = $('progress');
   const progressText = $('progress-text');
   const progressTrack = $('progress-track');
@@ -300,26 +299,6 @@
       return `实际 ${moneyFine(actual)}`;
     }
     return moneyFine(estimated);
-  }
-
-  /** 当前生效模型的单次预估费用（元）；数据缺失时返回 undefined。 */
-  function unitCostCny() {
-    const relay = state.relay;
-    if (!relay) return undefined;
-    const base = Number(relay.unitCostCny);
-    if (!Number.isFinite(base)) return undefined;
-    // 普通用户可能选了别的模型：banana 家族按固定 ¥0.20 估算（与后端 relayEstimateCostCny 一致）。
-    const model = typeof relay.preferredModel === 'string' && relay.preferredModel ? relay.preferredModel : relay.model;
-    return /banana/i.test(String(model || '')) ? 0.2 : base;
-  }
-
-  /** 托管模式本月剩余额度（元）；本地模式或未设上限返回 undefined。 */
-  function remainingBudgetCny() {
-    if (!state.hosted) return undefined;
-    const cap = state.me?.monthlyCapCny;
-    const spent = state.budget?.reservedCny;
-    if (cap === null || cap === undefined || typeof spent !== 'number') return undefined;
-    return Math.max(0, Number(cap) - spent);
   }
 
   /** ISO 时间 → 本地 `YYYY-MM-DD HH:mm:ss`；空值或非法值原样/占位返回。 */
@@ -1223,23 +1202,6 @@
       budgetEl.append(el('span', 'muted', `已花 ${money(spent)}`));
     }
 
-    if (relay) {
-      // 托管模式只有管理员能拿到 keyConfigured；普通用户不提示配置入口。
-      const keyMissing = !relay.keyConfigured && (!state.hosted || Boolean(state.me?.isAdmin));
-      const unit = unitCostCny();
-      const remaining = remainingBudgetCny();
-      let warn = false;
-      if (keyMissing) {
-        costHint.textContent = '中转 Key 未配置，无法试衣；请点右上角“模型设置”填写中转 API Key。';
-      } else {
-        const parts = [];
-        if (remaining !== undefined) parts.push(`本月剩余 ${money(remaining)}`);
-        parts.push('按实际扣费结算');
-        costHint.textContent = parts.join(' · ');
-        warn = unit !== undefined && remaining !== undefined && remaining < unit;
-      }
-      costHint.classList.toggle('is-warn', warn);
-    }
     $('limit-hint').textContent = `单品照最多 ${state.maxGarments} 件；连衣裙可搭配配饰、袜子和鞋，整套造型只能再搭包和眼镜`;
     syncPhotoImportEntry();
   }
@@ -1269,22 +1231,19 @@
     return state.presets.filter((preset) => (model?.style === 'studio' ? true : !preset.studioOnly));
   }
 
-  /** 导入弹窗的棚拍勾选项：按当前凭证决定是否可用，并显示费用。 */
+  /** 导入弹窗的棚拍勾选项：按当前凭证决定是否可用。 */
   function syncStudioOption() {
     const checkbox = $('model-studio');
     const costEl = $('model-studio-cost');
     if (!checkbox || !costEl) return;
     const relay = state.relay;
-    const count = state.presets.length || 6;
     let disabled = false;
-    let text;
+    let text = '';
     if (!relay || (!state.hosted && !relay.keyConfigured)) {
       disabled = true;
       text = state.hosted
         ? '暂时不能生成棚拍套图；请联系管理员检查服务端配置（仍可不勾选保存原图）。'
         : '中转 Key 未配置，暂时不能生成棚拍套图；点右上角“模型设置”填写后即可（仍可不勾选保存原图）。';
-    } else {
-      text = `生成 ${count} 张：保存后自动开始逐张生成，每张按实际消费单独记账。`;
     }
     checkbox.disabled = disabled;
     if (disabled) checkbox.checked = false;
@@ -6352,9 +6311,7 @@
     const job = modelActiveJob(model.id);
     const selected = modelPresets(model).filter((preset) => state.poseSelection.has(preset.id) && !presetGenerated(model, preset.id));
     const available = modelPresets(model).filter((preset) => !presetGenerated(model, preset.id));
-    const unit = unitCostCny();
     const poseCost = $('pose-cost');
-    let poseWarn = false;
     if (job) {
       poseCost.textContent = `后台生成中 ${poseJobDone(job)}/${job.items.length}，可以关掉弹窗做别的`;
     } else if (available.length === 0) {
@@ -6363,10 +6320,7 @@
       poseCost.textContent = '';
     } else {
       poseCost.textContent = `已选 ${selected.length} 张`;
-      const remaining = remainingBudgetCny();
-      poseWarn = unit !== undefined && remaining !== undefined && remaining < unit * selected.length;
     }
-    poseCost.classList.toggle('is-warn', poseWarn);
     const poseProgressTrack = $('pose-progress-track');
     const poseProgressLoad = $('pose-progress-load');
     if (poseProgressTrack && poseProgressLoad) {
@@ -7194,7 +7148,7 @@
     renderBtn.textContent = `开始生成（${selectedCount} 张）`;
     if (busy) selectStatus.textContent = '正在处理…';
     else if (selectedCount < 2) selectStatus.textContent = '请至少选择 2 张拍摄方案';
-    else selectStatus.textContent = `已选 ${selectedCount} 张 · 每张约 ${money(set.costs?.shotCny ?? 0)}`;
+    else selectStatus.textContent = `已选 ${selectedCount} 张`;
   }
 
   function renderOotd() {
@@ -7209,7 +7163,6 @@
     const sourceImg = $('ootd-source-img');
     const planActions = $('ootd-plan-actions');
     const planBtn = $('ootd-plan-btn');
-    const planCost = $('ootd-plan-cost');
     const analysis = $('ootd-analysis');
     const proposalsSection = $('ootd-proposals-section');
     const set = state.ootdSet;
@@ -7252,9 +7205,6 @@
       if (!hasShots && (set.proposals || []).length === 0) {
         planActions.hidden = false;
         planBtn.disabled = planningActive || ootdBusy;
-        planCost.textContent = set.costs?.planCny
-          ? `方案分析约 ${money(set.costs.planCny)}（视觉模型，不生成图片）`
-          : '方案分析会调用一次视觉模型';
         if (planningActive) {
           note.hidden = false;
           note.textContent = 'AI 正在看这套穿搭，生成 4 个拍摄方案…';
@@ -7323,7 +7273,10 @@
     retryBtn.hidden = active || failedCount === 0;
     if (set.cardUrl) {
       preview.hidden = false;
-      previewImg.src = `${set.cardUrl}?v=${encodeURIComponent(set.updatedAt || '')}`;
+      previewImg.src = withImageWidth(
+        `${set.cardUrl}?v=${encodeURIComponent(set.updatedAt || '')}`,
+        640,
+      );
       download.href = set.cardDownloadUrl;
       download.hidden = false;
     } else {
@@ -7768,15 +7721,15 @@
     } else if (prebuyBusy && prebuyBusyKind === 'propose') {
       note.textContent = '正在生成搭配建议…';
     } else if (candidate.source === 'vision' && set.recognition?.status === 'succeeded') {
-      note.textContent = '已自动识别候选衣服，可手动修改下面的品类、颜色和图案。候选衣服不会存入衣柜。';
+      note.textContent = '已自动识别候选衣服，可手动修改下面的品类、颜色和图案。';
     } else if (set.recognition?.status === 'skipped') {
       note.classList.add('is-warn');
-      note.textContent = `${set.recognition.error || '视觉模型未配置'}，请手动选择品类并填写颜色。候选衣服不会存入衣柜。`;
+      note.textContent = `${set.recognition.error || '视觉模型未配置'}，请手动选择品类并填写颜色。`;
     } else if (set.recognition?.status === 'failed') {
       note.classList.add('is-warn');
-      note.textContent = `自动识别失败${set.recognition.error ? `（${set.recognition.error}）` : ''}，请手动选择品类并填写颜色。候选衣服不会存入衣柜。`;
+      note.textContent = `自动识别失败${set.recognition.error ? `（${set.recognition.error}）` : ''}，请手动选择品类并填写颜色。`;
     } else {
-      note.textContent = '请确认候选衣服的品类、颜色和图案。候选衣服不会存入衣柜。';
+      note.textContent = '请确认候选衣服的品类、颜色和图案。';
     }
 
     $('prebuy-lock-note').hidden = !locked;
@@ -7785,11 +7738,35 @@
     proposeBtn.disabled = prebuyBusy || !subSelect.value;
     $('prebuy-propose-status').textContent = prebuyBusy && prebuyBusyKind === 'propose' ? '正在生成搭配建议…' : '';
 
-    const unit = unitCostCny();
-    const costParts = [];
-    if (unit !== undefined) costParts.push(`每套试衣预估 ${money(unit)}，3 套约 ${money(unit * 3)}（按实际扣费结算）`);
-    costParts.push('生成搭配建议会调用一次视觉模型做纯文本推荐，失败时自动用基础规则兜底');
-    $('prebuy-cost-hint').textContent = costParts.join('；');
+    const saveBtn = $('prebuy-save-wardrobe');
+    const saveStatus = $('prebuy-save-status');
+    const savedWardrobe = set.savedWardrobe;
+    const saving = prebuyBusy && prebuyBusyKind === 'saveWardrobe';
+    const subValid = Boolean(subSelect.value && subcategoryOf(subSelect.value));
+    if (saveBtn) {
+      const permanent = savedWardrobe?.status === 'permanent';
+      saveBtn.disabled = prebuyBusy || !subValid || permanent;
+      saveBtn.textContent = saving
+        ? '正在加入…'
+        : permanent
+          ? '已在我的衣柜'
+          : savedWardrobe?.status === 'temporary'
+            ? '更新临时衣柜'
+            : savedWardrobe?.status === 'missing'
+              ? '重新加入临时衣柜'
+              : '加入临时衣柜';
+    }
+    if (saveStatus) {
+      if (saving) saveStatus.textContent = '正在加入临时衣柜…';
+      else if (savedWardrobe?.status === 'permanent') saveStatus.textContent = '这件衣服已在“我的衣柜”里';
+      else if (savedWardrobe?.status === 'temporary') {
+        const expiry = savedWardrobe.expiresAt ? formatWardrobeExpiry(savedWardrobe.expiresAt) : '';
+        saveStatus.textContent = `已加入临时衣柜${expiry ? `，${expiry}` : '，保留 7 天'}`;
+      } else if (savedWardrobe?.status === 'missing') {
+        saveStatus.textContent = '之前的临时衣柜单品已失效，可重新加入';
+      } else if (!subValid) saveStatus.textContent = '选择细分品类后可加入临时衣柜';
+      else saveStatus.textContent = '保留 7 天，可用于普通试衣';
+    }
 
     const proposals = set.proposals || [];
     const looks = set.looks || [];
@@ -7802,7 +7779,7 @@
     } else {
       proposalsStatus.classList.remove('is-warn');
       proposalsStatus.textContent = proposals.length > 0
-        ? (started ? '搭配已锁定' : '不满意可重新生成（会再产生一次文本模型费用）')
+        ? (started ? '搭配已锁定' : '不满意可重新生成')
         : '';
     }
     renderPrebuyProposals(set);
@@ -8088,6 +8065,47 @@
         }
         state.prebuySet = data.set;
         state.prebuyWarning = typeof data.warning === 'string' ? data.warning : '';
+      } catch (error) {
+        setFormError('prebuy-error', error instanceof Error ? error.message : String(error));
+      } finally {
+        prebuyBusy = false;
+        prebuyBusyKind = '';
+        renderPrebuy();
+      }
+    });
+  }
+
+  const prebuySaveBtn = $('prebuy-save-wardrobe');
+  if (prebuySaveBtn) {
+    prebuySaveBtn.addEventListener('click', async () => {
+      const set = state.prebuySet;
+      if (!set || prebuyBusy) return;
+      const draft = readPrebuyDraft();
+      if (!draft.subcategory) {
+        setFormError('prebuy-error', '请先选择候选衣服的细分品类');
+        return;
+      }
+      setFormError('prebuy-error', '');
+      prebuyBusy = true;
+      prebuyBusyKind = 'saveWardrobe';
+      renderPrebuy();
+      try {
+        // 未锁定时把表单里还没提交的品类/颜色/图案先写回 set，再让服务端按它存衣柜。
+        if (!prebuyLocked(set)) state.prebuySet = await patchPrebuyFields(set.id, draft);
+        const response = await apiFetch(`/api/looksets/${encodeURIComponent(set.id)}/wardrobe`, { method: 'POST' });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        state.prebuySet = data.set;
+        if (data.item) {
+          if (data.created) addWardrobeItemToState(data.item, data.counts);
+          else applyWardrobeItemUpdate(data.item, data.counts);
+          renderGarments();
+          renderWardrobe();
+          renderCombo();
+          updateStart();
+        } else if (data.counts) {
+          applyWardrobeCounts(data.counts);
+        }
       } catch (error) {
         setFormError('prebuy-error', error instanceof Error ? error.message : String(error));
       } finally {

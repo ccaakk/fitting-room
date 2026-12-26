@@ -788,20 +788,6 @@ button.ghost:hover {
   white-space: nowrap;
 }
 
-/* 余额 / 扣费说明顶栏已有；只有警告（未配置 Key、余额不足）才占第二行 */
-.combo-dock-foot #cost-hint {
-  order: 9;
-  display: none;
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.combo-dock-foot #cost-hint.is-warn {
-  display: block;
-  flex-basis: 100%;
-}
-
 .combo-dock-foot #start {
   order: 7;
   width: auto;
@@ -1906,8 +1892,7 @@ button.primary.small {
 }
 
 /* 余额不足等提醒：通用警示色 */
-.hint.is-warn,
-#pose-cost.is-warn {
+.hint.is-warn {
   color: var(--accent);
 }
 

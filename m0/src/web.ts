@@ -160,6 +160,7 @@ import {
   type OotdShot,
   type PrebuyLook,
   type PrebuyProposal,
+  type PrebuySavedWardrobe,
   type PrebuySet,
 } from './looksets.ts';
 import {
@@ -2616,6 +2617,18 @@ function prebuyItemPayload(deps: ServerDeps, entry: { itemId: string; variantId:
   };
 }
 
+/** 买前试搭当前关联的衣柜单品；范围与到期时间现查，被删/到期显示 missing。 */
+function savedWardrobePayload(deps: ServerDeps, saved: PrebuySavedWardrobe): Record<string, unknown> {
+  const item = deps.wardrobe?.get(saved.itemId);
+  if (!item) return { itemId: saved.itemId, savedAt: saved.savedAt, status: 'missing' };
+  return {
+    itemId: saved.itemId,
+    savedAt: saved.savedAt,
+    status: wardrobeScopeOf(item),
+    ...(item.expiresAt ? { expiresAt: item.expiresAt } : {}),
+  };
+}
+
 function ootdShotLabel(
   set: OotdSet,
   shot: OotdShot | { sceneId: OotdSceneId },
@@ -2687,6 +2700,7 @@ function lookSetPayload(set: LookSet, store: LookSetStore, deps: ServerDeps): Re
     ...(set.modelId ? { modelId: set.modelId } : {}),
     ...(set.poseId ? { poseId: set.poseId } : {}),
     ...(set.recognition ? { recognition: set.recognition } : {}),
+    ...(set.savedWardrobe ? { savedWardrobe: savedWardrobePayload(deps, set.savedWardrobe) } : {}),
     candidateUrl: `/media/lookset/${set.id}/candidate`,
     proposals: set.proposals.map((proposal) => ({
       ...proposal,
@@ -3116,6 +3130,7 @@ async function serveOotdCard(
     sendText(res, 409, '原图缺失，暂时不能合成画册');
     return;
   }
+  const download = url.searchParams.get('download') === '1';
 
   if (isOotdPlanSet(set)) {
     if (set.shots.length < OOTD_MIN_SHOTS) {
@@ -3153,11 +3168,10 @@ async function serveOotdCard(
         return;
       }
     }
-    if (url.searchParams.get('download') === '1') {
-      sendFile(res, cardPath, { downloadFilename: `ootd-${set.id}.png`, noStore: true });
-      return;
-    }
-    sendFile(res, cardPath, { noStore: true });
+    await sendImageWithOptionalThumb(res, cardPath, url, {
+      download,
+      downloadFilename: `ootd-${set.id}.png`,
+    });
     return;
   }
 
@@ -3181,11 +3195,10 @@ async function serveOotdCard(
       return;
     }
   }
-  if (url.searchParams.get('download') === '1') {
-    sendFile(res, cardPath, { downloadFilename: `ootd-${set.id}.png`, noStore: true });
-    return;
-  }
-  sendFile(res, cardPath, { noStore: true });
+  await sendImageWithOptionalThumb(res, cardPath, url, {
+    download,
+    downloadFilename: `ootd-${set.id}.png`,
+  });
 }
 
 // ---------- 买前试搭：候选识别、手动修改、搭配建议 ----------
@@ -3374,6 +3387,81 @@ async function handlePrebuyProposals(res: ServerResponse, setId: string, deps: S
     set: lookSetPayload(updated, store, deps),
     ...(outcome.warning ? { warning: outcome.warning } : {}),
     budget: budgetOf(deps),
+  });
+}
+
+async function handlePrebuySaveWardrobe(
+  res: ServerResponse,
+  setId: string,
+  deps: ServerDeps,
+): Promise<void> {
+  const store = lookSetsOf(deps);
+  const set = isLookSetId(setId) ? store.get(setId) : undefined;
+  if (!set) throw new WebError('搭配集不存在', 404);
+  if (set.kind !== 'prebuy') throw new WebError('只有买前试搭支持加入衣柜', 400);
+  if (!isCandidateReady(set.candidate)) throw new WebError('请先选择候选衣服的品类');
+
+  const wardrobe = requireWardrobe(deps);
+  const linked = set.savedWardrobe ? wardrobe.get(set.savedWardrobe.itemId) : undefined;
+  if (linked && wardrobeScopeOf(linked) === 'permanent') {
+    sendJson(res, 200, {
+      set: lookSetPayload(set, store, deps),
+      item: wardrobePayload(linked),
+      counts: wardrobe.counts(),
+      created: false,
+    });
+    return;
+  }
+
+  const candidatePath = store.slotPath(set.id, 'candidate');
+  if (!existsSync(candidatePath)) throw new WebError('候选衣服图片不存在，请重新上传', 410);
+
+  let item: WardrobeItem | undefined;
+  let created = false;
+  try {
+    if (linked) {
+      // update 不是局部更新：把候选里没有的字段从旧条目带回，避免清掉用户后来补的信息。
+      item = await wardrobe.update(
+        linked.id,
+        {
+          subcategory: set.candidate.subcategory,
+          color: set.candidate.color,
+          pattern: set.candidate.pattern,
+          brand: linked.brand,
+          model: linked.model,
+          link: linked.link,
+          notes: linked.notes,
+        },
+        {},
+      );
+    }
+    if (!item) {
+      item = await wardrobe.add(
+        {
+          subcategory: set.candidate.subcategory,
+          ...(set.candidate.color ? { color: set.candidate.color } : {}),
+          ...(set.candidate.pattern ? { pattern: set.candidate.pattern } : {}),
+        },
+        { front: readFileSync(candidatePath) },
+        'temporary',
+      );
+      created = true;
+    }
+  } catch (error) {
+    throw new WebError((error as Error).message);
+  }
+
+  const savedAt = new Date().toISOString();
+  const updated = store.update(setId, (current) =>
+    current.kind === 'prebuy'
+      ? { ...current, savedWardrobe: { itemId: item.id, savedAt } }
+      : current,
+  );
+  sendJson(res, 200, {
+    set: lookSetPayload(updated, store, deps),
+    item: wardrobePayload(item),
+    counts: wardrobe.counts(),
+    created,
   });
 }
 
@@ -4879,6 +4967,11 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
     const proposalsMatch = /^\/api\/looksets\/([^/]+)\/proposals$/.exec(path);
     if (proposalsMatch && req.method === 'POST') {
       await handlePrebuyProposals(res, decodeURIComponent(proposalsMatch[1]!), deps);
+      return;
+    }
+    const wardrobeMatch = /^\/api\/looksets\/([^/]+)\/wardrobe$/.exec(path);
+    if (wardrobeMatch && req.method === 'POST') {
+      await handlePrebuySaveWardrobe(res, decodeURIComponent(wardrobeMatch[1]!), deps);
       return;
     }
     const planMatch = /^\/api\/looksets\/([^/]+)\/plan$/.exec(path);
