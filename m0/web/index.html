@@ -54,12 +54,16 @@
   <main id="views" class="views">
     <section id="view-tryon" class="view" data-view="tryon" aria-label="试衣" tabindex="-1">
     <div class="layout">
+    <div class="view-head tryon-view-head">
+      <h2>试衣</h2>
+      <button type="button" class="ghost small" data-guide="tryon" aria-haspopup="dialog" aria-controls="guide-modal">? 怎么用</button>
+    </div>
     <section class="panel panel-compose">
       <div class="section-head">
         <h2><span class="step-no">01</span>选择模特</h2>
         <button type="button" id="model-import-open" class="ghost small">+ 导入模特</button>
       </div>
-      <p class="hint">导入一张自己的全身照即可当模特；选中模特后，在下方切换或生成姿势。</p>
+      <p class="hint">导入一张自己的全身照或建模图即可当模特；选中模特后，在下方切换或生成姿势。</p>
       <div class="card-grid models" id="models"></div>
 
       <div id="pose-panel" class="pose-panel" hidden>
@@ -238,7 +242,10 @@
       <div class="view-inner">
         <div class="view-head">
           <h2>衣柜</h2>
-          <a id="manage-tryon-link" class="ghost small" href="#/tryon" hidden>去试衣</a>
+          <div class="view-head-actions">
+            <a id="manage-tryon-link" class="ghost small" href="#/tryon" hidden>去试衣</a>
+            <button type="button" class="ghost small" data-guide="wardrobe" aria-haspopup="dialog" aria-controls="guide-modal">? 怎么用</button>
+          </div>
         </div>
         <section class="panel wardrobe-manage-panel" aria-label="衣柜管理">
           <div class="tabs" id="manage-scope-tabs" role="tablist" aria-label="衣柜范围">
@@ -278,6 +285,7 @@
       <div class="view-inner">
         <div class="view-head">
           <h2>作品</h2>
+          <button type="button" class="ghost small" data-guide="works" aria-haspopup="dialog" aria-controls="guide-modal">? 怎么用</button>
         </div>
         <section class="panel" aria-label="历史结果">
           <h2>历史结果</h2>
@@ -316,8 +324,11 @@
     <section id="view-prebuy" class="view" data-view="prebuy" aria-label="买前试搭" tabindex="-1" hidden>
       <div class="view-inner view-inner-narrow">
         <section id="prebuy-panel" class="panel prebuy-panel" aria-labelledby="prebuy-title">
-          <h2 id="prebuy-title">买前试搭</h2>
-          <p class="hint">选择一件还没买的衣服图片，点“开始识别”后自动识别品类和颜色，再从“我的衣柜”（永久衣柜，不含临时衣柜）里配出 3 套完整搭配并试穿。搭配建议只从“我的衣柜”选；候选衣服默认只用于本次试搭，需要时可点“加入临时衣柜”保存 7 天。切换页面不会中断后台试衣，回到本页可继续查看。</p>
+          <div class="view-head">
+            <h2 id="prebuy-title">买前试搭</h2>
+            <button type="button" class="ghost small" data-guide="prebuy" aria-haspopup="dialog" aria-controls="guide-modal">? 怎么用</button>
+          </div>
+          <p class="hint">选一件还没买的衣服，点“开始识别”后自动识别品类和颜色，再从“我的衣柜”配出 1 套搭配并试穿。完整步骤见标题旁的“? 怎么用”。</p>
           <div class="prebuy-source">
             <label class="upload-btn">
               <input type="file" id="prebuy-file" accept="image/jpeg,image/png,image/webp" hidden />
@@ -365,8 +376,8 @@
                 </fieldset>
                 <p class="hint prebuy-lock-note" id="prebuy-lock-note" hidden>已经开始试衣，候选信息和搭配建议已锁定。</p>
                 <div class="prebuy-actions">
-                  <button type="button" id="prebuy-propose" class="primary small">生成 3 套搭配建议</button>
-                  <button type="button" id="prebuy-try-candidate" class="ghost small" hidden>仅试穿候选</button>
+                  <button type="button" id="prebuy-propose" class="primary small">生成 1 套搭配建议</button>
+                  <button type="button" id="prebuy-try-candidate" class="ghost small">仅试穿候选</button>
                   <span class="muted" id="prebuy-propose-status" role="status"></span>
                   <span class="muted" id="prebuy-try-candidate-status" role="status"></span>
                 </div>
@@ -575,15 +586,16 @@
         <label>名字
           <input id="model-name" maxlength="30" placeholder="例如 我自己" />
         </label>
-        <label class="model-photo-picker">全身照（必填）
+        <label class="model-photo-picker">模特照片（必填）
           <input type="file" id="model-photo" accept="image/jpeg,image/png,image/webp" />
         </label>
         <ul class="model-import-tips">
-          <li>全身照，正面或背面均可：画面里的主体人物（最靠前、最突出的人物）要能从头到脚辨认，头部、身体和腿脚都在画面内；半身照、截掉头部或画面到小腿/脚踝以上截断的照片不行。发梢或鞋底贴边、长裤长裙遮住脚、手插兜/背手、多人同框、镜中倒影、背景路人都不影响。</li>
+          <li>真人照片，正面或背面均可：画面里的主体人物（最靠前、最突出的人物）要能从头到脚辨认，头部、身体和腿脚都在画面内；半身真人照、截掉头部或画面到小腿/脚踝以上截断的照片不行。发梢或鞋底贴边、长裤长裙遮住脚、手插兜/背手、多人同框、镜中倒影、背景路人都不影响。</li>
+          <li>建模图、角色设定图、精灵图、三视图等多视角角色图也支持：同一角色的不同视角或动作画格不算多人，只要其中某个清晰视角能辨认出头部和上半身即可，不要求全身。只有服装的 3D 渲染、无头或隐形模特、配饰，以及看不清头部和上半身的图不行。</li>
           <li>光线均匀、背景干净，照片越清晰越容易保持长相和体型。</li>
           <li>JPEG / PNG / WebP，不超过 10MB。照片只存本机；导入校验、试衣或生成姿势时会发给中转服务。</li>
         </ul>
-        <p class="hint">提交时会调用视觉模型校验主体人物是否能从头到脚辨认（只拦截明显不完整的照片）；校验不通过、无法确认或未配置视觉模型时不会保存。</p>
+        <p class="hint">提交时会调用视觉模型校验：真人照片看主体是否能从头到脚辨认；建模图、精灵图、三视图看是否有清晰视角能辨认出头部和上半身。校验不通过、无法确认或未配置视觉模型时不会保存。</p>
         <div id="model-import-preview" class="model-import-preview" hidden></div>
         <label class="model-preserve-field">保真关键词（可选）
           <textarea id="model-preserve-prompt" maxlength="200" rows="2" placeholder="例如：不要改动脸型和五官；不要美颜磨皮；不要瘦脸瘦身；保持真实身材比例"></textarea>
@@ -620,9 +632,9 @@
         <h2 id="face-detail-title">优化面部细节</h2>
         <button type="button" class="ghost" data-close="face-detail-modal">关闭</button>
       </div>
-      <p class="hint">在原图上拖动或缩放方框，框住人物的整个头部和脸。试衣时会只把框内这块作为面部身份参考，不再截到背景或身体。</p>
+      <p class="hint">在原图上拖动或缩放方框，框住人物的整个头部和脸；多视角建模图只框其中一个要作为模特的角色。试衣时会只把框内这块作为面部身份参考，不再截到背景或身体。</p>
       <div id="face-detail-stage" class="face-detail-stage">
-        <img id="face-detail-img" alt="模特原始全身照" draggable="false" />
+        <img id="face-detail-img" alt="模特原始照片" draggable="false" />
         <div id="face-detail-box" class="face-detail-box" role="application" aria-label="面部裁剪框，拖动移动，拖四角缩放" tabindex="0" hidden>
           <span class="face-detail-handle nw" data-handle="nw"></span>
           <span class="face-detail-handle ne" data-handle="ne"></span>
@@ -902,6 +914,23 @@
         <button type="submit" class="primary small" id="admin-create-submit">创建账号</button>
       </form>
       <div id="admin-error" class="error" hidden></div>
+    </div>
+  </div>
+
+  <!-- 使用指引：内容按当前页面由 app.js 渲染 -->
+  <div id="guide-modal" class="modal" hidden>
+    <div class="modal-card guide-card" role="dialog" aria-modal="true" aria-labelledby="guide-title" aria-describedby="guide-intro">
+      <div class="modal-head">
+        <h2 id="guide-title">怎么用</h2>
+        <button type="button" class="ghost" data-close="guide-modal">关闭</button>
+      </div>
+      <p class="hint guide-intro" id="guide-intro"></p>
+      <ol class="guide-steps" id="guide-steps" role="list"></ol>
+      <p class="hint guide-foot-note">「不再提示」会关闭所有页面的首次引导；之后仍可随时点标题旁的「? 怎么用」再次查看。</p>
+      <div class="guide-foot">
+        <button type="button" class="ghost small" id="guide-never">不再提示</button>
+        <button type="button" class="primary small" data-close="guide-modal">我知道了</button>
+      </div>
     </div>
   </div>
 

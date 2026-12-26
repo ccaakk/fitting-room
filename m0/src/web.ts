@@ -138,6 +138,7 @@ import { RUNS_DIR } from './ledger.ts';
 import { describeError } from './http.ts';
 import { LookSetJobConflictError, LookSetJobRegistry, markLookSetJobFatal, type LookSetJobRun } from './lookset-jobs.ts';
 import {
+  CANDIDATE_LOOK_SLOT,
   CANDIDATE_ONLY_PROPOSAL_ID,
   isLookSetId,
   isOotdPlanSet,
@@ -2587,16 +2588,18 @@ function serveModelImage(res: ServerResponse, modelId: string, poseId: string, d
   sendFile(res, filePath, { noStore: true });
 }
 
-/** 导入模特 / 姿势照片前的强制全身校验：不合格 400，无法确认 502，额度/配置错误按 RunBlockedError 透传。 */
-async function requireFullBodyPhoto(
+/** 导入模特 / 姿势照片前的强制校验：不合格 400，无法确认 502，额度/配置错误按 RunBlockedError 透传。 */
+async function requireImportablePhoto(
   image: Buffer,
   deps: ServerDeps,
+  options: { allowModeledFigure?: boolean } = {},
 ): Promise<Extract<ModelPhotoCheckResult, { status: 'passed' }>> {
   const check = deps.checkModelPhoto ?? defaultCheckModelPhoto;
   const result = await check({
     image,
     config: deps.config,
     ...(deps.recorder ? { recorder: deps.recorder } : {}),
+    ...(options.allowModeledFigure ? { allowModeledFigure: true } : {}),
   });
   if (result.status === 'rejected') throw new WebError(result.message, 400);
   if (result.status === 'failed') throw new WebError(result.message, 502);
@@ -2606,7 +2609,7 @@ async function requireFullBodyPhoto(
 async function handleModelImport(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
   const models = requireModels(deps);
   const root = asObject(await readBody(req));
-  if (typeof root.dataUrl !== 'string' || !root.dataUrl) throw new WebError('请上传一张全身照');
+  if (typeof root.dataUrl !== 'string' || !root.dataUrl) throw new WebError('请上传一张模特照片');
   if (root.studio !== undefined && typeof root.studio !== 'boolean') {
     throw new WebError('studio 必须是布尔值');
   }
@@ -2615,8 +2618,8 @@ async function handleModelImport(req: IncomingMessage, res: ServerResponse, deps
   const preservePrompt = normalizePreservePrompt(root.preservePrompt);
   const bytes = decodeUploadDataUrl(root.dataUrl);
 
-  // 一次视觉调用同时完成主体全身校验和头部定位；校验不通过不保存模特、不写文件。
-  const check = await requireFullBodyPhoto(bytes, deps);
+  // 一次视觉调用同时完成主体校验和头部定位；导入模特放行建模图，校验不通过不保存模特、不写文件。
+  const check = await requireImportablePhoto(bytes, deps, { allowModeledFigure: true });
 
   // 校验通过后用同一次结果换算面部细节框；框缺失或换算失败不阻断导入，前端可手动优化。
   let faceDetailBox: [number, number, number, number] | undefined;
@@ -3341,7 +3344,7 @@ async function serveOotdCard(
 // ---------- 买前试搭：候选识别、手动修改、搭配建议 ----------
 
 function prebuyLocked(set: Extract<LookSet, { kind: 'prebuy' }>, deps: ServerDeps): boolean {
-  // 「仅试穿候选」不算正式试衣：之后补充衣柜单品仍可回来重新生成 3 套搭配建议。
+  // 「仅试穿候选」不算正式试衣：之后仍可改条件、生成搭配建议，或再单试候选。
   return (
     set.looks.some((look) => look.proposalId !== CANDIDATE_ONLY_PROPOSAL_ID) ||
     set.job?.status === 'running' ||
@@ -3425,19 +3428,19 @@ async function handleLookSetPatch(
     if (typeof body.subcategory !== 'string') throw new WebError('subcategory 必须是字符串');
     const found = findSubcategory(body.subcategory.trim());
     if (!found) throw new WebError('请选择有效的衣服品类');
+    if (found.id !== set.candidate.subcategory) candidateChanged = true;
     subcategory = found.id;
     category = found.category;
-    candidateChanged = true;
   }
   const colorPatch = candidateTextPatch(body.color, 'color');
   if (colorPatch !== undefined) {
     color = colorPatch ?? undefined;
-    candidateChanged = true;
+    if (color !== set.candidate.color) candidateChanged = true;
   }
   const patternPatch = candidateTextPatch(body.pattern, 'pattern');
   if (patternPatch !== undefined) {
     pattern = patternPatch ?? undefined;
-    candidateChanged = true;
+    if (pattern !== set.candidate.pattern) candidateChanged = true;
   }
 
   let modelId = set.modelId;
@@ -3484,12 +3487,23 @@ async function handleLookSetPatch(
   const updated = store.update(setId, (current) => {
     if (current.kind !== 'prebuy') return current;
     const { modelId: _oldModel, poseId: _oldPose, ...rest } = current;
+    // 候选本身变了，旧搭配建议和候选结果都失效；只改模特/姿势时，建议仍有效。
+    if (candidateChanged) {
+      const { proposalsError: _oldError, ...withoutError } = rest;
+      return {
+        ...withoutError,
+        candidate: nextCandidate,
+        ...(modelId ? { modelId } : {}),
+        ...(poseId ? { poseId } : {}),
+        proposals: [],
+        looks: [],
+      };
+    }
     return {
       ...rest,
       candidate: nextCandidate,
       ...(modelId ? { modelId } : {}),
       ...(poseId ? { poseId } : {}),
-      // 候选或模特/姿势改了，「仅试穿候选」的旧结果就作废，方便按新条件重新试穿。
       looks: current.looks.filter((look) => look.proposalId !== CANDIDATE_ONLY_PROPOSAL_ID),
     };
   });
@@ -3538,7 +3552,11 @@ async function handlePrebuyProposals(res: ServerResponse, setId: string, deps: S
   const updated = store.update(setId, (current) => {
     if (current.kind !== 'prebuy') return current;
     const { proposalsError: _old, ...rest } = current;
-    return { ...rest, proposals: outcome.proposals, looks: [] };
+    // 生成建议不改变候选条件：保留独立槽位里的候选结果，只清掉旧建议结果。
+    const looks = current.looks.filter(
+      (look) => look.proposalId === CANDIDATE_ONLY_PROPOSAL_ID && look.slot === CANDIDATE_LOOK_SLOT,
+    );
+    return { ...rest, proposals: outcome.proposals, looks };
   });
   sendJson(res, 200, {
     set: lookSetPayload(updated, store, deps),
@@ -3624,6 +3642,7 @@ async function handlePrebuySaveWardrobe(
 
 // ---------- 买前试搭：批量试衣 ----------
 
+// 新生成只会有 1 套建议；这里保留 3 个槽位以兼容旧数据里已经有三套的搭配集。
 const PREBUY_LOOK_COUNT = 3;
 
 function candidateGarmentLabel(candidate: CandidateGarment): string {
@@ -3746,8 +3765,8 @@ async function handlePrebuyRender(
     throw new WebError('这个搭配集正在生成，等它完成后再试', 409);
   }
   if (!isCandidateReady(set.candidate)) throw new WebError('请先选择候选衣服的品类');
+  const locked = prebuyLocked(set, deps);
   if (candidateOnly) {
-    if (set.proposals.length > 0) throw new WebError('已有搭配建议，请从搭配建议里选择试衣', 400);
     if (body.proposalIds !== undefined) throw new WebError('仅试穿候选不需要 proposalIds');
   } else if (set.proposals.length === 0) {
     throw new WebError('请先生成搭配建议');
@@ -3767,7 +3786,7 @@ async function handlePrebuyRender(
   const candidateOnlyProposal: PrebuyProposal = {
     id: CANDIDATE_ONLY_PROPOSAL_ID,
     title: '仅试穿候选',
-    reason: '衣柜暂时凑不出完整搭配，先单独试穿候选衣服。',
+    reason: '不搭配衣柜单品，先单独试穿候选衣服。',
     source: 'candidate',
     items: [],
   };
@@ -3777,28 +3796,44 @@ async function handlePrebuyRender(
         .slice(0, PREBUY_LOOK_COUNT)
         .filter((proposal) => !proposalIds || proposalIds.includes(proposal.id));
 
-  const modelId =
-    typeof body.modelId === 'string' && body.modelId.trim() ? body.modelId.trim() : set.modelId;
+  const requestedModelId =
+    typeof body.modelId === 'string' && body.modelId.trim() ? body.modelId.trim() : undefined;
+  let requestedPoseId: string | undefined;
+  if (body.poseId !== undefined && body.poseId !== null) {
+    if (typeof body.poseId !== 'string') throw new WebError('poseId 必须是字符串');
+    requestedPoseId = body.poseId.trim() || undefined;
+  }
+  const hasRequestedPose = body.poseId !== undefined && body.poseId !== null;
+  let modelId: string | undefined;
+  let poseId: string | undefined;
+  if (locked) {
+    // 已有正式建议结果时，仅试穿候选也沿用锁定条件，不能借这次试衣改模特或姿势。
+    if (requestedModelId && requestedModelId !== set.modelId) {
+      throw new WebError('已经开始试衣，不能再修改模特或姿势', 409);
+    }
+    if (hasRequestedPose && requestedPoseId !== set.poseId) {
+      throw new WebError('已经开始试衣，不能再修改模特或姿势', 409);
+    }
+    modelId = set.modelId;
+    poseId = set.poseId;
+  } else {
+    modelId = requestedModelId ?? set.modelId;
+    poseId = hasRequestedPose ? requestedPoseId : set.poseId;
+  }
   if (!modelId) throw new WebError('请选择一个有效的模特');
   const models = requireModels(deps);
   const model = models.get(modelId);
   if (!model) throw new WebError('请选择一个有效的模特');
-  let poseId: string | undefined;
-  if (body.poseId !== undefined && body.poseId !== null) {
-    if (typeof body.poseId !== 'string') throw new WebError('poseId 必须是字符串');
-    poseId = body.poseId.trim() || undefined;
-  } else {
-    poseId = set.poseId;
-  }
   if (poseId && !models.getPose(model.id, poseId)) throw new WebError('这个姿势不属于所选模特');
 
   // 已成功的套（且图片仍在）绝不重跑；只补缺失/失败的。
   const pending: Array<{ proposal: PrebuyProposal; slot: LookSlot }> = [];
   for (const proposal of selected) {
-    const index = candidateOnly ? 0 : set.proposals.indexOf(proposal);
+    const index = candidateOnly ? -1 : set.proposals.indexOf(proposal);
+    const slot: LookSlot = candidateOnly ? CANDIDATE_LOOK_SLOT : lookSlotForIndex(index);
     const existing = set.looks.find((look) => look.proposalId === proposal.id);
-    if (existing?.status === 'succeeded' && store.hasSlot(set.id, existing.slot)) continue;
-    pending.push({ proposal, slot: lookSlotForIndex(index) });
+    if (existing?.status === 'succeeded' && existing.slot === slot && store.hasSlot(set.id, slot)) continue;
+    pending.push({ proposal, slot });
   }
   if (pending.length === 0) {
     sendJson(res, 200, { set: lookSetPayload(set, store, deps), budget: budgetOf(deps) });
@@ -3884,20 +3919,36 @@ async function handlePrebuyRender(
   const pendingIds = new Set(preparedLooks.map((look) => look.proposalId));
   const updated = store.update(set.id, (current) => {
     if (current.kind !== 'prebuy') return current;
+    const currentProposals = current.proposals.slice(0, PREBUY_LOOK_COUNT);
+    const proposalIndexes = new Map(currentProposals.map((proposal, index) => [proposal.id, index]));
     const byProposal = new Map<string, PrebuyLook>();
     for (const look of current.looks) {
       if (pendingIds.has(look.proposalId)) continue;
-      if (look.status === 'succeeded' && store.hasSlot(set.id, look.slot)) byProposal.set(look.proposalId, look);
+      if (look.proposalId === CANDIDATE_ONLY_PROPOSAL_ID) {
+        // 只保留独立槽位的结果；旧版落在 look-1 的记录不保留，避免与第 1 套抢文件。
+        if (look.slot === CANDIDATE_LOOK_SLOT && look.status !== 'waiting' && look.status !== 'running') {
+          byProposal.set(look.proposalId, look);
+        }
+        continue;
+      }
+      const index = proposalIndexes.get(look.proposalId);
+      if (index === undefined) continue;
+      if (look.status === 'succeeded') {
+        if (look.slot === lookSlotForIndex(index) && store.hasSlot(set.id, look.slot)) {
+          byProposal.set(look.proposalId, look);
+        }
+      } else if (look.status === 'failed' || look.status === 'cancelled') {
+        byProposal.set(look.proposalId, look);
+      }
     }
     for (const look of preparedLooks) {
       byProposal.set(look.proposalId, { proposalId: look.proposalId, slot: look.slot, status: 'waiting' });
     }
-    const looks = candidateOnly
-      ? preparedLooks.map((look) => byProposal.get(look.proposalId)!)
-      : current.proposals
-          .slice(0, PREBUY_LOOK_COUNT)
-          .map((proposal) => byProposal.get(proposal.id))
-          .filter((look): look is PrebuyLook => Boolean(look));
+    const looks = currentProposals
+      .map((proposal) => byProposal.get(proposal.id))
+      .filter((look): look is PrebuyLook => Boolean(look));
+    const candidateLook = byProposal.get(CANDIDATE_ONLY_PROPOSAL_ID);
+    if (candidateLook) looks.push(candidateLook);
     const { modelId: _oldModel, poseId: _oldPose, ...rest } = current;
     return {
       ...rest,
@@ -4099,7 +4150,7 @@ async function handlePoseImport(
   const bytes = decodeUploadDataUrl(root.dataUrl);
   // 付费校验前先检查导入数量上限，超限时不调用视觉模型。
   assertImportedQuota(model);
-  await requireFullBodyPhoto(bytes, deps);
+  await requireImportablePhoto(bytes, deps);
   const pose = await models.addImportedPose(modelId, bytes);
   sendJson(res, 200, {
     pose: posePayload(modelId, pose),

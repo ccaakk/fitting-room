@@ -1749,6 +1749,16 @@ test('preview server serves bootstrap, media whitelist and tryon', async () => {
       hairGroup.subcategories.map((sub: { id: string }) => sub.id),
       ['hairband', 'hair-clip', 'hair-tie'],
     );
+    const wigGroup = bootstrap.json.catalog.taxonomy.find(
+      (group: { id: string }) => group.id === 'wigs',
+    );
+    assert.ok(wigGroup);
+    assert.equal(wigGroup.accessory, true);
+    assert.equal(wigGroup.name, '假发');
+    assert.deepEqual(
+      wigGroup.subcategories.map((sub: { id: string }) => sub.id),
+      ['wig'],
+    );
     const taxonomyCategories: string[] = bootstrap.json.catalog.taxonomy.flatMap(
       (group: { subcategories: Array<{ category: string }> }) =>
         group.subcategories.map((sub: { category: string }) => sub.category),
@@ -4267,6 +4277,44 @@ test('model import reports check failures and missing vision configuration witho
   rmSync(dir, { recursive: true, force: true });
 });
 
+test('model import enables modeled-figure checks while pose import stays strict', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-model-modeled-flag-'));
+  const models = new ModelStore(dir, ASSETS, null);
+  const inputs: ModelPhotoCheckInput[] = [];
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    checkModelPhoto: async (input) => {
+      inputs.push(input);
+      return { status: 'passed', imageSize: { width: 8, height: 8 } };
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const created = await jsonRequest(port, 'POST', '/api/models', {
+      name: '建模图放行',
+      dataUrl: await jpegDataUrl(),
+    });
+    assert.equal(created.status, 200);
+    const modelId = created.json.model.id as string;
+
+    const imported = await jsonRequest(port, 'POST', `/api/models/${modelId}/poses/import`, {
+      dataUrl: await jpegDataUrl('#00ff00'),
+    });
+    assert.equal(imported.status, 200);
+    assert.equal(inputs.length, 2);
+    assert.equal(inputs[0]!.allowModeledFigure, true);
+    assert.equal(inputs[1]!.allowModeledFigure, undefined);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('pose import runs the full-body check before saving and keeps quota on rejection', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'm0-pose-check-'));
   const models = new ModelStore(dir, ASSETS, null);
@@ -5571,7 +5619,7 @@ test('prebuy proposals pass the permanent catalog, surface 422 and lock once ren
       '临时衣柜单品不应进入搭配目录',
     );
 
-    proposeError = new PrebuyFeasibilityError('衣柜里还缺少鞋，无法组成 3 套完整搭配', ['鞋']);
+    proposeError = new PrebuyFeasibilityError('衣柜里还缺少鞋，无法配出一套完整搭配', ['鞋']);
     const blocked = await jsonRequest(port, 'POST', `/api/looksets/${setId}/proposals`);
     assert.equal(blocked.status, 422, JSON.stringify(blocked.json));
     assert.match(blocked.json.error, /缺少鞋/);
@@ -5894,8 +5942,8 @@ test('prebuy candidate-only try-on works after proposals fail and does not lock 
     assert.equal(created.status, 200, JSON.stringify(created.json));
     const setId: string = created.json.set.id;
 
-    // 衣柜不足：422 同时把带 proposalsError 的最新 set 带回，界面据此显示「仅试穿候选」。
-    proposeError = new PrebuyFeasibilityError('衣柜里还缺少鞋，无法组成 3 套完整搭配', ['鞋']);
+    // 衣柜不足：422 同时把带 proposalsError 的最新 set 带回；「仅试穿候选」不依赖这次失败。
+    proposeError = new PrebuyFeasibilityError('衣柜里还缺少鞋，无法配出一套完整搭配', ['鞋']);
     const failed = await jsonRequest(port, 'POST', `/api/looksets/${setId}/proposals`);
     assert.equal(failed.status, 422, JSON.stringify(failed.json));
     assert.deepEqual(failed.json.missing, ['鞋']);
@@ -5903,7 +5951,7 @@ test('prebuy candidate-only try-on works after proposals fail and does not lock 
     assert.equal(failed.json.set.proposals.length, 0);
     assert.equal(executed.length, 0);
 
-    // 仅试穿候选：只传姿势、面部细节和候选衣服；不需要搭配建议。
+    // 仅试穿候选：只传姿势、面部细节和候选衣服；不需要搭配建议，也不再占用 look-1。
     assert.equal(
       (await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, { candidateOnly: 'yes' })).status,
       400,
@@ -5919,8 +5967,8 @@ test('prebuy candidate-only try-on works after proposals fail and does not lock 
     assert.equal(done.job.status, 'succeeded');
     assert.equal(done.looks.length, 1);
     assert.equal(done.looks[0].status, 'succeeded');
-    assert.equal(done.looks[0].url, `/media/lookset/${setId}/look-1`);
-    assert.equal(done.proposalsError.message, '衣柜里还缺少鞋，无法组成 3 套完整搭配');
+    assert.equal(done.looks[0].url, `/media/lookset/${setId}/look-candidate`);
+    assert.equal(done.proposalsError.message, '衣柜里还缺少鞋，无法配出一套完整搭配');
     assert.equal(executed.length, 1);
     const call = executed[0]!;
     assert.equal(call.plan.testCase.mode, 'single');
@@ -5956,11 +6004,105 @@ test('prebuy candidate-only try-on works after proposals fail and does not lock 
     assert.deepEqual(regenerated.json.set.looks, []);
     assert.equal(regenerated.json.set.proposalsError, undefined);
 
-    // 已有搭配建议后不再接受「仅试穿候选」。
-    assert.equal(
-      (await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, { candidateOnly: true })).status,
-      400,
+    // 已有搭配建议后也能仅试穿候选，结果与三套建议共存，不互相覆盖。
+    const proposed = await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, {});
+    assert.equal(proposed.status, 200, JSON.stringify(proposed.json));
+    const proposedDone = await waitLookSet(port, setId);
+    assert.deepEqual(proposedDone.looks.map((look: any) => look.status), ['succeeded', 'succeeded', 'succeeded']);
+
+    // 锁定后单试候选必须沿用已锁定的姿势，不能借这次试衣改条件。
+    const changedPose = await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, {
+      candidateOnly: true,
+      poseId: model.poses[0]!.id,
+    });
+    assert.equal(changedPose.status, 409, JSON.stringify(changedPose.json));
+    assert.equal(executed.length, 4);
+
+    const candidateAgain = await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, {
+      candidateOnly: true,
+    });
+    assert.equal(candidateAgain.status, 200, JSON.stringify(candidateAgain.json));
+    const bothDone = await waitLookSet(port, setId);
+    assert.equal(bothDone.job.status, 'succeeded');
+    assert.deepEqual(
+      bothDone.looks.map((look: any) => look.proposalId),
+      ['proposal-1', 'proposal-2', 'proposal-3', 'candidate-only'],
     );
+    assert.deepEqual(bothDone.looks.map((look: any) => look.status), [
+      'succeeded',
+      'succeeded',
+      'succeeded',
+      'succeeded',
+    ]);
+    assert.equal(bothDone.looks[3]!.url, `/media/lookset/${setId}/look-candidate`);
+    assert.equal((await fetch(`http://${WEB_HOST}:${port}/media/lookset/${setId}/look-1`)).status, 200);
+    assert.equal((await fetch(`http://${WEB_HOST}:${port}/media/lookset/${setId}/look-candidate`)).status, 200);
+    assert.equal(executed.length, 5);
+
+    // 先单试候选，再生成并试穿三套建议：候选结果不能被生成建议或试穿建议清掉。
+    const second = await jsonRequest(port, 'POST', '/api/looksets/prebuy', { dataUrl: await jpegDataUrl('#dddddd') });
+    assert.equal(second.status, 200, JSON.stringify(second.json));
+    const secondId: string = second.json.set.id;
+    const candidateFirst = await jsonRequest(port, 'POST', `/api/looksets/${secondId}/render`, {
+      candidateOnly: true,
+      modelId: model.id,
+      poseId: pose.id,
+    });
+    assert.equal(candidateFirst.status, 200, JSON.stringify(candidateFirst.json));
+    const candidateFirstDone = await waitLookSet(port, secondId);
+    assert.deepEqual(candidateFirstDone.looks.map((look: any) => look.proposalId), ['candidate-only']);
+    assert.equal(candidateFirstDone.looks[0]!.url, `/media/lookset/${secondId}/look-candidate`);
+
+    const afterCandidate = await jsonRequest(port, 'POST', `/api/looksets/${secondId}/proposals`);
+    assert.equal(afterCandidate.status, 200, JSON.stringify(afterCandidate.json));
+    assert.deepEqual(afterCandidate.json.set.looks.map((look: any) => look.proposalId), ['candidate-only']);
+    assert.equal(afterCandidate.json.set.looks[0]!.url, `/media/lookset/${secondId}/look-candidate`);
+
+    const secondProposed = await jsonRequest(port, 'POST', `/api/looksets/${secondId}/render`, {});
+    assert.equal(secondProposed.status, 200, JSON.stringify(secondProposed.json));
+    const secondDone = await waitLookSet(port, secondId);
+    assert.deepEqual(
+      secondDone.looks.map((look: any) => look.proposalId),
+      ['proposal-1', 'proposal-2', 'proposal-3', 'candidate-only'],
+    );
+    assert.deepEqual(secondDone.looks.map((look: any) => look.status), [
+      'succeeded',
+      'succeeded',
+      'succeeded',
+      'succeeded',
+    ]);
+
+    // 未锁定时：改模特/姿势只作废候选结果，保留搭配建议；改候选则让旧建议一起失效。
+    const third = await jsonRequest(port, 'POST', '/api/looksets/prebuy', { dataUrl: await jpegDataUrl('#cccccc') });
+    assert.equal(third.status, 200, JSON.stringify(third.json));
+    const thirdId: string = third.json.set.id;
+    assert.equal((await jsonRequest(port, 'POST', `/api/looksets/${thirdId}/proposals`)).status, 200);
+    const thirdRendered = await jsonRequest(port, 'POST', `/api/looksets/${thirdId}/render`, {
+      candidateOnly: true,
+      modelId: model.id,
+      poseId: pose.id,
+    });
+    assert.equal(thirdRendered.status, 200, JSON.stringify(thirdRendered.json));
+    await waitLookSet(port, thirdId);
+
+    const seventhPose = await jsonRequest(port, 'PATCH', `/api/looksets/${thirdId}`, {
+      poseId: model.poses[0]!.id,
+    });
+    assert.equal(seventhPose.status, 200, JSON.stringify(seventhPose.json));
+    assert.deepEqual(seventhPose.json.set.looks, []);
+    assert.equal(seventhPose.json.set.proposals.length, 3);
+
+    const thirdAgain = await jsonRequest(port, 'POST', `/api/looksets/${thirdId}/render`, {
+      candidateOnly: true,
+      modelId: model.id,
+      poseId: model.poses[0]!.id,
+    });
+    assert.equal(thirdAgain.status, 200, JSON.stringify(thirdAgain.json));
+    await waitLookSet(port, thirdId);
+    const candidateChanged = await jsonRequest(port, 'PATCH', `/api/looksets/${thirdId}`, { color: '红色' });
+    assert.equal(candidateChanged.status, 200, JSON.stringify(candidateChanged.json));
+    assert.equal(candidateChanged.json.set.proposals.length, 0);
+    assert.deepEqual(candidateChanged.json.set.looks, []);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });

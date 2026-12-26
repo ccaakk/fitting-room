@@ -17,7 +17,7 @@ export const LOOKSET_VERSION = 1;
 export type LookSetKind = 'prebuy' | 'ootd';
 export type LookSetItemStatus = 'waiting' | 'running' | 'succeeded' | 'failed' | 'cancelled';
 export type LookSetJobStatus = 'running' | 'succeeded' | 'failed' | 'cancelled';
-export type LookSlot = 'look-1' | 'look-2' | 'look-3';
+export type LookSlot = 'look-1' | 'look-2' | 'look-3' | 'look-candidate';
 export type OotdSceneId = 'street' | 'cafe' | 'studio';
 export type PlanShotSlot = 'shot-1' | 'shot-2' | 'shot-3' | 'shot-4';
 export type ShotSlot = PlanShotSlot | 'shot-street' | 'shot-cafe' | 'shot-studio';
@@ -43,8 +43,10 @@ export interface PrebuyProposalItem {
   variantId: string;
 }
 
-/** 「仅试穿候选」伪建议的 id：搭配建议因衣柜不足失败后，用它单独试穿候选衣服。 */
+/** 「仅试穿候选」伪建议的 id：不搭配衣柜单品，单独试穿候选衣服。 */
 export const CANDIDATE_ONLY_PROPOSAL_ID = 'candidate-only';
+/** 仅试穿候选使用独立槽位，避免和搭配建议抢占 look-1。 */
+export const CANDIDATE_LOOK_SLOT: LookSlot = 'look-candidate';
 
 export interface PrebuyProposal {
   id: string;
@@ -135,7 +137,7 @@ export interface PrebuySet extends LookSetBase {
   };
   proposals: PrebuyProposal[];
   looks: PrebuyLook[];
-  /** 上次生成搭配建议因衣柜不足/凑不出 3 套失败；成功生成后清除，界面据此提供「仅试穿候选」。 */
+  /** 上次生成搭配建议因衣柜不足/凑不出 3 套失败；成功生成后清除。 */
   proposalsError?: { message: string; missing?: string[] };
   savedWardrobe?: PrebuySavedWardrobe;
 }
@@ -178,6 +180,7 @@ const SLOT_FILES: Readonly<Record<string, string>> = {
   'look-1': 'look-1.jpg',
   'look-2': 'look-2.jpg',
   'look-3': 'look-3.jpg',
+  'look-candidate': 'look-candidate.jpg',
   'shot-1': 'shot-1.jpg',
   'shot-2': 'shot-2.jpg',
   'shot-3': 'shot-3.jpg',

@@ -5,6 +5,7 @@ import type { AppConfig } from './config.ts';
 import { ROOT } from './config.ts';
 import { DashScopeTempStore } from './dashscope-temp.ts';
 import { describeError, redactUrlsDeep, redactUrlsInText } from './http.ts';
+import { downloadImage } from './image-download.ts';
 import { appendLedger, ensureRunsDir, RUNS_DIR } from './ledger.ts';
 import { OssAssetStore } from './oss.ts';
 import type { RunRecorder } from './run-store.ts';
@@ -139,11 +140,9 @@ function chooseImageExtension(contentType: string | null, url: string): string {
 }
 
 async function fetchResultBytes(url: string): Promise<{ bytes: Buffer; mime: string }> {
-  const response = await fetch(url, { signal: AbortSignal.timeout(60_000) });
-  if (!response.ok) throw new Error(`下载结果图片失败 HTTP ${response.status}`);
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (bytes.length === 0) throw new Error('下载结果图片为空');
-  const header = (response.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+  const downloaded = await downloadImage(url, { label: '结果图片' });
+  const bytes = downloaded.bytes;
+  const header = (downloaded.contentType ?? '').split(';')[0]!.trim().toLowerCase();
   const mime = sniffImageMime(bytes)
     ?? (/^image\/[a-z0-9.+-]+$/i.test(header) ? header : 'image/png');
   return { bytes, mime };

@@ -289,12 +289,27 @@ a:focus-visible,
   display: flex;
   align-items: baseline;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
   margin-bottom: 12px;
 }
 
 .view-head h2 {
   margin: 0;
+}
+
+.view-head-actions {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* 试衣页没有 .view-inner，标题行直接占 .layout 的一整行 */
+.tryon-view-head {
+  grid-column: 1 / -1;
+  margin-bottom: 0;
 }
 
 /* 「去试衣」是链接，借用 ghost 小按钮的外观 */
@@ -5040,7 +5055,7 @@ html.overlay-open body {
 
 .prebuy-looks {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
   gap: 10px;
 }
 
@@ -5116,5 +5131,66 @@ html.overlay-open body {
   .combo-dock {
     bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px));
     padding-bottom: 8px;
+  }
+}
+
+/* 使用指引弹窗 */
+.guide-card {
+  width: min(560px, 100%);
+}
+
+.guide-intro {
+  margin: 0 0 12px;
+}
+
+.guide-steps {
+  list-style: none;
+  display: grid;
+  gap: 14px;
+  margin: 0 0 16px;
+  padding: 0;
+}
+
+.guide-step {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+}
+
+.guide-step .step-no {
+  margin: 2px 0 0;
+}
+
+.guide-step-title {
+  margin: 0 0 2px;
+  font-family: var(--serif);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.guide-step-body {
+  margin: 0;
+  font-size: 14px;
+  color: var(--ink-soft);
+  line-height: 1.65;
+}
+
+.guide-foot-note {
+  margin: 14px 0 10px;
+}
+
+.guide-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+@media (max-width: 640px) {
+  .guide-foot button {
+    flex: 1 1 auto;
   }
 }

@@ -407,3 +407,264 @@ test('model photo check propagates quota errors before calling the model and set
   assert.equal(called, false);
   assert.equal(settled.length, 0);
 });
+
+test('model photo check requests modeled-figure classification only when enabled', async () => {
+  const prompts: string[] = [];
+  const run = async (allowModeledFigure: boolean) => {
+    prompts.length = 0;
+    const result = await checkModelPhoto({
+      image: await sampleImage(),
+      config: makeConfig(),
+      ...(allowModeledFigure ? { allowModeledFigure: true } : {}),
+      recordLedger: () => {},
+      execute: async (_config, body) => {
+        const messages = body.messages as Array<{ content: Array<{ type: string; text?: string }> }>;
+        prompts.push(messages[0]!.content[0]!.text ?? '');
+        return ok(verdict());
+      },
+    });
+    assert.equal(result.status, 'passed');
+    return prompts[0]!;
+  };
+
+  const strictPrompt = await run(false);
+  assert.doesNotMatch(strictPrompt, /isModeledFigure/);
+
+  const modeledPrompt = await run(true);
+  assert.match(modeledPrompt, /isModeledFigure/);
+  assert.match(modeledPrompt, /sprite/i);
+  assert.match(modeledPrompt, /three-view|turnaround/i);
+  assert.match(modeledPrompt, /upper body/i);
+  assert.match(modeledPrompt, /single .*view|one .*view/i);
+  assert.match(modeledPrompt, /same character/i);
+  assert.match(modeledPrompt, /clothing-only|garment-only/i);
+});
+
+test('model photo check accepts a modeled character sheet showing head and upper body', async () => {
+  const { recorder, settled, reservations } = makeRecorder();
+  const result = await checkModelPhoto({
+    image: await sampleImage(),
+    config: makeConfig(),
+    allowModeledFigure: true,
+    recorder,
+    execute: async () =>
+      ok(
+        verdict({
+          isModeledFigure: true,
+          personCount: 0,
+          headInFrame: true,
+          upperBodyInFrame: true,
+          lowerBodyInFrame: false,
+          feetInFrame: false,
+          fullBodyInFrame: false,
+          headBox: [100, 60, 260, 240],
+        }),
+      ),
+  });
+  assert.equal(result.status, 'passed');
+  if (result.status !== 'passed') return;
+  assert.deepEqual(result.headBox, [100, 60, 260, 240]);
+  assert.equal(reservations.length, 1);
+  assert.equal(settled.length, 1);
+  assert.match(settled[0]!.estimatedSummary, /合格/);
+});
+
+test('model photo check accepts a modeled sheet without a usable head box', async () => {
+  for (const headBox of [null, undefined, [100, 200, 100, 300]]) {
+    const result = await checkModelPhoto({
+      image: await sampleImage(),
+      config: makeConfig(),
+      allowModeledFigure: true,
+      recordLedger: () => {},
+      execute: async () =>
+        ok(
+          verdict({
+            isModeledFigure: true,
+            personCount: 0,
+            headInFrame: true,
+            upperBodyInFrame: true,
+            lowerBodyInFrame: false,
+            feetInFrame: false,
+            fullBodyInFrame: false,
+            headBox,
+          }),
+        ),
+    });
+    assert.equal(result.status, 'passed');
+    if (result.status === 'passed') assert.equal(result.headBox, undefined);
+  }
+});
+
+test('model photo check rejects a modeled figure without head or upper body using modeled wording', async () => {
+  for (const overrides of [
+    { headInFrame: false, upperBodyInFrame: true },
+    { headInFrame: true, upperBodyInFrame: false },
+    { headInFrame: false, upperBodyInFrame: false },
+  ]) {
+    const result = await checkModelPhoto({
+      image: await sampleImage(),
+      config: makeConfig(),
+      allowModeledFigure: true,
+      recordLedger: () => {},
+      execute: async () =>
+        ok(
+          verdict({
+            isModeledFigure: true,
+            personCount: 0,
+            fullBodyInFrame: true,
+            lowerBodyInFrame: false,
+            feetInFrame: false,
+            ...overrides,
+          }),
+        ),
+    });
+    assert.equal(result.status, 'rejected', JSON.stringify(overrides));
+    if (result.status !== 'rejected') continue;
+    assert.match(result.message, /建模图/);
+    assert.match(result.message, /头部和上半身/);
+    assert.doesNotMatch(result.message, /全身照/);
+    assert.ok(result.issues.includes('head-incomplete') || result.issues.includes('upper-body-incomplete'));
+    assert.ok(!result.issues.includes('no-person'));
+    assert.ok(!result.issues.includes('lower-body-incomplete'));
+    assert.ok(!result.issues.includes('feet-incomplete'));
+  }
+});
+
+test('model photo check ignores modeled classification in strict mode', async () => {
+  const result = await checkModelPhoto({
+    image: await sampleImage(),
+    config: makeConfig(),
+    recordLedger: () => {},
+    execute: async () =>
+      ok(
+        verdict({
+          isModeledFigure: true,
+          personCount: 1,
+          headInFrame: true,
+          upperBodyInFrame: true,
+          lowerBodyInFrame: false,
+          feetInFrame: false,
+          fullBodyInFrame: false,
+        }),
+      ),
+  });
+  assert.equal(result.status, 'rejected');
+  if (result.status === 'rejected') {
+    assert.deepEqual(result.issues, ['lower-body-incomplete', 'feet-incomplete']);
+    assert.doesNotMatch(result.message, /建模图/);
+  }
+});
+
+test('model photo check keeps real full-body photos and non-modeled partial images unchanged when enabled', async () => {
+  const real = await checkModelPhoto({
+    image: await sampleImage(),
+    config: makeConfig(),
+    allowModeledFigure: true,
+    recordLedger: () => {},
+    execute: async () => ok(verdict({ isModeledFigure: false })),
+  });
+  assert.equal(real.status, 'passed');
+
+  const partial = await checkModelPhoto({
+    image: await sampleImage(),
+    config: makeConfig(),
+    allowModeledFigure: true,
+    recordLedger: () => {},
+    execute: async () =>
+      ok(
+        verdict({
+          isModeledFigure: false,
+          personCount: 1,
+          headInFrame: true,
+          upperBodyInFrame: true,
+          lowerBodyInFrame: false,
+          feetInFrame: false,
+          fullBodyInFrame: false,
+        }),
+      ),
+  });
+  assert.equal(partial.status, 'rejected');
+  if (partial.status === 'rejected') {
+    assert.deepEqual(partial.issues, ['lower-body-incomplete', 'feet-incomplete']);
+  }
+
+  const none = await checkModelPhoto({
+    image: await sampleImage(),
+    config: makeConfig(),
+    allowModeledFigure: true,
+    recordLedger: () => {},
+    execute: async () =>
+      ok(
+        verdict({
+          isModeledFigure: false,
+          personCount: 0,
+          headInFrame: false,
+          upperBodyInFrame: false,
+          lowerBodyInFrame: false,
+          feetInFrame: false,
+          fullBodyInFrame: false,
+          headBox: null,
+        }),
+      ),
+  });
+  assert.equal(none.status, 'rejected');
+  if (none.status === 'rejected') assert.deepEqual(none.issues, ['no-person']);
+});
+
+test('model photo check tolerates missing or malformed modeled flags in enabled mode', async () => {
+  for (const isModeledFigure of [undefined, 'true', 1, null]) {
+    const result = await checkModelPhoto({
+      image: await sampleImage(),
+      config: makeConfig(),
+      allowModeledFigure: true,
+      recordLedger: () => {},
+      execute: async () =>
+        ok(
+          verdict({
+            isModeledFigure,
+            personCount: 0,
+            headInFrame: false,
+            upperBodyInFrame: false,
+            lowerBodyInFrame: false,
+            feetInFrame: false,
+            fullBodyInFrame: false,
+            headBox: null,
+          }),
+        ),
+    });
+    assert.equal(result.status, 'rejected');
+    if (result.status === 'rejected') assert.deepEqual(result.issues, ['no-person']);
+  }
+});
+
+test('model photo check retries the modeled prompt without JSON mode and settles once', async () => {
+  const { recorder, settled, reservations } = makeRecorder();
+  const prompts: string[] = [];
+  const result = await checkModelPhoto({
+    image: await sampleImage(),
+    config: makeConfig(),
+    allowModeledFigure: true,
+    recorder,
+    execute: async (_config, body) => {
+      const messages = body.messages as Array<{ content: Array<{ type: string; text?: string }> }>;
+      prompts.push(messages[0]!.content[0]!.text ?? '');
+      if (prompts.length === 1) return failed('视觉模型请求失败 HTTP 400: response_format is not supported');
+      return ok(
+        verdict({
+          isModeledFigure: true,
+          personCount: 0,
+          headInFrame: true,
+          upperBodyInFrame: true,
+          lowerBodyInFrame: false,
+          feetInFrame: false,
+          fullBodyInFrame: false,
+        }),
+      );
+    },
+  });
+  assert.equal(result.status, 'passed');
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1]!, /isModeledFigure/);
+  assert.equal(reservations.length, 1);
+  assert.equal(settled.length, 1);
+});

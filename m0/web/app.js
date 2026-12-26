@@ -6114,7 +6114,7 @@
     }
     const img = el('img');
     img.src = URL.createObjectURL(file);
-    img.alt = '全身照预览';
+    img.alt = '模特照片预览';
     img.onload = () => URL.revokeObjectURL(img.src);
     modelImportPreview.append(img, el('span', 'muted', file.name));
     modelImportPreview.hidden = false;
@@ -6131,13 +6131,13 @@
       return;
     }
     if (!file) {
-      modelImportError.textContent = '请选择一张全身照';
+      modelImportError.textContent = '请选择一张模特照片';
       modelImportError.hidden = false;
       return;
     }
     const submit = $('model-import-submit');
     submit.disabled = true;
-    submit.textContent = '正在校验全身照…';
+    submit.textContent = '正在校验照片…';
     let data;
     try {
       const studio = $('model-studio').checked;
@@ -7758,7 +7758,7 @@
     return '等待中';
   }
 
-  // 「仅试穿候选」（candidate-only）不算正式试衣：不锁定候选信息，也不阻止重新生成 3 套搭配建议。
+  // 「仅试穿候选」（candidate-only）不算正式试衣：不锁定候选信息，也不阻止重新生成搭配建议。
   const CANDIDATE_ONLY_PROPOSAL_ID = 'candidate-only';
 
   function prebuyLocked(set) {
@@ -7810,6 +7810,7 @@
       choice.modelId = $('prebuy-model')?.value || '';
       choice.poseId = poseId;
     }
+    syncPrebuyTryCandidateButton(state.prebuySet);
   }
 
   function fillPrebuyPoses(set) {
@@ -8090,7 +8091,9 @@
 
     const proposals = set.proposals || [];
     const looks = set.looks || [];
-    const started = Boolean(set.job) || looks.length > 0;
+    const proposalIds = new Set(proposals.map((proposal) => proposal.id));
+    const proposalLooks = looks.filter((look) => proposalIds.has(look.proposalId));
+    const proposalStarted = proposalLooks.length > 0;
     $('prebuy-proposals-section').hidden = proposals.length === 0;
     const proposalsStatus = $('prebuy-proposals-status');
     if (state.prebuyWarning) {
@@ -8099,7 +8102,7 @@
     } else {
       proposalsStatus.classList.remove('is-warn');
       proposalsStatus.textContent = proposals.length > 0
-        ? (started ? '搭配已锁定' : '不满意可重新生成')
+        ? (proposalStarted ? '搭配已锁定' : '不满意可重新生成')
         : '';
     }
     renderPrebuyProposals(set);
@@ -8108,13 +8111,16 @@
     renderPrebuyLooks(set);
 
     const active = Boolean(set.active || set.job?.status === 'running');
+    const inProgressCount = looks.filter((look) => look.status === 'waiting' || look.status === 'running').length;
     const doneCount = looks.filter((look) => look.status === 'succeeded').length;
     const failedCount = looks.filter((look) => look.status === 'failed' || look.status === 'cancelled').length;
     const looksStatus = $('prebuy-looks-status');
-    if (active) looksStatus.textContent = `正在试衣 ${doneCount}/${looks.length}…`;
+    if (active) looksStatus.textContent = inProgressCount > 0
+      ? `正在试衣 ${doneCount}/${looks.length}…`
+      : '正在试衣…';
     else if (looks.length > 0 && doneCount === looks.length) {
-      looksStatus.textContent = proposals.length === 0 ? '试衣已完成' : `${doneCount} 套试衣已全部完成`;
-    } else if (failedCount > 0) looksStatus.textContent = `已完成 ${doneCount}/${looks.length}，${failedCount} 套失败`;
+      looksStatus.textContent = `已完成 ${doneCount} 张试衣`;
+    } else if (failedCount > 0) looksStatus.textContent = `已完成 ${doneCount}/${looks.length}，${failedCount} 张失败`;
     else looksStatus.textContent = '';
 
     const pendingLooks = proposals.filter((proposal) => {
@@ -8129,39 +8135,72 @@
       && prebuyModelChoices().length > 0;
     renderBtn.hidden = !canRender;
     renderBtn.disabled = !canRender;
-    renderBtn.textContent = started ? '重试未完成' : '开始试衣';
+    renderBtn.textContent = proposalStarted ? '重试未完成' : '开始试衣';
     const renderStatus = $('prebuy-render-status');
     if (prebuyBusy && prebuyBusyKind === 'render') renderStatus.textContent = '正在提交试衣…';
     else if (active) renderStatus.textContent = '后台正在同时生成试衣，切换页面不会中断';
-    else if (failedCount > 0) renderStatus.textContent = `有 ${failedCount} 套未完成，已完成的不会重跑`;
+    else if (failedCount > 0) renderStatus.textContent = `有 ${failedCount} 张未完成，已完成的不会重跑`;
     else if (proposals.length > 0 && prebuyModelChoices().length === 0) renderStatus.textContent = '还没有可用模特，请先在“试衣”页导入模特';
     else renderStatus.textContent = '';
 
-    // 搭配建议因衣柜不足失败后（proposalsError），提供「仅试穿候选」：只传模特姿势/面部细节和候选衣服。
+    // 「仅试穿候选」始终可用：不依赖搭配建议失败，也不清除已生成的搭配结果。
+    syncPrebuyTryCandidateButton(set);
+  }
+
+  function syncPrebuyTryCandidateButton(set) {
     const tryCandidateBtn = $('prebuy-try-candidate');
-    if (tryCandidateBtn) {
-      const candidateLook = looks.find((look) => look.proposalId === CANDIDATE_ONLY_PROPOSAL_ID);
-      const canTryCandidate = proposals.length === 0
-        && Boolean(set.proposalsError)
-        && subValid
-        && candidateLook?.status !== 'succeeded'
-        && !active
-        && !prebuyBusy
-        && prebuyModelChoices().length > 0;
-      tryCandidateBtn.hidden = !canTryCandidate;
-      tryCandidateBtn.disabled = !canTryCandidate;
-      tryCandidateBtn.textContent = candidateLook && candidateLook.status !== 'succeeded'
-        ? '重试试穿候选'
-        : '仅试穿候选';
-      const tryCandidateStatus = $('prebuy-try-candidate-status');
-      if (tryCandidateStatus) {
-        if (prebuyBusy && prebuyBusyKind === 'render') tryCandidateStatus.textContent = '正在提交试衣…';
-        else if (active && candidateLook) tryCandidateStatus.textContent = '后台正在生成，切换页面不会中断';
-        else if (proposals.length === 0 && set.proposalsError && subValid && prebuyModelChoices().length === 0) {
-          tryCandidateStatus.textContent = '还没有可用模特，请先在“试衣”页导入模特';
-        } else tryCandidateStatus.textContent = '';
-      }
+    const tryCandidateStatus = $('prebuy-try-candidate-status');
+    if (!tryCandidateBtn) return;
+    if (!set) {
+      tryCandidateBtn.hidden = true;
+      tryCandidateBtn.disabled = true;
+      if (tryCandidateStatus) tryCandidateStatus.textContent = '';
+      return;
     }
+    const locked = prebuyLocked(set);
+    const candidate = set.candidate || {};
+    const looks = set.looks || [];
+    const candidateLook = looks.find((look) => look.proposalId === CANDIDATE_ONLY_PROPOSAL_ID);
+    const subSelect = $('prebuy-subcategory');
+    const colorInput = $('prebuy-color');
+    const patternInput = $('prebuy-pattern');
+    const modelSelect = $('prebuy-model');
+    const poseInput = $('prebuy-pose');
+    const subValid = Boolean(subSelect?.value && subcategoryOf(subSelect.value));
+    const active = Boolean(set.active || set.job?.status === 'running');
+    const draftChanged = !locked && (
+      (subSelect?.value || '') !== (candidate.subcategory || '')
+      || (colorInput?.value || '').trim() !== (candidate.color || '')
+      || (patternInput?.value || '').trim() !== (candidate.pattern || '')
+      || (modelSelect?.value || '') !== (set.modelId || '')
+      || (poseInput?.value || '') !== (set.poseId || '')
+    );
+    const candidateSucceeded = candidateLook?.status === 'succeeded' && Boolean(candidateLook.url);
+    const candidateCurrent = candidateSucceeded && !draftChanged;
+    const modelAvailable = locked
+      ? Boolean(set.modelId) && state.models.some((item) => item.id === set.modelId)
+      : prebuyModelChoices().length > 0 && Boolean(modelSelect?.value);
+    const canTryCandidate = !candidateCurrent
+      && subValid
+      && modelAvailable
+      && !active
+      && !prebuyBusy;
+    tryCandidateBtn.hidden = candidateCurrent;
+    tryCandidateBtn.disabled = !canTryCandidate;
+    tryCandidateBtn.textContent = candidateLook
+      && !candidateCurrent
+      && candidateLook.status !== 'waiting'
+      && candidateLook.status !== 'running'
+      ? '重试试穿候选'
+      : '仅试穿候选';
+    if (!tryCandidateStatus) return;
+    if (prebuyBusy && prebuyBusyKind === 'render') tryCandidateStatus.textContent = '正在提交试衣…';
+    else if (active && candidateLook && (candidateLook.status === 'waiting' || candidateLook.status === 'running')) {
+      tryCandidateStatus.textContent = '后台正在生成，切换页面不会中断';
+    } else if (!subValid) tryCandidateStatus.textContent = '选择细分品类后可试穿候选';
+    else if (!modelAvailable && !candidateCurrent) {
+      tryCandidateStatus.textContent = '还没有可用模特，请先在“试衣”页导入模特';
+    } else tryCandidateStatus.textContent = '';
   }
 
   function ensurePrebuyPolling() {
@@ -8350,6 +8389,7 @@
       $('prebuy-category').textContent = sub ? (sub.groupName || sub.name) : '—';
       const proposeBtn = $('prebuy-propose');
       if (!prebuyLocked(state.prebuySet)) proposeBtn.disabled = prebuyBusy || !prebuySubSelect.value;
+      syncPrebuyTryCandidateButton(state.prebuySet);
     });
   }
 
@@ -8362,7 +8402,13 @@
         choice.poseId = '';
       }
       fillPrebuyPoses(undefined);
+      syncPrebuyTryCandidateButton(state.prebuySet);
     });
+  }
+
+  for (const id of ['prebuy-color', 'prebuy-pattern']) {
+    const input = $(id);
+    if (input) input.addEventListener('input', () => syncPrebuyTryCandidateButton(state.prebuySet));
   }
 
   function readPrebuyDraft() {
@@ -8407,7 +8453,7 @@
         const response = await apiFetch(`/api/looksets/${encodeURIComponent(set.id)}/proposals`, { method: 'POST' });
         const data = await response.json().catch(() => ({}));
         if (!response.ok) {
-          // 衣柜不足的 422 会带回带 proposalsError 的最新 set，界面据此显示「仅试穿候选」。
+          // 衣柜不足的 422 会带回带 proposalsError 的最新 set，保留错误提示和已填条件。
           if (data.set) state.prebuySet = data.set;
           throw new Error(data.error || `HTTP ${response.status}`);
         }
@@ -8473,8 +8519,9 @@
     prebuyRenderBtn.addEventListener('click', async () => {
       const set = state.prebuySet;
       if (!set || prebuyBusy) return;
-      const looks = set.looks || [];
-      const body = looks.length > 0
+      const proposals = set.proposals || [];
+      const proposalStarted = (set.looks || []).some((look) => proposals.some((proposal) => proposal.id === look.proposalId));
+      const body = proposalStarted
         ? {}
         : { modelId: $('prebuy-model').value || '', poseId: $('prebuy-pose').value || '' };
       setFormError('prebuy-error', '');
@@ -8511,19 +8558,23 @@
       const set = state.prebuySet;
       if (!set || prebuyBusy) return;
       const draft = readPrebuyDraft();
+      const locked = prebuyLocked(set);
       setFormError('prebuy-error', '');
       prebuyBusy = true;
       prebuyBusyKind = 'render';
       renderPrebuy();
       try {
+        if (!locked) state.prebuySet = await patchPrebuyFields(set.id, draft);
         const response = await apiFetch(`/api/looksets/${encodeURIComponent(set.id)}/render`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            candidateOnly: true,
-            modelId: draft.modelId,
-            poseId: draft.poseId,
-          }),
+          body: JSON.stringify(locked
+            ? { candidateOnly: true }
+            : {
+                candidateOnly: true,
+                modelId: draft.modelId,
+                poseId: draft.poseId,
+              }),
         });
         const data = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
@@ -10320,6 +10371,184 @@
     if (banner) banner.hidden = true;
   }
 
+  // ---------- 使用指引：首次进入每个一级视图时弹一次 + 标题旁「? 怎么用」 ----------
+
+  /** 指引文案与页面按钮文字一一对应；改按钮名时同步改这里。 */
+  const GUIDE_CONTENT = {
+    tryon: {
+      title: '怎么用「试衣」',
+      intro: '选好模特和衣服，三步就能看到上身效果。',
+      steps: [
+        { title: '选模特', body: '点「+ 导入模特」上传一张真人全身照或建模图（精灵图、三视图只要看清头部和上半身）。选中模特后，可在下方点缩略图换姿势，也可以生成新姿势、优化面部细节。' },
+        { title: '选衣服', body: '在 02「选择衣服」里从「内置样图」「我的衣柜」「临时衣柜」里挑选，也可以点「临时上传衣服图」临时试一件（不存入衣柜）。可选件数以页面提示为准。' },
+        { title: '调整搭配', body: '在 03 查看已选组合；需要时展开「搭配选项」，设置本次的配色 / 图案、穿着层次、外套穿法、包包携带方式等。点「清空」可以重选。' },
+        { title: '开始试衣', body: '点「开始试衣」，通常 30–90 秒完成，最长约 7 分钟。生成期间可以切换到其他页面，任务会在后台继续。' },
+        { title: '看结果', body: '成功后右侧「试衣结果」可「下载原图」，或点「一套多拍」生成 OOTD 画册；结果同时收进「作品」，保留最近 3 个月。' },
+      ],
+    },
+    wardrobe: {
+      title: '怎么用「衣柜」',
+      intro: '把衣服收进来、管起来，再拿去试衣。',
+      steps: [
+        { title: '导入衣服', body: '点「导入衣服」，选好品类并上传正面图（必填，背面图和细节图可选）。同一款的不同颜色或图案可点「+ 添加配色 / 图案」加为多个配色，保存后进入「我的衣柜」。' },
+        { title: '从照片导入', body: '点「从照片导入」上传穿搭照或单件衣服照，识别出的单品会逐件列出，由你确认后再加入衣柜。' },
+        { title: '查找与整理', body: '用搜索框找品牌、型号、颜色或备注，用分类标签筛选；卡片上可以查看详情、编辑或删除；「批量管理」可以一次勾选多件删除。' },
+        { title: '临时衣柜', body: '临时衣柜的衣服保留 7 天，到期自动清理；在衣服详情里点「存到我的衣柜」可提前转为永久。买前试搭加入的候选衣服也会先放在这里。' },
+        { title: '拿去试衣', body: '切到「试衣」页，在 02「选择衣服」里点「我的衣柜」或「临时衣柜」挑选，再点「开始试衣」。' },
+      ],
+    },
+    works: {
+      title: '怎么用「作品」',
+      intro: '这里收着你试过的每一套，也提醒你及时把喜欢的图带走。',
+      steps: [
+        { title: '自动收集', body: '每次试衣和买前试搭的结果都会留在这里，只保留最近 3 个月；想留的图请及时「下载原图」。' },
+        { title: '筛选查找', body: '可按模特名搜索、按日期范围筛选，或用状态标签筛选；点「清除筛选」恢复全部。' },
+        { title: '放大与再创作', body: '点图片可放大查看；卡片上可以下载原图，也可以对成功的结果点「一套多拍」生成 OOTD 画册。' },
+        { title: '整理记录', body: '点「批量管理」勾选多条后删除，也可以单条删除。删除会连带结果文件和多拍画册一起清理，无法恢复。' },
+      ],
+    },
+    prebuy: {
+      title: '怎么用「买前试搭」',
+      intro: '先试后买：用一件还没买的衣服，配出 1 套再上身看效果。',
+      steps: [
+        { title: '选候选衣', body: '点「选择候选衣服图」上传想买的衣服，再点「开始识别」；系统会自动填好品类、颜色和图案，你可以手动修改或补全。' },
+        { title: '选模特和姿势', body: '选好「试衣模特」和「姿势」。如果提示这个模特还没有姿势，先去「试衣」页生成。' },
+        { title: '生成搭配建议', body: '点「生成 1 套搭配建议」，系统只从「我的衣柜」（不含临时衣柜）里配 1 套方案。开始试衣前，不满意可以重新生成。' },
+        { title: '开始试衣', body: '点「开始试衣」生成试穿图，切换页面不会中断，回来继续看。也可以随时点「仅试穿候选」，只试候选这一件。' },
+        { title: '保存与换一件', body: '候选衣服默认只用于本次试搭；想之后在「试衣」里继续用，点「加入临时衣柜」保留 7 天。想换一件点「换一件」，结果可在「作品」查看和下载。' },
+      ],
+    },
+  };
+
+  const GUIDE_STORAGE_PREFIX = 'fr.guide.v1:';
+
+  function guideStorageKey() {
+    return `${GUIDE_STORAGE_PREFIX}${state.me?.id ?? 'local'}`;
+  }
+
+  function emptyGuideState() {
+    return { version: 1, seen: {}, neverAsk: false };
+  }
+
+  /** 解析本地记录；坏数据一律按“未看过”处理，不抛错。 */
+  function parseGuideState(raw) {
+    if (!raw) return emptyGuideState();
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || parsed.version !== 1) return emptyGuideState();
+      const seen = {};
+      if (parsed.seen && typeof parsed.seen === 'object') {
+        for (const view of Object.keys(GUIDE_CONTENT)) {
+          if (parsed.seen[view] === true) seen[view] = true;
+        }
+      }
+      return { version: 1, seen, neverAsk: parsed.neverAsk === true };
+    } catch {
+      return emptyGuideState();
+    }
+  }
+
+  /** 内存副本按 storage key 缓存：localStorage 不可用时本会话仍不重复弹。 */
+  let guideStateCache = null;
+
+  function readGuideState() {
+    const key = guideStorageKey();
+    if (guideStateCache && guideStateCache.key === key) return guideStateCache.state;
+    let raw = null;
+    try {
+      raw = window.localStorage.getItem(key);
+    } catch {
+      raw = null;
+    }
+    const parsed = parseGuideState(raw);
+    guideStateCache = { key, state: parsed };
+    return parsed;
+  }
+
+  function writeGuideState(next) {
+    guideStateCache = { key: guideStorageKey(), state: next };
+    try {
+      window.localStorage.setItem(guideStateCache.key, JSON.stringify(next));
+    } catch {
+      // 无痕模式或配额不足：静默忽略，本会话内仍然生效。
+    }
+  }
+
+  function markGuideSeen(view) {
+    const current = readGuideState();
+    if (current.seen[view] === true) return;
+    writeGuideState({ ...current, seen: { ...current.seen, [view]: true } });
+  }
+
+  function suppressAllGuides() {
+    const current = readGuideState();
+    if (current.neverAsk) return;
+    writeGuideState({ ...current, neverAsk: true });
+  }
+
+  function shouldAutoShowGuide(guideState, view) {
+    return !guideState.neverAsk && guideState.seen[view] !== true;
+  }
+
+  const guideModal = $('guide-modal');
+  const guideTitle = $('guide-title');
+  const guideIntro = $('guide-intro');
+  const guideSteps = $('guide-steps');
+  const guideNever = $('guide-never');
+
+  function guideTriggerFor(view) {
+    return document.querySelector(`[data-guide="${view}"]`);
+  }
+
+  function renderGuide(view) {
+    const content = GUIDE_CONTENT[view];
+    if (!content || !guideTitle || !guideIntro || !guideSteps) return;
+    guideTitle.textContent = content.title;
+    guideIntro.textContent = content.intro;
+    guideSteps.replaceChildren();
+    content.steps.forEach((step, index) => {
+      const item = el('li', 'guide-step');
+      const number = el('span', 'step-no', String(index + 1).padStart(2, '0'));
+      number.setAttribute('aria-hidden', 'true');
+      const body = el('div', 'guide-step-body-wrap');
+      body.append(el('h3', 'guide-step-title', step.title), el('p', 'guide-step-body', step.body));
+      item.append(number, body);
+      guideSteps.append(item);
+    });
+  }
+
+  function openGuide(view, trigger) {
+    if (!guideModal || !GUIDE_CONTENT[view] || !guideModal.hidden) return;
+    renderGuide(view);
+    openModalEl(guideModal);
+    // 关闭后焦点回到触发按钮；首次自动弹出没有真实触发元素时也回到标题旁的按钮。
+    const fallback = trigger ?? guideTriggerFor(view);
+    if (fallback) modalReturnFocus.set(guideModal, fallback);
+    markGuideSeen(view);
+  }
+
+  function maybeAutoShowGuide(view) {
+    if (!appReady || !GUIDE_CONTENT[view]) return;
+    if (isAnyOverlayOpen()) return;
+    if (document.body.classList.contains('auth-locked')) return;
+    const bootError = $('boot-error');
+    if (bootError && !bootError.hidden) return;
+    if (!shouldAutoShowGuide(readGuideState(), view)) return;
+    openGuide(view);
+  }
+
+  for (const button of document.querySelectorAll('[data-guide]')) {
+    button.addEventListener('click', () => {
+      openGuide(button.dataset.guide, button);
+    });
+  }
+  if (guideNever) {
+    guideNever.addEventListener('click', () => {
+      suppressAllGuides();
+      closeModalEl(guideModal);
+    });
+  }
+
   // ---------- 视图路由：试衣 / 衣柜 / 作品 / 买前试搭 ----------
 
   const VIEWS = ['tryon', 'wardrobe', 'works', 'prebuy'];
@@ -10431,6 +10660,7 @@
       if (window.scrollY !== top) window.scrollTo(0, top);
     }
     enterView(next, { initial });
+    maybeAutoShowGuide(next);
   }
 
   function initViewRouter() {
@@ -10539,6 +10769,7 @@
       ensureTryonPolling();
       appReady = true;
       enterView(activeView, { initial: true });
+      maybeAutoShowGuide(activeView);
     } catch (error) {
       // 右栏底部的 #error 在手机上要滚很远才看得到，启动失败改用顶部横幅 + 重试。
       showBootError(`读取配置失败：${error instanceof Error ? error.message : String(error)}`);

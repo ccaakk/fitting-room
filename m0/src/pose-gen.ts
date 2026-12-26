@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { ROOT, relayEstimateCostCny, relayVersionParam, type AppConfig, type RelayConfig } from './config.ts';
 import { describeError, redactUrlsDeep, redactUrlsInText } from './http.ts';
+import { downloadImageBytes } from './image-download.ts';
 import { normalizeResultImage } from './image-prep.ts';
 import { appendLedger, ensureRunsDir, RUNS_DIR } from './ledger.ts';
 import type { ModelStyle } from './models.ts';
@@ -222,14 +223,7 @@ export function assertPoseReady(config: AppConfig): void {
 }
 
 export async function downloadGenerated(url: string): Promise<Buffer> {
-  const response = await fetch(url, { signal: AbortSignal.timeout(60_000) });
-  if (!response.ok) throw new Error(`下载生成图片失败 HTTP ${response.status}`);
-  const declared = Number(response.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > RESULT_MAX_BYTES) throw new Error('生成的图片超过 10MB 限制');
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (bytes.length === 0) throw new Error('下载的生成图片为空');
-  if (bytes.length > RESULT_MAX_BYTES) throw new Error('生成的图片超过 10MB 限制');
-  return bytes;
+  return downloadImageBytes(url, { label: '生成图片', maxBytes: RESULT_MAX_BYTES });
 }
 
 function writeJson(path: string, value: unknown): void {

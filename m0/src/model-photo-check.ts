@@ -26,6 +26,8 @@ export interface ModelPhotoCheckInput {
   /** 上传的原始字节；模块内部负责 normalizeUploadImage。 */
   image: Buffer;
   config: AppConfig;
+  /** 导入模特时允许角色设定图/精灵图/三视图等建模图，只要头部和上半身可辨认。 */
+  allowModeledFigure?: boolean;
   /** 托管模式的按用户记账器；设置后替代 recordLedger。 */
   recorder?: RunRecorder;
   /** 测试注入记账，避免写真实 ledger；默认 appendLedger。 */
@@ -41,7 +43,7 @@ export type ModelPhotoCheckResult =
 
 export type ModelPhotoCheckFn = (input: ModelPhotoCheckInput) => Promise<ModelPhotoCheckResult>;
 
-const PHOTO_CHECK_PROMPT = [
+const PHOTO_CHECK_PROMPT_LINES = [
   'You are checking whether an uploaded photo is usable as a full-body model or pose reference for a virtual fitting room.',
   'Be lenient: ordinary phone full-body photos are acceptable. The goal is to block clearly incomplete photos (for example half-body shots, a missing head, or a frame that ends above the ankles), not to require studio perfection.',
   'Return strict JSON only:',
@@ -60,7 +62,31 @@ const PHOTO_CHECK_PROMPT = [
   '- The main subject may face the camera or show their back.',
   '- issues: choose any that apply from ["no-person","head-incomplete","upper-body-incomplete","lower-body-incomplete","feet-incomplete","body-incomplete"].',
   '- headBox: [x0,y0,x1,y1] on a 0-1000 normalized scale tightly covering the head of the main subject from the top of the hair to the chin and both sides of the face; otherwise null.',
-].join('\n');
+];
+
+const PHOTO_CHECK_PROMPT = PHOTO_CHECK_PROMPT_LINES.join('\n');
+
+const MODELED_FIGURE_PROMPT_RULES = [
+  'Modeled-figure rules (these override the real-person and poster/screen wording above only when the main subject is a modeled character):',
+  '- isModeledFigure: true when the main subject is a modeled, rendered, illustrated, or game-style humanoid character rather than a photographed real person. This includes 3D/CG character renders, digital humans, concept art, character model sheets, orthographic three-view/turnaround sheets, sprite sheets, expression sheets, and multi-panel or multi-pose art of the same character.',
+  '- For a modeled figure, repeated views, poses, or animation frames of the same character are one character, not extra people; personCount may be 0. Evaluate headInFrame, upperBodyInFrame, fullBodyInFrame, and headBox on the clearest single character view, preferring a view that shows the head and upper torso. headBox must tightly cover only that one view\'s head, never span multiple panels or heads.',
+  '- For a modeled figure, a full body is not required: it is acceptable when the character\'s head and upper body (shoulders and torso) are clearly visible. Lower body, feet, and full body may be false without making it invalid.',
+  '- A modeled figure missing either the head or the upper body is not acceptable.',
+  '- Set isModeledFigure to false for ordinary photographs of real people, including photo collages. Also false for clothing-only or garment-only 3D renders, garments on hangers or invisible/headless mannequins, isolated accessories, props, objects, animals, or any image without a recognizable humanoid head and upper torso. Do not mark an image as modeled merely because it has multiple panels.',
+  '- When isModeledFigure is false, apply the original real-person full-body rules unchanged.',
+];
+
+function buildPhotoCheckPrompt(allowModeledFigure: boolean): string {
+  if (!allowModeledFigure) return PHOTO_CHECK_PROMPT;
+  const lines = [...PHOTO_CHECK_PROMPT_LINES];
+  const jsonLine = lines.findIndex((line) => line.startsWith('{"personCount"'));
+  lines[jsonLine] = lines[jsonLine]!.replace(
+    '"fullBodyInFrame": <boolean>,',
+    '"fullBodyInFrame": <boolean>, "isModeledFigure": <boolean>,',
+  );
+  lines.push(...MODELED_FIGURE_PROMPT_RULES);
+  return lines.join('\n');
+}
 
 function extractJsonObject(content: string): Record<string, unknown> | undefined {
   const trimmed = content.trim();
@@ -111,8 +137,19 @@ function rejectedMessage(issues: ModelPhotoIssueCode[]): string {
   return `照片未导入：${reasons}。请上传主体人物从头部到脚部能完整辨认的全身照，不要裁掉头部或脚部后重试。`;
 }
 
+function modeledFigureRejectedMessage(): string {
+  return '照片未导入：建模图/精灵图/三视图里至少要能辨认出人物的头部和上半身。请换一张能看清角色头部和上半身的图片后重试。';
+}
+
 type ParsedVerdict =
-  | { ok: true; personCount: number; parts: Partial<Record<ModelPhotoIssueCode, boolean>>; fullBody: boolean; headBox?: NormalizedImageBox }
+  | {
+      ok: true;
+      personCount: number;
+      parts: Partial<Record<ModelPhotoIssueCode, boolean>>;
+      fullBody: boolean;
+      modeledFigure: boolean;
+      headBox?: NormalizedImageBox;
+    }
   | { ok: false };
 
 function parseVerdict(content: string | undefined): ParsedVerdict {
@@ -135,25 +172,39 @@ function parseVerdict(content: string | undefined): ParsedVerdict {
       'feet-incomplete': parsed.feetInFrame === true,
     },
     fullBody: parsed.fullBodyInFrame === true,
+    modeledFigure: parsed.isModeledFigure === true,
     headBox: normalizeFaceDetailBox(parsed.headBox),
+  };
+}
+
+function passedResult(
+  parsed: ParsedVerdict & { ok: true },
+  imageSize: { width: number; height: number },
+): ModelPhotoCheckResult {
+  return {
+    status: 'passed',
+    imageSize,
+    ...(parsed.headBox ? { headBox: parsed.headBox } : {}),
   };
 }
 
 function decide(
   parsed: ParsedVerdict & { ok: true },
   imageSize: { width: number; height: number },
+  allowModeledFigure: boolean,
 ): ModelPhotoCheckResult {
+  if (allowModeledFigure && parsed.modeledFigure) {
+    const issues: ModelPhotoIssueCode[] = [];
+    if (!parsed.parts['head-incomplete']) issues.push('head-incomplete');
+    if (!parsed.parts['upper-body-incomplete']) issues.push('upper-body-incomplete');
+    if (issues.length === 0) return passedResult(parsed, imageSize);
+    return { status: 'rejected', issues, message: modeledFigureRejectedMessage() };
+  }
   if (parsed.personCount === 0) {
     const issues: ModelPhotoIssueCode[] = ['no-person'];
     return { status: 'rejected', issues, message: rejectedMessage(issues) };
   }
-  if (parsed.fullBody) {
-    return {
-      status: 'passed',
-      imageSize,
-      ...(parsed.headBox ? { headBox: parsed.headBox } : {}),
-    };
-  }
+  if (parsed.fullBody) return passedResult(parsed, imageSize);
   const issues: ModelPhotoIssueCode[] = [];
   for (const [code, inFrame] of Object.entries(parsed.parts) as Array<[ModelPhotoIssueCode, boolean]>) {
     if (!inFrame) issues.push(code);
@@ -162,14 +213,16 @@ function decide(
   return { status: 'rejected', issues, message: rejectedMessage(issues) };
 }
 
-function failedResult(reason: 'request-failed' | 'invalid-response'): ModelPhotoCheckResult {
+function failedResult(reason: 'request-failed' | 'invalid-response', allowModeledFigure = false): ModelPhotoCheckResult {
   return {
     status: 'failed',
     reason,
     message:
       reason === 'request-failed'
         ? '照片校验失败：视觉模型暂时不可用，本次没有导入，请稍后重试。'
-        : '照片校验失败：无法确认照片中的主体人物是否从头到脚完整入镜，本次没有导入，请换一张主体人物清晰、从头部到脚都能辨认的照片后重试。',
+        : allowModeledFigure
+          ? '照片校验失败：无法确认照片是否适合作模特，本次没有导入，请换一张主体清晰的全身照或建模图后重试。'
+          : '照片校验失败：无法确认照片中的主体人物是否从头到脚完整入镜，本次没有导入，请换一张主体人物清晰、从头部到脚都能辨认的照片后重试。',
   };
 }
 
@@ -191,6 +244,7 @@ function assertPhotoCheckVisionReady(config: AppConfig): string {
  */
 export async function checkModelPhoto(input: ModelPhotoCheckInput): Promise<ModelPhotoCheckResult> {
   const { config } = input;
+  const allowModeledFigure = input.allowModeledFigure === true;
   const visionModel = assertPhotoCheckVisionReady(config);
 
   let normalized: Buffer;
@@ -224,21 +278,22 @@ export async function checkModelPhoto(input: ModelPhotoCheckInput): Promise<Mode
   let result: ChatCompletionResult = { status: 'failed', totalLatencyMs: 0, error: '未执行' };
   let outcome: ModelPhotoCheckResult;
   try {
-    let body = buildVisionChatBody({ model: visionModel, prompt: PHOTO_CHECK_PROMPT, imageDataUrl });
+    const prompt = buildPhotoCheckPrompt(allowModeledFigure);
+    let body = buildVisionChatBody({ model: visionModel, prompt, imageDataUrl });
     result = await execute(config, body);
     if (wantsJsonModeRetry(result)) {
-      body = buildVisionChatBody({ model: visionModel, prompt: PHOTO_CHECK_PROMPT, imageDataUrl, jsonMode: false });
+      body = buildVisionChatBody({ model: visionModel, prompt, imageDataUrl, jsonMode: false });
       result = await execute(config, body);
     }
     if (result.status !== 'succeeded') {
-      outcome = failedResult('request-failed');
+      outcome = failedResult('request-failed', allowModeledFigure);
     } else {
       const parsed = parseVerdict(result.content);
-      outcome = parsed.ok ? decide(parsed, imageSize) : failedResult('invalid-response');
+      outcome = parsed.ok ? decide(parsed, imageSize, allowModeledFigure) : failedResult('invalid-response', allowModeledFigure);
     }
   } catch (error) {
     result = { status: 'failed', totalLatencyMs: Date.now() - startedAtMs, error: describeError(error) };
-    outcome = failedResult('request-failed');
+    outcome = failedResult('request-failed', allowModeledFigure);
   }
 
   const error = result.error ? redactUrlsInText(result.error) : undefined;
@@ -256,7 +311,9 @@ export async function checkModelPhoto(input: ModelPhotoCheckInput): Promise<Mode
     estimatedCostCny,
     actualCostCny: actualRelayCost(result.usage),
     ...(result.providerTaskId ? { providerTaskId: result.providerTaskId } : {}),
-    ...(error || invalid ? { error: error ?? '返回结果无法确认主体人物是否完整全身入镜' } : {}),
+    ...(error || invalid
+      ? { error: error ?? (allowModeledFigure ? '返回结果无法确认照片是否适合作模特' : '返回结果无法确认主体人物是否完整全身入镜') }
+      : {}),
     estimatedSummary: `模特照片校验：${outcome.status === 'passed' ? '合格' : rejected ? '不合格' : '失败'} · ${visionModel}`,
   };
   if (input.recorder) input.recorder.settle(record);

@@ -229,7 +229,22 @@ test('buildPrebuyCatalog keeps only permanent items, all variants, and compact f
   assert.equal(Object.hasOwn(catalog[0]!, 'link'), false);
 });
 
-test('composeFallbackProposals builds three distinct complete outfits including the candidate', () => {
+test('composeFallbackProposals defaults to one complete outfit including the candidate', () => {
+  const result = composeFallbackProposals(candidate, baseCatalog());
+  assert.deepEqual(result.missing, []);
+  assert.equal(result.proposals.length, 1);
+  const proposal = result.proposals[0]!;
+  assert.equal(proposal.source, 'rules');
+  assert.ok(proposal.title);
+  assert.ok(proposal.reason.includes('T恤'));
+  const categories: Category[] = [
+    'tops',
+    ...proposal.items.map((item) => baseCatalog().find((e) => e.itemId === item.itemId)!.category),
+  ];
+  assert.equal(isCompleteOutfit('tops', categories), true);
+});
+
+test('composeFallbackProposals can still build multiple distinct complete outfits when requested', () => {
   const result = composeFallbackProposals(candidate, baseCatalog(), 3);
   assert.deepEqual(result.missing, []);
   assert.equal(result.proposals.length, 3);
@@ -296,12 +311,37 @@ test('composeFallbackProposals reports missing categories and respects dress/cos
   );
 });
 
+test('composeFallbackProposals pairs a wig candidate with a costume or a complete outfit', () => {
+  const wigCandidate: CandidateGarment = { subcategory: 'wig', category: 'wigs', color: '银色', source: 'vision' };
+  // 衣柜有整套造型：假发可以和整套造型同搭（替换自带发型）。
+  const withCostume = composeFallbackProposals(wigCandidate, [entry('wd-costume', 'costume', 'costume')], 3);
+  assert.deepEqual(withCostume.missing, []);
+  assert.ok(withCostume.proposals.length >= 1);
+  assert.ok(withCostume.proposals.every((proposal) => proposal.items.some((item) => item.itemId === 'wd-costume')));
+  // 没有整套造型时沿用配饰规则：需要鞋 + 连衣裙或上装/下装。
+  const noCostume = composeFallbackProposals(wigCandidate, [entry('wd-jeans', 'jeans', 'bottoms')], 3);
+  assert.equal(noCostume.proposals.length, 0);
+  assert.deepEqual(noCostume.missing, ['鞋', '上装']);
+  const ordinary = composeFallbackProposals(
+    wigCandidate,
+    [entry('wd-top', 'tshirt', 'tops'), entry('wd-jeans', 'jeans', 'bottoms'), entry('wd-sneakers', 'sneakers', 'shoes')],
+    3,
+  );
+  assert.deepEqual(ordinary.missing, []);
+  assert.ok(ordinary.proposals.length >= 1);
+  assert.ok(ordinary.proposals.every((proposal) => proposal.items.some((item) => item.itemId === 'wd-sneakers')));
+  // 搭配建议提示词说明假发可陪任意完整组合、替换发型、最多一次。
+  const prompt = buildProposalPrompt(wigCandidate, baseCatalog());
+  assert.match(prompt, /only bags, glasses or a wig may be added/);
+  assert.match(prompt, /A wig may accompany any of these: it replaces the hairstyle and may be used at most once per outfit\./);
+});
+
 test('generatePrebuyProposals blocks infeasible wardrobes before any model call', async () => {
   let called = false;
   await assert.rejects(
     generatePrebuyProposals({
       candidate,
-      catalog: [entry('wd-jeans', 'jeans', 'bottoms'), entry('wd-sneakers', 'sneakers', 'shoes')],
+      catalog: [entry('wd-jeans', 'jeans', 'bottoms')],
       config: makeConfig(),
       execute: async () => {
         called = true;
@@ -311,14 +351,14 @@ test('generatePrebuyProposals blocks infeasible wardrobes before any model call'
     (error: unknown) => {
       assert.ok(error instanceof PrebuyFeasibilityError);
       assert.equal(error.status, 422);
-      assert.match(error.message, /3 套/);
+      assert.match(error.message, /一套/);
       return true;
     },
   );
   assert.equal(called, false);
 });
 
-test('generatePrebuyProposals uses text-only model proposals and fills gaps with rules', async () => {
+test('generatePrebuyProposals uses one text-only model proposal', async () => {
   const root = mkdtempSync(join(tmpdir(), 'fitting-prebuy-proposals-'));
   try {
     const ledger: WardrobeRunRecord[] = [];
@@ -362,16 +402,14 @@ test('generatePrebuyProposals uses text-only model proposals and fills gaps with
     assert.equal(body.model, 'gemini-2.5-flash');
     assert.equal(typeof (body.messages as Array<{ content: unknown }>)[0]!.content, 'string');
     assert.equal(JSON.stringify(body).includes('image_url'), false);
-    assert.match(buildProposalPrompt(candidate, catalog), /itemId/);
+    const prompt = buildProposalPrompt(candidate, catalog);
+    assert.match(prompt, /itemId/);
+    assert.match(prompt, /Build 1 complete outfit/);
+    assert.equal(prompt.includes('3 different'), false);
 
-    assert.equal(outcome.proposals.length, 3);
+    assert.equal(outcome.proposals.length, 1);
     assert.equal(outcome.proposals[0]!.source, 'model');
     assert.equal(outcome.proposals[0]!.title, 'AI 通勤');
-    assert.deepEqual(
-      outcome.proposals.slice(1).map((proposal) => proposal.source),
-      ['rules', 'rules'],
-    );
-    assert.equal(new Set(outcome.proposals.map(keyOf)).size, 3);
     assert.equal(outcome.record?.kind, 'vision');
     assert.equal(outcome.record?.status, 'succeeded');
     assert.equal(outcome.record?.itemCount, 1);
@@ -395,7 +433,7 @@ test('generatePrebuyProposals falls back to rules when the model fails or is unc
       recordLedger: (record) => ledger.push(record),
       execute: async () => ({ status: 'failed', totalLatencyMs: 3, error: 'HTTP 502' }),
     });
-    assert.equal(failed.proposals.length, 3);
+    assert.equal(failed.proposals.length, 1);
     assert.ok(failed.proposals.every((proposal) => proposal.source === 'rules'));
     assert.match(failed.warning ?? '', /基础搭配建议/);
     assert.equal(failed.record?.status, 'failed');
@@ -413,7 +451,7 @@ test('generatePrebuyProposals falls back to rules when the model fails or is unc
     });
     assert.equal(called, false);
     assert.equal(unconfigured.record, undefined);
-    assert.equal(unconfigured.proposals.length, 3);
+    assert.equal(unconfigured.proposals.length, 1);
     assert.ok(unconfigured.proposals.every((proposal) => proposal.source === 'rules'));
     assert.match(unconfigured.warning ?? '', /视觉模型未配置/);
   } finally {
@@ -474,9 +512,7 @@ test('validateProposalText drops unknown items, invalid category mixes, incomple
     catalog,
   );
   assert.equal(parsed.error, undefined);
-  assert.deepEqual(
-    parsed.proposals.map((proposal) => proposal.title),
-    ['基础', '完整外套'],
-  );
+  assert.equal(parsed.proposals.length, 1);
+  assert.deepEqual(parsed.proposals.map((proposal) => proposal.title), ['基础']);
   assert.ok(parsed.proposals.every((proposal) => proposal.source === 'model'));
 });

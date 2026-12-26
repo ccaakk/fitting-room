@@ -2671,10 +2671,12 @@ test('hosted model source media and face detail are isolated per owner', async (
 
 test('hosted photo check bills only the importing user', async () => {
   let checkCalls = 0;
+  let allowModeledFigure: boolean | undefined;
   const ctx = await startHosted({
     extraDeps: {
       checkModelPhoto: async (input: ModelPhotoCheckInput) => {
         checkCalls++;
+        allowModeledFigure = input.allowModeledFigure;
         const startedAt = '2026-12-25T00:00:00.000Z';
         const runId = `check-hosted-${checkCalls}`;
         input.recorder?.reserve({
@@ -2712,6 +2714,7 @@ test('hosted photo check bills only the importing user', async () => {
     });
     assert.equal(created.status, 200, JSON.stringify(created.json));
     assert.equal(checkCalls, 1);
+    assert.equal(allowModeledFigure, true);
     assert.equal(created.json.budget.reservedCny, 0.02);
 
     const aliceBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });

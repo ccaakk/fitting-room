@@ -506,7 +506,7 @@ export interface FallbackComposition {
 export function composeFallbackProposals(
   candidate: CandidateGarment,
   catalog: PrebuyCatalogEntry[],
-  limit = 3,
+  limit = 1,
 ): FallbackComposition {
   const available = new Set<Category>(catalog.map((entry) => entry.category));
   if (candidate.category) available.add(candidate.category);
@@ -559,6 +559,8 @@ export function composeFallbackProposals(
   return { proposals, missing };
 }
 
+const PREBUY_PROPOSAL_COUNT = 1;
+
 function assertFallbackFeasible(
   candidate: CandidateGarment,
   catalog: PrebuyCatalogEntry[],
@@ -566,16 +568,16 @@ function assertFallbackFeasible(
   if (!isCandidateReady(candidate)) {
     throw new PrebuyFeasibilityError('请先选择候选衣服的品类');
   }
-  const fallback = composeFallbackProposals(candidate, catalog, 9);
-  if (fallback.proposals.length < 3) {
+  const fallback = composeFallbackProposals(candidate, catalog, PREBUY_PROPOSAL_COUNT);
+  if (fallback.proposals.length < PREBUY_PROPOSAL_COUNT) {
     if (fallback.missing.length > 0) {
       throw new PrebuyFeasibilityError(
-        `衣柜里还缺少${fallback.missing.join('、')}，无法组成 3 套完整搭配`,
+        `衣柜里还缺少${fallback.missing.join('、')}，无法配出一套完整搭配`,
         fallback.missing,
       );
     }
     throw new PrebuyFeasibilityError(
-      `衣柜里的单品还不足以组成 3 套不同的完整搭配（当前最多 ${fallback.proposals.length} 套），请再添加一些单品`,
+      '衣柜里的单品还不足以配出一套完整搭配，请再添加一些单品',
     );
   }
   return fallback.proposals;
@@ -604,16 +606,16 @@ export function buildProposalPrompt(candidate: CandidateGarment, catalog: Prebuy
     })),
   );
   return [
-    'You are a practical fashion stylist. Build 3 different complete outfits from the user wardrobe that all include the candidate garment.',
+    'You are a practical fashion stylist. Build 1 complete outfit from the user wardrobe that includes the candidate garment.',
     `Candidate garment (always included, not listed in itemId): ${JSON.stringify(candidateInfo)}`,
     `Wardrobe catalog (use ONLY itemId + variantId pairs that appear here): ${catalogText}`,
     'Rules for every outfit:',
     '- Use only itemId/variantId pairs from the catalog; never invent ids; do not repeat the same itemId in one outfit.',
     '- Include the candidate garment plus 1 to 8 catalog items (candidate + items total at most 9).',
-    '- A complete outfit is: a costume alone (only bags/glasses may be added), OR a dress with shoes (only accessories/shoes may be added), OR a top/outerwear with bottoms and shoes.',
+    '- A complete outfit is: a costume alone (only bags, glasses or a wig may be added), OR a dress with shoes (only accessories, shoes or a wig may be added), OR a top/outerwear with bottoms and shoes. A wig may accompany any of these: it replaces the hairstyle and may be used at most once per outfit.',
     '- If the candidate is outerwear, also include a top as the inner layer.',
     '- At most 2 socks. Do not mix a dress with tops/bottoms/outerwear.',
-    '- The 3 outfits must differ from each other. Prefer color coordination and variety in outerwear/accessories.',
+    'Prefer color coordination and a complete, wearable look.',
     'Return strict JSON with this exact shape and Chinese titles/reasons:',
     '{"proposals":[{"title":"<short Chinese title>","reason":"<one Chinese sentence explaining the styling>","items":[{"itemId":"...","variantId":"..."}]}]}',
     'Do not add explanations or any text outside the JSON.',
@@ -642,7 +644,7 @@ export function validateProposalText(
   const seen = new Set<string>();
   const proposals: PrebuyProposal[] = [];
   for (const raw of rawProposals) {
-    if (proposals.length >= 3) break;
+    if (proposals.length >= PREBUY_PROPOSAL_COUNT) break;
     const record = asRecord(raw);
     if (!record || !Array.isArray(record.items)) continue;
     const entries: PrebuyCatalogEntry[] = [];
@@ -711,20 +713,19 @@ function renumberProposals(proposals: PrebuyProposal[]): PrebuyProposal[] {
 }
 
 /**
- * 生成 3 套买前搭配：先做确定性可行性检查（不可行时 422 且不调用模型），
- * 再尝试纯文本模型；模型失败、返回无效或不足 3 套时用规则组合补齐。
+ * 生成 1 套买前搭配：先做确定性可行性检查（不可行时 422 且不调用模型），
+ * 再尝试纯文本模型；模型失败或返回无效时用规则组合兜底。
  */
 export async function generatePrebuyProposals(
   input: ProposalGenerationInput,
 ): Promise<ProposalGenerationOutcome> {
   const { candidate, catalog, config } = input;
-  const fallbackAll = assertFallbackFeasible(candidate, catalog);
-  const fallbackThree = fallbackAll.slice(0, 3);
+  const fallbackProposals = assertFallbackFeasible(candidate, catalog);
 
   const visionModel = config.relay.visionModel?.trim();
   if (!visionModel || !config.relay.apiKey) {
     return {
-      proposals: renumberProposals(fallbackThree),
+      proposals: renumberProposals(fallbackProposals),
       warning: '视觉模型未配置，已使用基础搭配建议',
     };
   }
@@ -810,7 +811,7 @@ export async function generatePrebuyProposals(
 
   if (modelProposals.length === 0) {
     return {
-      proposals: renumberProposals(fallbackThree),
+      proposals: renumberProposals(fallbackProposals),
       record,
       warning: `AI 搭配生成失败（${error ?? '没有有效建议'}），已使用基础搭配建议`,
     };
@@ -818,15 +819,15 @@ export async function generatePrebuyProposals(
 
   const combined = [...modelProposals];
   const seen = new Set(combined.map(proposalItemsKey));
-  for (const proposal of fallbackAll) {
-    if (combined.length >= 3) break;
+  for (const proposal of fallbackProposals) {
+    if (combined.length >= PREBUY_PROPOSAL_COUNT) break;
     const key = proposalItemsKey(proposal);
     if (seen.has(key)) continue;
     seen.add(key);
     combined.push(proposal);
   }
   return {
-    proposals: renumberProposals(combined.slice(0, 3)),
+    proposals: renumberProposals(combined.slice(0, PREBUY_PROPOSAL_COUNT)),
     record,
   };
 }
