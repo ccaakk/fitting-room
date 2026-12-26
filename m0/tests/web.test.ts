@@ -5535,6 +5535,172 @@ test('prebuy render reuses the candidate image, retries only failed looks and bl
   }
 });
 
+test('prebuy candidate-only try-on works after proposals fail and does not lock the set', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-prebuy-candidate-only-'));
+  const runsDir = join(dir, 'runs');
+  const models = new ModelStore(join(dir, 'models'), ASSETS, join(ROOT, 'fixtures', 'models', 'poses.json'));
+  const model = models.get('modelFemale')!;
+  // 选生成过的姿势：试衣时会把模特面部细节作为身份参考一起传入。
+  const pose = model.poses[1]!;
+  const wardrobe = new WardrobeStore(join(dir, 'wardrobe'));
+  const jeans = await wardrobe.add({ subcategory: 'jeans', brand: 'Levi' }, { front: await tinyJpeg() });
+  const sneakers = await wardrobe.add({ subcategory: 'sneakers', brand: 'Nike' }, { front: await tinyJpeg() });
+  const sets = new LookSetStore(join(dir, 'sets'));
+  const proposals = [
+    {
+      id: 'proposal-1',
+      title: '基础',
+      reason: '日常',
+      source: 'rules' as const,
+      items: [
+        { itemId: jeans.id, variantId: 'main' },
+        { itemId: sneakers.id, variantId: 'main' },
+      ],
+    },
+    {
+      id: 'proposal-2',
+      title: '叠穿',
+      reason: '层次',
+      source: 'rules' as const,
+      items: [
+        { itemId: jeans.id, variantId: 'main' },
+        { itemId: sneakers.id, variantId: 'main' },
+      ],
+    },
+    {
+      id: 'proposal-3',
+      title: '配饰',
+      reason: '点睛',
+      source: 'rules' as const,
+      items: [
+        { itemId: jeans.id, variantId: 'main' },
+        { itemId: sneakers.id, variantId: 'main' },
+      ],
+    },
+  ];
+  let proposeError: Error | undefined;
+  const executed: Array<{ plan: CasePlan; assets: AssetMap }> = [];
+  let runCounter = 0;
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models,
+    wardrobe,
+    lookSets: sets,
+    runsDir,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    recognizeCandidate: async () => ({
+      candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', source: 'vision' },
+    }),
+    proposePrebuy: async () => {
+      if (proposeError) throw proposeError;
+      return { proposals };
+    },
+    execute: async (plan, _config, assets) => {
+      executed.push({ plan, assets });
+      runCounter += 1;
+      const runId = `prebuy-candidate-only-run-${runCounter}`;
+      const runDir = join(runsDir, runId);
+      mkdirSync(runDir, { recursive: true });
+      const resultFile = join(runDir, 'result.png');
+      writeFileSync(resultFile, await tinyJpeg('#00aa00'));
+      return {
+        kind: 'tryon',
+        runId,
+        caseId: plan.testCase.id,
+        provider: 'relay',
+        mode: 'single',
+        startedAt: '2026-12-25T00:00:00.000Z',
+        finishedAt: '2026-12-25T00:00:10.000Z',
+        durationMs: 10_000,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        resultFile,
+        estimatedSummary: '买前试搭',
+      };
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const created = await jsonRequest(port, 'POST', '/api/looksets/prebuy', { dataUrl: await jpegDataUrl('#ffffff') });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    const setId: string = created.json.set.id;
+
+    // 衣柜不足：422 同时把带 proposalsError 的最新 set 带回，界面据此显示「仅试穿候选」。
+    proposeError = new PrebuyFeasibilityError('衣柜里还缺少鞋，无法组成 3 套完整搭配', ['鞋']);
+    const failed = await jsonRequest(port, 'POST', `/api/looksets/${setId}/proposals`);
+    assert.equal(failed.status, 422, JSON.stringify(failed.json));
+    assert.deepEqual(failed.json.missing, ['鞋']);
+    assert.match(failed.json.set.proposalsError.message, /缺少鞋/);
+    assert.equal(failed.json.set.proposals.length, 0);
+    assert.equal(executed.length, 0);
+
+    // 仅试穿候选：只传姿势、面部细节和候选衣服；不需要搭配建议。
+    assert.equal(
+      (await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, { candidateOnly: 'yes' })).status,
+      400,
+    );
+    const rendered = await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, {
+      candidateOnly: true,
+      modelId: model.id,
+      poseId: pose.id,
+    });
+    assert.equal(rendered.status, 200, JSON.stringify(rendered.json));
+    assert.deepEqual(rendered.json.set.looks.map((look: any) => look.proposalId), ['candidate-only']);
+    const done = await waitLookSet(port, setId);
+    assert.equal(done.job.status, 'succeeded');
+    assert.equal(done.looks.length, 1);
+    assert.equal(done.looks[0].status, 'succeeded');
+    assert.equal(done.looks[0].url, `/media/lookset/${setId}/look-1`);
+    assert.equal(done.proposalsError.message, '衣柜里还缺少鞋，无法组成 3 套完整搭配');
+    assert.equal(executed.length, 1);
+    const call = executed[0]!;
+    assert.equal(call.plan.testCase.mode, 'single');
+    assert.equal(call.plan.testCase.personId, model.id);
+    assert.equal(call.plan.testCase.garmentImages.length, 1);
+    const garment = call.plan.testCase.garmentImages[0]!;
+    assert.match(garment.label ?? '', /候选衣服/);
+    assert.match(garment.label ?? '', /T恤/);
+    assert.deepEqual(garment.categories, ['tops']);
+    const identity = call.plan.testCase.identityReference;
+    assert.ok(identity, '生成过的姿势应附带面部细节作为身份参考');
+    assert.equal(typeof identity, 'string');
+    assert.match(call.assets[identity as string]?.note ?? '', /身份参考/);
+    assert.equal(
+      Object.values(call.assets).some((asset) => /衣柜正面图快照/.test(asset.note ?? '')),
+      false,
+      '仅试穿候选不应传入任何衣柜单品',
+    );
+
+    // 已成功不重跑。
+    const again = await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, { candidateOnly: true });
+    assert.equal(again.status, 200, JSON.stringify(again.json));
+    assert.equal(executed.length, 1);
+
+    // 不锁定：仍可改候选信息、重新生成搭配建议（会替换单件结果）。
+    const patched = await jsonRequest(port, 'PATCH', `/api/looksets/${setId}`, { color: '红色' });
+    assert.equal(patched.status, 200, JSON.stringify(patched.json));
+    assert.deepEqual(patched.json.set.looks, [], '候选改了，旧的单件试穿结果作废');
+    proposeError = undefined;
+    const regenerated = await jsonRequest(port, 'POST', `/api/looksets/${setId}/proposals`);
+    assert.equal(regenerated.status, 200, JSON.stringify(regenerated.json));
+    assert.equal(regenerated.json.set.proposals.length, 3);
+    assert.deepEqual(regenerated.json.set.looks, []);
+    assert.equal(regenerated.json.set.proposalsError, undefined);
+
+    // 已有搭配建议后不再接受「仅试穿候选」。
+    assert.equal(
+      (await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, { candidateOnly: true })).status,
+      400,
+    );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('OOTD requests all selected shots concurrently', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'm0-ootd-concurrent-'));
   const runsDir = join(dir, 'runs');

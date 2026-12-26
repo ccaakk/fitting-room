@@ -43,11 +43,15 @@ export interface PrebuyProposalItem {
   variantId: string;
 }
 
+/** 「仅试穿候选」伪建议的 id：搭配建议因衣柜不足失败后，用它单独试穿候选衣服。 */
+export const CANDIDATE_ONLY_PROPOSAL_ID = 'candidate-only';
+
 export interface PrebuyProposal {
   id: string;
   title: string;
   reason: string;
-  source: 'model' | 'rules';
+  /** candidate 表示不搭配衣柜单品的「仅试穿候选」伪建议（items 为空）。 */
+  source: 'model' | 'rules' | 'candidate';
   items: PrebuyProposalItem[];
 }
 
@@ -131,6 +135,8 @@ export interface PrebuySet extends LookSetBase {
   };
   proposals: PrebuyProposal[];
   looks: PrebuyLook[];
+  /** 上次生成搭配建议因衣柜不足/凑不出 3 套失败；成功生成后清除，界面据此提供「仅试穿候选」。 */
+  proposalsError?: { message: string; missing?: string[] };
   savedWardrobe?: PrebuySavedWardrobe;
 }
 

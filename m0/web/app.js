@@ -7745,9 +7745,15 @@
     return '等待中';
   }
 
+  // 「仅试穿候选」（candidate-only）不算正式试衣：不锁定候选信息，也不阻止重新生成 3 套搭配建议。
+  const CANDIDATE_ONLY_PROPOSAL_ID = 'candidate-only';
+
   function prebuyLocked(set) {
     return Boolean(
-      set && (set.active || set.job?.status === 'running' || (set.looks && set.looks.length > 0)),
+      set &&
+        (set.active ||
+          set.job?.status === 'running' ||
+          (set.looks && set.looks.some((look) => look.proposalId !== CANDIDATE_ONLY_PROPOSAL_ID))),
     );
   }
 
@@ -7847,12 +7853,14 @@
     const looks = set.looks || [];
     for (const look of looks) {
       const proposal = proposals.find((item) => item.id === look.proposalId);
+      const label = proposal?.title
+        || (look.proposalId === CANDIDATE_ONLY_PROPOSAL_ID ? '仅试穿候选' : look.slot);
       const cell = el('div', `ootd-cell is-${look.status}`);
-      cell.append(el('div', 'ootd-cell-label', proposal?.title || look.slot));
+      cell.append(el('div', 'ootd-cell-label', label));
       if (look.url) {
         const img = el('img');
         img.src = thumbUrl(look.url);
-        img.alt = proposal?.title || '试衣结果';
+        img.alt = label;
         img.addEventListener('click', () => openLightbox(look.url));
         cell.append(img);
         cell.append(el('div', 'ootd-cell-status', '已完成'));
@@ -7995,8 +8003,9 @@
     const failedCount = looks.filter((look) => look.status === 'failed' || look.status === 'cancelled').length;
     const looksStatus = $('prebuy-looks-status');
     if (active) looksStatus.textContent = `正在试衣 ${doneCount}/${looks.length}…`;
-    else if (looks.length > 0 && doneCount === looks.length) looksStatus.textContent = `${doneCount} 套试衣已全部完成`;
-    else if (failedCount > 0) looksStatus.textContent = `已完成 ${doneCount}/${looks.length}，${failedCount} 套失败`;
+    else if (looks.length > 0 && doneCount === looks.length) {
+      looksStatus.textContent = proposals.length === 0 ? '试衣已完成' : `${doneCount} 套试衣已全部完成`;
+    } else if (failedCount > 0) looksStatus.textContent = `已完成 ${doneCount}/${looks.length}，${failedCount} 套失败`;
     else looksStatus.textContent = '';
 
     const pendingLooks = proposals.filter((proposal) => {
@@ -8018,6 +8027,32 @@
     else if (failedCount > 0) renderStatus.textContent = `有 ${failedCount} 套未完成，已完成的不会重跑`;
     else if (proposals.length > 0 && prebuyModelChoices().length === 0) renderStatus.textContent = '还没有可用模特，请先在“试衣”页导入模特';
     else renderStatus.textContent = '';
+
+    // 搭配建议因衣柜不足失败后（proposalsError），提供「仅试穿候选」：只传模特姿势/面部细节和候选衣服。
+    const tryCandidateBtn = $('prebuy-try-candidate');
+    if (tryCandidateBtn) {
+      const candidateLook = looks.find((look) => look.proposalId === CANDIDATE_ONLY_PROPOSAL_ID);
+      const canTryCandidate = proposals.length === 0
+        && Boolean(set.proposalsError)
+        && subValid
+        && candidateLook?.status !== 'succeeded'
+        && !active
+        && !prebuyBusy
+        && prebuyModelChoices().length > 0;
+      tryCandidateBtn.hidden = !canTryCandidate;
+      tryCandidateBtn.disabled = !canTryCandidate;
+      tryCandidateBtn.textContent = candidateLook && candidateLook.status !== 'succeeded'
+        ? '重试试穿候选'
+        : '仅试穿候选';
+      const tryCandidateStatus = $('prebuy-try-candidate-status');
+      if (tryCandidateStatus) {
+        if (prebuyBusy && prebuyBusyKind === 'render') tryCandidateStatus.textContent = '正在提交试衣…';
+        else if (active && candidateLook) tryCandidateStatus.textContent = '后台正在生成，切换页面不会中断';
+        else if (proposals.length === 0 && set.proposalsError && subValid && prebuyModelChoices().length === 0) {
+          tryCandidateStatus.textContent = '还没有可用模特，请先在“试衣”页导入模特';
+        } else tryCandidateStatus.textContent = '';
+      }
+    }
   }
 
   function ensurePrebuyPolling() {
@@ -8257,7 +8292,11 @@
         state.prebuySet = await patchPrebuyFields(set.id, draft);
         const response = await apiFetch(`/api/looksets/${encodeURIComponent(set.id)}/proposals`, { method: 'POST' });
         const data = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        if (!response.ok) {
+          // 衣柜不足的 422 会带回带 proposalsError 的最新 set，界面据此显示「仅试穿候选」。
+          if (data.set) state.prebuySet = data.set;
+          throw new Error(data.error || `HTTP ${response.status}`);
+        }
         if (data.budget) {
           state.budget = data.budget;
           renderHeader();
@@ -8333,6 +8372,43 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        if (data.budget) {
+          state.budget = data.budget;
+          renderHeader();
+        }
+        state.prebuySet = data.set;
+      } catch (error) {
+        setFormError('prebuy-error', error instanceof Error ? error.message : String(error));
+      } finally {
+        prebuyBusy = false;
+        prebuyBusyKind = '';
+        renderPrebuy();
+        ensurePrebuyPolling();
+      }
+    });
+  }
+
+  const prebuyTryCandidateBtn = $('prebuy-try-candidate');
+  if (prebuyTryCandidateBtn) {
+    prebuyTryCandidateBtn.addEventListener('click', async () => {
+      const set = state.prebuySet;
+      if (!set || prebuyBusy) return;
+      setFormError('prebuy-error', '');
+      prebuyBusy = true;
+      prebuyBusyKind = 'render';
+      renderPrebuy();
+      try {
+        const response = await apiFetch(`/api/looksets/${encodeURIComponent(set.id)}/render`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            candidateOnly: true,
+            modelId: $('prebuy-model').value || '',
+            poseId: $('prebuy-pose').value || '',
+          }),
         });
         const data = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);

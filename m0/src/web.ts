@@ -137,6 +137,7 @@ import { RUNS_DIR } from './ledger.ts';
 import { describeError } from './http.ts';
 import { LookSetJobConflictError, LookSetJobRegistry, markLookSetJobFatal, type LookSetJobRun } from './lookset-jobs.ts';
 import {
+  CANDIDATE_ONLY_PROPOSAL_ID,
   isLookSetId,
   isOotdPlanSet,
   LookSetStore,
@@ -2707,6 +2708,7 @@ function lookSetPayload(set: LookSet, store: LookSetStore, deps: ServerDeps): Re
     ...(set.poseId ? { poseId: set.poseId } : {}),
     ...(set.recognition ? { recognition: set.recognition } : {}),
     ...(set.savedWardrobe ? { savedWardrobe: savedWardrobePayload(deps, set.savedWardrobe) } : {}),
+    ...(set.proposalsError ? { proposalsError: set.proposalsError } : {}),
     candidateUrl: `/media/lookset/${set.id}/candidate`,
     proposals: set.proposals.map((proposal) => ({
       ...proposal,
@@ -3215,8 +3217,9 @@ async function serveOotdCard(
 // ---------- 买前试搭：候选识别、手动修改、搭配建议 ----------
 
 function prebuyLocked(set: Extract<LookSet, { kind: 'prebuy' }>, deps: ServerDeps): boolean {
+  // 「仅试穿候选」不算正式试衣：之后补充衣柜单品仍可回来重新生成 3 套搭配建议。
   return (
-    set.looks.length > 0 ||
+    set.looks.some((look) => look.proposalId !== CANDIDATE_ONLY_PROPOSAL_ID) ||
     set.job?.status === 'running' ||
     looksetJobsOf(deps).isActive(ownerKeyOf(deps), set.id)
   );
@@ -3324,21 +3327,22 @@ async function handleLookSetPatch(
       if (!models.get(requested)) throw new WebError('请选择一个有效的模特');
       if (poseId && !models.getPose(requested, poseId)) poseId = undefined;
     }
-    modelId = requested || undefined;
-    selectionChanged = true;
+    const nextModelId = requested || undefined;
+    if (nextModelId !== modelId) selectionChanged = true;
+    modelId = nextModelId;
+    if (poseId !== set.poseId) selectionChanged = true;
   }
   if (body.poseId !== undefined) {
     if (typeof body.poseId !== 'string') throw new WebError('poseId 必须是字符串');
     const requested = body.poseId.trim();
+    const nextPoseId = requested || undefined;
     if (requested) {
       const models = requireModels(deps);
       const owner = modelId ? models.get(modelId) : undefined;
       if (!owner || !models.getPose(owner.id, requested)) throw new WebError('这个姿势不属于所选模特');
-      poseId = requested;
-    } else {
-      poseId = undefined;
     }
-    selectionChanged = true;
+    if (nextPoseId !== poseId) selectionChanged = true;
+    poseId = nextPoseId;
   }
 
   if (!candidateChanged && !selectionChanged) {
@@ -3361,6 +3365,8 @@ async function handleLookSetPatch(
       candidate: nextCandidate,
       ...(modelId ? { modelId } : {}),
       ...(poseId ? { poseId } : {}),
+      // 候选或模特/姿势改了，「仅试穿候选」的旧结果就作废，方便按新条件重新试穿。
+      looks: current.looks.filter((look) => look.proposalId !== CANDIDATE_ONLY_PROPOSAL_ID),
     };
   });
   sendJson(res, 200, { set: lookSetPayload(updated, store, deps), budget: budgetOf(deps) });
@@ -3387,13 +3393,29 @@ async function handlePrebuyProposals(res: ServerResponse, setId: string, deps: S
     });
   } catch (error) {
     if (error instanceof PrebuyFeasibilityError) {
-      throw new WebError(error.message, error.status, { missing: error.missing });
+      // 记下失败原因（刷新后仍能提供「仅试穿候选」），并把更新后的 set 随 422 一起返回。
+      const failed = store.update(setId, (current) => {
+        if (current.kind !== 'prebuy') return current;
+        return {
+          ...current,
+          proposalsError: {
+            message: error.message,
+            ...(error.missing.length > 0 ? { missing: error.missing } : {}),
+          },
+        };
+      });
+      throw new WebError(error.message, error.status, {
+        missing: error.missing,
+        set: lookSetPayload(failed, store, deps),
+      });
     }
     throw error;
   }
-  const updated = store.update(setId, (current) =>
-    current.kind === 'prebuy' ? { ...current, proposals: outcome.proposals, looks: [] } : current,
-  );
+  const updated = store.update(setId, (current) => {
+    if (current.kind !== 'prebuy') return current;
+    const { proposalsError: _old, ...rest } = current;
+    return { ...rest, proposals: outcome.proposals, looks: [] };
+  });
   sendJson(res, 200, {
     set: lookSetPayload(updated, store, deps),
     ...(outcome.warning ? { warning: outcome.warning } : {}),
@@ -3588,6 +3610,10 @@ async function handlePrebuyRender(
   deps: ServerDeps,
 ): Promise<void> {
   const body = asObject(await readBody(req));
+  if (body.candidateOnly !== undefined && typeof body.candidateOnly !== 'boolean') {
+    throw new WebError('candidateOnly 必须是布尔值');
+  }
+  const candidateOnly = body.candidateOnly === true;
   const store = lookSetsOf(deps);
   const set = isLookSetId(setId) ? store.get(setId) : undefined;
   if (!set) throw new WebError('搭配集不存在', 404);
@@ -3596,7 +3622,12 @@ async function handlePrebuyRender(
     throw new WebError('这个搭配集正在生成，等它完成后再试', 409);
   }
   if (!isCandidateReady(set.candidate)) throw new WebError('请先选择候选衣服的品类');
-  if (set.proposals.length === 0) throw new WebError('请先生成搭配建议');
+  if (candidateOnly) {
+    if (set.proposals.length > 0) throw new WebError('已有搭配建议，请从搭配建议里选择试衣', 400);
+    if (body.proposalIds !== undefined) throw new WebError('仅试穿候选不需要 proposalIds');
+  } else if (set.proposals.length === 0) {
+    throw new WebError('请先生成搭配建议');
+  }
 
   let proposalIds: string[] | undefined;
   if (body.proposalIds !== undefined) {
@@ -3608,9 +3639,19 @@ async function handlePrebuyRender(
     const unknown = proposalIds.filter((id) => !set.proposals.some((proposal) => proposal.id === id));
     if (unknown.length > 0) throw new WebError(`搭配建议不存在：${unknown.join('、')}`);
   }
-  const selected = set.proposals
-    .slice(0, PREBUY_LOOK_COUNT)
-    .filter((proposal) => !proposalIds || proposalIds.includes(proposal.id));
+  // 「仅试穿候选」：不搭配任何衣柜单品，只把模特姿势/面部细节和候选衣服送去试衣。
+  const candidateOnlyProposal: PrebuyProposal = {
+    id: CANDIDATE_ONLY_PROPOSAL_ID,
+    title: '仅试穿候选',
+    reason: '衣柜暂时凑不出完整搭配，先单独试穿候选衣服。',
+    source: 'candidate',
+    items: [],
+  };
+  const selected = candidateOnly
+    ? [candidateOnlyProposal]
+    : set.proposals
+        .slice(0, PREBUY_LOOK_COUNT)
+        .filter((proposal) => !proposalIds || proposalIds.includes(proposal.id));
 
   const modelId =
     typeof body.modelId === 'string' && body.modelId.trim() ? body.modelId.trim() : set.modelId;
@@ -3630,7 +3671,7 @@ async function handlePrebuyRender(
   // 已成功的套（且图片仍在）绝不重跑；只补缺失/失败的。
   const pending: Array<{ proposal: PrebuyProposal; slot: LookSlot }> = [];
   for (const proposal of selected) {
-    const index = set.proposals.indexOf(proposal);
+    const index = candidateOnly ? 0 : set.proposals.indexOf(proposal);
     const existing = set.looks.find((look) => look.proposalId === proposal.id);
     if (existing?.status === 'succeeded' && store.hasSlot(set.id, existing.slot)) continue;
     pending.push({ proposal, slot: lookSlotForIndex(index) });
@@ -3640,46 +3681,48 @@ async function handlePrebuyRender(
     return;
   }
 
-  // 入队前再次校验衣柜单品、配色、品类规则和完整度；缺失整批阻断，不预留、不调用。
-  const wardrobe = requireWardrobe(deps);
-  const missingItemIds = new Set<string>();
-  const missingVariants: Array<{ itemId: string; variantId: string }> = [];
-  for (const { proposal } of pending) {
-    for (const entry of proposal.items) {
-      const item = wardrobe.get(entry.itemId);
-      if (!item) {
-        missingItemIds.add(entry.itemId);
-        continue;
+  if (!candidateOnly) {
+    // 入队前再次校验衣柜单品、配色、品类规则和完整度；缺失整批阻断，不预留、不调用。
+    const wardrobe = requireWardrobe(deps);
+    const missingItemIds = new Set<string>();
+    const missingVariants: Array<{ itemId: string; variantId: string }> = [];
+    for (const { proposal } of pending) {
+      for (const entry of proposal.items) {
+        const item = wardrobe.get(entry.itemId);
+        if (!item) {
+          missingItemIds.add(entry.itemId);
+          continue;
+        }
+        const variant = findWardrobeVariant(item, entry.variantId);
+        if (!variant || variant.id !== entry.variantId) missingVariants.push(entry);
       }
-      const variant = findWardrobeVariant(item, entry.variantId);
-      if (!variant || variant.id !== entry.variantId) missingVariants.push(entry);
     }
-  }
-  if (missingItemIds.size > 0 || missingVariants.length > 0) {
-    const parts: string[] = [];
-    if (missingItemIds.size > 0) parts.push(`已不在衣柜里：${[...missingItemIds].join('、')}`);
-    if (missingVariants.length > 0) {
-      parts.push(`配色已不存在：${missingVariants.map((entry) => `${entry.itemId}/${entry.variantId}`).join('、')}`);
+    if (missingItemIds.size > 0 || missingVariants.length > 0) {
+      const parts: string[] = [];
+      if (missingItemIds.size > 0) parts.push(`已不在衣柜里：${[...missingItemIds].join('、')}`);
+      if (missingVariants.length > 0) {
+        parts.push(`配色已不存在：${missingVariants.map((entry) => `${entry.itemId}/${entry.variantId}`).join('、')}`);
+      }
+      throw new WebError(`搭配引用的衣柜单品已失效（${parts.join('；')}），请重新生成搭配建议`, 400, {
+        code: 'PREBUY_WARDROBE_MISSING',
+        ...(missingItemIds.size > 0 ? { missingWardrobeIds: [...missingItemIds] } : {}),
+        ...(missingVariants.length > 0 ? { missingWardrobeVariants: missingVariants } : {}),
+      });
     }
-    throw new WebError(`搭配引用的衣柜单品已失效（${parts.join('；')}），请重新生成搭配建议`, 400, {
-      code: 'PREBUY_WARDROBE_MISSING',
-      ...(missingItemIds.size > 0 ? { missingWardrobeIds: [...missingItemIds] } : {}),
-      ...(missingVariants.length > 0 ? { missingWardrobeVariants: missingVariants } : {}),
-    });
-  }
-  for (const { proposal } of pending) {
-    const categories: Category[] = [
-      set.candidate.category as Category,
-      ...proposal.items.map((entry) => wardrobe.get(entry.itemId)!.category),
-    ];
-    let rulesOk = true;
-    try {
-      validateTryonCategories(categories);
-    } catch {
-      rulesOk = false;
-    }
-    if (!rulesOk || !isCompleteOutfit(set.candidate.category as Category, categories)) {
-      throw new WebError('搭配建议已失效，请重新生成搭配建议', 400);
+    for (const { proposal } of pending) {
+      const categories: Category[] = [
+        set.candidate.category as Category,
+        ...proposal.items.map((entry) => wardrobe.get(entry.itemId)!.category),
+      ];
+      let rulesOk = true;
+      try {
+        validateTryonCategories(categories);
+      } catch {
+        rulesOk = false;
+      }
+      if (!rulesOk || !isCompleteOutfit(set.candidate.category as Category, categories)) {
+        throw new WebError('搭配建议已失效，请重新生成搭配建议', 400);
+      }
     }
   }
 
@@ -3695,7 +3738,9 @@ async function handlePrebuyRender(
       ...(poseId ? { poseId } : {}),
       garmentIds: [],
       wardrobeIds: proposal.items.map((entry) => entry.itemId),
-      wardrobeVariants: Object.fromEntries(proposal.items.map((entry) => [entry.itemId, entry.variantId])),
+      ...(proposal.items.length > 0
+        ? { wardrobeVariants: Object.fromEntries(proposal.items.map((entry) => [entry.itemId, entry.variantId])) }
+        : {}),
       upload: {
         subcategory: set.candidate.subcategory,
         preparedFile: candidatePath,
@@ -3723,10 +3768,12 @@ async function handlePrebuyRender(
     for (const look of preparedLooks) {
       byProposal.set(look.proposalId, { proposalId: look.proposalId, slot: look.slot, status: 'waiting' });
     }
-    const looks = current.proposals
-      .slice(0, PREBUY_LOOK_COUNT)
-      .map((proposal) => byProposal.get(proposal.id))
-      .filter((look): look is PrebuyLook => Boolean(look));
+    const looks = candidateOnly
+      ? preparedLooks.map((look) => byProposal.get(look.proposalId)!)
+      : current.proposals
+          .slice(0, PREBUY_LOOK_COUNT)
+          .map((proposal) => byProposal.get(proposal.id))
+          .filter((look): look is PrebuyLook => Boolean(look));
     const { modelId: _oldModel, poseId: _oldPose, ...rest } = current;
     return {
       ...rest,
