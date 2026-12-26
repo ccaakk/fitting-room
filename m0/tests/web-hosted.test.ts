@@ -1542,7 +1542,7 @@ test('history paginates per user and old result images stay reachable past the f
   }
 });
 
-test('hosted history delete removes rows, result dirs and derived OOTD sets per user', async () => {
+test('hosted history delete removes only selected ids per user with OOTD cascade', async () => {
   const ctx = await startHosted();
   try {
     const jpeg = await sharp({ create: { width: 8, height: 8, channels: 3, background: '#abcdef' } }).jpeg().toBuffer();
@@ -1640,34 +1640,74 @@ test('hosted history delete removes rows, result dirs and derived OOTD sets per 
     const boot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
     assert.deepEqual(boot.json.historyCounts, { all: 4, ok: 3, fail: 1 });
 
-    // 别人的记录删不到：单条 404，批量删 0 条。
+    // 别人的记录删不到：单条 404；批量删选中别人的 id 返回 0 条（计数只算自己的）。
     assert.equal((await call(ctx.port, 'DELETE', '/api/history/run-a1', { cookie: bobCookie })).status, 404);
     assert.equal(existsSync(aliceRunDir('run-a1')), true);
-    const bobBulk = await call(
-      ctx.port,
-      'DELETE',
-      `/api/history?person=${encodeURIComponent('苏禾')}`,
-      { cookie: bobCookie },
-    );
+    const bobBulk = await call(ctx.port, 'POST', '/api/history/batch-delete', {
+      cookie: bobCookie,
+      body: { ids: ['run-a2', 'run-a4'] },
+    });
     assert.equal(bobBulk.status, 200);
-    assert.deepEqual(bobBulk.json, { deleted: 0, deletedRunIds: [], counts: { all: 0, ok: 0, fail: 0 } });
-    assert.equal(existsSync(aliceRunDir('run-a1')), true);
-    assert.equal(existsSync(aliceRunDir('run-a3')), true);
+    assert.deepEqual(bobBulk.json, { deleted: 0, deletedRunIds: [], counts: { all: 1, ok: 1, fail: 0 } });
+    assert.equal(existsSync(aliceRunDir('run-a2')), true);
+    assert.equal(existsSync(aliceRunDir('run-a4')), true);
     assert.equal(existsSync(bobRunDir('run-b1')), true);
 
-    // 没有筛选条件不能批量删；非法参数 400；缺 X-FR-Client 403。
-    assert.equal((await call(ctx.port, 'DELETE', '/api/history', { cookie: aliceCookie })).status, 400);
-    assert.equal((await call(ctx.port, 'DELETE', '/api/history?status=unknown', { cookie: aliceCookie })).status, 400);
-    assert.equal((await call(ctx.port, 'DELETE', '/api/history?from=not-a-date', { cookie: aliceCookie })).status, 400);
+    // 批量删除校验：未登录 401；缺 X-FR-Client 403；请求体非法 400；都不删任何东西。
+    assert.equal(
+      (await call(ctx.port, 'POST', '/api/history/batch-delete', { body: { ids: ['run-a2'] } })).status,
+      401,
+    );
+    assert.equal(
+      (
+        await call(ctx.port, 'POST', '/api/history/batch-delete', {
+          cookie: aliceCookie,
+          headers: { 'X-FR-Client': '' },
+          body: { ids: ['run-a2'] },
+        })
+      ).status,
+      403,
+    );
     assert.equal(
       (await call(ctx.port, 'DELETE', '/api/history/run-a1', { cookie: aliceCookie, headers: { 'X-FR-Client': '' } })).status,
       403,
     );
+    for (const options of [
+      { cookie: aliceCookie },
+      { cookie: aliceCookie, body: { ids: [] } },
+      { cookie: aliceCookie, body: { ids: ['  '] } },
+      { cookie: aliceCookie, body: { ids: [1] } },
+      { cookie: aliceCookie, body: { ids: 'x' } },
+      { cookie: aliceCookie, body: { ids: Array.from({ length: 501 }, (_, i) => `id-${i}`) } },
+    ]) {
+      const res = await call(ctx.port, 'POST', '/api/history/batch-delete', options);
+      assert.equal(res.status, 400, JSON.stringify(options).slice(0, 60));
+    }
+    const aliceAfterBad = await call(ctx.port, 'GET', '/api/history', { cookie: aliceCookie });
+    assert.deepEqual(aliceAfterBad.json.counts, { all: 4, ok: 3, fail: 1 });
+    assert.equal(existsSync(aliceRunDir('run-a2')), true);
 
-    // reserved 和 shot 记录不能通过单删接口删掉。
+    // 旧的「按筛选直接删」接口已移除：DELETE /api/history 不再存在。
+    const oldFilterDelete = await call(
+      ctx.port,
+      'DELETE',
+      `/api/history?person=${encodeURIComponent('林一')}`,
+      { cookie: aliceCookie },
+    );
+    assert.equal(oldFilterDelete.status, 404);
+    assert.equal(existsSync(aliceRunDir('run-a1')), true);
+    assert.equal(existsSync(aliceRunDir('run-a4')), true);
+
+    // reserved、shot 与不存在的 id 不能通过单删接口删掉，批量删也会被忽略。
     for (const runId of ['run-res', 'run-shot', 'nope']) {
       assert.equal((await call(ctx.port, 'DELETE', `/api/history/${runId}`, { cookie: aliceCookie })).status, 404, runId);
     }
+    const ineligible = await call(ctx.port, 'POST', '/api/history/batch-delete', {
+      cookie: aliceCookie,
+      body: { ids: ['run-res', 'run-shot', 'nope'] },
+    });
+    assert.equal(ineligible.status, 200);
+    assert.deepEqual(ineligible.json, { deleted: 0, deletedRunIds: [], counts: { all: 4, ok: 3, fail: 1 } });
     assert.equal(existsSync(aliceRunDir('run-res')), true);
     assert.equal(existsSync(aliceRunDir('run-shot')), true);
 
@@ -1702,35 +1742,63 @@ test('hosted history delete removes rows, result dirs and derived OOTD sets per 
     // 别的画册仍保留（这里删的是 run-a1，不影响挂在 run-a2 上的画册）。
     assert.equal(existsSync(ootdSetDir), true);
 
-    // 按模特批量删：只删 alice 命中「林一」的 tryon 非 reserved 行（run-a2、run-a4），画册随 run-a2 一起删。
-    const byPerson = await call(
+    // 按 id 批量删：只删选中的 run-a2，无效/越权以外的 id 忽略，重复 id 去重；
+    // 画册随 run-a2 一起删；person=林一 只决定返回的计数（剩下 run-a4 一条）。
+    const batch = await call(
       ctx.port,
-      'DELETE',
-      `/api/history?person=${encodeURIComponent('林一')}`,
-      { cookie: aliceCookie },
+      'POST',
+      '/api/history/batch-delete?person=' + encodeURIComponent('林一'),
+      { cookie: aliceCookie, body: { ids: ['run-a2', 'run-res', 'run-shot', 'nope', 'run-a2'] } },
     );
-    assert.equal(byPerson.status, 200);
-    assert.equal(byPerson.json.deleted, 2);
-    assert.deepEqual([...byPerson.json.deletedRunIds].sort(), ['run-a2', 'run-a4']);
-    assert.deepEqual(byPerson.json.counts, { all: 0, ok: 0, fail: 0 });
+    assert.equal(batch.status, 200);
+    assert.deepEqual(batch.json, {
+      deleted: 1,
+      deletedRunIds: ['run-a2'],
+      counts: { all: 1, ok: 1, fail: 0 },
+    });
     assert.equal(existsSync(aliceRunDir('run-a2')), false);
-    assert.equal(existsSync(aliceRunDir('run-a4')), false);
+    assert.equal(existsSync(aliceRunDir('run-a4')), true);
     assert.equal(existsSync(aliceRunDir('run-res')), true);
     assert.equal(existsSync(aliceRunDir('run-shot')), true);
     assert.equal(existsSync(bobRunDir('run-b1')), true);
     assert.equal(existsSync(ootdSetDir), false);
     assert.deepEqual((await call(ctx.port, 'GET', '/api/looksets?kind=ootd', { cookie: aliceCookie })).json.sets, []);
 
-    // 按时间范围批量删掉剩下的失败记录 run-a3。
-    const byRange = await call(
+    // 重复删除同一个 id 是幂等的。
+    const retry = await call(ctx.port, 'POST', '/api/history/batch-delete', {
+      cookie: aliceCookie,
+      body: { ids: ['run-a2'] },
+    });
+    assert.equal(retry.status, 200);
+    assert.deepEqual(retry.json, {
+      deleted: 0,
+      deletedRunIds: [],
+      counts: { all: 2, ok: 1, fail: 1 },
+    });
+
+    // 删除集合只来自 ids：URL 筛选（person=林一）与选中记录（run-a3，苏禾）不一致时仍按 ids 删。
+    const mismatched = await call(
       ctx.port,
-      'DELETE',
-      `/api/history?from=${encodeURIComponent('2026-12-01T00:00:00.000Z')}&to=${encodeURIComponent('2026-12-31T23:59:59.999Z')}`,
-      { cookie: aliceCookie },
+      'POST',
+      '/api/history/batch-delete?person=' + encodeURIComponent('林一'),
+      { cookie: aliceCookie, body: { ids: ['run-a3'] } },
     );
-    assert.equal(byRange.status, 200);
-    assert.deepEqual(byRange.json, { deleted: 1, deletedRunIds: ['run-a3'], counts: { all: 0, ok: 0, fail: 0 } });
+    assert.equal(mismatched.status, 200);
+    assert.deepEqual(mismatched.json, {
+      deleted: 1,
+      deletedRunIds: ['run-a3'],
+      counts: { all: 1, ok: 1, fail: 0 },
+    });
     assert.equal(existsSync(aliceRunDir('run-a3')), false);
+
+    // 删掉最后选中的 run-a4。
+    const last = await call(ctx.port, 'POST', '/api/history/batch-delete', {
+      cookie: aliceCookie,
+      body: { ids: ['run-a4'] },
+    });
+    assert.equal(last.status, 200);
+    assert.deepEqual(last.json, { deleted: 1, deletedRunIds: ['run-a4'], counts: { all: 0, ok: 0, fail: 0 } });
+    assert.equal(existsSync(aliceRunDir('run-a4')), false);
     const afterAll = await call(ctx.port, 'GET', '/api/history', { cookie: aliceCookie });
     assert.deepEqual(afterAll.json.items, []);
     assert.deepEqual(afterAll.json.counts, { all: 0, ok: 0, fail: 0 });

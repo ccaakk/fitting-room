@@ -293,7 +293,15 @@
               <input type="date" id="history-to" />
             </label>
             <button type="button" id="history-reset" class="ghost small" hidden>清除筛选</button>
-            <button type="button" id="history-batch-delete" class="ghost small danger" disabled>删除筛选结果</button>
+            <button type="button" id="history-batch-toggle" class="ghost small" aria-pressed="false">批量管理</button>
+          </div>
+          <div id="history-batch-bar" class="batch-bar" hidden>
+            <label class="batch-select-all">
+              <input type="checkbox" id="history-batch-select-all" />
+              全选已加载
+            </label>
+            <span class="muted" id="history-batch-count">已选 0 条</span>
+            <button type="button" id="history-batch-delete" class="ghost small danger" disabled>删除选中</button>
           </div>
           <div class="chips" id="history-filters" role="group" aria-label="按状态筛选历史"></div>
           <div id="history-error" class="error" role="alert" hidden></div>

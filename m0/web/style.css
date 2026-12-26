@@ -1234,10 +1234,25 @@ button.primary:disabled {
 }
 
 .history-item {
+  position: relative;
   border: 1px solid var(--line);
   border-radius: 4px;
   overflow: hidden;
   background: var(--card);
+}
+
+.history-item.batch-mode {
+  cursor: pointer;
+  user-select: none;
+}
+
+.history-item.batch-mode img {
+  cursor: pointer;
+}
+
+.history-item.batch-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent) inset;
 }
 
 .history-item img {
@@ -1902,7 +1917,8 @@ button.primary.small {
   accent-color: var(--accent);
 }
 
-#wardrobe-batch-toggle.active {
+#wardrobe-batch-toggle.active,
+#history-batch-toggle.active {
   border-color: var(--accent);
   color: var(--accent);
   background: var(--accent-soft);

@@ -108,6 +108,9 @@
     historyPerson: '',
     historyFrom: '',
     historyTo: '',
+    /** 历史批量管理模式的独立选择（runId），和衣柜 batchIds 分开；只覆盖已加载的条目。 */
+    historyBatchMode: false,
+    historyBatchIds: new Set(),
     busy: false,
     /** 试衣后台任务（来自 bootstrap / 轮询）：每个用户最新一个。 */
     tryonJobs: [],
@@ -6135,6 +6138,7 @@
     const submit = $('model-import-submit');
     submit.disabled = true;
     submit.textContent = '正在校验全身照…';
+    let data;
     try {
       const studio = $('model-studio').checked;
       const preservePrompt = preservePromptInput ? preservePromptInput.value.trim() : '';
@@ -6145,8 +6149,19 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, dataUrl, studio, preservePrompt }),
       });
-      const data = await response.json().catch(() => ({}));
+      data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `保存失败 HTTP ${response.status}`);
+    } catch (error) {
+      modelImportError.textContent = error instanceof Error ? error.message : String(error);
+      modelImportError.hidden = false;
+      return;
+    } finally {
+      submit.disabled = false;
+      submit.textContent = '保存到我的模特';
+    }
+    // 保存成功后的界面切换独立处理：导入弹窗随即关闭，这里出错要显示在页面顶部，
+    // 写进已经隐藏的 modelImportError 会让失败悄无声息（如姿势弹窗没打开、也没提交生成任务）。
+    try {
       if (data.budget) {
         state.budget = data.budget;
         renderHeader();
@@ -6163,11 +6178,7 @@
         openPoseModal({ selectAll: true, autoStart: true });
       }
     } catch (error) {
-      modelImportError.textContent = error instanceof Error ? error.message : String(error);
-      modelImportError.hidden = false;
-    } finally {
-      submit.disabled = false;
-      submit.textContent = '保存到我的模特';
+      showError(error instanceof Error ? error.message : String(error));
     }
   });
 
@@ -6317,9 +6328,9 @@
     const matchesAction = Boolean(action && normalizePoseActionText(poseCustomInput.value) === action.prompt);
     if (poseCustomSource) {
       poseCustomSource.hidden = !matchesAction;
-      const propText = action.props?.length ? `（道具：${action.props.join('、')}）` : '';
+      // action 为空时 matchesAction 必为 false，道具串只能在这里求值，不能提前取 action.props。
       poseCustomSource.textContent = matchesAction
-        ? `已填入照片识别的动作：${action.label}${propText}，${action.referenceImage ? '生成时会参考照片中的姿势、表情和道具，改动文字后只按文字生成' : '可修改'}`
+        ? `已填入照片识别的动作：${action.label}${action.props?.length ? `（道具：${action.props.join('、')}）` : ''}，${action.referenceImage ? '生成时会参考照片中的姿势、表情和道具，改动文字后只按文字生成' : '可修改'}`
         : '';
     }
   }
@@ -8534,6 +8545,7 @@
 
   // ---------- 历史结果 ----------
 
+  const historyBatchToggleBtn = $('history-batch-toggle');
   const historyBatchDeleteBtn = $('history-batch-delete');
   /** 正在提交单条删除的 runId（按钮禁用防重复点击）与批量删除锁。 */
   const historyDeleting = new Set();
@@ -8541,6 +8553,34 @@
 
   function historyStatusOf(item) {
     return item.status === 'succeeded' ? 'ok' : 'fail';
+  }
+
+  /** 当前状态筛选下已加载的历史条目：渲染、全选、批量删除共用同一份口径。 */
+  function visibleHistoryItems() {
+    return state.history.filter(
+      (item) => state.historyFilter === 'all' || historyStatusOf(item) === state.historyFilter,
+    );
+  }
+
+  /** 剔除已不在已加载列表里的选中项（筛选重载或刷新后）。 */
+  function pruneHistorySelection() {
+    if (state.historyBatchIds.size === 0) return;
+    const loaded = new Set(state.history.map((item) => item.runId));
+    for (const id of [...state.historyBatchIds]) {
+      if (!loaded.has(id)) state.historyBatchIds.delete(id);
+    }
+  }
+
+  function clearHistorySelection() {
+    if (state.historyBatchIds.size > 0) state.historyBatchIds.clear();
+  }
+
+  function toggleHistorySelection(runId) {
+    if (historyBulkBusy) return;
+    if (state.historyBatchIds.has(runId)) state.historyBatchIds.delete(runId);
+    else state.historyBatchIds.add(runId);
+    setHistoryError('');
+    renderHistory();
   }
 
   function renderHistoryFilters() {
@@ -8561,17 +8601,20 @@
         if (state.historyFilter === key) return;
         state.historyFilter = key;
         // 状态筛选在服务端生效，切换后重新拉第一页，避免只过滤已加载的那页。
+        clearHistorySelection();
         renderHistoryFilters();
         syncHistoryToolbar();
         void loadHistory();
       });
       historyFiltersEl.append(chip);
     }
-    syncHistoryDeleteButton();
   }
 
   function renderHistory() {
+    const listState = captureListState(historyEl);
+    pruneHistorySelection();
     renderHistoryFilters();
+    renderHistoryBatchBar();
     const more = $('history-more');
     if (more) more.hidden = !state.historyHasMore;
     historyEl.textContent = '';
@@ -8585,28 +8628,56 @@
       );
       return;
     }
-    const items = state.history.filter((item) => state.historyFilter === 'all' || historyStatusOf(item) === state.historyFilter);
+    const items = visibleHistoryItems();
     if (items.length === 0) {
       historyEl.append(el('p', 'history-empty', '没有符合筛选条件的记录。'));
       return;
     }
+    const batch = state.historyBatchMode;
     for (const item of items) {
       const card = el('div', 'history-item');
+      if (batch) {
+        // 批量管理：整卡切换选中，单条操作（放大、下载、一套多拍、删除）不渲染。
+        card.classList.add('batch-mode');
+        const selected = state.historyBatchIds.has(item.runId);
+        card.classList.toggle('batch-selected', selected);
+        const check = document.createElement('input');
+        check.type = 'checkbox';
+        check.className = 'batch-check';
+        check.checked = selected;
+        check.disabled = historyBulkBusy;
+        check.dataset.focusKey = `history-batch:${item.runId}`;
+        check.setAttribute('aria-label', `选择 ${item.caseId || item.runId}`);
+        check.addEventListener('click', (event) => event.stopPropagation());
+        check.addEventListener('change', () => {
+          if (historyBulkBusy) {
+            renderHistory();
+            return;
+          }
+          if (check.checked) state.historyBatchIds.add(item.runId);
+          else state.historyBatchIds.delete(item.runId);
+          setHistoryError('');
+          renderHistory();
+        });
+        card.append(check);
+      }
       if (item.resultUrl) {
         const img = el('img');
         img.src = thumbUrl(item.resultUrl);
         img.alt = item.caseId;
         img.loading = 'lazy';
-        img.tabIndex = 0;
-        img.setAttribute('role', 'button');
-        img.setAttribute('aria-label', `放大查看 ${item.caseId}`);
-        img.addEventListener('click', () => openLightbox(item.resultUrl));
-        img.addEventListener('keydown', (event) => {
-          if (event.key === 'Enter' || event.key === ' ') {
-            event.preventDefault();
-            openLightbox(item.resultUrl);
-          }
-        });
+        if (!batch) {
+          img.tabIndex = 0;
+          img.setAttribute('role', 'button');
+          img.setAttribute('aria-label', `放大查看 ${item.caseId}`);
+          img.addEventListener('click', () => openLightbox(item.resultUrl));
+          img.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              openLightbox(item.resultUrl);
+            }
+          });
+        }
         card.append(img);
       }
       const meta = el('div', 'history-meta');
@@ -8625,7 +8696,7 @@
         errLine.title = text;
         meta.append(errLine);
       }
-      if (item.resultUrl) {
+      if (item.resultUrl && !batch) {
         const download = el('a', 'history-download', '下载原图');
         download.href = item.downloadUrl ?? `${item.resultUrl}?download=1`;
         download.setAttribute('download', '');
@@ -8641,20 +8712,27 @@
           meta.append(ootdBtn);
         }
       }
-      const deleteBtn = el('button', 'history-delete', '删除');
-      deleteBtn.type = 'button';
-      deleteBtn.title = '删除这条历史记录（结果图和多拍画册也会一起删除）';
-      deleteBtn.disabled = historyDeleting.has(item.runId);
-      deleteBtn.addEventListener('click', () => {
-        void deleteHistoryItem(item);
-      });
-      meta.append(deleteBtn);
+      if (!batch) {
+        const deleteBtn = el('button', 'history-delete', '删除');
+        deleteBtn.type = 'button';
+        deleteBtn.title = '删除这条历史记录（结果图和多拍画册也会一起删除）';
+        deleteBtn.disabled = historyDeleting.has(item.runId);
+        deleteBtn.addEventListener('click', () => {
+          void deleteHistoryItem(item);
+        });
+        meta.append(deleteBtn);
+      }
       card.append(meta);
+      if (batch) {
+        card.addEventListener('click', () => toggleHistorySelection(item.runId));
+      }
       historyEl.append(card);
     }
+    restoreListState(historyEl, listState);
   }
 
   const HISTORY_PAGE_SIZE = 20;
+  const HISTORY_BATCH_DELETE_MAX = 500;
   let historySeq = 0;
   let historySearchTimer;
 
@@ -8674,10 +8752,9 @@
   function syncHistoryToolbar() {
     const reset = $('history-reset');
     if (reset) reset.hidden = !hasHistoryFilter();
-    syncHistoryDeleteButton();
   }
 
-  /** 把当前筛选（模特/日期/状态）写进查询参数；status 只在拉列表或批量删时带上。 */
+  /** 把当前筛选（模特/日期/状态）写进查询参数；status 只在拉列表时带上，删除接口的筛选只决定返回的 counts。 */
   function appendHistoryFilterParams(params, withStatus) {
     if (state.historyPerson) params.set('person', state.historyPerson);
     const from = historyDateToIso(state.historyFrom, false);
@@ -8691,35 +8768,30 @@
     return params;
   }
 
-  /** 当前筛选（含成功/失败）命中的记录数：来自服务端总数，与批量删除/按钮条数一致。 */
-  function historyMatchCount() {
-    const counts = state.historyCounts ?? { all: 0, ok: 0, fail: 0 };
-    if (state.historyFilter === 'ok') return counts.ok;
-    if (state.historyFilter === 'fail') return counts.fail;
-    return counts.all;
-  }
-
-  /** 批量删除按钮：没设筛选条件时禁用；有筛选时显示命中的条数。 */
-  function syncHistoryDeleteButton() {
-    const btn = historyBatchDeleteBtn;
-    if (!btn) return;
-    const filtered = hasHistoryFilter();
-    const count = historyMatchCount();
-    btn.disabled = historyBulkBusy || !filtered || count <= 0;
-    btn.textContent = filtered ? `删除筛选结果（${count}）` : '删除筛选结果';
-    btn.title = filtered ? '删除当前筛选条件下的全部历史记录' : '先按模特、日期或成功/失败筛选，再批量删除';
-  }
-
-  /** 批量删除确认文案里的筛选范围。 */
-  function historyFilterSummary() {
-    const parts = [];
-    if (state.historyPerson) parts.push(`模特含“${state.historyPerson}”`);
-    if (state.historyFrom || state.historyTo) {
-      parts.push(`时间 ${state.historyFrom || '最早'} 至 ${state.historyTo || '今天'}`);
+  /** 历史批量管理条：批量模式下显示；全选只作用于当前筛选下已加载的条目。 */
+  function renderHistoryBatchBar() {
+    const bar = $('history-batch-bar');
+    const toggle = historyBatchToggleBtn;
+    if (bar) bar.hidden = !state.historyBatchMode;
+    if (toggle) {
+      toggle.textContent = state.historyBatchMode ? '退出批量' : '批量管理';
+      toggle.classList.toggle('active', state.historyBatchMode);
+      toggle.setAttribute('aria-pressed', String(state.historyBatchMode));
+      toggle.disabled = historyBulkBusy;
     }
-    if (state.historyFilter === 'ok') parts.push('仅成功');
-    else if (state.historyFilter === 'fail') parts.push('仅失败');
-    return parts.join('、');
+    const selectAll = $('history-batch-select-all');
+    const countEl = $('history-batch-count');
+    const deleteBtn = historyBatchDeleteBtn;
+    if (!selectAll || !countEl || !deleteBtn) return;
+    const visible = visibleHistoryItems();
+    const selectedVisible = visible.filter((item) => state.historyBatchIds.has(item.runId)).length;
+    selectAll.disabled = historyBulkBusy || visible.length === 0;
+    selectAll.checked = visible.length > 0 && selectedVisible === visible.length;
+    selectAll.indeterminate = selectedVisible > 0 && selectedVisible < visible.length;
+    const count = state.historyBatchIds.size;
+    countEl.textContent = `已选 ${count} 条`;
+    deleteBtn.disabled = historyBulkBusy || count === 0;
+    deleteBtn.textContent = count > 0 ? `删除选中（${count}）` : '删除选中';
   }
 
   function setHistoryError(message) {
@@ -8783,31 +8855,48 @@
     }
   }
 
-  /** 按当前筛选条件批量删除全部命中的历史结果（服务端跨分页删除）。 */
-  async function deleteHistoryMatching() {
-    if (historyBulkBusy || !hasHistoryFilter()) return;
-    const count = historyMatchCount();
-    if (count <= 0) return;
-    const summary = historyFilterSummary();
-    if (!window.confirm(`确定删除${summary ? `${summary}的 ` : ''}${count} 条历史记录？\n结果图和相关文件、以及由它们生成的多拍画册都会一起从本机删除，删除后不可恢复。`)) return;
+  /** 批量删除勾选的历史结果：只删选中的 runId，URL 上的筛选只用于返回当前筛选的计数。 */
+  async function deleteHistorySelected() {
+    if (historyBulkBusy) return;
+    const visibleIds = new Set(visibleHistoryItems().map((item) => item.runId));
+    const ids = [...state.historyBatchIds].filter((id) => visibleIds.has(id));
+    if (ids.length === 0) return;
+    if (ids.length > HISTORY_BATCH_DELETE_MAX) {
+      setHistoryError(`一次最多删除 ${HISTORY_BATCH_DELETE_MAX} 条历史记录，请减少选择。`);
+      return;
+    }
+    if (
+      !window.confirm(
+        `确定删除选中的 ${ids.length} 条历史记录？\n结果图和相关文件、以及由它们生成的多拍画册都会一起从本机删除，删除后不可恢复。`,
+      )
+    ) {
+      return;
+    }
     historyBulkBusy = true;
     setHistoryError('');
-    syncHistoryDeleteButton();
+    renderHistory();
     try {
-      const params = appendHistoryFilterParams(new URLSearchParams(), true);
-      const response = await apiFetch(`/api/history?${params.toString()}`, { method: 'DELETE' });
+      const query = appendHistoryFilterParams(new URLSearchParams(), false).toString();
+      const response = await apiFetch(`/api/history/batch-delete${query ? `?${query}` : ''}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids }),
+      });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `删除失败 HTTP ${response.status}`);
-      state.historyCounts = normalizeHistoryCounts(data.counts);
-      await loadHistory();
       const deletedRunIds = Array.isArray(data.deletedRunIds) ? data.deletedRunIds : [];
-      releaseResultFromDeletedRuns(deletedRunIds);
-      if (srStatus) srStatus.textContent = `已删除 ${Number(data.deleted) || 0} 条历史记录。`;
+      state.historyBatchIds.clear();
+      applyHistoryRemoval(deletedRunIds, data.counts);
+      if (srStatus) srStatus.textContent = `已删除 ${deletedRunIds.length} 条历史记录。`;
+      if (deletedRunIds.length < ids.length) {
+        setHistoryError('部分选中的记录已经不存在，列表已刷新。');
+        void loadHistory();
+      }
     } catch (error) {
       setHistoryError(`删除失败：${error instanceof Error ? error.message : String(error)}`);
     } finally {
       historyBulkBusy = false;
-      syncHistoryDeleteButton();
+      renderHistory();
     }
   }
 
@@ -8823,6 +8912,7 @@
 
   /** 分页加载历史：append=false 重新拉第一页，否则用末条 (startedAt, runId) 作游标。 */
   async function loadHistory(append = false) {
+    if (!append) clearHistorySelection();
     const seq = ++historySeq;
     const params = new URLSearchParams();
     params.set('limit', String(HISTORY_PAGE_SIZE));
@@ -8883,6 +8973,7 @@
         void loadHistory();
         return;
       }
+      clearHistorySelection();
       state.history = Array.isArray(data.history) ? data.history : [];
       state.historyHasMore = Boolean(data.historyHasMore);
       state.historyCounts = normalizeHistoryCounts(data.historyCounts);
@@ -8918,9 +9009,37 @@
     });
   }
 
+  if (historyBatchToggleBtn) {
+    historyBatchToggleBtn.addEventListener('click', () => {
+      if (historyBulkBusy) return;
+      state.historyBatchMode = !state.historyBatchMode;
+      state.historyBatchIds.clear();
+      setHistoryError('');
+      renderHistory();
+    });
+  }
+
+  const historyBatchSelectAllEl = $('history-batch-select-all');
+  if (historyBatchSelectAllEl) {
+    historyBatchSelectAllEl.addEventListener('change', (event) => {
+      if (historyBulkBusy) {
+        renderHistory();
+        return;
+      }
+      const visible = visibleHistoryItems();
+      if (event.target.checked) {
+        for (const item of visible) state.historyBatchIds.add(item.runId);
+      } else {
+        for (const item of visible) state.historyBatchIds.delete(item.runId);
+      }
+      setHistoryError('');
+      renderHistory();
+    });
+  }
+
   if (historyBatchDeleteBtn) {
     historyBatchDeleteBtn.addEventListener('click', () => {
-      void deleteHistoryMatching();
+      void deleteHistorySelected();
     });
   }
 
@@ -8932,6 +9051,7 @@
       syncHistoryToolbar();
       clearTimeout(historySearchTimer);
       historySearchTimer = setTimeout(() => {
+        clearHistorySelection();
         void loadHistory();
       }, 250);
     });
@@ -8951,6 +9071,7 @@
         syncHistoryToolbar();
         return;
       }
+      clearHistorySelection();
       syncHistoryToolbar();
       void loadHistory();
     });
@@ -8967,6 +9088,7 @@
         const input = $(id);
         if (input) input.value = '';
       }
+      clearHistorySelection();
       syncHistoryToolbar();
       void loadHistory();
     });

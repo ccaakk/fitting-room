@@ -1877,7 +1877,7 @@ test('preview server paginates history with keyset cursor and validates params',
   }
 });
 
-test('preview server deletes history single and by filter with OOTD cascade (local mode)', async () => {
+test('preview server deletes history single and selected batch by ids with OOTD cascade (local mode)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'fr-history-delete-'));
   const runsDir = join(dir, 'runs');
   const setsDir = join(dir, 'sets');
@@ -2010,26 +2010,44 @@ test('preview server deletes history single and by filter with OOTD cascade (loc
     assert.deepEqual(afterSingle.json.items.map((item: { runId: string }) => item.runId), ['hist-c', 'hist-a']);
     assert.deepEqual(afterSingle.json.counts, { all: 2, ok: 1, fail: 1 });
 
-    // 批量删除必须带至少一个筛选条件；非法参数 400。
-    for (const query of [
-      '',
-      'status=unknown',
-      'from=not-a-date',
-      `from=${encodeURIComponent('2026-12-23T00:00:00.000Z')}&to=${encodeURIComponent('2026-12-22T00:00:00.000Z')}`,
+    // 批量删除请求体校验：空 body、非数组、空数组、非字符串、空白 id、超过上限都 400，且不删任何东西。
+    const badBatch = await jsonRequest(port, 'POST', '/api/history/batch-delete');
+    assert.equal(badBatch.status, 400);
+    for (const body of [
+      { ids: 'x' },
+      { ids: [] },
+      { ids: ['  '] },
+      { ids: [1] },
+      { ids: Array.from({ length: 501 }, (_, i) => `id-${i}`) },
     ]) {
-      const bad = await jsonRequest(port, 'DELETE', `/api/history${query ? `?${query}` : ''}`);
-      assert.equal(bad.status, 400, query);
+      const bad = await jsonRequest(port, 'POST', '/api/history/batch-delete', body);
+      assert.equal(bad.status, 400, JSON.stringify(body).slice(0, 40));
     }
+    assert.equal(existsSync(runDir('hist-a')), true);
+    assert.equal(existsSync(runDir('hist-c')), true);
     assert.equal(refreshCount, 1);
 
-    // 按模特批量删：只删 hist-a；reserved 和 shot 行仍在。
-    const byPerson = await jsonRequest(
+    // 旧的「按筛选直接删」接口已移除：DELETE /api/history 不再存在，什么也不删。
+    const oldFilterDelete = await jsonRequest(
       port,
       'DELETE',
       `/api/history?person=${encodeURIComponent('林一')}`,
     );
-    assert.equal(byPerson.status, 200);
-    assert.deepEqual(byPerson.json, {
+    assert.equal(oldFilterDelete.status, 404);
+    assert.equal(existsSync(runDir('hist-a')), true);
+    assert.equal(existsSync(runDir('hist-c')), true);
+    assert.equal(refreshCount, 1);
+
+    // 按 id 批量删：只删选中的合法 id；未知、reserved、shot 的 id 被忽略，重复 id 去重。
+    // URL 上的 person 只决定返回的计数（林一名下只剩 0 条）。
+    const batch = await jsonRequest(
+      port,
+      'POST',
+      `/api/history/batch-delete?person=${encodeURIComponent('林一')}`,
+      { ids: ['hist-a', 'nope', 'hist-res', 'hist-shot', 'hist-a'] },
+    );
+    assert.equal(batch.status, 200);
+    assert.deepEqual(batch.json, {
       deleted: 1,
       deletedRunIds: ['hist-a'],
       counts: { all: 0, ok: 0, fail: 0 },
@@ -2040,29 +2058,45 @@ test('preview server deletes history single and by filter with OOTD cascade (loc
     assert.equal(refreshCount, 2);
     assert.equal(lookSets.get(ootdC.id)?.id, ootdC.id);
 
-    // 按状态批量删：hist-c 是唯一失败记录，它的 OOTD 画册一并删除。
-    const byStatus = await jsonRequest(port, 'DELETE', '/api/history?status=failed');
-    assert.equal(byStatus.status, 200);
-    assert.deepEqual(byStatus.json, {
+    // 重复删除同一个 id 是幂等的：删不到东西，也不刷新报告。
+    const retry = await jsonRequest(
+      port,
+      'POST',
+      `/api/history/batch-delete?person=${encodeURIComponent('林一')}`,
+      { ids: ['hist-a'] },
+    );
+    assert.equal(retry.status, 200);
+    assert.deepEqual(retry.json, {
+      deleted: 0,
+      deletedRunIds: [],
+      counts: { all: 0, ok: 0, fail: 0 },
+    });
+    assert.equal(refreshCount, 2);
+
+    // 删除集合只来自 ids：URL 上的筛选（person=林一）和不匹配筛选的选中记录（hist-d，苏禾）不一致时，仍按 ids 删。
+    seedRun(makeRecord('hist-d', '2026-10-05T00:00:00.000Z', { personName: '苏禾' }));
+    const mismatched = await jsonRequest(
+      port,
+      'POST',
+      `/api/history/batch-delete?person=${encodeURIComponent('林一')}`,
+      { ids: ['hist-d'] },
+    );
+    assert.equal(mismatched.status, 200);
+    assert.deepEqual(mismatched.json.deletedRunIds, ['hist-d']);
+    assert.equal(existsSync(runDir('hist-d')), false);
+    assert.equal(refreshCount, 3);
+
+    // 选中 hist-c（唯一失败记录）：目录和它的 OOTD 画册一并删除。
+    const cascade = await jsonRequest(port, 'POST', '/api/history/batch-delete', { ids: ['hist-c'] });
+    assert.equal(cascade.status, 200);
+    assert.deepEqual(cascade.json, {
       deleted: 1,
       deletedRunIds: ['hist-c'],
       counts: { all: 0, ok: 0, fail: 0 },
     });
     assert.equal(existsSync(runDir('hist-c')), false);
     assert.equal(lookSets.get(ootdC.id), undefined);
-    assert.equal(refreshCount, 3);
-
-    // 按时间范围批量删。
-    seedRun(makeRecord('hist-d', '2026-10-05T00:00:00.000Z', { personName: '苏禾' }));
-    const byRange = await jsonRequest(
-      port,
-      'DELETE',
-      `/api/history?from=${encodeURIComponent('2026-10-01T00:00:00.000Z')}&to=${encodeURIComponent('2026-10-31T23:59:59.999Z')}`,
-    );
-    assert.equal(byRange.status, 200);
-    assert.deepEqual(byRange.json.deletedRunIds, ['hist-d']);
-    assert.deepEqual(byRange.json.counts, { all: 0, ok: 0, fail: 0 });
-    assert.equal(existsSync(runDir('hist-d')), false);
+    assert.equal(existsSync(join(setsDir, ootdC.id)), false);
     assert.equal(refreshCount, 4);
 
     // 删除后 bootstrap / 历史列表看不到任何已删记录；reserved 与 shot 记录仍未受影响。

@@ -1794,13 +1794,9 @@ interface HistoryCounts {
   fail: number;
 }
 
-/** 删除历史结果的范围：runIds 为单条删除；其余字段与列表筛选一致（批量删除）。 */
+/** 删除历史结果的范围：只删 runIds 指定的记录，筛选条件不参与决定删除集合。 */
 interface HistoryDeleteScope {
-  runIds?: string[];
-  person?: string;
-  from?: string;
-  to?: string;
-  status?: 'succeeded' | 'failed';
+  runIds: string[];
 }
 
 /** 模特关键词是否命中；本地模式读文件没有 SQL LIKE，这里做同样的模糊匹配。 */
@@ -1897,23 +1893,16 @@ function removeRunDir(runsRoot: string, runId: string): boolean {
 
 /**
  * 本地模式（未注入 deleteRuns）删历史结果：runs/ 下每个目录就是一条记录，
- * 按历史可见性与筛选条件挑出目录删掉，再刷新 report.md。
+ * 只删 runIds 指定、且属于历史可见范围（试衣、非进行中）的目录，再刷新 report.md。
  */
 function deleteLocalHistoryRuns(deps: ServerDeps, scope: HistoryDeleteScope): string[] {
   const records = deps.listRuns ? deps.listRuns({}) : loadRunRecords();
-  const query: HistoryQuery = {
-    limit: 0,
-    person: scope.person,
-    from: scope.from,
-    to: scope.to,
-    status: scope.status,
-  };
-  const idSet = scope.runIds ? new Set(scope.runIds) : undefined;
+  const idSet = new Set(scope.runIds);
   const runsRoot = resolve(deps.runsDir ?? RUNS_DIR);
   const deleted: string[] = [];
   for (const record of records) {
-    if (!historyMatches(record, query)) continue;
-    if (idSet && !idSet.has(record.runId)) continue;
+    if (!idSet.has(record.runId)) continue;
+    if (!historyMatches(record, { limit: 0 })) continue;
     if (removeRunDir(runsRoot, record.runId)) deleted.push(record.runId);
   }
   if (deleted.length > 0) (deps.refreshReport ?? writeReport)();
@@ -1965,18 +1954,39 @@ function handleHistoryDelete(res: ServerResponse, runId: string, url: URL, deps:
   sendJson(res, 200, { ok: true, counts });
 }
 
-/** 按筛选条件批量删除历史结果；必须至少有一个筛选条件（模特/时间/成功失败）。 */
-function handleHistoryDeleteMatching(res: ServerResponse, url: URL, deps: ServerDeps): void {
-  const filter = parseHistoryQuery(url);
-  if (!filter.person && !filter.from && !filter.to && !filter.status) {
-    throw new WebError('请先设置筛选条件（模特、时间或成功/失败）再批量删除');
+const HISTORY_BATCH_DELETE_MAX = 500;
+
+/** 批量删除历史的请求体：{ ids: string[] }。仿衣柜批量删除：非空、去重、上限 500。 */
+function parseHistoryBatchDelete(body: unknown): string[] {
+  const root = asObject(body);
+  const raw = root.ids;
+  if (!Array.isArray(raw) || raw.length === 0) throw new WebError('请选择要删除的历史记录');
+  const ids: string[] = [];
+  for (const value of raw) {
+    if (typeof value !== 'string' || !value.trim()) throw new WebError('历史记录 id 必须是非空字符串');
+    const id = value.trim();
+    if (!ids.includes(id)) ids.push(id);
   }
-  const deletedRunIds = deleteHistoryRuns(deps, {
-    person: filter.person,
-    from: filter.from,
-    to: filter.to,
-    status: filter.status,
-  });
+  if (ids.length > HISTORY_BATCH_DELETE_MAX) {
+    throw new WebError(`一次最多删除 ${HISTORY_BATCH_DELETE_MAX} 条历史记录`);
+  }
+  return ids;
+}
+
+/**
+ * 按 id 批量删除历史结果：删除集合只来自请求体 ids。
+ * URL 上的 person/from/to 只决定返回的 counts（与单条删除一致）；不存在的、越权的、
+ * 非试衣或进行中的 id 一律忽略（幂等，与衣柜批量删除一致）。
+ */
+async function handleHistoryBatchDelete(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  deps: ServerDeps,
+): Promise<void> {
+  const ids = parseHistoryBatchDelete(await readBody(req));
+  const filter = parseHistoryQuery(url);
+  const deletedRunIds = deleteHistoryRuns(deps, { runIds: ids });
   const counts = historyCounts(deps, { limit: 0, person: filter.person, from: filter.from, to: filter.to });
   sendJson(res, 200, { deleted: deletedRunIds.length, deletedRunIds, counts });
 }
@@ -4586,10 +4596,6 @@ function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
         kind: 'tryon',
         excludeReserved: true,
         runIds: scope.runIds,
-        person: scope.person,
-        from: scope.from,
-        to: scope.to,
-        status: scope.status,
       });
       for (const id of ids) removeRunDir(paths.runsDir, id);
       return ids;
@@ -5120,10 +5126,10 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
       sendJson(res, 200, { items: page.items, hasMore: page.hasMore, counts: page.counts });
       return;
     }
-    if (req.method === 'DELETE') {
-      handleHistoryDeleteMatching(res, url, deps);
-      return;
-    }
+  }
+  if (req.method === 'POST' && path === '/api/history/batch-delete') {
+    await handleHistoryBatchDelete(req, res, url, deps);
+    return;
   }
   const historyDeleteMatch = /^\/api\/history\/([^/]+)$/.exec(path);
   if (historyDeleteMatch && req.method === 'DELETE') {
