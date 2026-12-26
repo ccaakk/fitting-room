@@ -4825,6 +4825,119 @@ html.overlay-open body {
   text-align: center;
 }
 
+.prebuy-candidates-field {
+  min-width: 0;
+  margin: 14px 0 0;
+  padding: 0;
+  border: 0;
+}
+
+.prebuy-candidates-field legend {
+  padding: 0;
+  margin: 0 0 4px;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.prebuy-candidates-hint {
+  margin: 0 0 10px;
+}
+
+.prebuy-candidates {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(116px, 1fr));
+  gap: 10px;
+}
+
+.prebuy-candidate-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--well);
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+
+.prebuy-candidate-card:hover {
+  border-color: var(--line-strong);
+}
+
+.prebuy-candidate-card:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.prebuy-candidate-card.is-selected {
+  border-color: var(--accent);
+  background: var(--card);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.prebuy-candidate-card.is-disabled {
+  cursor: not-allowed;
+  opacity: 0.72;
+}
+
+.prebuy-candidate-card input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.prebuy-candidate-thumb {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  aspect-ratio: 3 / 4;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--paper-deep);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.prebuy-candidate-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.prebuy-candidate-name {
+  color: var(--ink-soft);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.prebuy-candidate-badge {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 10px;
+  line-height: 1.6;
+}
+
+.prebuy-candidates-note {
+  margin: 8px 0 0;
+}
+
+.prebuy-candidates-note.is-warn {
+  color: var(--accent);
+}
+
 .prebuy-summary {
   display: grid;
   grid-template-columns: 160px minmax(0, 1fr);

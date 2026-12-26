@@ -47,6 +47,8 @@ import { findSubcategory, GARMENT_TAXONOMY } from './wardrobe.ts';
 export const MAX_VISION_ITEMS = 10;
 /** 识别出的颜色最多保留的字符数（和衣柜 color 字段上限一致）。 */
 export const VISION_COLOR_MAX_LENGTH = 40;
+/** 识别出的图案最多保留的字符数（和候选图案字段上限一致）。 */
+export const VISION_PATTERN_MAX_LENGTH = 40;
 /** 裁剪出的单品图长边上限。 */
 export const VISION_CROP_MAX_EDGE = 1024;
 /** 识别出的动作中文标签最多保留的字符数。 */
@@ -148,6 +150,7 @@ export function buildVisionPrompt(): string {
     'Use "costume" (整套造型) as described in COSTUME LOOKS above: a cosplay or costume look is listed as ONE item with subcategory "costume", including every worn piece — socks or stockings, shoes, hat or headpiece, jewelry, tie, scarf, gloves — and the wig or hairstyle shown (the bbox covers the hair too; never discard a wig because hair is normally not a wearable item); never list those pieces separately except a visible real wig, which is also listed as its own "wig" item; and Do NOT include bags or glasses in the costume: list a bag or glasses as their own items with the "bags" / "glasses" subcategory when visible. Never use "costume" for an ordinary garment that matches a normal subcategory (a normal dress is "dress", a jacket is "outerwear", a skirt is "skirt").',
     'Classify an occluded item only from its own visible evidence (its collar, cuffs, hem, fabric, buttons, pattern). Never give it the subcategory of the garment covering it. For an inner top hidden under another garment, if the evidence is weak, choose the closest subcategory and still mark it occluded with "occlusionConfidence":"weak". Never do this for outerwear or bottoms: list them only with "occlusionConfidence":"strong", otherwise leave them out.',
     'Also give a short color name in Chinese (for example 白色, 黑色, 牛仔蓝; use 肉色 or 裸色 for skin-toned hosiery), at most 20 characters.',
+    'Also give a short pattern name in Chinese (for example 纯色, 条纹, 碎花), or an empty string when the item is plain.',
     'Also give a bounding box around that item in the original photo: [x0, y0, x1, y1], where (x0, y0) is the top-left corner and (x1, y1) is the bottom-right corner, normalized to 0-1000 by the full image width and height (0 = left/top edge, 1000 = right/bottom edge).',
     'For a high-low skirt or dress, the item bbox must include the lowest point of the back hem or train, not stop at the front hem, so the crop does not cut off the back panel.',
     'For an occluded item, draw the box tight around the visible parts that identify it (for example only the collar and cuffs), not around the whole hidden area and never around the garment covering it. Boxes of layered garments may overlap.',
@@ -411,6 +414,7 @@ export interface VisionCandidatePlan {
   subcategory: string | null;
   category: Category | null;
   color: string;
+  pattern?: string;
   garmentAttributes?: GarmentAttributes;
   /** null 表示不裁剪，直接用整张规范化图。 */
   rect: CropRect | null;
@@ -525,6 +529,7 @@ interface ParsedVisionItem {
   subcategory: string | null;
   category: Category | null;
   color: string;
+  pattern?: string;
   garmentAttributes?: GarmentAttributes;
   rect: CropRect | undefined;
   bbox: [number, number, number, number] | undefined;
@@ -536,11 +541,13 @@ function parseVisionRawItem(raw: unknown, imageWidth: number, imageHeight: numbe
   const subRaw = typeof record.subcategory === 'string' ? record.subcategory.trim() : '';
   const sub = subRaw ? findSubcategory(subRaw) : undefined;
   const colorRaw = typeof record.color === 'string' ? record.color.trim() : '';
+  const patternRaw = typeof record.pattern === 'string' ? record.pattern.trim().replace(/\s+/g, ' ') : '';
   const rect = resolveBbox(record.bbox, imageWidth, imageHeight);
   return {
     subcategory: sub?.id ?? null,
     category: sub?.category ?? null,
     color: colorRaw.slice(0, VISION_COLOR_MAX_LENGTH),
+    ...(patternRaw ? { pattern: patternRaw.slice(0, VISION_PATTERN_MAX_LENGTH) } : {}),
     garmentAttributes: parseVisionAttributes(record.garmentAttributes, sub?.category, sub?.id),
     rect,
     bbox: rect ? normalizedBbox(record.bbox) : undefined,
@@ -615,6 +622,7 @@ function toCandidatePlan(item: ParsedVisionItem, rect: CropRect | null): VisionC
     subcategory: item.subcategory,
     category: item.category,
     color: item.color,
+    ...(item.pattern ? { pattern: item.pattern } : {}),
     ...(item.garmentAttributes ? { garmentAttributes: item.garmentAttributes } : {}),
     rect,
   };
@@ -847,6 +855,7 @@ export interface VisionCandidate {
   subcategory: string | null;
   category: Category | null;
   color: string;
+  pattern?: string;
   garmentAttributes?: GarmentAttributes;
   /** true 表示图片是按 bbox 从原图裁出来的；false 表示直接用整张原图。 */
   cropped: boolean;
@@ -857,10 +866,30 @@ export interface VisionParseOutcome {
   record: WardrobeRunRecord;
   candidates: VisionCandidate[];
   warnings: string[];
-  /** 照片里主体的动作；没有人物或解析失败时为 null。 */
+  /** 照片里主体的动作；没有人物、解析失败或识别方不需要动作时为 null。 */
   action: VisionAction | null;
-  /** 照片主体人物的裁剪图（长边 ≤1024 的 JPEG），作为自定义姿势生成时的 Image 2 姿势参考；无动作或裁剪失败时为 undefined。 */
+  /** 照片主体人物的裁剪图（长边 ≤1024 的 JPEG），作为自定义姿势生成时的 Image 2 姿势参考；无动作、跳过或裁剪失败时为 undefined。 */
   poseReference?: Buffer;
+}
+
+export interface VisionRecognitionInput {
+  /** 已经规范化过的 JPEG；模型、坐标和裁剪共用这同一张图。 */
+  image: Buffer;
+  /** 图片宽高；省略时由共享核心读取 metadata。 */
+  width?: number;
+  height?: number;
+  config: AppConfig;
+  /** 测试注入；默认走真实中转 chat/completions。 */
+  execute?: VisionExecutor;
+  /** 测试用：改写运行目录和账本写入，避免碰真实 runs/。 */
+  runsDir?: string;
+  recordLedger?: (record: WardrobeRunRecord) => void;
+  /** 托管模式的记账/配额钩子；设置后替代 recordLedger。 */
+  recorder?: RunRecorder;
+  /** 是否解析动作并裁剪姿势参考图；买前候选识别不需要，默认 true。 */
+  withPoseReference?: boolean;
+  /** 账本摘要前缀，默认“视觉识别”。 */
+  summaryLabel?: string;
 }
 
 function writeJson(path: string, value: unknown): void {
@@ -879,24 +908,25 @@ function wantsJsonModeRetry(result: ChatCompletionResult): boolean {
 }
 
 /**
- * 照片解析一次尝试：凭证检查 → 规范化图片 → 预留额度 → 调视觉模型 → 解析/裁剪 → 写运行记录和账本。
- * 模型看的图、坐标依据的图和裁剪用的图是同一张规范化后的 Buffer。
+ * 共享视觉识别核心：一次视觉调用 → 解析/裁剪所有单品 → 写运行记录和账本。
+ * 入参图片必须已经规范化；凭证检查与图片规范化由调用方按各自的失败语义处理。
  */
-export async function runWardrobeVisionParse(input: VisionParseInput): Promise<VisionParseOutcome> {
-  const { config } = input;
-  assertVisionReady(config);
-  const visionModel = config.relay.visionModel!.trim();
-
-  let normalized: Buffer;
-  try {
-    normalized = await normalizeUploadImage(input.image);
-  } catch (error) {
-    throw new RunBlockedError(describeError(error), 400);
+export async function runVisionRecognition(input: VisionRecognitionInput): Promise<VisionParseOutcome> {
+  const { config, image: normalized } = input;
+  const visionModel = config.relay.visionModel?.trim();
+  if (!visionModel || !config.relay.apiKey) {
+    throw new RunBlockedError('视觉模型未配置，请联系管理员在“模型设置”中填写', 409);
   }
-  const meta = await sharp(normalized).metadata();
-  const width = meta.width ?? 0;
-  const height = meta.height ?? 0;
+  let width = input.width ?? 0;
+  let height = input.height ?? 0;
+  if (!width || !height) {
+    const meta = await sharp(normalized).metadata();
+    width = meta.width ?? 0;
+    height = meta.height ?? 0;
+  }
   if (!width || !height) throw new RunBlockedError('上传内容不是可识别的图片', 400);
+  const withPoseReference = input.withPoseReference !== false;
+  const summaryLabel = input.summaryLabel ?? '视觉识别';
 
   const runsRoot = input.runsDir ?? RUNS_DIR;
   const runId = makeVisionRunId();
@@ -915,7 +945,8 @@ export async function runWardrobeVisionParse(input: VisionParseInput): Promise<V
     startedAt,
   });
 
-  if (input.runsDir) mkdirSync(runsRoot, { recursive: true });
+  const runsRootDir = input.runsDir;
+  if (runsRootDir) mkdirSync(runsRoot, { recursive: true });
   else ensureRunsDir();
   const runDir = join(runsRoot, runId);
   mkdirSync(runDir, { recursive: true });
@@ -947,9 +978,9 @@ export async function runWardrobeVisionParse(input: VisionParseInput): Promise<V
       } else {
         const plan = planVisionCandidates(parsed.items, width, height, parsed.subject);
         warnings = [...plan.warnings, ...legwearAuditWarnings(parsed.legwearCheck, plan.candidates, parsed.subject)];
-        action = parsed.subject && parsed.subject.type !== 'person' ? null : parsed.action;
+        action = withPoseReference && parsed.subject && parsed.subject.type !== 'person' ? null : parsed.action;
         // 动作参考图：按主体人物和动作道具的并集裁剪（没有主体 bbox 或道具缺 bbox 时用整张图），同样压到长边 1024 控制响应体积。
-        if (action) {
+        if (withPoseReference && action) {
           try {
             const rect = resolvePoseReferenceRect(parsed.subject, action.props, width, height);
             poseReference = await cropCandidate(
@@ -967,6 +998,7 @@ export async function runWardrobeVisionParse(input: VisionParseInput): Promise<V
               subcategory: candidate.subcategory,
               category: candidate.category,
               color: candidate.color,
+              ...(candidate.pattern ? { pattern: candidate.pattern } : {}),
               ...(candidate.garmentAttributes ? { garmentAttributes: candidate.garmentAttributes } : {}),
               cropped: candidate.rect !== null,
               image,
@@ -986,6 +1018,10 @@ export async function runWardrobeVisionParse(input: VisionParseInput): Promise<V
 
   if (result.status !== 'succeeded') {
     candidates = [];
+    action = null;
+    poseReference = undefined;
+  }
+  if (!withPoseReference) {
     action = null;
     poseReference = undefined;
   }
@@ -1014,7 +1050,7 @@ export async function runWardrobeVisionParse(input: VisionParseInput): Promise<V
     actualCostCny: actualRelayCost(result.usage),
     providerTaskId: result.providerTaskId,
     error,
-    estimatedSummary: `视觉识别 ${candidates.length} 件 · ${visionModel}`,
+    estimatedSummary: `${summaryLabel} ${candidates.length} 件 · ${visionModel}`,
     itemCount: candidates.length,
   };
 
@@ -1022,4 +1058,35 @@ export async function runWardrobeVisionParse(input: VisionParseInput): Promise<V
   if (input.recorder) input.recorder.settle(record);
   else (input.recordLedger ?? appendLedger)(record);
   return { record, candidates, warnings, action, ...(poseReference ? { poseReference } : {}) };
+}
+
+/**
+ * 照片解析一次尝试：凭证检查 → 规范化图片 → 调共享识别核心 → 写运行记录和账本。
+ * 模型看的图、坐标依据的图和裁剪用的图是同一张规范化后的 Buffer。
+ */
+export async function runWardrobeVisionParse(input: VisionParseInput): Promise<VisionParseOutcome> {
+  const { config } = input;
+  assertVisionReady(config);
+
+  let normalized: Buffer;
+  try {
+    normalized = await normalizeUploadImage(input.image);
+  } catch (error) {
+    throw new RunBlockedError(describeError(error), 400);
+  }
+  const meta = await sharp(normalized).metadata();
+  const width = meta.width ?? 0;
+  const height = meta.height ?? 0;
+  if (!width || !height) throw new RunBlockedError('上传内容不是可识别的图片', 400);
+
+  return runVisionRecognition({
+    image: normalized,
+    width,
+    height,
+    config,
+    ...(input.execute ? { execute: input.execute } : {}),
+    ...(input.runsDir ? { runsDir: input.runsDir } : {}),
+    ...(input.recordLedger ? { recordLedger: input.recordLedger } : {}),
+    ...(input.recorder ? { recorder: input.recorder } : {}),
+  });
 }

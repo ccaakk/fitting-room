@@ -381,6 +381,33 @@ export function getRunById(db: Db, userId: number, runId: string): StoredRunReco
   return row ? mapRunRow(row) : undefined;
 }
 
+/** 派生费用查询每批 IN 的源 runId 上限，远低于 SQLite 变量数上限。 */
+const SHOT_SOURCE_BATCH_SIZE = 50;
+
+/**
+ * 按源试衣 runId 查某用户的所有多拍（shot）尝试：含失败与历次重试，按开始时间升序。
+ * 只认 summary_json 里带 sourceRunId 的已结算行；进行中的 reserved 行没有 summary_json，不返回。
+ */
+export function listShotRunsBySourceRunIds(db: Db, userId: number, sourceRunIds: string[]): ShotRunRecord[] {
+  const ids = [...new Set(sourceRunIds)];
+  if (ids.length === 0) return [];
+  const records: ShotRunRecord[] = [];
+  for (let offset = 0; offset < ids.length; offset += SHOT_SOURCE_BATCH_SIZE) {
+    const batch = ids.slice(offset, offset + SHOT_SOURCE_BATCH_SIZE);
+    const rows = db
+      .prepare(
+        `SELECT ${RUN_COLUMNS} FROM runs
+         WHERE user_id = ? AND kind = 'shot'
+           AND summary_json IS NOT NULL AND json_valid(summary_json)
+           AND json_extract(summary_json, '$.sourceRunId') IN (${batch.map(() => '?').join(', ')})
+         ORDER BY started_at ASC, run_id ASC`,
+      )
+      .all(userId, ...batch) as unknown as RunRow[];
+    for (const row of rows) records.push(mapRunRow(row) as unknown as ShotRunRecord);
+  }
+  return records.sort((a, b) => a.startedAt.localeCompare(b.startedAt) || a.runId.localeCompare(b.runId));
+}
+
 /** 绑定到某个用户的记账器：写入 runs 表并在预留时检查月度额度。 */
 export function dbRunRecorder(db: Db, userId: number, monthlyCapCny: number | null): RunRecorder {
   return {

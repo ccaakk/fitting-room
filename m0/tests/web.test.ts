@@ -5134,6 +5134,235 @@ test('OOTD render and retry attach the saved face detail as the Image 2 identity
   }
 });
 
+test('history items fold OOTD plan and shot costs into derivedCost without touching the source record', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-ootd-derived-cost-'));
+  const runsDir = join(dir, 'runs');
+  const sourceRunId = 'derived-source';
+  const otherRunId = 'derived-other';
+  mkdirSync(join(runsDir, sourceRunId), { recursive: true });
+  const sourcePath = join(runsDir, sourceRunId, 'result.jpg');
+  writeFileSync(sourcePath, await ootdTestJpeg(60, 90, '#cc0000'));
+  const otherPath = join(runsDir, otherRunId, 'result.jpg');
+  mkdirSync(join(runsDir, otherRunId), { recursive: true });
+  writeFileSync(otherPath, await ootdTestJpeg(60, 90, '#0000cc'));
+  const sets = new LookSetStore(join(dir, 'sets'));
+  const writeSummary = (record: { runId: string }): void => {
+    const runDir = join(runsDir, record.runId);
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(join(runDir, 'summary.json'), JSON.stringify(record), 'utf8');
+  };
+  const sourceRecord: RunRecord = {
+    ...ootdSourceRecord(sourceRunId, sourcePath),
+    estimatedCostCny: 0.05,
+    actualCostCny: 0.04,
+  };
+  const otherRecord = ootdSourceRecord(otherRunId, otherPath);
+  let planAttempts = 0;
+  let plan2Attempts = 0;
+  const server = createPreviewServer({
+    config: ootdConfig(),
+    assets: ASSETS,
+    runsDir,
+    lookSets: sets,
+    listRuns: () => [sourceRecord, otherRecord],
+    refreshReport: () => undefined,
+    generateOotdPlan: async () => {
+      planAttempts += 1;
+      const failed = planAttempts === 1;
+      const runId = failed ? 'vision-plan-fail' : 'vision-plan-ok';
+      const record: WardrobeRunRecord = {
+        kind: 'vision',
+        runId,
+        provider: 'relay',
+        model: 'vision-model',
+        startedAt: `2026-12-25T00:00:0${planAttempts}.000Z`,
+        finishedAt: `2026-12-25T00:00:0${planAttempts}.000Z`,
+        durationMs: 1,
+        status: failed ? 'failed' : 'succeeded',
+        estimatedCostCny: 0.01,
+        ...(failed ? {} : { actualCostCny: 0.008 }),
+        estimatedSummary: 'OOTD 拍摄方案 4 个 · vision-model',
+        itemCount: 4,
+      };
+      writeSummary(record);
+      if (failed) return { proposals: [], record, error: '视觉模型暂时失败' };
+      return { proposals: ootdPlanList(), analysis: '利落的成套穿搭', record };
+    },
+    generateOotdShot: async (input) => {
+      const id = input.plan?.id ?? 'unknown';
+      const failed = id === 'plan-2' && plan2Attempts === 0;
+      if (id === 'plan-2') plan2Attempts += 1;
+      const stamp = id === 'plan-1' ? '01' : failed ? '02' : '03';
+      const record: ShotRunRecord = {
+        kind: 'shot',
+        runId: `shot-${id}-${stamp}`,
+        sourceRunId: input.sourceRunId,
+        sceneId: id,
+        label: input.plan?.title ?? id,
+        provider: 'relay',
+        startedAt: `2026-12-25T00:01:${stamp}.000Z`,
+        finishedAt: `2026-12-25T00:01:${stamp}.000Z`,
+        durationMs: 1,
+        status: failed ? 'failed' : 'succeeded',
+        estimatedCostCny: 0.2,
+        actualCostCny: failed ? 0 : 0.18,
+        estimatedSummary: `OOTD 多拍 ${input.plan?.title ?? id} · tt-image-2.5`,
+        ...(failed ? { error: '这张暂时失败' } : {}),
+      };
+      writeSummary(record);
+      return {
+        record,
+        image: failed ? undefined : await ootdTestJpeg(60, 90, '#00aa00'),
+      };
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const created = await jsonRequest(port, 'POST', '/api/looksets/ootd', { sourceRunId });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    const setId: string = created.json.set.id;
+
+    // 只建了草稿、还没有任何派生付费调用：不出现 derivedCost。
+    const beforeRuns = await jsonRequest(port, 'GET', '/api/history');
+    const beforeSource = beforeRuns.json.items.find((item: any) => item.runId === sourceRunId);
+    assert.equal(Object.hasOwn(beforeSource, 'derivedCost'), false);
+
+    // 第一次方案分析失败、第二次成功：两次都记进 manifest 的 planRunIds，且不对外暴露。
+    await jsonRequest(port, 'POST', `/api/looksets/${setId}/plan`);
+    const planFailed = await waitLookSet(port, setId);
+    assert.equal(planFailed.job.status, 'failed');
+    assert.equal(Object.hasOwn(planFailed, 'planRunIds'), false);
+    await jsonRequest(port, 'POST', `/api/looksets/${setId}/plan`);
+    const planDone = await waitLookSet(port, setId);
+    assert.equal(planDone.job.status, 'succeeded');
+    assert.equal(Object.hasOwn(planDone, 'planRunIds'), false);
+    const manifest = JSON.parse(readFileSync(join(dir, 'sets', setId, 'manifest.json'), 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(manifest.planRunIds, ['vision-plan-fail', 'vision-plan-ok']);
+
+    // 选两张：plan-1 成功，plan-2 首次失败后重试成功；三次尝试都计入。
+    const rendered = await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, {
+      planIds: ['plan-1', 'plan-2'],
+    });
+    assert.equal(rendered.status, 200, JSON.stringify(rendered.json));
+    const shotFailed = await waitLookSet(port, setId);
+    assert.equal(shotFailed.job.status, 'failed');
+    const retried = await jsonRequest(port, 'POST', `/api/looksets/${setId}/retry`);
+    assert.equal(retried.status, 200, JSON.stringify(retried.json));
+    const done = await waitLookSet(port, setId);
+    assert.equal(done.job.status, 'succeeded');
+
+    const history = await jsonRequest(port, 'GET', '/api/history');
+    assert.equal(history.status, 200);
+    const sourceItem = history.json.items.find((item: any) => item.runId === sourceRunId);
+    assert.equal(sourceItem.estimatedCostCny, 0.05, '源记录预估金额保持原值');
+    assert.equal(sourceItem.actualCostCny, 0.04, '源记录实际金额保持原值');
+    const derived = sourceItem.derivedCost;
+    assert.ok(derived, '源结果应带派生费用');
+    assert.equal(derived.planAttempts, 2);
+    assert.equal(derived.planCny, 0.018);
+    assert.equal(derived.shotAttempts, 3);
+    assert.equal(derived.shotCount, 2);
+    assert.equal(derived.shotCny, 0.36);
+    assert.equal(derived.totalCny, 0.378);
+    assert.deepEqual(
+      derived.items.map((item: any) => [item.kind, item.runId, item.label, item.status, item.costCny]),
+      [
+        ['plan', 'vision-plan-fail', '方案分析', 'failed', 0.01],
+        ['plan', 'vision-plan-ok', '方案分析', 'succeeded', 0.008],
+        ['shot', 'shot-plan-1-01', '拍摄方案 1', 'succeeded', 0.18],
+        ['shot', 'shot-plan-2-02', '拍摄方案 2', 'failed', 0],
+        ['shot', 'shot-plan-2-03', '拍摄方案 2', 'succeeded', 0.18],
+      ],
+    );
+    // 没有做多拍的源结果不带 derivedCost。
+    const otherItem = history.json.items.find((item: any) => item.runId === otherRunId);
+    assert.equal(Object.hasOwn(otherItem, 'derivedCost'), false);
+
+    // 单条接口返回同一条带派生费用的 item；不可见/不存在/非历史 kind 的 runId 返回 404。
+    const single = await jsonRequest(port, 'GET', `/api/history/${sourceRunId}`);
+    assert.equal(single.status, 200);
+    assert.deepEqual(single.json.item, sourceItem);
+    assert.equal((await jsonRequest(port, 'GET', '/api/history/run-missing')).status, 404);
+    assert.equal((await jsonRequest(port, 'GET', '/api/history/shot-plan-1-01')).status, 404);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('legacy OOTD sets fold only their shot costs into derivedCost', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-ootd-legacy-cost-'));
+  const runsDir = join(dir, 'runs');
+  const sourceRunId = 'legacy-source';
+  mkdirSync(join(runsDir, sourceRunId), { recursive: true });
+  const sourcePath = join(runsDir, sourceRunId, 'result.jpg');
+  writeFileSync(sourcePath, await ootdTestJpeg(60, 90, '#cc0000'));
+  const setsDir = join(dir, 'sets');
+  mkdirSync(join(setsDir, 'lookset-legacy01'), { recursive: true });
+  writeFileSync(
+    join(setsDir, 'lookset-legacy01', 'manifest.json'),
+    JSON.stringify({
+      version: 1,
+      id: 'lookset-legacy01',
+      kind: 'ootd',
+      createdAt: '2026-12-25T00:00:00.000Z',
+      updatedAt: '2026-12-25T00:00:00.000Z',
+      sourceRunId,
+      shots: [{ sceneId: 'street', slot: 'shot-street', status: 'succeeded', runId: 'shot-street-1' }],
+    }),
+    'utf8',
+  );
+  const shotRunDir = join(runsDir, 'shot-street-1');
+  mkdirSync(shotRunDir, { recursive: true });
+  writeFileSync(
+    join(shotRunDir, 'summary.json'),
+    JSON.stringify({
+      kind: 'shot',
+      runId: 'shot-street-1',
+      sourceRunId,
+      sceneId: 'street',
+      label: '街头漫步',
+      provider: 'relay',
+      startedAt: '2026-12-25T00:00:01.000Z',
+      finishedAt: '2026-12-25T00:00:02.000Z',
+      durationMs: 1,
+      status: 'succeeded',
+      estimatedCostCny: 0.2,
+      actualCostCny: 0.19,
+      estimatedSummary: 'OOTD 多拍 街头漫步',
+    }),
+    'utf8',
+  );
+  const sourceRecord = ootdSourceRecord(sourceRunId, sourcePath);
+  const server = createPreviewServer({
+    config: ootdConfig(),
+    assets: ASSETS,
+    runsDir,
+    lookSets: new LookSetStore(setsDir),
+    listRuns: () => [sourceRecord],
+    refreshReport: () => undefined,
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const history = await jsonRequest(port, 'GET', '/api/history');
+    const item = history.json.items.find((entry: any) => entry.runId === sourceRunId);
+    assert.equal(item.derivedCost.planAttempts, 0);
+    assert.equal(item.derivedCost.planCny, 0);
+    assert.equal(item.derivedCost.shotAttempts, 1);
+    assert.equal(item.derivedCost.shotCount, 1);
+    assert.equal(item.derivedCost.shotCny, 0.19);
+    assert.equal(item.derivedCost.totalCny, 0.19);
+    assert.deepEqual(item.derivedCost.items.map((entry: any) => [entry.kind, entry.label, entry.costCny]), [
+      ['shot', '街头漫步', 0.19],
+    ]);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('OOTD falls back to a portrait headshot crop for identity and omits identity when no headshot can be made', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'm0-ootd-face-fallback-'));
   const runsDir = join(dir, 'runs');
@@ -5287,14 +5516,20 @@ test('prebuy creates a recognized candidate without touching the wardrobe and al
     recognizeCandidate: async () => {
       recognizeCalls += 1;
       return {
-        candidate: {
-          subcategory: 'tshirt',
-          category: 'tops',
-          color: '白色',
-          pattern: '纯色',
-          source: 'vision',
-          confidence: 0.9,
-        },
+        candidates: [
+          {
+            candidate: {
+              subcategory: 'tshirt',
+              category: 'tops',
+              color: '白色',
+              pattern: '纯色',
+              source: 'vision',
+              confidence: 0.9,
+            },
+            image: await tinyJpeg(),
+            cropped: true,
+          },
+        ],
       };
     },
   });
@@ -5341,6 +5576,296 @@ test('prebuy creates a recognized candidate without touching the wardrobe and al
   }
 });
 
+test('prebuy keeps multiple recognized candidates, selects the first valid one and serves each image', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-prebuy-multi-'));
+  const wardrobe = new WardrobeStore(join(dir, 'wardrobe'));
+  await wardrobe.add({ subcategory: 'jeans', brand: 'Levi' }, { front: await tinyJpeg() });
+  const sets = new LookSetStore(join(dir, 'sets'));
+  const unknownImage = await tinyJpeg('#777777');
+  const jeansImage = await tinyJpeg('#3355aa');
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    wardrobe,
+    lookSets: sets,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    recognizeCandidate: async () => ({
+      candidates: [
+        {
+          candidate: { subcategory: '', category: '', color: '灰色', source: 'manual' },
+          image: unknownImage,
+          cropped: false,
+        },
+        {
+          candidate: { subcategory: 'jeans', category: 'bottoms', color: '蓝色', pattern: '纯色', source: 'vision' },
+          image: jeansImage,
+          cropped: true,
+        },
+      ],
+    }),
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const before = wardrobe.list('permanent').length;
+    const created = await jsonRequest(port, 'POST', '/api/looksets/prebuy', { dataUrl: await jpegDataUrl() });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    const set = created.json.set;
+    assert.equal(set.candidates.length, 2);
+    assert.equal(set.selectedCandidateId, 'candidate-2');
+    assert.equal(set.candidate.subcategory, 'jeans');
+    assert.equal(set.candidate.color, '蓝色');
+    assert.equal(set.candidates[0].id, 'candidate-1');
+    assert.equal(set.candidates[0].selected, false);
+    assert.equal(set.candidates[0].subcategory, '');
+    assert.equal(set.candidates[0].imageUrl, `/media/lookset/${set.id}/candidate-1`);
+    assert.equal(set.candidates[1].id, 'candidate-2');
+    assert.equal(set.candidates[1].selected, true);
+    assert.equal(set.candidates[1].imageUrl, `/media/lookset/${set.id}/candidate-2`);
+    assert.equal(set.candidateUrl, `/media/lookset/${set.id}/candidate`);
+    assert.equal(wardrobe.list('permanent').length, before);
+
+    for (const candidate of set.candidates) {
+      const media = await fetch(`http://${WEB_HOST}:${port}${candidate.imageUrl}`);
+      assert.equal(media.status, 200);
+      assert.equal(media.headers.get('content-type'), 'image/jpeg');
+    }
+    assert.deepEqual(
+      readFileSync(join(dir, 'sets', set.id, 'candidate.jpg')),
+      jeansImage,
+    );
+    assert.deepEqual(
+      readFileSync(join(dir, 'sets', set.id, 'candidate-1.jpg')),
+      unknownImage,
+    );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('prebuy switches candidates, clears derived results and keeps each candidate edit', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-prebuy-switch-'));
+  const wardrobe = new WardrobeStore(join(dir, 'wardrobe'));
+  await wardrobe.add({ subcategory: 'jeans', brand: 'Levi' }, { front: await tinyJpeg() });
+  const sets = new LookSetStore(join(dir, 'sets'));
+  const shirtImage = await tinyJpeg('#222222');
+  const jeansImage = await tinyJpeg('#2244aa');
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    wardrobe,
+    lookSets: sets,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    recognizeCandidate: async () => ({
+      candidates: [
+        {
+          candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', source: 'vision' },
+          image: shirtImage,
+          cropped: true,
+        },
+        {
+          candidate: { subcategory: 'jeans', category: 'bottoms', color: '蓝色', source: 'vision' },
+          image: jeansImage,
+          cropped: true,
+        },
+      ],
+    }),
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const created = await jsonRequest(port, 'POST', '/api/looksets/prebuy', { dataUrl: await jpegDataUrl() });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    const setId: string = created.json.set.id;
+
+    const edited = await jsonRequest(port, 'PATCH', `/api/looksets/${setId}`, { color: '黑色' });
+    assert.equal(edited.status, 200, JSON.stringify(edited.json));
+    assert.equal(edited.json.set.candidate.color, '黑色');
+    assert.equal(edited.json.set.candidates[0].color, '黑色');
+
+    const saved = await jsonRequest(port, 'POST', `/api/looksets/${setId}/wardrobe`);
+    assert.equal(saved.status, 200, JSON.stringify(saved.json));
+    assert.equal(saved.json.created, true);
+    const oldTempId: string = saved.json.item.id;
+
+    sets.update(setId, (current) =>
+      current.kind === 'prebuy'
+        ? {
+            ...current,
+            proposals: [
+              {
+                id: 'proposal-1',
+                title: '旧搭配',
+                reason: '属于第一件候选',
+                source: 'rules',
+                items: [],
+              },
+            ],
+            looks: [
+              {
+                proposalId: 'candidate-only',
+                slot: 'look-candidate',
+                status: 'succeeded',
+              },
+            ],
+          }
+        : current,
+    );
+
+    const switched = await jsonRequest(port, 'PATCH', `/api/looksets/${setId}`, {
+      selectedCandidateId: 'candidate-2',
+    });
+    assert.equal(switched.status, 200, JSON.stringify(switched.json));
+    const switchedSet = switched.json.set;
+    assert.equal(switchedSet.selectedCandidateId, 'candidate-2');
+    assert.equal(switchedSet.candidate.subcategory, 'jeans');
+    assert.equal(switchedSet.candidate.color, '蓝色');
+    assert.equal(switchedSet.candidates[0].selected, false);
+    assert.equal(switchedSet.candidates[0].color, '黑色');
+    assert.equal(switchedSet.candidates[1].selected, true);
+    assert.deepEqual(switchedSet.proposals, []);
+    assert.deepEqual(switchedSet.looks, []);
+    assert.equal(switchedSet.savedWardrobe, undefined);
+    assert.equal(wardrobe.list('temporary').length, 1);
+    assert.ok(wardrobe.list('temporary').some((item) => item.id === oldTempId));
+    assert.deepEqual(readFileSync(join(dir, 'sets', setId, 'candidate.jpg')), jeansImage);
+
+    const savedAgain = await jsonRequest(port, 'POST', `/api/looksets/${setId}/wardrobe`);
+    assert.equal(savedAgain.status, 200, JSON.stringify(savedAgain.json));
+    assert.equal(savedAgain.json.created, true);
+    assert.notEqual(savedAgain.json.item.id, oldTempId);
+    assert.equal(savedAgain.json.item.subcategory, 'jeans');
+
+    const switchedBack = await jsonRequest(port, 'PATCH', `/api/looksets/${setId}`, {
+      selectedCandidateId: 'candidate-1',
+    });
+    assert.equal(switchedBack.status, 200, JSON.stringify(switchedBack.json));
+    assert.equal(switchedBack.json.set.selectedCandidateId, 'candidate-1');
+    assert.equal(switchedBack.json.set.candidate.subcategory, 'tshirt');
+    assert.equal(switchedBack.json.set.candidate.color, '黑色');
+    assert.deepEqual(readFileSync(join(dir, 'sets', setId, 'candidate.jpg')), shirtImage);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('prebuy candidate switching validates the target, missing files and the prebuy lock', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-prebuy-switch-guards-'));
+  const sets = new LookSetStore(join(dir, 'sets'));
+  let createdSetId = '';
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    lookSets: sets,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    recognizeCandidate: async () => ({
+      candidates: [
+        {
+          candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', source: 'vision' },
+          image: await tinyJpeg('#111111'),
+          cropped: true,
+        },
+        {
+          candidate: { subcategory: 'jeans', category: 'bottoms', color: '蓝色', source: 'vision' },
+          image: await tinyJpeg('#222222'),
+          cropped: true,
+        },
+      ],
+    }),
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const created = await jsonRequest(port, 'POST', '/api/looksets/prebuy', { dataUrl: await jpegDataUrl() });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    createdSetId = created.json.set.id;
+
+    const invalid = await jsonRequest(port, 'PATCH', `/api/looksets/${createdSetId}`, {
+      selectedCandidateId: 'candidate-99',
+    });
+    assert.equal(invalid.status, 400);
+    const mixed = await jsonRequest(port, 'PATCH', `/api/looksets/${createdSetId}`, {
+      selectedCandidateId: 'candidate-2',
+      color: '黑色',
+    });
+    assert.equal(mixed.status, 400);
+
+    const missingFile = await jsonRequest(port, 'PATCH', `/api/looksets/${createdSetId}`, {
+      selectedCandidateId: 'candidate-2',
+    });
+    assert.equal(missingFile.status, 200, JSON.stringify(missingFile.json));
+
+    rmSync(join(dir, 'sets', createdSetId, 'candidate-1.jpg'));
+    const gone = await jsonRequest(port, 'PATCH', `/api/looksets/${createdSetId}`, {
+      selectedCandidateId: 'candidate-1',
+    });
+    assert.equal(gone.status, 410);
+    const stillThere = await jsonRequest(port, 'GET', `/api/looksets/${createdSetId}`);
+    assert.equal(stillThere.json.set.selectedCandidateId, 'candidate-2');
+
+    sets.update(createdSetId, (current) =>
+      current.kind === 'prebuy'
+        ? { ...current, looks: [{ proposalId: 'proposal-1', slot: 'look-1', status: 'running' }] }
+        : current,
+    );
+    const locked = await jsonRequest(port, 'PATCH', `/api/looksets/${createdSetId}`, {
+      selectedCandidateId: 'candidate-2',
+    });
+    assert.equal(locked.status, 409);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('prebuy payload keeps legacy sets as one synthetic candidate and rejects virtual switching', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-prebuy-legacy-'));
+  const sets = new LookSetStore(join(dir, 'sets'));
+  const legacy = sets.createPrebuy({
+    candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', source: 'vision' },
+    candidateImage: await tinyJpeg(),
+  });
+  sets.update(legacy.id, (current) => {
+    const { candidates: _candidates, selectedCandidateId: _selected, ...rest } = current as typeof legacy;
+    return rest;
+  });
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    lookSets: sets,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const loaded = await jsonRequest(port, 'GET', `/api/looksets/${legacy.id}`);
+    assert.equal(loaded.status, 200, JSON.stringify(loaded.json));
+    assert.equal(loaded.json.set.selectedCandidateId, 'candidate');
+    assert.equal(loaded.json.set.candidates.length, 1);
+    assert.equal(loaded.json.set.candidates[0].id, 'candidate');
+    assert.equal(loaded.json.set.candidates[0].selected, true);
+    assert.equal(loaded.json.set.candidates[0].imageUrl, `/media/lookset/${legacy.id}/candidate`);
+
+    const noop = await jsonRequest(port, 'PATCH', `/api/looksets/${legacy.id}`, {
+      selectedCandidateId: 'candidate',
+    });
+    assert.equal(noop.status, 200, JSON.stringify(noop.json));
+    const invalid = await jsonRequest(port, 'PATCH', `/api/looksets/${legacy.id}`, {
+      selectedCandidateId: 'candidate-1',
+    });
+    assert.equal(invalid.status, 400);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('prebuy recognition failure still creates a set that can be filled manually', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'm0-prebuy-manual-'));
   const sets = new LookSetStore(join(dir, 'sets'));
@@ -5350,7 +5875,7 @@ test('prebuy recognition failure still creates a set that can be filled manually
     lookSets: sets,
     listRuns: () => [],
     refreshReport: () => undefined,
-    recognizeCandidate: async () => ({ skipped: true, error: '视觉模型未配置，请手动填写品类和颜色' }),
+    recognizeCandidate: async () => ({ candidates: [], skipped: true, error: '视觉模型未配置，请手动填写品类和颜色' }),
   });
   await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
   const port = (server.address() as { port: number }).port;
@@ -5382,6 +5907,38 @@ test('prebuy recognition failure still creates a set that can be filled manually
   }
 });
 
+test('prebuy recognition exceptions still create a manually editable set', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-prebuy-throw-'));
+  const sets = new LookSetStore(join(dir, 'sets'));
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    lookSets: sets,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    recognizeCandidate: async () => {
+      throw new Error('识别服务异常');
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const created = await jsonRequest(port, 'POST', '/api/looksets/prebuy', { dataUrl: await jpegDataUrl() });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    const set = created.json.set;
+    assert.equal(set.candidates.length, 1);
+    assert.equal(set.candidates[0].id, 'candidate-1');
+    assert.equal(set.candidates[0].selected, true);
+    assert.equal(set.candidate.subcategory, '');
+    assert.equal(set.recognition.status, 'failed');
+    assert.match(set.recognition.error, /识别服务异常/);
+    assert.ok(existsSync(join(dir, 'sets', set.id, 'candidate.jpg')));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('prebuy candidate can be saved to the temporary wardrobe, updated in place and recreated after expiry', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'm0-prebuy-save-wardrobe-'));
   let nowMs = Date.parse('2026-01-01T00:00:00.000Z');
@@ -5397,14 +5954,20 @@ test('prebuy candidate can be saved to the temporary wardrobe, updated in place 
     listRuns: () => [],
     refreshReport: () => undefined,
     recognizeCandidate: async () => ({
-      candidate: {
-        subcategory: 'tshirt',
-        category: 'tops',
-        color: '白色',
-        pattern: '纯色',
-        source: 'vision',
-        confidence: 0.9,
-      },
+      candidates: [
+        {
+          candidate: {
+            subcategory: 'tshirt',
+            category: 'tops',
+            color: '白色',
+            pattern: '纯色',
+            source: 'vision',
+            confidence: 0.9,
+          },
+          image: await tinyJpeg(),
+          cropped: true,
+        },
+      ],
     }),
     proposePrebuy: async (input) => {
       catalogs.push(input.catalog);
@@ -5591,7 +6154,13 @@ test('prebuy proposals pass the permanent catalog, surface 422 and lock once ren
     listRuns: () => [],
     refreshReport: () => undefined,
     recognizeCandidate: async () => ({
-      candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', source: 'vision' },
+      candidates: [
+        {
+          candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', source: 'vision' },
+          image: await tinyJpeg(),
+          cropped: true,
+        },
+      ],
     }),
     proposePrebuy: async (input) => {
       proposeInputs.push(input);
@@ -5705,7 +6274,13 @@ test('prebuy render reuses the candidate image, retries only failed looks and bl
     listRuns: () => [],
     refreshReport: () => undefined,
     recognizeCandidate: async () => ({
-      candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', pattern: '纯色', source: 'vision' },
+      candidates: [
+        {
+          candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', pattern: '纯色', source: 'vision' },
+          image: await tinyJpeg(),
+          cropped: true,
+        },
+      ],
     }),
     proposePrebuy: async () => ({ proposals }),
     execute: async (plan, _config, assets) => {
@@ -5905,7 +6480,13 @@ test('prebuy candidate-only try-on works after proposals fail and does not lock 
     listRuns: () => [],
     refreshReport: () => undefined,
     recognizeCandidate: async () => ({
-      candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', source: 'vision' },
+      candidates: [
+        {
+          candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', source: 'vision' },
+          image: await tinyJpeg(),
+          cropped: true,
+        },
+      ],
     }),
     proposePrebuy: async () => {
       if (proposeError) throw proposeError;
@@ -6227,7 +6808,13 @@ test('prebuy render requests all pending looks concurrently', async () => {
     listRuns: () => [],
     refreshReport: () => undefined,
     recognizeCandidate: async () => ({
-      candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', pattern: '纯色', source: 'vision' },
+      candidates: [
+        {
+          candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', pattern: '纯色', source: 'vision' },
+          image: await tinyJpeg(),
+          cropped: true,
+        },
+      ],
     }),
     proposePrebuy: async () => ({ proposals }),
     execute: async (plan) => {
@@ -6279,6 +6866,252 @@ test('prebuy render requests all pending looks concurrently', async () => {
     assert.deepEqual(done.looks.map((look: any) => look.status), ['succeeded', 'succeeded', 'succeeded']);
   } finally {
     releaseAll();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('photo import jobs run in background and keep action available while garment generation is pending', async () => {
+  function deferred<T = void>(): {
+    promise: Promise<T>;
+    resolve: (value: T | PromiseLike<T>) => void;
+  } {
+    let resolve!: (value: T | PromiseLike<T>) => void;
+    const promise = new Promise<T>((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), 'm0-photo-import-web-'));
+  const store = new WardrobeStore(dir);
+  const base = makeConfig();
+  const config = { ...base, relay: { ...base.relay, visionModel: 'vision-model' } };
+  const sourceDataUrl = await jpegDataUrl('#101010');
+  const sourceBytes = Buffer.from(sourceDataUrl.split(',')[1]!, 'base64');
+  const cropBytes = await tinyJpeg('#ffffff');
+  const generatedBytes = await tinyJpeg('#00ff00');
+  const referenceBytes = await tinyJpeg('#ff0000');
+  const candidateGate = deferred();
+  const doneGate = deferred();
+  const garmentGate = deferred<Buffer>();
+  const garmentInputs: Array<{ subcategory: string; color?: string }> = [];
+  let parseSignal: AbortSignal | undefined;
+  let generateCalls = 0;
+  const server = createPreviewServer({
+    config,
+    assets: ASSETS,
+    wardrobe: store,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    streamWardrobePhoto: async function* ({ signal }): AsyncGenerator<VisionStreamEvent, void, void> {
+      parseSignal = signal;
+      yield { type: 'start', runId: 'vision-1', model: 'vision-model' };
+      await candidateGate.promise;
+      yield {
+        type: 'candidate',
+        index: 0,
+        candidate: {
+          subcategory: 'tshirt',
+          category: 'tops',
+          color: '白色',
+          cropped: true,
+          image: cropBytes,
+        },
+      };
+      await doneGate.promise;
+      const record: WardrobeRunRecord = {
+        kind: 'vision',
+        runId: 'vision-1',
+        provider: 'relay',
+        model: 'vision-model',
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        durationMs: 1,
+        status: 'succeeded',
+        estimatedCostCny: 0.01,
+        estimatedSummary: '视觉识别 1 件 · vision-model',
+        itemCount: 1,
+      };
+      yield {
+        type: 'done',
+        warnings: ['提示'],
+        action: {
+          label: '坐椅叉腰',
+          prompt: 'sitting on a wooden chair with right hand on hip',
+          props: [{ label: '木椅', description: 'a wooden chair', bbox: [200, 500, 800, 950] }],
+        },
+        poseReference: referenceBytes,
+        record,
+      };
+    },
+    generateGarmentImage: async (input) => {
+      generateCalls += 1;
+      garmentInputs.push({
+        subcategory: input.subcategory,
+        ...(input.color ? { color: input.color } : {}),
+      });
+      const image = await garmentGate.promise;
+      return {
+        record: {
+          kind: 'garment',
+          runId: 'garment-1',
+          provider: 'relay',
+          model: 'tt-image-2.5',
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          durationMs: 1,
+          status: 'succeeded',
+          estimatedCostCny: 0.05,
+          estimatedSummary: '单品图 T恤 白色 · tt-image-2.5',
+          subcategory: input.subcategory,
+          color: input.color,
+        },
+        image,
+      };
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  const currentJob = async (): Promise<any> => {
+    const res = await jsonRequest(port, 'GET', '/api/photo-import');
+    assert.equal(res.status, 200);
+    return res.json.job;
+  };
+  const waitForJob = async (predicate: (job: any) => boolean, label: string): Promise<any> => {
+    const deadline = Date.now() + 3000;
+    for (;;) {
+      const job = await currentJob();
+      if (job && predicate(job)) return job;
+      if (Date.now() > deadline) assert.fail(`等待超时：${label}`);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  try {
+    // 创建任务立即返回；识别流在响应结束后仍由服务端后台消费，且不自动触发生成。
+    const started = await jsonRequest(port, 'POST', '/api/photo-import/tasks', {
+      image: sourceDataUrl,
+      fileName: 'outfit.jpg',
+      scope: 'permanent',
+    });
+    assert.equal(started.status, 202, JSON.stringify(started.json));
+    const jobId: string = started.json.job.id;
+    assert.equal(started.json.job.parse.status, 'running');
+    assert.equal(started.json.job.active, true);
+    assert.equal(started.json.job.candidates.length, 0);
+    assert.equal(JSON.stringify(started.json).includes('base64'), false);
+    assert.equal(parseSignal?.aborted, false);
+    assert.equal(generateCalls, 0);
+
+    // 每个 owner 同时只有一份当前任务。
+    const duplicate = await jsonRequest(port, 'POST', '/api/photo-import/tasks', {
+      image: sourceDataUrl,
+      scope: 'permanent',
+    });
+    assert.equal(duplicate.status, 409);
+
+    const sourceRes = await fetch(`http://${WEB_HOST}:${port}${started.json.job.sourceUrl}`);
+    assert.equal(sourceRes.status, 200);
+    assert.match(String(sourceRes.headers.get('cache-control')), /private.*no-store/);
+    assert.deepEqual(Buffer.from(await sourceRes.arrayBuffer()), sourceBytes);
+
+    candidateGate.resolve();
+    const recognized = await waitForJob((job) => job.candidates.length === 1, '识别候选出现');
+    const candidateId: string = recognized.candidates[0].id;
+    assert.equal(recognized.parse.status, 'running');
+    assert.equal(recognized.parse.action, null);
+    const cropRes = await fetch(`http://${WEB_HOST}:${port}${recognized.candidates[0].imageUrl}`);
+    assert.deepEqual(Buffer.from(await cropRes.arrayBuffer()), cropBytes);
+
+    doneGate.resolve();
+    const parsed = await waitForJob((job) => job.parse.status === 'succeeded', '识别完成');
+    assert.equal(parsed.active, false);
+    assert.equal(parsed.parse.action.label, '坐椅叉腰');
+    assert.equal(parsed.parse.action.prompt, 'sitting on a wooden chair with right hand on hip');
+    assert.deepEqual(parsed.parse.action.props, ['木椅']);
+    assert.ok(parsed.parse.action.referenceUrl);
+    const referenceRes = await fetch(`http://${WEB_HOST}:${port}${parsed.parse.action.referenceUrl}`);
+    assert.deepEqual(Buffer.from(await referenceRes.arrayBuffer()), referenceBytes);
+
+    // 手动触发生成立即返回；生成等待期间仍可读取动作，刷新 bootstrap 也能恢复同一份任务。
+    const generating = await jsonRequest(
+      port,
+      'POST',
+      `/api/photo-import/tasks/${jobId}/candidates/${candidateId}/garment-image`,
+    );
+    assert.equal(generating.status, 202, JSON.stringify(generating.json));
+    assert.equal(generating.json.job.candidates[0].generation.status, 'running');
+    assert.equal(generating.json.job.active, true);
+    assert.equal(generating.json.job.parse.action.label, '坐椅叉腰');
+    assert.equal(
+      (await jsonRequest(port, 'POST', `/api/photo-import/tasks/${jobId}/candidates/${candidateId}/garment-image`)).status,
+      409,
+    );
+    const boot = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.equal(boot.json.photoImport.id, jobId);
+    assert.equal(boot.json.photoImport.parse.action.label, '坐椅叉腰');
+    assert.equal(boot.json.photoImport.candidates[0].generation.status, 'running');
+    assert.equal(generateCalls, 1);
+
+    garmentGate.resolve(generatedBytes);
+    const generated = await waitForJob(
+      (job) => job.candidates[0].generation.status === 'succeeded',
+      '单品图生成完成',
+    );
+    assert.notEqual(generated.candidates[0].imageUrl, recognized.candidates[0].imageUrl);
+    const generatedRes = await fetch(`http://${WEB_HOST}:${port}${generated.candidates[0].imageUrl}`);
+    assert.deepEqual(Buffer.from(await generatedRes.arrayBuffer()), generatedBytes);
+
+    // 编辑带修订号；旧修订号冲突返回 409。
+    const patched = await jsonRequest(
+      port,
+      'PATCH',
+      `/api/photo-import/tasks/${jobId}/candidates/${candidateId}`,
+      { color: ' 蓝色 ', expectedRevision: 0 },
+    );
+    assert.equal(patched.status, 200, JSON.stringify(patched.json));
+    assert.equal(patched.json.job.candidates[0].color, '蓝色');
+    assert.equal(patched.json.job.candidates[0].revision, 1);
+    const stale = await jsonRequest(
+      port,
+      'PATCH',
+      `/api/photo-import/tasks/${jobId}/candidates/${candidateId}`,
+      { color: '黑色', expectedRevision: 0 },
+    );
+    assert.equal(stale.status, 409);
+
+    // 加入衣柜立即排队，后台写入完成后快照和衣柜里都有新单品。
+    const saving = await jsonRequest(
+      port,
+      'POST',
+      `/api/photo-import/tasks/${jobId}/candidates/${candidateId}/save`,
+    );
+    assert.equal(saving.status, 202, JSON.stringify(saving.json));
+    const saved = await waitForJob(
+      (job) => job.candidates[0].save.status === 'saved',
+      '单品加入衣柜',
+    );
+    assert.ok(saved.candidates[0].save.wardrobeId);
+    const items = store.list('permanent');
+    assert.equal(items.length, 1);
+    assert.equal(items[0]!.subcategory, 'tshirt');
+    assert.equal(items[0]!.color, '蓝色');
+    const bootSaved = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.equal(bootSaved.json.photoImport.candidates[0].save.status, 'saved');
+
+    // 清除后任务和资产都不可用，并中止识别 controller。
+    const dismissed = await jsonRequest(port, 'DELETE', `/api/photo-import/tasks/${jobId}`);
+    assert.equal(dismissed.status, 200);
+    assert.equal(await currentJob(), null);
+    assert.equal(parseSignal?.aborted, true);
+    const goneSource = await fetch(`http://${WEB_HOST}:${port}${recognized.sourceUrl}`);
+    assert.equal(goneSource.status, 404);
+    const goneGenerated = await fetch(`http://${WEB_HOST}:${port}${generated.candidates[0].imageUrl}`);
+    assert.equal(goneGenerated.status, 404);
+  } finally {
+    candidateGate.resolve();
+    doneGate.resolve();
+    garmentGate.resolve(generatedBytes);
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
   }

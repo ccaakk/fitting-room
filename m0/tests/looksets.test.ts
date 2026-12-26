@@ -5,8 +5,11 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   LookSetStore,
+  MAX_PREBUY_CANDIDATES,
   isLookSetId,
+  isOotdPlanSet,
   lookSetSlotFile,
+  PREBUY_CANDIDATE_IDS,
   type CandidateGarment,
   type OotdPlanSet,
   type OotdSet,
@@ -47,6 +50,59 @@ test('lookset store creates a prebuy set with its candidate image and persists i
     const reloaded = new LookSetStore(root).get(set.id) as PrebuySet;
     assert.equal(reloaded.kind, 'prebuy');
     assert.equal(reloaded.candidate.color, '黑色');
+    assert.equal(readFileSync(store.slotPath(set.id, 'candidate'), 'utf8'), 'candidate-bytes');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('lookset store creates a prebuy set with multiple candidates and mirrors the selected image', () => {
+  const root = tempRoot();
+  try {
+    const store = new LookSetStore(root, { now: fixedClock('2026-12-26T10:00:00.000Z') });
+    const jeans: CandidateGarment = {
+      subcategory: 'jeans',
+      category: 'bottoms',
+      color: '蓝色',
+      source: 'vision',
+    };
+    const set = store.createPrebuy({
+      candidates: [
+        { candidate, image: Buffer.from('shirt-bytes'), cropped: true, garmentAttributes: { fit: 'loose' } },
+        { candidate: jeans, image: Buffer.from('jeans-bytes'), cropped: true },
+      ],
+      selectedIndex: 1,
+    });
+
+    assert.equal(set.candidate.subcategory, 'jeans');
+    assert.equal(set.selectedCandidateId, 'candidate-2');
+    assert.deepEqual(set.candidates?.map((item) => item.id), ['candidate-1', 'candidate-2']);
+    assert.equal(set.candidates?.[0]?.garmentAttributes?.fit, 'loose');
+    assert.equal(readFileSync(store.slotPath(set.id, 'candidate-1'), 'utf8'), 'shirt-bytes');
+    assert.equal(readFileSync(store.slotPath(set.id, 'candidate-2'), 'utf8'), 'jeans-bytes');
+    assert.equal(readFileSync(store.slotPath(set.id, 'candidate'), 'utf8'), 'jeans-bytes');
+
+    const reloaded = new LookSetStore(root).get(set.id) as PrebuySet;
+    assert.equal(reloaded.selectedCandidateId, 'candidate-2');
+    assert.equal(reloaded.candidates?.[1]?.candidate.subcategory, 'jeans');
+    assert.throws(
+      () => store.createPrebuy({ candidates: [] }),
+      /至少|最多|候选/,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('lookset store keeps the legacy single-candidate prebuy input as one numbered option', () => {
+  const root = tempRoot();
+  try {
+    const store = new LookSetStore(root);
+    const set = store.createPrebuy({ candidate, candidateImage: Buffer.from('candidate-bytes') });
+    assert.equal(set.selectedCandidateId, 'candidate-1');
+    assert.deepEqual(set.candidates?.map((item) => item.id), ['candidate-1']);
+    assert.equal(set.candidates?.[0]?.cropped, false);
+    assert.equal(readFileSync(store.slotPath(set.id, 'candidate-1'), 'utf8'), 'candidate-bytes');
     assert.equal(readFileSync(store.slotPath(set.id, 'candidate'), 'utf8'), 'candidate-bytes');
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -112,6 +168,12 @@ test('lookset store only accepts safe ids and allowlisted slots', () => {
     assert.equal(isLookSetId('../escape'), false);
     assert.equal(isLookSetId('lookset-abc/../../x'), false);
     assert.equal(lookSetSlotFile('candidate'), 'candidate.jpg');
+    assert.equal(MAX_PREBUY_CANDIDATES, 10);
+    for (const id of PREBUY_CANDIDATE_IDS) {
+      assert.equal(lookSetSlotFile(id), `${id}.jpg`);
+    }
+    assert.equal(lookSetSlotFile('candidate-0'), undefined);
+    assert.equal(lookSetSlotFile('candidate-11'), undefined);
     assert.equal(lookSetSlotFile('look-2'), 'look-2.jpg');
     assert.equal(lookSetSlotFile('shot-cafe'), 'shot-cafe.jpg');
     assert.equal(lookSetSlotFile('shot-1'), 'shot-1.jpg');
@@ -266,6 +328,28 @@ test('lookset store removes a set and reports missing updates', () => {
     assert.equal(existsSync(join(root, set.id)), false);
     assert.equal(store.get(set.id), undefined);
     assert.throws(() => store.update(set.id, (current) => current), /不存在/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('ootd set manifest keeps plan run ids across updates', () => {
+  const root = tempRoot();
+  try {
+    const store = new LookSetStore(root, { now: fixedClock('2026-12-26T10:00:00.000Z') });
+    const set = store.createOotd({ sourceRunId: 'run-plan', sourceImage: Buffer.from('s') });
+    assert.equal(set.planRunIds, undefined);
+
+    store.update(set.id, (current) => {
+      assert.equal(isOotdPlanSet(current), true);
+      if (!isOotdPlanSet(current)) return current;
+      return { ...current, planRunIds: ['vision-1', 'vision-2'] };
+    });
+    const reloaded = store.get(set.id) as OotdPlanSet;
+    assert.deepEqual(reloaded.planRunIds, ['vision-1', 'vision-2']);
+
+    const manifest = JSON.parse(readFileSync(join(root, set.id, 'manifest.json'), 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(manifest.planRunIds, ['vision-1', 'vision-2']);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

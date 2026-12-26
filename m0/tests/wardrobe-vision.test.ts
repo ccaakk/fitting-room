@@ -20,6 +20,7 @@ import {
   planVisionCandidates,
   resolveBbox,
   resolvePoseReferenceRect,
+  runVisionRecognition,
   runWardrobeVisionParse,
   VisionCandidateStreamPlanner,
 } from '../src/wardrobe-vision.ts';
@@ -973,6 +974,48 @@ test('vision parse succeeds, crops candidates, records the run and sanitizes the
     const request = readFileSync(join(runDir, 'request.json'), 'utf8');
     assert.doesNotMatch(request, /base64,[A-Za-z0-9+/]{40}/);
     assert.match(request, /<.* bytes>/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('shared vision recognition can skip pose references while keeping multi-item crops and pattern', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-vision-reuse-'));
+  try {
+    const ledger: WardrobeRunRecord[] = [];
+    const outcome = await runVisionRecognition({
+      image: await flatJpeg(1000, 1500),
+      width: 1000,
+      height: 1500,
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: (record) => ledger.push(record),
+      withPoseReference: false,
+      summaryLabel: '买前候选识别',
+      execute: async (): Promise<ChatCompletionResult> => ({
+        status: 'succeeded',
+        totalLatencyMs: 8,
+        content: JSON.stringify({
+          subject: { type: 'person', description: 'woman in a shirt and jeans', bbox: [100, 100, 900, 1400] },
+          action: { label: '侧身叉腰', prompt: 'standing with right hand on hip' },
+          items: [
+            { subcategory: 'tshirt', color: '白色', pattern: '纯色', bbox: [150, 150, 850, 600] },
+            { subcategory: 'jeans', color: '蓝色', bbox: [150, 600, 850, 1200] },
+          ],
+        }),
+      }),
+    });
+
+    assert.equal(outcome.record.status, 'succeeded');
+    assert.equal(outcome.record.itemCount, 2);
+    assert.equal(outcome.record.estimatedSummary, '买前候选识别 2 件 · gemini-2.5-flash');
+    assert.equal(outcome.candidates.length, 2);
+    assert.equal(outcome.candidates[0]!.pattern, '纯色');
+    assert.equal(outcome.candidates[0]!.cropped, true);
+    assert.equal(outcome.candidates[1]!.subcategory, 'jeans');
+    assert.equal(outcome.action, null);
+    assert.equal(outcome.poseReference, undefined);
+    assert.equal(ledger.length, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

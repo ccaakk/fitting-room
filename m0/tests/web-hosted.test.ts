@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -9,10 +9,12 @@ import sharp from 'sharp';
 import { LoginLimiter } from '../src/auth.ts';
 import { ROOT, type AppConfig } from '../src/config.ts';
 import { openDb } from '../src/db.ts';
-import { reserveRun, settleRun } from '../src/run-store.ts';
+import { getRunById, monthlySpendCny, reserveRun, settleRun } from '../src/run-store.ts';
 import { readHostedEnv } from '../src/server.ts';
-import type { AssetMap, PoseRunRecord, RunRecord, ShotRunRecord } from '../src/types.ts';
+import type { AssetMap, PoseRunRecord, RunRecord, ShotRunRecord, WardrobeRunRecord } from '../src/types.ts';
+import type { VisionStreamEvent } from '../src/wardrobe-vision-stream.ts';
 import type { OotdShotInput } from '../src/ootd.ts';
+import type { OotdPlanInput } from '../src/ootd-plan.ts';
 import type { OotdPlanShot } from '../src/looksets.ts';
 import { createUserWithPassword, getUserByUsername } from '../src/users.ts';
 import { createUserWardrobeStore } from '../src/user-data.ts';
@@ -50,8 +52,12 @@ function makeConfig(): AppConfig {
   };
 }
 
+async function jpegBytes(color = '#ff0000'): Promise<Buffer> {
+  return sharp({ create: { width: 8, height: 8, channels: 3, background: color } }).jpeg().toBuffer();
+}
+
 async function jpegDataUrl(color = '#ff0000'): Promise<string> {
-  const bytes = await sharp({ create: { width: 8, height: 8, channels: 3, background: color } }).jpeg().toBuffer();
+  const bytes = await jpegBytes(color);
   return `data:image/jpeg;base64,${bytes.toString('base64')}`;
 }
 
@@ -2966,10 +2972,178 @@ test('hosted OOTD sets and media are isolated per user and quota is preflighted'
   }
 });
 
+test('hosted history folds OOTD derived costs per user and reading it does not double count spend', async () => {
+  const planList: OotdPlanShot[] = [1, 2, 3, 4].map((index) => ({
+    id: `plan-${index}`,
+    slot: `shot-${index}` as OotdPlanShot['slot'],
+    title: `拍摄方案 ${index}`,
+    labelEn: `LOOK ${index}`,
+    scene: `场景 ${index}`,
+    pose: `姿势 ${index}`,
+    composition: {
+      framing: `景别 ${index}`,
+      subjectScale: `人物占比 ${index}`,
+      cameraAngle: `机位 ${index}`,
+      lensLook: `构图 ${index}`,
+    },
+    lighting: `光线 ${index}`,
+    prompt: `A natural photograph for look ${index} with a clear composition, soft daylight and an eighty-five millimeter lens look.`,
+  }));
+  let shotCounter = 0;
+  const shotRunIds: string[] = [];
+  const extraDeps = {
+    generateOotdPlan: async (input: OotdPlanInput) => {
+      const now = new Date().toISOString();
+      const record: WardrobeRunRecord = {
+        kind: 'vision',
+        runId: 'hosted-vision-plan-1',
+        provider: 'relay',
+        model: 'vision-model',
+        startedAt: now,
+        finishedAt: now,
+        durationMs: 1,
+        status: 'succeeded',
+        estimatedCostCny: 0.01,
+        actualCostCny: 0.008,
+        estimatedSummary: 'OOTD 拍摄方案 4 个 · vision-model',
+        itemCount: 4,
+      };
+      input.recorder?.reserve({
+        runId: record.runId,
+        kind: 'vision',
+        provider: 'relay',
+        model: 'vision-model',
+        unitCostCny: 0.01,
+        estimatedCostCny: 0.01,
+        startedAt: now,
+      });
+      input.recorder?.settle(record);
+      return { proposals: planList, analysis: '分析结果', record };
+    },
+    generateOotdShot: async (input: OotdShotInput) => {
+      const id = input.plan?.id ?? 'unknown';
+      shotCounter += 1;
+      const now = new Date().toISOString();
+      const runId = `hosted-shot-${id}-${shotCounter}`;
+      shotRunIds.push(runId);
+      const record: ShotRunRecord = {
+        kind: 'shot',
+        runId,
+        sourceRunId: input.sourceRunId,
+        sceneId: id,
+        label: input.plan?.title,
+        provider: 'relay',
+        startedAt: now,
+        finishedAt: now,
+        durationMs: 1,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        actualCostCny: 0.04,
+        estimatedSummary: 'hosted ootd shot',
+      };
+      input.recorder?.reserve({
+        runId,
+        kind: 'shot',
+        provider: 'relay',
+        model: 'tt-image-2.5',
+        unitCostCny: 0.05,
+        estimatedCostCny: 0.05,
+        startedAt: now,
+      });
+      input.recorder?.settle(record);
+      const image = await sharp({ create: { width: 60, height: 90, channels: 3, background: '#336699' } })
+        .jpeg()
+        .toBuffer();
+      return { record, image };
+    },
+  };
+  const ctx = await startHosted({ extraDeps, config: ootdConfig() });
+  const waitSet = async (setId: string, cookie: string): Promise<any> => {
+    const startedAt = Date.now();
+    for (;;) {
+      const set = (await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie })).json.set;
+      if (set?.job && set.job.status !== 'running') return set;
+      if (Date.now() - startedAt > 3000) throw new Error('等待托管多拍任务结束超时');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  try {
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
+    await seedHostedTryonResult(ctx, ctx.aliceId, 'run-alice-derived');
+    await seedHostedTryonResult(ctx, ctx.bobId, 'run-bob-derived');
+
+    const created = await call(ctx.port, 'POST', '/api/looksets/ootd', {
+      cookie: aliceCookie,
+      body: { sourceRunId: 'run-alice-derived' },
+    });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    const setId: string = created.json.set.id;
+    await call(ctx.port, 'POST', `/api/looksets/${setId}/plan`, { cookie: aliceCookie });
+    assert.equal((await waitSet(setId, aliceCookie)).job.status, 'succeeded');
+    const render = await call(ctx.port, 'POST', `/api/looksets/${setId}/render`, {
+      cookie: aliceCookie,
+      body: { planIds: ['plan-1', 'plan-2'] },
+    });
+    assert.equal(render.status, 200, JSON.stringify(render.json));
+    assert.equal((await waitSet(setId, aliceCookie)).job.status, 'succeeded');
+
+    const manifest = JSON.parse(
+      readFileSync(join(ctx.dir, 'users', String(ctx.aliceId), 'sets', setId, 'manifest.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    assert.deepEqual(manifest.planRunIds, ['hosted-vision-plan-1']);
+    const setResponse = await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie: aliceCookie });
+    assert.equal(Object.hasOwn(setResponse.json.set, 'planRunIds'), false);
+
+    const spendBeforeRead = monthlySpendCny(ctx.db, ctx.aliceId);
+    // 0.05 源试衣 + 0.008 方案分析 + 0.04 × 2 张多拍 = 0.138。
+    assert.ok(Math.abs(spendBeforeRead - 0.138) < 1e-6, String(spendBeforeRead));
+
+    const history = await call(ctx.port, 'GET', '/api/history', { cookie: aliceCookie });
+    const item = history.json.items.find((entry: any) => entry.runId === 'run-alice-derived');
+    assert.equal(item.estimatedCostCny, 0.05);
+    assert.equal(item.actualCostCny, undefined);
+    assert.equal(item.derivedCost.planAttempts, 1);
+    assert.equal(item.derivedCost.planCny, 0.008);
+    assert.equal(item.derivedCost.shotAttempts, 2);
+    assert.equal(item.derivedCost.shotCount, 2);
+    assert.equal(item.derivedCost.shotCny, 0.08);
+    assert.equal(item.derivedCost.totalCny, 0.088);
+    assert.equal(monthlySpendCny(ctx.db, ctx.aliceId), spendBeforeRead, '读历史不应重复计费');
+
+    // bob 的历史不受 alice 多拍费用影响。
+    const bobHistory = await call(ctx.port, 'GET', '/api/history', { cookie: bobCookie });
+    const bobItem = bobHistory.json.items.find((entry: any) => entry.runId === 'run-bob-derived');
+    assert.equal(Object.hasOwn(bobItem, 'derivedCost'), false);
+
+    // 删除源 tryon 后派生 run 行仍在、月度花费仍含它们（沿用现状）。
+    const removed = await call(ctx.port, 'DELETE', '/api/history/run-alice-derived', { cookie: aliceCookie });
+    assert.equal(removed.status, 200, JSON.stringify(removed.json));
+    for (const runId of shotRunIds) {
+      assert.equal(getRunById(ctx.db, ctx.aliceId, runId)?.kind, 'shot');
+    }
+    assert.equal(getRunById(ctx.db, ctx.aliceId, 'hosted-vision-plan-1')?.kind, 'vision');
+    assert.ok(Math.abs(monthlySpendCny(ctx.db, ctx.aliceId) - 0.088) < 1e-6);
+  } finally {
+    await ctx.close();
+  }
+});
+
 test('hosted prebuy sets and candidate media are isolated per user', async () => {
   const extraDeps = {
     recognizeCandidate: async () => ({
-      candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', source: 'vision' },
+      candidates: [
+        {
+          candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', source: 'vision' },
+          image: await jpegBytes('#222222'),
+          cropped: true,
+        },
+        {
+          candidate: { subcategory: 'jeans', category: 'bottoms', color: '蓝色', source: 'vision' },
+          image: await jpegBytes('#3355aa'),
+          cropped: true,
+        },
+      ],
     }),
   };
   const ctx = await startHosted({ extraDeps });
@@ -2983,7 +3157,9 @@ test('hosted prebuy sets and candidate media are isolated per user', async () =>
     });
     assert.equal(created.status, 200, JSON.stringify(created.json));
     const setId: string = created.json.set.id;
+    assert.equal(created.json.set.candidates.length, 2);
     assert.ok(existsSync(join(ctx.dir, 'users', String(ctx.aliceId), 'sets', setId, 'candidate.jpg')));
+    assert.ok(existsSync(join(ctx.dir, 'users', String(ctx.aliceId), 'sets', setId, 'candidate-2.jpg')));
 
     // 候选可以存进本人的临时衣柜。
     const saved = await call(ctx.port, 'POST', `/api/looksets/${setId}/wardrobe`, { cookie: aliceCookie });
@@ -2997,6 +3173,7 @@ test('hosted prebuy sets and candidate media are isolated per user', async () =>
 
     assert.equal((await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie: bobCookie })).status, 404);
     assert.equal((await call(ctx.port, 'GET', `/media/lookset/${setId}/candidate`, { cookie: bobCookie })).status, 404);
+    assert.equal((await call(ctx.port, 'GET', `/media/lookset/${setId}/candidate-2`, { cookie: bobCookie })).status, 404);
     assert.equal(
       (await call(ctx.port, 'PATCH', `/api/looksets/${setId}`, { cookie: bobCookie, body: { color: '黑色' } })).status,
       404,
@@ -3013,6 +3190,8 @@ test('hosted prebuy sets and candidate media are isolated per user', async () =>
     const ownMedia = await call(ctx.port, 'GET', `/media/lookset/${setId}/candidate`, { cookie: aliceCookie });
     assert.equal(ownMedia.status, 200);
     assert.match(String(ownMedia.headers['cache-control']), /no-store/);
+    const ownSecond = await call(ctx.port, 'GET', `/media/lookset/${setId}/candidate-2`, { cookie: aliceCookie });
+    assert.equal(ownSecond.status, 200);
   } finally {
     await ctx.close();
   }
@@ -3024,7 +3203,13 @@ test('hosted prebuy render is isolated per user and preflights the whole batch a
   let ctx: HostedCtx;
   const extraDeps = {
     recognizeCandidate: async () => ({
-      candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', source: 'vision' },
+      candidates: [
+        {
+          candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', source: 'vision' },
+          image: await jpegBytes(),
+          cropped: true,
+        },
+      ],
     }),
     proposePrebuy: async () => ({ proposals }),
     execute: async (plan: { testCase: { id: string; notes?: string } }): Promise<RunRecord> => {
@@ -3166,6 +3351,87 @@ test('hosted prebuy render is isolated per user and preflights the whole batch a
       200,
     );
     assert.equal((await call(ctx.port, 'GET', `/media/lookset/${setId}/look-1`, { cookie: bobCookie })).status, 404);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('hosted photo import jobs and media are isolated per owner', async () => {
+  const cropBytes = await jpegBytes('#ffffff');
+  const ctx = await startHosted({
+    config: ootdConfig(),
+    extraDeps: {
+      streamWardrobePhoto: async function* (): AsyncGenerator<VisionStreamEvent, void, void> {
+        yield { type: 'start', runId: 'vision-hosted-1', model: 'vision-model' };
+        yield {
+          type: 'candidate',
+          index: 0,
+          candidate: {
+            subcategory: 'tshirt',
+            category: 'tops',
+            color: '白色',
+            cropped: true,
+            image: cropBytes,
+          },
+        };
+        const record: WardrobeRunRecord = {
+          kind: 'vision',
+          runId: 'vision-hosted-1',
+          provider: 'relay',
+          model: 'vision-model',
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          durationMs: 1,
+          status: 'succeeded',
+          estimatedCostCny: 0.01,
+          estimatedSummary: '视觉识别 1 件 · vision-model',
+          itemCount: 1,
+        };
+        yield { type: 'done', warnings: [], action: null, record };
+      },
+    },
+  });
+  try {
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
+
+    const started = await call(ctx.port, 'POST', '/api/photo-import/tasks', {
+      cookie: aliceCookie,
+      body: { image: await jpegDataUrl(), fileName: 'alice.jpg', scope: 'permanent' },
+    });
+    assert.equal(started.status, 202, JSON.stringify(started.json));
+    const jobId = started.json.job.id as string;
+
+    let aliceJob: any;
+    const deadline = Date.now() + 3000;
+    for (;;) {
+      aliceJob = (await call(ctx.port, 'GET', '/api/photo-import', { cookie: aliceCookie })).json.job;
+      if (aliceJob?.parse.status === 'succeeded' && aliceJob.candidates.length === 1) break;
+      if (Date.now() > deadline) assert.fail('等待托管照片导入识别完成超时');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const candidateId = aliceJob.candidates[0].id as string;
+    const assetPath = aliceJob.candidates[0].imageUrl as string;
+
+    // 同一共享任务表按登录用户隔离：Bob 看不到 Alice 的当前任务和图片。
+    assert.equal((await call(ctx.port, 'GET', '/api/photo-import', { cookie: bobCookie })).json.job, null);
+    const bobBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: bobCookie });
+    assert.equal(bobBoot.json.photoImport, null);
+    const aliceBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
+    assert.equal(aliceBoot.json.photoImport.id, jobId);
+    assert.equal((await call(ctx.port, 'GET', assetPath, { cookie: bobCookie })).status, 404);
+    assert.equal((await call(ctx.port, 'GET', assetPath, { cookie: aliceCookie })).status, 200);
+    assert.equal(
+      (await call(ctx.port, 'POST', `/api/photo-import/tasks/${jobId}/candidates/${candidateId}/garment-image`, {
+        cookie: bobCookie,
+      })).status,
+      404,
+    );
+    assert.equal((await call(ctx.port, 'DELETE', `/api/photo-import/tasks/${jobId}`, { cookie: bobCookie })).status, 404);
+    assert.equal(
+      (await call(ctx.port, 'DELETE', `/api/photo-import/tasks/${jobId}`, { cookie: aliceCookie })).status,
+      200,
+    );
   } finally {
     await ctx.close();
   }

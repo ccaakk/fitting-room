@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
+import type { GarmentAttributes } from './garment-attributes.ts';
 import type { Category } from './types.ts';
 
 export const LOOKSET_VERSION = 1;
@@ -36,6 +37,35 @@ export interface CandidateGarment {
   pattern?: string;
   source: 'vision' | 'manual';
   confidence?: number;
+}
+
+/** 买前试搭最多保留的候选件数，与照片导入单次识别上限一致。 */
+export const MAX_PREBUY_CANDIDATES = 10;
+export const PREBUY_CANDIDATE_IDS = [
+  'candidate-1',
+  'candidate-2',
+  'candidate-3',
+  'candidate-4',
+  'candidate-5',
+  'candidate-6',
+  'candidate-7',
+  'candidate-8',
+  'candidate-9',
+  'candidate-10',
+] as const;
+export type PrebuyCandidateId = (typeof PREBUY_CANDIDATE_IDS)[number];
+
+export interface PrebuyCandidate {
+  /** 同时是图片槽位名，文件为 candidate-N.jpg。 */
+  id: PrebuyCandidateId;
+  candidate: CandidateGarment;
+  /** false 表示直接使用上传原图（未按 bbox 裁剪）。 */
+  cropped: boolean;
+  garmentAttributes?: GarmentAttributes;
+}
+
+export function isPrebuyCandidateId(value: string): value is PrebuyCandidateId {
+  return (PREBUY_CANDIDATE_IDS as readonly string[]).includes(value);
 }
 
 export interface PrebuyProposalItem {
@@ -129,6 +159,10 @@ interface LookSetBase {
 export interface PrebuySet extends LookSetBase {
   kind: 'prebuy';
   candidate: CandidateGarment;
+  /** 新搭配集保存全部识别候选；旧搭配集没有该字段，读取时按旧的单候选处理。 */
+  candidates?: PrebuyCandidate[];
+  /** 当前选中的候选 id；旧搭配集没有该字段。 */
+  selectedCandidateId?: PrebuyCandidateId;
   modelId?: string;
   poseId?: string;
   recognition?: {
@@ -150,6 +184,8 @@ export interface OotdPlanSet extends LookSetBase {
   /** 生成源试衣结果的模特 id，用于多拍时找回模特的面部细节参考；不对外输出。 */
   personId?: string;
   planBatchId?: string;
+  /** 历次拍摄方案分析（vision）的 runId，含失败与重跑；只用于派生费用计算，不对外输出。 */
+  planRunIds?: string[];
   proposals: OotdPlanShot[];
   analysis?: string;
   shots: OotdShot[];
@@ -174,7 +210,7 @@ export function isOotdPlanSet(set: LookSet): set is OotdPlanSet {
 
 export type LookSet = PrebuySet | OotdSet;
 
-const SLOT_FILES: Readonly<Record<string, string>> = {
+const BASE_SLOT_FILES: Readonly<Record<string, string>> = {
   candidate: 'candidate.jpg',
   source: 'source.jpg',
   'look-1': 'look-1.jpg',
@@ -190,6 +226,24 @@ const SLOT_FILES: Readonly<Record<string, string>> = {
   'shot-studio': 'shot-studio.jpg',
   card: 'card-v2.png',
   'card-plan': 'card-v3.png',
+};
+
+const PREBUY_CANDIDATE_SLOT_FILES: Readonly<Record<PrebuyCandidateId, string>> = {
+  'candidate-1': 'candidate-1.jpg',
+  'candidate-2': 'candidate-2.jpg',
+  'candidate-3': 'candidate-3.jpg',
+  'candidate-4': 'candidate-4.jpg',
+  'candidate-5': 'candidate-5.jpg',
+  'candidate-6': 'candidate-6.jpg',
+  'candidate-7': 'candidate-7.jpg',
+  'candidate-8': 'candidate-8.jpg',
+  'candidate-9': 'candidate-9.jpg',
+  'candidate-10': 'candidate-10.jpg',
+};
+
+const SLOT_FILES: Readonly<Record<string, string>> = {
+  ...BASE_SLOT_FILES,
+  ...PREBUY_CANDIDATE_SLOT_FILES,
 };
 
 const LOOKSET_ID = /^lookset-[a-z0-9]{6,40}$/;
@@ -233,6 +287,17 @@ export interface LookSetStoreOptions {
   now?: () => Date;
 }
 
+export interface PrebuyCandidateInput {
+  candidate: CandidateGarment;
+  image: Buffer;
+  cropped?: boolean;
+  garmentAttributes?: GarmentAttributes;
+}
+
+export type CreatePrebuyInput =
+  | { candidate: CandidateGarment; candidateImage: Buffer }
+  | { candidates: PrebuyCandidateInput[]; selectedIndex?: number };
+
 /** 按用户隔离的文件型搭配集存储；目录内只使用固定文件名，不存客户端路径。 */
 export class LookSetStore {
   readonly rootDir: string;
@@ -271,7 +336,25 @@ export class LookSetStore {
     copyFileSync(sourceFile, path);
   }
 
-  createPrebuy(input: { candidate: CandidateGarment; candidateImage: Buffer }): PrebuySet {
+  createPrebuy(input: CreatePrebuyInput): PrebuySet {
+    const items: PrebuyCandidateInput[] = 'candidates' in input
+      ? input.candidates
+      : [{ candidate: input.candidate, image: input.candidateImage, cropped: false }];
+    if (items.length === 0 || items.length > MAX_PREBUY_CANDIDATES) {
+      throw new Error(`买前试搭需要 1 到 ${MAX_PREBUY_CANDIDATES} 个候选`);
+    }
+    const selectedIndex = 'candidates' in input ? input.selectedIndex ?? 0 : 0;
+    if (!Number.isInteger(selectedIndex) || selectedIndex < 0 || selectedIndex >= items.length) {
+      throw new Error('选中的候选不存在');
+    }
+    const candidates: PrebuyCandidate[] = items.map((item, index) => ({
+      id: PREBUY_CANDIDATE_IDS[index]!,
+      candidate: item.candidate,
+      cropped: item.cropped === true,
+      ...(item.garmentAttributes ? { garmentAttributes: item.garmentAttributes } : {}),
+    }));
+    const selected = candidates[selectedIndex]!;
+
     const id = newLookSetId();
     const timestamp = this.now().toISOString();
     const set: PrebuySet = {
@@ -280,11 +363,16 @@ export class LookSetStore {
       kind: 'prebuy',
       createdAt: timestamp,
       updatedAt: timestamp,
-      candidate: input.candidate,
+      candidate: selected.candidate,
+      candidates,
+      selectedCandidateId: selected.id,
       proposals: [],
       looks: [],
     };
-    this.writeSlot(id, 'candidate', input.candidateImage);
+    for (let index = 0; index < items.length; index += 1) {
+      this.writeSlot(id, candidates[index]!.id, items[index]!.image);
+    }
+    this.writeSlot(id, 'candidate', items[selectedIndex]!.image);
     this.save(set);
     return set;
   }

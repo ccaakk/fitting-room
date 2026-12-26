@@ -328,11 +328,11 @@
             <h2 id="prebuy-title">买前试搭</h2>
             <button type="button" class="ghost small" data-guide="prebuy" aria-haspopup="dialog" aria-controls="guide-modal">? 怎么用</button>
           </div>
-          <p class="hint">选一件还没买的衣服，点“开始识别”后自动识别品类和颜色，再从“我的衣柜”配出 1 套搭配并试穿。完整步骤见标题旁的“? 怎么用”。</p>
+          <p class="hint">选一件还没买的衣服，或上传一张模特图；点“开始识别”后自动识别照片里的单品，但从里到外只能选 1 件作为候选，再从“我的衣柜”配出 1 套搭配并试穿。完整步骤见标题旁的“? 怎么用”。</p>
           <div class="prebuy-source">
             <label class="upload-btn">
               <input type="file" id="prebuy-file" accept="image/jpeg,image/png,image/webp" hidden />
-              选择候选衣服图
+              选择衣服图或模特图
             </label>
             <button type="button" id="prebuy-recognize" class="primary small" disabled>开始识别</button>
             <button type="button" id="prebuy-new" class="ghost small" hidden>换一件</button>
@@ -341,8 +341,14 @@
           <div id="prebuy-preview" class="prebuy-preview" hidden></div>
           <p id="prebuy-recognize-status" class="hint prebuy-recognize-status" role="status" aria-live="polite" hidden></p>
           <div id="prebuy-error" class="error" role="alert" hidden></div>
-          <div id="prebuy-empty" class="prebuy-empty hint">先选择候选衣服图片，再点“开始识别”。</div>
+          <div id="prebuy-empty" class="prebuy-empty hint">先选择候选衣服或模特图片，再点“开始识别”。</div>
           <div id="prebuy-body" hidden>
+            <fieldset id="prebuy-candidates-field" class="prebuy-candidates-field" hidden>
+              <legend id="prebuy-candidates-legend">识别到多件单品，请选择 1 件作为候选</legend>
+              <p class="hint prebuy-candidates-hint">只能选择 1 件用于搭配建议和试穿；其它识别结果不会加入衣柜。</p>
+              <div id="prebuy-candidates" class="prebuy-candidates" role="radiogroup" aria-label="选择候选衣服"></div>
+              <p id="prebuy-candidates-note" class="hint prebuy-candidates-note" role="status" hidden></p>
+            </fieldset>
             <div class="prebuy-summary">
               <div class="prebuy-candidate">
                 <img id="prebuy-candidate-img" alt="候选衣服" />
@@ -425,11 +431,11 @@
         <h2 id="photo-import-title">从照片导入</h2>
         <button type="button" class="ghost" data-close="photo-import-modal">关闭</button>
       </div>
-      <p class="hint">上传模特穿搭照或单件衣服照片，视觉模型只识别画面主体上的单品；识别出的每件单品都可以单独手动加入“我的衣柜”，缺品类或保存失败的可就地补选、重试。</p>
+      <p class="hint">上传模特穿搭照或单件衣服照片，视觉模型只识别画面主体上的单品；识别出的每件单品都可以单独手动加入“我的衣柜”，缺品类或保存失败的可就地补选、重试。识别和单品图生成都在后台进行：可以关掉弹窗去做别的，再点“从照片导入”回到当前进度；点“完成”才会清空。</p>
       <details class="more-info">
         <summary>识别说明</summary>
         <p>视觉模型会先确认画面主体（画面里最主要的人物，或正在展示的单件衣物），背景里的路人、挂放的其他衣物和杂物不计入，被忽略的物品会在识别结果里提示。</p>
-        <p>照片会发送给视觉模型服务识别，可能需要几十秒；照片本身不会存入衣柜。识别结果会一边返回一边显示，每件单品由你手动点击加入衣柜；中途失败时已加入的不会撤回。</p>
+        <p>照片会发送给视觉模型服务识别，可能需要几十秒；照片本身不会存入衣柜。识别结果会一边返回一边显示，每件单品由你手动点击加入衣柜；单品图也只在你点“重新生成单品图”时逐件生成。生成单品图时仍然可以去点“填入姿势弹窗”生成动作，两者互不等待。中途失败时已加入的不会撤回。</p>
       </details>
       <div class="photo-import-source">
         <label class="upload-btn">
@@ -452,7 +458,7 @@
           </label>
           <button type="button" id="photo-import-action-use" class="primary small">填入姿势弹窗</button>
         </div>
-        <p class="hint" id="photo-import-action-hint">会把动作提示词填入“生成新姿势”弹窗的自定义动作输入框，并在生成时参考照片中人物的姿势、表情和动作里用到的道具（如椅子、单车）；确认后再点“生成自定义动作”。</p>
+        <p class="hint" id="photo-import-action-hint">会把动作提示词填入“生成新姿势”弹窗的自定义动作输入框，并在生成时参考照片中人物的姿势、表情和动作里用到的道具（如椅子、单车）；单品图生成中也可以直接去生成，确认后再点“生成自定义动作”。</p>
       </div>
       <div id="photo-import-candidates" class="photo-import-candidates" hidden></div>
       <div class="photo-import-foot" id="photo-import-foot" hidden>

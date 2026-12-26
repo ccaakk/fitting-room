@@ -4,14 +4,10 @@ import { visionEstimateCostCny, type AppConfig } from './config.ts';
 import { extractJsonRecord, wantsJsonModeRetry } from './chat-json.ts';
 import { asRecord, describeError, redactUrlsDeep, redactUrlsInText } from './http.ts';
 import { appendLedger, ensureRunsDir, RUNS_DIR } from './ledger.ts';
-import type { CandidateGarment, PrebuyProposal } from './looksets.ts';
-import {
-  actualRelayCost,
-  toDataUrl,
-} from './providers/relay-media.ts';
+import type { CandidateGarment, PrebuyCandidateInput, PrebuyProposal } from './looksets.ts';
+import { actualRelayCost } from './providers/relay-media.ts';
 import {
   buildTextChatBody,
-  buildVisionChatBody,
   runChatCompletion,
   sanitizeChatRequest,
   type ChatCompletionResult,
@@ -20,16 +16,18 @@ import type { RunRecorder } from './run-store.ts';
 import { MAX_TRYON_GARMENTS, validateTryonCategories } from './tryon-rules.ts';
 import type { Category, WardrobeRunRecord } from './types.ts';
 import {
-  GARMENT_TAXONOMY,
   findSubcategory,
   isAccessoryCategory,
   isWardrobeItemExpired,
   wardrobeDisplayName,
   type WardrobeItem,
 } from './wardrobe.ts';
-import type { VisionExecutor } from './wardrobe-vision.ts';
+import {
+  runVisionRecognition,
+  type VisionCandidate,
+  type VisionExecutor,
+} from './wardrobe-vision.ts';
 
-const TEXT_FIELD_MAX = 40;
 const REASON_MAX = 200;
 const TITLE_MAX = 40;
 const MAX_CATALOG_ENTRIES = 240;
@@ -45,63 +43,10 @@ function makeVisionRunId(): string {
 }
 
 
-function cleanTextField(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim().replace(/\s+/g, ' ');
-  return trimmed ? trimmed.slice(0, TEXT_FIELD_MAX) : undefined;
-}
-
 // ---------- 候选衣服识别 ----------
 
-export function buildRecognitionPrompt(): string {
-  const options = GARMENT_TAXONOMY.flatMap((group) =>
-    group.subcategories.map((sub) => `${sub.id}（${sub.name}）`),
-  ).join('、');
-  return [
-    'You are identifying the single garment, accessory or wig in this photo for a virtual fitting room.',
-    'If several garments appear, identify the main foreground garment only.',
-    'A wig may be shown on a wig stand or a mannequin head — identify the wig itself, not the stand or the head.',
-    `Choose subcategory ONLY from this list: ${options}`,
-    'Return strict JSON with this exact shape:',
-    '{"subcategory":"<id from the list>","color":"<short color in Chinese>","pattern":"<short pattern in Chinese, or empty string>","confidence":0.0}',
-    'color and pattern should be short Chinese phrases; pattern may be empty if the garment is plain.',
-    'Do not add explanations or any text outside the JSON.',
-  ].join('\n');
-}
-
-export type CandidateRecognitionParse =
-  | { ok: true; candidate: CandidateGarment }
-  | { ok: false; error: string };
-
-/** 解析候选识别输出：细分必须在品类表里，大类由细分推导；不合格时返回错误交给界面手动填写。 */
-export function parseCandidateRecognition(text: string): CandidateRecognitionParse {
-  const extracted = extractJsonRecord(text);
-  if (!extracted.ok) return extracted;
-  const subcategory = typeof extracted.record.subcategory === 'string' ? extracted.record.subcategory.trim() : '';
-  if (!subcategory) return { ok: false, error: '模型没有识别出衣服品类' };
-  const found = findSubcategory(subcategory);
-  if (!found) return { ok: false, error: `识别出的品类不在品类表里：${subcategory}` };
-  const color = cleanTextField(extracted.record.color);
-  const pattern = cleanTextField(extracted.record.pattern);
-  const rawConfidence = Number(extracted.record.confidence);
-  const confidence = Number.isFinite(rawConfidence)
-    ? Math.min(1, Math.max(0, rawConfidence))
-    : undefined;
-  return {
-    ok: true,
-    candidate: {
-      subcategory: found.id,
-      category: found.category,
-      ...(color ? { color } : {}),
-      ...(pattern ? { pattern } : {}),
-      source: 'vision',
-      ...(confidence !== undefined ? { confidence } : {}),
-    },
-  };
-}
-
 export interface CandidateRecognitionInput {
-  /** 已归一化的候选衣服 JPEG。 */
+  /** 已归一化的候选衣服/模特照片 JPEG。 */
   image: Buffer;
   config: AppConfig;
   execute?: VisionExecutor;
@@ -111,15 +56,42 @@ export interface CandidateRecognitionInput {
 }
 
 export interface CandidateRecognitionOutcome {
-  candidate?: CandidateGarment;
+  candidates: PrebuyCandidateInput[];
   record?: WardrobeRunRecord;
   error?: string;
   /** 视觉模型或凭证未配置：没有调用、没有记账，需要手动填写。 */
   skipped?: boolean;
 }
 
+function prebuyCandidateFromVision(vision: VisionCandidate): PrebuyCandidateInput {
+  const found = vision.subcategory ? findSubcategory(vision.subcategory) : undefined;
+  const color = vision.color.trim();
+  const pattern = vision.pattern?.trim();
+  const candidate: CandidateGarment = found
+    ? {
+        subcategory: found.id,
+        category: found.category,
+        ...(color ? { color } : {}),
+        ...(pattern ? { pattern } : {}),
+        source: 'vision',
+      }
+    : {
+        subcategory: '',
+        category: '',
+        ...(color ? { color } : {}),
+        ...(pattern ? { pattern } : {}),
+        source: 'manual',
+      };
+  return {
+    candidate,
+    image: vision.image,
+    cropped: vision.cropped,
+    ...(vision.garmentAttributes ? { garmentAttributes: vision.garmentAttributes } : {}),
+  };
+}
+
 /**
- * 买前候选识别：只识别，不写衣柜。
+ * 买前候选识别：复用照片导入的多件识别，只读取候选，不写衣柜。
  * 未配置视觉模型、额度不足或识别失败都不抛错，由调用方标记为需要手动填写。
  */
 export async function runCandidateRecognition(
@@ -128,99 +100,36 @@ export async function runCandidateRecognition(
   const { config } = input;
   const visionModel = config.relay.visionModel?.trim();
   if (!visionModel || !config.relay.apiKey) {
-    return { skipped: true, error: '视觉模型未配置，请手动填写品类和颜色' };
+    return { candidates: [], skipped: true, error: '视觉模型未配置，请手动填写品类和颜色' };
   }
 
-  const estimatedCostCny = visionEstimateCostCny(config.relay);
-  const runId = makeVisionRunId();
-  const startedAtMs = Date.now();
-  const startedAt = new Date(startedAtMs).toISOString();
-
   try {
-    input.recorder?.reserve({
-      runId,
-      kind: 'vision',
-      provider: 'relay',
-      model: visionModel,
-      unitCostCny: estimatedCostCny,
-      estimatedCostCny,
-      startedAt,
+    const outcome = await runVisionRecognition({
+      image: input.image,
+      config,
+      ...(input.execute ? { execute: input.execute } : {}),
+      ...(input.runsDir ? { runsDir: input.runsDir } : {}),
+      ...(input.recordLedger ? { recordLedger: input.recordLedger } : {}),
+      ...(input.recorder ? { recorder: input.recorder } : {}),
+      withPoseReference: false,
+      summaryLabel: '买前候选识别',
     });
-  } catch (error) {
-    return { error: `候选识别未执行：${describeError(error)}` };
-  }
-
-  const runsRoot = input.runsDir ?? RUNS_DIR;
-  if (input.runsDir) mkdirSync(runsRoot, { recursive: true });
-  else ensureRunsDir();
-  const runDir = join(runsRoot, runId);
-  mkdirSync(runDir, { recursive: true });
-
-  const prompt = buildRecognitionPrompt();
-  const imageDataUrl = toDataUrl(input.image, 'image/jpeg');
-  const execute = input.execute ?? runChatCompletion;
-  let result: ChatCompletionResult = { status: 'failed', totalLatencyMs: 0, error: '未执行' };
-  let candidate: CandidateGarment | undefined;
-
-  try {
-    let body = buildVisionChatBody({ model: visionModel, prompt, imageDataUrl });
-    writeJson(join(runDir, 'request.json'), sanitizeChatRequest(body));
-    result = await execute(config, body);
-    if (wantsJsonModeRetry(result)) {
-      body = buildVisionChatBody({ model: visionModel, prompt, imageDataUrl, jsonMode: false });
-      writeJson(join(runDir, 'request.json'), sanitizeChatRequest(body));
-      result = await execute(config, body);
+    if (outcome.record.status !== 'succeeded') {
+      return {
+        candidates: [],
+        record: outcome.record,
+        error: outcome.record.error ?? '候选识别失败，请手动填写品类和颜色',
+      };
     }
-    if (result.status === 'succeeded') {
-      const parsed = parseCandidateRecognition(result.content ?? '');
-      if (!parsed.ok) {
-        result = { ...result, status: 'failed', error: parsed.error };
-      } else {
-        candidate = parsed.candidate;
-      }
-    }
+    const candidates = outcome.candidates.map(prebuyCandidateFromVision);
+    return {
+      candidates,
+      record: outcome.record,
+      ...(candidates.length === 0 ? { error: '没有识别出候选衣服，请手动填写' } : {}),
+    };
   } catch (error) {
-    result = { status: 'failed', totalLatencyMs: Date.now() - startedAtMs, error: describeError(error) };
+    return { candidates: [], error: `候选识别未执行：${describeError(error)}` };
   }
-
-  if (result.status !== 'succeeded') candidate = undefined;
-  const error = result.error ? redactUrlsInText(result.error) : undefined;
-  writeJson(
-    join(runDir, 'response.json'),
-    redactUrlsDeep({
-      providerTaskId: result.providerTaskId,
-      status: result.status,
-      usage: result.usage,
-      error,
-      raw: result.rawFinal ?? result.rawSubmit,
-    }),
-  );
-
-  const record: WardrobeRunRecord = {
-    kind: 'vision',
-    runId,
-    provider: 'relay',
-    model: visionModel,
-    startedAt,
-    finishedAt: new Date().toISOString(),
-    durationMs: Date.now() - startedAtMs,
-    status: result.status,
-    estimatedCostCny,
-    actualCostCny: actualRelayCost(result.usage),
-    providerTaskId: result.providerTaskId,
-    error,
-    estimatedSummary: `买前候选识别 · ${visionModel}`,
-    itemCount: candidate ? 1 : 0,
-  };
-  writeJson(join(runDir, 'summary.json'), record);
-  if (input.recorder) input.recorder.settle(record);
-  else (input.recordLedger ?? appendLedger)(record);
-
-  return {
-    ...(candidate ? { candidate } : {}),
-    record,
-    ...(error ? { error } : candidate ? {} : { error: '没有识别出候选衣服，请手动填写' }),
-  };
 }
 
 // ---------- 衣柜目录 ----------

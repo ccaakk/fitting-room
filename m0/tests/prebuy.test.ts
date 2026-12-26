@@ -3,17 +3,16 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import sharp from 'sharp';
 import type { AppConfig } from '../src/config.ts';
 import type { CandidateGarment, PrebuyProposal } from '../src/looksets.ts';
 import {
   PrebuyFeasibilityError,
   buildPrebuyCatalog,
   buildProposalPrompt,
-  buildRecognitionPrompt,
   composeFallbackProposals,
   generatePrebuyProposals,
   isCompleteOutfit,
-  parseCandidateRecognition,
   runCandidateRecognition,
   validateProposalText,
   type PrebuyCatalogEntry,
@@ -87,41 +86,18 @@ function keyOf(proposal: PrebuyProposal): string {
     .join('|');
 }
 
-test('parseCandidateRecognition accepts taxonomy JSON and rejects unknown subcategories', () => {
-  assert.match(buildRecognitionPrompt(), /subcategory/);
-  assert.match(buildRecognitionPrompt(), /tshirt/);
-  // 假发也可作为候选识别，并说明假发常展示在支架/头模上。
-  assert.match(buildRecognitionPrompt(), /wig（整顶假发）/);
-  assert.match(buildRecognitionPrompt(), /identify the wig itself, not the stand or the head/);
-  const wig = parseCandidateRecognition('{"subcategory":"wig","color":"银色","confidence":0.9}');
-  assert.equal(wig.ok, true);
-  assert.equal(wig.ok && wig.candidate.category, 'wigs');
+async function flatJpeg(width = 800, height = 1200): Promise<Buffer> {
+  return sharp({ create: { width, height, channels: 3, background: '#445566' } }).jpeg().toBuffer();
+}
 
-  const parsed = parseCandidateRecognition(
-    '```json\n{"subcategory":"tshirt","color":" 白色 ","pattern":"纯色","confidence":0.92}\n```',
-  );
-  assert.equal(parsed.ok, true);
-  if (parsed.ok) {
-    assert.equal(parsed.candidate.subcategory, 'tshirt');
-    assert.equal(parsed.candidate.category, 'tops');
-    assert.equal(parsed.candidate.color, '白色');
-    assert.equal(parsed.candidate.pattern, '纯色');
-    assert.equal(parsed.candidate.source, 'vision');
-    assert.equal(parsed.candidate.confidence, 0.92);
-  }
-
-  assert.equal(parseCandidateRecognition('{"subcategory":"spacesuit","color":"银色"}').ok, false);
-  assert.equal(parseCandidateRecognition('{"color":"白色"}').ok, false);
-  assert.equal(parseCandidateRecognition('not json').ok, false);
-});
-
-test('runCandidateRecognition records one vision run and never touches the wardrobe', async () => {
+test('runCandidateRecognition maps all recognized items into cropped prebuy candidates', async () => {
   const root = mkdtempSync(join(tmpdir(), 'fitting-prebuy-recognize-'));
   try {
     const ledger: WardrobeRunRecord[] = [];
     const calls: Array<Record<string, unknown>> = [];
+    const image = await flatJpeg();
     const outcome = await runCandidateRecognition({
-      image: Buffer.from('normalized-image-bytes'),
+      image,
       config: makeConfig(),
       runsDir: root,
       recordLedger: (record) => ledger.push(record),
@@ -131,7 +107,14 @@ test('runCandidateRecognition records one vision run and never touches the wardr
           status: 'succeeded',
           totalLatencyMs: 12,
           usage: { cost: 0.02 },
-          content: '{"subcategory":"dress","color":"藏青","pattern":"碎花","confidence":0.8}',
+          content: JSON.stringify({
+            subject: { type: 'person', description: 'woman in a dress and a wig', bbox: [50, 50, 750, 1150] },
+            action: { label: '侧身叉腰', prompt: 'standing with right hand on hip' },
+            items: [
+              { subcategory: 'dress', color: '藏青', pattern: '碎花', bbox: [80, 100, 720, 800] },
+              { subcategory: 'wig', color: '银色', bbox: [120, 60, 680, 260] },
+            ],
+          }),
         };
       },
     });
@@ -140,17 +123,55 @@ test('runCandidateRecognition records one vision run and never touches the wardr
     const body = calls[0]!;
     assert.equal(body.model, 'gemini-2.5-flash');
     assert.equal(body.response_format && (body.response_format as { type: string }).type, 'json_object');
-    assert.equal(outcome.candidate?.subcategory, 'dress');
-    assert.equal(outcome.candidate?.category, 'dresses');
-    assert.equal(outcome.candidate?.color, '藏青');
+    assert.equal(outcome.candidates.length, 2);
+    assert.equal(outcome.candidates[0]!.candidate.subcategory, 'dress');
+    assert.equal(outcome.candidates[0]!.candidate.category, 'dresses');
+    assert.equal(outcome.candidates[0]!.candidate.color, '藏青');
+    assert.equal(outcome.candidates[0]!.candidate.pattern, '碎花');
+    assert.equal(outcome.candidates[0]!.candidate.source, 'vision');
+    assert.equal(outcome.candidates[0]!.cropped, true);
+    assert.equal(outcome.candidates[0]!.image.length > 0, true);
+    assert.equal(outcome.candidates[1]!.candidate.subcategory, 'wig');
+    assert.equal(outcome.candidates[1]!.candidate.category, 'wigs');
     assert.equal(outcome.record?.kind, 'vision');
     assert.equal(outcome.record?.status, 'succeeded');
-    assert.equal(outcome.record?.itemCount, 1);
+    assert.equal(outcome.record?.itemCount, 2);
+    assert.match(outcome.record?.estimatedSummary ?? '', /买前候选识别 2 件/);
     assert.equal(ledger.length, 1);
     assert.ok(existsSync(join(root, outcome.record!.runId, 'request.json')));
     const requestText = readFileSync(join(root, outcome.record!.runId, 'request.json'), 'utf8');
-    assert.doesNotMatch(requestText, /normalized-image-bytes/);
+    assert.doesNotMatch(requestText, /base64,[A-Za-z0-9+/]{40}/);
     assert.ok(existsSync(join(root, outcome.record!.runId, 'summary.json')));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('runCandidateRecognition keeps unknown subcategories as manual candidates', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'fitting-prebuy-unknown-'));
+  try {
+    const outcome = await runCandidateRecognition({
+      image: await flatJpeg(),
+      config: makeConfig(),
+      runsDir: root,
+      recordLedger: () => {},
+      execute: async () => ({
+        status: 'succeeded',
+        totalLatencyMs: 4,
+        content: JSON.stringify({
+          items: [
+            { subcategory: 'spacesuit', color: '银色', bbox: [100, 100, 700, 900] },
+            { subcategory: 'tshirt', color: '白色', bbox: [100, 300, 700, 600] },
+          ],
+        }),
+      }),
+    });
+    assert.equal(outcome.candidates.length, 2);
+    assert.equal(outcome.candidates[0]!.candidate.subcategory, '');
+    assert.equal(outcome.candidates[0]!.candidate.category, '');
+    assert.equal(outcome.candidates[0]!.candidate.color, '银色');
+    assert.equal(outcome.candidates[0]!.candidate.source, 'manual');
+    assert.equal(outcome.candidates[1]!.candidate.subcategory, 'tshirt');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -168,20 +189,20 @@ test('runCandidateRecognition skips without a vision model and records provider 
   });
   assert.equal(called, false);
   assert.equal(skipped.skipped, true);
-  assert.equal(skipped.candidate, undefined);
+  assert.deepEqual(skipped.candidates, []);
   assert.ok(skipped.error);
 
   const root = mkdtempSync(join(tmpdir(), 'fitting-prebuy-recognize-fail-'));
   try {
     const ledger: WardrobeRunRecord[] = [];
     const failed = await runCandidateRecognition({
-      image: Buffer.from('x'),
+      image: await flatJpeg(),
       config: makeConfig(),
       runsDir: root,
       recordLedger: (record) => ledger.push(record),
       execute: async () => ({ status: 'failed', totalLatencyMs: 3, error: 'HTTP 500' }),
     });
-    assert.equal(failed.candidate, undefined);
+    assert.deepEqual(failed.candidates, []);
     assert.match(failed.error ?? '', /HTTP 500/);
     assert.equal(failed.record?.status, 'failed');
     assert.equal(ledger.length, 1);

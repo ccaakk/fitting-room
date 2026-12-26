@@ -15,6 +15,7 @@ import {
   getRunById,
   listAdminRuns,
   listRuns,
+  listShotRunsBySourceRunIds,
   markInterruptedRuns,
   monthlySpendCny,
   QuotaExceededError,
@@ -849,6 +850,104 @@ test('deleteMatchingRuns deletes only the matching rows of the current user', as
       ['a7'],
     );
     assert.deepEqual(listRuns(ctx.db, ctx.alice, { kind: 'tryon', excludeReserved: true }).map((row) => row.runId), ['a3']);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('listShotRunsBySourceRunIds returns only this user shot attempts for the given source runs', async () => {
+  const ctx = await setup();
+  try {
+    const settle = (userId: number, record: ShotRunRecord, actualCostCny?: number): void => {
+      reserveRun(ctx.db, {
+        runId: record.runId,
+        userId,
+        kind: record.kind,
+        provider: 'relay',
+        unitCostCny: record.estimatedCostCny,
+        estimatedCostCny: record.estimatedCostCny,
+        startedAt: record.startedAt,
+        monthlyCapCny: null,
+      });
+      settleRun(ctx.db, actualCostCny === undefined ? record : { ...record, actualCostCny });
+    };
+    const shot = (runId: string, sourceRunId: string, startedAt: string, overrides: Partial<ShotRunRecord> = {}) =>
+      ({
+        kind: 'shot',
+        runId,
+        sourceRunId,
+        sceneId: 'plan-1',
+        provider: 'relay',
+        startedAt,
+        finishedAt: startedAt,
+        durationMs: 100,
+        status: 'succeeded',
+        estimatedCostCny: 0.2,
+        estimatedSummary: 'shot',
+        ...overrides,
+      }) satisfies ShotRunRecord;
+
+    // alice 同一源 run 的成功 + 失败重试；另一源 run 的 shot 不混入。
+    settle(ctx.alice, shot('s1', 'run-a', '2026-12-02T00:00:02.000Z'), 0.18);
+    settle(ctx.alice, shot('s2', 'run-a', '2026-12-02T00:00:01.000Z', { status: 'failed' }), 0);
+    settle(ctx.alice, shot('s3', 'run-b', '2026-12-02T00:00:03.000Z'));
+    // 非 shot 记录即使 summary 带 sourceRunId 也不返回。
+    reserveRun(ctx.db, {
+      runId: 'v1',
+      userId: ctx.alice,
+      kind: 'vision',
+      provider: 'relay',
+      unitCostCny: 0.05,
+      estimatedCostCny: 0.05,
+      startedAt: '2026-12-02T00:00:04.000Z',
+      monthlyCapCny: null,
+    });
+    settleRun(ctx.db, {
+      kind: 'vision',
+      runId: 'v1',
+      provider: 'relay',
+      model: 'vision-model',
+      startedAt: '2026-12-02T00:00:04.000Z',
+      finishedAt: '2026-12-02T00:00:04.000Z',
+      durationMs: 10,
+      status: 'succeeded',
+      estimatedCostCny: 0.05,
+      estimatedSummary: 'vision',
+      sourceRunId: 'run-a',
+    } as WardrobeRunRecord);
+    // 进行中的 reserved 行没有 summary_json，不返回。
+    reserveRun(ctx.db, {
+      runId: 's-reserved',
+      userId: ctx.alice,
+      kind: 'shot',
+      provider: 'relay',
+      unitCostCny: 0.2,
+      estimatedCostCny: 0.2,
+      startedAt: '2026-12-02T00:00:05.000Z',
+      monthlyCapCny: null,
+    });
+    // bob 的同源 shot 对 alice 不可见。
+    settle(ctx.bob, shot('b1', 'run-a', '2026-12-02T00:00:00.000Z'));
+
+    const rows = listShotRunsBySourceRunIds(ctx.db, ctx.alice, ['run-a']);
+    assert.deepEqual(rows.map((row) => row.runId), ['s2', 's1']);
+    assert.equal(rows[0]!.actualCostCny, 0);
+    assert.equal(rows[0]!.status, 'failed');
+    assert.equal(rows[1]!.actualCostCny, 0.18);
+    assert.equal(rows[1]!.sourceRunId, 'run-a');
+    assert.equal(rows[1]!.label, undefined);
+
+    assert.deepEqual(listShotRunsBySourceRunIds(ctx.db, ctx.alice, []), []);
+    assert.deepEqual(listShotRunsBySourceRunIds(ctx.db, ctx.alice, ['run-missing']), []);
+
+    // 超过 50 个源 runId 时分批查询，不重不漏。
+    const ids = Array.from({ length: 60 }, (_, index) => `run-many-${index}`);
+    settle(ctx.alice, shot('many-first', ids[0]!, '2026-12-03T00:00:01.000Z'));
+    settle(ctx.alice, shot('many-last', ids[59]!, '2026-12-03T00:00:02.000Z'));
+    assert.deepEqual(
+      listShotRunsBySourceRunIds(ctx.db, ctx.alice, ids).map((row) => row.runId),
+      ['many-first', 'many-last'],
+    );
   } finally {
     ctx.cleanup();
   }
