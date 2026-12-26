@@ -122,10 +122,45 @@ test('streaming parse yields candidates before the model finishes and emits warn
     assert.equal(done.record.status, 'succeeded');
     assert.equal(done.record.itemCount, 3);
     assert.equal(done.action?.label, '叉腰');
+    assert.deepEqual(done.action?.props, []);
     assert.ok(done.poseReference && done.poseReference.length > 0);
     assert.equal(ledger.length, 1);
     assert.equal((await iterator.next()).done, true);
     assert.equal(existsSync(join(dir, done.record.runId, 'summary.json')), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('streaming parse widens the pose reference to include action props', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-vision-stream-prop-'));
+  try {
+    const content = JSON.stringify({
+      subject: { type: 'person', bbox: [400, 100, 700, 1000] },
+      items: [],
+      action: {
+        label: '坐椅比耶',
+        prompt: 'Sit on a wooden chair and raise her left hand in a V sign.',
+        props: [{ label: '木椅', description: 'a wooden chair', bbox: [100, 500, 900, 980] }],
+      },
+    });
+    const { events } = await startRun(
+      async () => success(content),
+      { runsDir: dir, image: await flatJpeg(1200, 1600) },
+    );
+    const iterator = events;
+    await next(iterator);
+    const done = await next(iterator);
+    assert.equal(done.type, 'done');
+    assert.equal(done.action?.label, '坐椅比耶');
+    assert.deepEqual(done.action?.props, [
+      { label: '木椅', description: 'a wooden chair', bbox: [100, 500, 900, 980] },
+    ]);
+    assert.ok(done.poseReference);
+    const meta = await sharp(done.poseReference).metadata();
+    // 只裁主体框会窄得多；并上椅子后参考图明显更宽。
+    assert.ok((meta.width ?? 0) > 600, `expected prop-aware width > 600, got ${meta.width}`);
+    assert.ok((meta.height ?? 0) <= 1024);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

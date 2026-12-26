@@ -14,10 +14,12 @@ import {
   cropCandidate,
   legwearAuditWarnings,
   parseLegwearCheck,
+  parseVisionAction,
   parseVisionOutput,
   parseVisionSubject,
   planVisionCandidates,
   resolveBbox,
+  resolvePoseReferenceRect,
   runWardrobeVisionParse,
   VisionCandidateStreamPlanner,
 } from '../src/wardrobe-vision.ts';
@@ -67,17 +69,24 @@ test('vision prompt lists every taxonomy subcategory id and asks for JSON with n
   assert.match(prompt, /English pose instruction/i);
   assert.match(prompt, /empty strings/i);
   // 动作提示词要带细节和表情：字数/字符上限、左右明确、看不清不猜。
-  assert.match(prompt, /pose and facial expression/i);
-  assert.match(prompt, /never more than 400 characters/i);
+  assert.match(prompt, /pose, facial expression and prop interaction/i);
+  assert.match(prompt, /never more than 500 characters/i);
   assert.match(prompt, /which leg carries the weight/i);
   assert.match(prompt, /wrist or finger gesture/i);
   assert.match(prompt, /viewer's left\/right/i);
   assert.match(prompt, /never guess/i);
   assert.match(prompt, /whether they smile/i);
-  const exampleAction = /"action":\{"label":"[^"]+","prompt":"([^"]+)"\}/.exec(prompt);
-  assert.ok(exampleAction, '示例里应有带动作描述的 action');
-  assert.ok(exampleAction[1]!.length <= 400, `示例 action.prompt 超过 400 字符：${exampleAction[1]!.length}`);
+  // 道具：识别动作实际用到的道具，只点名 props 里的道具，带中文标签、英文描述和 bbox。
+  assert.match(prompt, /"props": an array of the inanimate, non-wearable objects/);
+  assert.match(prompt, /At most 3 props/);
+  assert.match(prompt, /name only props listed in "props", and name every prop listed in "props" in "prompt"/);
+  assert.match(prompt, /every prop in "action"\."props" is named in "action"\."prompt"/);
+  assert.match(prompt, /use \[\] when there are none/);
+  const exampleAction = /"action":\{"label":"[^"]+","prompt":"([^"]+)","props":\[/.exec(prompt);
+  assert.ok(exampleAction, '示例里应有带动作描述和道具的 action');
+  assert.ok(exampleAction[1]!.length <= 500, `示例 action.prompt 超过 500 字符：${exampleAction[1]!.length}`);
   assert.match(exampleAction[1]!, /smile/i);
+  assert.match(prompt, /"props":\[\{"label":"木椅","description":"[^"]+","bbox":\[/);
   // 整套造型：认不出普通单品的戏服 / Cosplay 归到 costume，整件作为一条，不拆件，包含配饰和假发，包和眼镜单独列。
   assert.match(prompt, /subcategory "costume"/);
   assert.match(prompt, /ONE item with subcategory "costume"/);
@@ -90,6 +99,37 @@ test('vision prompt lists every taxonomy subcategory id and asks for JSON with n
   assert.match(prompt, /Never output fit, silhouette, hemLandmark, sleeveLength, cuffLandmark or drape for a costume/);
   assert.doesNotMatch(prompt, /For tops, outerwear, dresses, costume and bottoms only/);
   assert.doesNotMatch(prompt, /For tops, outerwear, dresses and costume only/);
+  // 整套造型有专门的详细规则段：cosplay 一律整套（含普通单品组成的 cosplay），逐项核对部件，光腿不判袜类。
+  assert.match(prompt, /COSTUME LOOKS \(整套造型 — 戏服 \/ Cosplay\)/);
+  assert.match(prompt, /A cosplay look is one costume even when its pieces look like ordinary garments/);
+  assert.match(prompt, /JK \/ school-uniform cosplay, a maid costume/);
+  assert.match(prompt, /jewelry \(earrings, necklace, bracelet, ring, brooch\)/);
+  assert.match(prompt, /never omit visible jewelry or a visible wig/);
+  assert.match(prompt, /never add socks, stockings, tights, gloves, headwear, jewelry or any other piece that is not in the photo/);
+  assert.match(prompt, /the bbox must start above the top of the wig, headpiece or hair — never at the neck or shoulders/);
+  assert.match(prompt, /Handheld props such as weapons, wands, staffs, brooms, plush toys or signs are not wearable/);
+  assert.match(prompt, /A costume photo without a person \(on a hanger, on a mannequin or laid flat, subject type "garment"\) is also ONE costume item/);
+  assert.match(prompt, /For a costume look do not run the legwear audit: set "legwearCheck"\."hosiery" to "none"/);
+  assert.match(prompt, /treat bare, smooth, shiny, even-toned, hairless, retouched or body-painted legs as bare skin/);
+  assert.match(prompt, /Never output sockLength, sockSheerness, sockStyle, heelHeight or bootShaftHeight for a costume either/);
+  assert.match(prompt, /\(6\) a costume look lists exactly one "costume" item and no separate legwear, shoe, hat, headwear, jewelry, hair accessory, scarf, tie, glove or clothing item/);
+  assert.doesNotMatch(prompt, /unless the whole look is listed as one "costume" item/);
+  // 光腿 cos 造型示例：只有一条 costume，hosiery 为 none，没有单独袜类/鞋；示例 JSON 可被正常解析。
+  assert.match(
+    prompt,
+    /Example for a bare-legged cosplay look \(ONE costume item, bare legs are skin, "hosiery" is "none", no separate legwear or shoe items\)/,
+  );
+  const cosplayLine = prompt.split('\n').find((line) => line.startsWith('Example for a bare-legged cosplay look'));
+  assert.ok(cosplayLine, '提示词里应有光腿 cos 造型示例');
+  const cosplayJson = cosplayLine.slice(cosplayLine.indexOf('): ') + 3).replace(/\.$/, '');
+  const cosplayParsed = parseVisionOutput(cosplayJson);
+  assert.equal(cosplayParsed.ok, true);
+  assert.deepEqual(
+    cosplayParsed.ok && cosplayParsed.items.map((item) => (item as { subcategory?: string }).subcategory),
+    ['costume'],
+  );
+  assert.equal(cosplayParsed.ok && cosplayParsed.legwearCheck?.hosiery, 'none');
+  assert.equal(cosplayParsed.ok && cosplayParsed.legwearCheck?.legsVisible, true);
   // 鞋组先按鞋面结构选鞋型，鞋跟高度单独记录。
   assert.match(prompt, /For the 鞋 group, classify by shoe construction first, not by heel height/);
   assert.match(prompt, /Use "heels" only when the construction is truly unclear/);
@@ -124,6 +164,7 @@ test('parseVisionOutput extracts a normalized pose action and tolerates missing 
   assert.deepEqual(withAction.ok && withAction.action, {
     label: '侧身 叉腰',
     prompt: 'standing with right hand on hip, looking at the camera',
+    props: [],
   });
 
   const noAction = parseVisionOutput('{"items":[]}');
@@ -136,14 +177,55 @@ test('parseVisionOutput extracts a normalized pose action and tolerates missing 
   assert.equal(emptyPrompt.ok && emptyPrompt.action, null);
 
   const labelFallback = parseVisionOutput('{"action":{"label":"","prompt":"hand on hip"},"items":[]}');
-  assert.deepEqual(labelFallback.ok && labelFallback.action, { label: '照片动作', prompt: 'hand on hip' });
+  assert.deepEqual(labelFallback.ok && labelFallback.action, { label: '照片动作', prompt: 'hand on hip', props: [] });
 
   const long = parseVisionOutput(
-    JSON.stringify({ action: { label: '一'.repeat(30), prompt: 'a'.repeat(460) }, items: [] }),
+    JSON.stringify({ action: { label: '一'.repeat(30), prompt: 'a'.repeat(560) }, items: [] }),
   );
   assert.equal(long.ok, true);
   assert.equal(long.ok && long.action?.label.length, 20);
-  assert.equal(long.ok && long.action?.prompt.length, 400);
+  assert.equal(long.ok && long.action?.prompt.length, 500);
+});
+
+test('parseVisionAction extracts props, tolerating missing, malformed and excessive values', () => {
+  const withProps = parseVisionOutput(
+    JSON.stringify({
+      action: {
+        label: '坐椅比耶',
+        prompt: 'Sit on a wooden chair and make a V sign.',
+        props: [
+          { label: '  木椅 ', description: '  a plain   wooden chair ', bbox: [800, 980, 200, 500] },
+          { label: '木椅', description: 'duplicate label' },
+          { label: '', description: 'no label' },
+          'not an object',
+          { label: '书', description: 'a paperback book', bbox: [10, 20, 10, 40] },
+          { label: '雨伞', description: 'a folded umbrella', bbox: [100, 100, 300, 600] },
+          { label: '第四个道具', description: 'beyond the cap', bbox: [0, 0, 100, 100] },
+        ],
+      },
+      items: [],
+    }),
+  );
+  assert.equal(withProps.ok, true);
+  assert.deepEqual(withProps.ok && withProps.action?.props, [
+    // bbox 反序会被归一化。
+    { label: '木椅', description: 'a plain wooden chair', bbox: [200, 500, 800, 980] },
+    // 零面积 bbox 丢弃，但道具保留。
+    { label: '书', description: 'a paperback book' },
+    { label: '雨伞', description: 'a folded umbrella', bbox: [100, 100, 300, 600] },
+  ]);
+  assert.equal(withProps.ok && withProps.action?.props.length, 3);
+
+  const truncated = parseVisionAction({
+    label: '动作',
+    prompt: 'standing',
+    props: [{ label: '一二三四五六七八九十十一十二十三', description: 'a'.repeat(200) }],
+  });
+  assert.equal(truncated?.props[0]?.label.length, 12);
+  assert.equal(truncated?.props[0]?.description.length, 120);
+
+  const notArray = parseVisionAction({ label: '动作', prompt: 'standing', props: '椅子' });
+  assert.deepEqual(notArray?.props, []);
 });
 
 test('parseVisionOutput extracts the legwear check and tolerates missing or malformed values', () => {
@@ -346,6 +428,12 @@ test('vision prompt asks for occluded inner layers and real fit attributes', () 
 test('vision prompt requires a legwear audit and shows legwear in the output example', () => {
   const prompt = buildVisionPrompt();
   assert.match(prompt, /LEGWEAR AUDIT — required before you answer/);
+  // 腿部审计和袜类分列规则只适用于普通穿搭；整套造型跳过审计，hosiery 固定为 none。
+  assert.match(prompt, /LEGWEAR AUDIT — required before you answer for an ordinary outfit \(skip it for a costume look — see COSTUME LOOKS above\)/);
+  assert.match(prompt, /For an ordinary outfit only \(never for a costume look\): Legwear and hosiery/);
+  assert.match(prompt, /For an ordinary outfit only: Layered legwear/);
+  assert.match(prompt, /This audit applies only when "subject"\."type" is "person" and the look is not a costume/);
+  assert.doesNotMatch(prompt, /unless the whole look is listed as one "costume" item/);
   assert.match(
     prompt,
     /top-level "legwearCheck" object: \{"legsVisible": true or false, "hosiery": "none" or the subcategory id of the legwear you see, "evidence": the specific observations you relied on, naming the body area when possible\}/,
@@ -788,6 +876,7 @@ test('vision parse succeeds, crops candidates, records the run and sanitizes the
     assert.deepEqual(outcome.action, {
       label: '侧身叉腰',
       prompt: 'standing with right hand on hip, looking at the camera',
+      props: [],
     });
     assert.equal(outcome.candidates[0]!.cropped, true);
     assert.equal(outcome.candidates[0]!.subcategory, 'tshirt');
@@ -829,6 +918,7 @@ test('vision parse exposes a cropped pose reference photo for person actions', a
     assert.deepEqual(withSubject.action, {
       label: '侧身叉腰',
       prompt: 'Angle the body 45 degrees, right hand on hip, soft smile.',
+      props: [],
     });
     assert.ok(withSubject.poseReference && withSubject.poseReference.length > 0);
     const cropped = await sharp(withSubject.poseReference).metadata();
@@ -888,6 +978,93 @@ test('vision parse exposes a cropped pose reference photo for person actions', a
     });
     assert.equal(failed.record.status, 'failed');
     assert.equal(failed.poseReference, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('resolvePoseReferenceRect includes prop bboxes and falls back to the whole photo', () => {
+  const subject = { type: 'person' as const, bbox: [300, 100, 700, 1000] as [number, number, number, number] };
+  const noProps = resolvePoseReferenceRect(subject, [], 1200, 1600);
+  assert.ok(noProps);
+
+  // 道具在主体框内：范围不变。
+  const inside = resolvePoseReferenceRect(
+    subject,
+    [{ label: '书', description: 'a book', bbox: [400, 300, 500, 400] }],
+    1200,
+    1600,
+  );
+  assert.deepEqual(inside, noProps);
+
+  // 道具在主体框外：扩到并集。
+  const outside = resolvePoseReferenceRect(
+    subject,
+    [{ label: '单车', description: 'a bicycle', bbox: [100, 200, 400, 900] }],
+    1200,
+    1600,
+  );
+  assert.ok(outside);
+  assert.ok(outside.left < noProps.left);
+  assert.ok(outside.width > noProps.width);
+
+  // 多个道具取并集。
+  const multiple = resolvePoseReferenceRect(
+    subject,
+    [
+      { label: '单车', description: 'a bicycle', bbox: [100, 200, 400, 900] },
+      { label: '伞', description: 'an umbrella', bbox: [600, 0, 900, 300] },
+    ],
+    1200,
+    1600,
+  );
+  assert.ok(multiple);
+  assert.ok(multiple.left < noProps.left);
+  assert.ok(multiple.width > outside.width);
+
+  // 任一道具缺 bbox 用整张图；没有主体 bbox 也一样。
+  assert.equal(
+    resolvePoseReferenceRect(subject, [{ label: '椅子', description: '' }], 1200, 1600),
+    undefined,
+  );
+  assert.equal(
+    resolvePoseReferenceRect(undefined, [{ label: '椅子', description: '', bbox: [0, 0, 100, 100] }], 1200, 1600),
+    undefined,
+  );
+});
+
+test('vision parse widens the pose reference to include action props', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-vision-prop-ref-'));
+  try {
+    const outcome = await runWardrobeVisionParse({
+      image: await flatJpeg(1200, 1600),
+      config: makeConfig(),
+      runsDir: dir,
+      recordLedger: () => {},
+      execute: async (): Promise<ChatCompletionResult> => ({
+        status: 'succeeded',
+        totalLatencyMs: 5,
+        content: JSON.stringify({
+          subject: { type: 'person', description: 'woman sitting on a chair', bbox: [400, 100, 700, 1000] },
+          action: {
+            label: '坐椅比耶',
+            prompt: 'Sit on a wooden chair and raise her left hand in a V sign.',
+            props: [{ label: '木椅', description: 'a wooden chair', bbox: [100, 500, 900, 980] }],
+          },
+          items: [],
+        }),
+      }),
+    });
+    assert.equal(outcome.record.status, 'succeeded');
+    assert.equal(outcome.action?.label, '坐椅比耶');
+    assert.deepEqual(outcome.action?.props, [
+      { label: '木椅', description: 'a wooden chair', bbox: [100, 500, 900, 980] },
+    ]);
+    assert.ok(outcome.poseReference);
+    const meta = await sharp(outcome.poseReference).metadata();
+    // 只裁主体框会窄得多；并上椅子后参考图明显更宽。
+    assert.ok((meta.width ?? 0) > 600, `expected prop-aware width > 600, got ${meta.width}`);
+    assert.ok((meta.height ?? 0) <= 1024);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1125,13 +1302,14 @@ test('vision prompt confirms the photo subject first and scopes items to it', ()
   assert.match(prompt, /held up separately/);
   assert.match(prompt, /"bbox" must enclose that garment or all pieces of the outfit/);
   assert.match(prompt, /This audit applies only when "subject"\."type" is "person"/);
-  assert.match(prompt, /When "subject"\."type" is "person", also describe the main person's body pose\/action/);
+  assert.match(prompt, /When "subject"\."type" is "person", also describe the main person's body pose\/action, facial expression and any props they use/);
   assert.match(
     prompt,
-    /If the subject is not a person \(type "garment" or "none"\), set both "label" and "prompt" to empty strings/,
+    /If the subject is not a person \(type "garment" or "none"\), set "label" and "prompt" to empty strings and "props" to an empty array/,
   );
   assert.match(prompt, /\(4\) "subject" is present and every item in "items" belongs to the subject/);
   assert.match(prompt, /\(5\) "legwearCheck" and "action" describe only the subject person/);
+  assert.match(prompt, /every prop in "action"\."props" is named in "action"\."prompt"/);
   assert.match(prompt, /Example for a single garment photo/);
   assert.match(prompt, /"subject":\{"type":"person","description":"[^"]+","bbox":\[80,40,920,980\]\}/);
   assert.match(
@@ -1451,7 +1629,7 @@ test('vision parse keeps only the main person items and warns about ignored back
     );
     assert.equal(outcome.candidates[0]!.cropped, false);
     assert.match(outcome.warnings.join('\n'), /已忽略 1 件不属于画面主体的单品/);
-    assert.deepEqual(outcome.action, { label: '正面站立', prompt: 'standing facing the camera with arms relaxed' });
+    assert.deepEqual(outcome.action, { label: '正面站立', prompt: 'standing facing the camera with arms relaxed', props: [] });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

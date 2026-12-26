@@ -2158,7 +2158,7 @@ test('preview server imports models, generates poses and uses the selected pose 
     const detailed = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { customPrompt: detailedPrompt });
     assert.equal(detailed.status, 200);
     assert.equal(detailed.json.pose.customPrompt, detailedPrompt);
-    const tooLong = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { customPrompt: '姿'.repeat(401) });
+    const tooLong = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { customPrompt: '姿'.repeat(501) });
     assert.equal(tooLong.status, 400);
     const both = await jsonRequest(port, 'POST', `/api/models/${model.id}/poses`, { presetId: 'walking', customPrompt: '随便站' });
     assert.equal(both.status, 400);
@@ -3153,7 +3153,11 @@ test('preview server parses a photo into wardrobe candidates and regenerates a g
           },
         ],
         warnings: ['提示'],
-        action: { label: '侧身叉腰', prompt: 'standing with right hand on hip' },
+        action: {
+          label: '坐椅叉腰',
+          prompt: 'sitting on a wooden chair with right hand on hip',
+          props: [{ label: '木椅', description: 'a wooden chair', bbox: [200, 500, 800, 950] }],
+        },
         ...(includeReference ? { poseReference: await tinyJpeg('#ff0000') } : {}),
       };
     },
@@ -3196,15 +3200,20 @@ test('preview server parses a photo into wardrobe candidates and regenerates a g
     assert.equal(parsed.json.candidates[0].color, '白色');
     assert.equal(parsed.json.candidates[0].cropped, false);
     assert.match(parsed.json.candidates[0].image, /^data:image\/jpeg;base64,/);
-    assert.equal(parsed.json.action.label, '侧身叉腰');
-    assert.equal(parsed.json.action.prompt, 'standing with right hand on hip');
+    assert.equal(parsed.json.action.label, '坐椅叉腰');
+    assert.equal(parsed.json.action.prompt, 'sitting on a wooden chair with right hand on hip');
+    assert.deepEqual(parsed.json.action.props, [{ label: '木椅', description: 'a wooden chair', bbox: [200, 500, 800, 950] }]);
     assert.match(parsed.json.action.referenceImage, /^data:image\/jpeg;base64,/);
 
-    // 没有参考图时 action 保持 { label, prompt } 原样。
+    // 没有参考图时 action 保持 { label, prompt, props } 原样。
     includeReference = false;
     const parsedWithout = await jsonRequest(port, 'POST', '/api/wardrobe/parse-photo', { image: await jpegDataUrl() });
     assert.equal(parsedWithout.status, 200);
-    assert.deepEqual(parsedWithout.json.action, { label: '侧身叉腰', prompt: 'standing with right hand on hip' });
+    assert.deepEqual(parsedWithout.json.action, {
+      label: '坐椅叉腰',
+      prompt: 'sitting on a wooden chair with right hand on hip',
+      props: [{ label: '木椅', description: 'a wooden chair', bbox: [200, 500, 800, 950] }],
+    });
     assert.deepEqual(seenVisionModels, ['gemini-2.5-flash', 'gemini-2.5-flash']);
 
     assert.equal((await jsonRequest(port, 'POST', '/api/wardrobe/parse-photo', {})).status, 400);
@@ -3375,7 +3384,7 @@ test('photo parse stream serves NDJSON only when stream is requested and keeps e
       yield {
         type: 'done',
         warnings: ['提示'],
-        action: { label: '侧身叉腰', prompt: 'standing with right hand on hip' },
+        action: { label: '侧身叉腰', prompt: 'standing with right hand on hip', props: [] },
         poseReference: await tinyJpeg('#ff0000'),
         record,
       };
@@ -3397,6 +3406,7 @@ test('photo parse stream serves NDJSON only when stream is requested and keeps e
     assert.match(events[1].candidate.image, /^data:image\/jpeg;base64,/);
     assert.deepEqual(events[2].warnings, ['提示']);
     assert.equal(events[2].action.label, '侧身叉腰');
+    assert.deepEqual(events[2].action.props, []);
     assert.match(events[2].action.referenceImage, /^data:image\/jpeg;base64,/);
 
     // 流式模式下的预处理错误在写响应头之前抛出，仍按普通 JSON 错误返回。

@@ -5017,6 +5017,7 @@
   const photoImportFileName = $('photo-import-file-name');
   const photoImportActionEl = $('photo-import-action');
   const photoImportActionLabel = $('photo-import-action-label');
+  const photoImportActionProps = $('photo-import-action-props');
   const photoImportActionPrompt = $('photo-import-action-prompt');
   const photoImportActionModel = $('photo-import-action-model');
   const photoImportActionUse = $('photo-import-action-use');
@@ -5168,6 +5169,9 @@
     photoImportActionEl.hidden = !draft.streamDone || !action;
     if (!action || !draft.streamDone) return;
     photoImportActionLabel.textContent = action.label;
+    const propLabels = Array.isArray(action.props) ? action.props : [];
+    photoImportActionProps.textContent = propLabels.length ? `道具：${propLabels.join('、')}` : '';
+    photoImportActionProps.hidden = propLabels.length === 0;
     photoImportActionPrompt.textContent = action.prompt;
     const models = state.models.filter((model) => !model.builtin);
     const previous = photoImportActionModel.value;
@@ -5184,7 +5188,7 @@
     photoImportActionUse.disabled = models.length === 0 || !draft.streamDone || photoImportBusy(draft);
     photoImportActionHint.textContent = models.length === 0
       ? '还没有自己的模特：先点右上角“+ 导入模特”添加一个模特，再回来把动作填入姿势弹窗。'
-      : '会把动作提示词填入“生成新姿势”弹窗的自定义动作输入框，并在生成时参考照片中人物的姿势和表情；确认后再点“生成自定义动作”。';
+      : '会把动作提示词填入“生成新姿势”弹窗的自定义动作输入框，并在生成时参考照片中人物的姿势、表情和动作里用到的道具（如椅子、单车）；确认后再点“生成自定义动作”。';
   }
 
   /** 收起时的一行摘要：第 N 件 · 细分名（退回大类名） · 颜色。 */
@@ -5527,9 +5531,18 @@
       && rawAction.referenceImage.startsWith('data:image/')
       ? rawAction.referenceImage
       : undefined;
+    const props = [];
+    if (Array.isArray(rawAction.props)) {
+      for (const item of rawAction.props) {
+        if (props.length >= 3) break;
+        const label = normalizePoseActionText(item && typeof item === 'object' ? item.label : '').slice(0, 12);
+        if (label && !props.includes(label)) props.push(label);
+      }
+    }
     return {
       label: normalizePoseActionText(rawAction.label) || '照片动作',
       prompt,
+      props,
       ...(reference ? { referenceImage: reference } : {}),
     };
   }
@@ -6011,7 +6024,7 @@
   const poseImportNote = $('pose-import-note');
   const poseImportError = $('pose-import-error');
   const poseImportStudioNote = $('pose-import-studio-note');
-  const POSE_CUSTOM_MAX = 400;
+  const POSE_CUSTOM_MAX = 500;
   /** 与后端 IMPORTED_POSE_PRESET_ID 保持一致：手机导入照片的 presetId。 */
   const IMPORTED_POSE_PRESET_ID = 'imported';
   /** 导入照片的状态：busy 时（压缩/上传在途）禁用控件，避免连选覆盖。 */
@@ -6142,8 +6155,9 @@
     const matchesAction = Boolean(action && normalizePoseActionText(poseCustomInput.value) === action.prompt);
     if (poseCustomSource) {
       poseCustomSource.hidden = !matchesAction;
+      const propText = action.props?.length ? `（道具：${action.props.join('、')}）` : '';
       poseCustomSource.textContent = matchesAction
-        ? `已填入照片识别的动作：${action.label}，${action.referenceImage ? '生成时会参考照片中的姿势和表情，改动文字后只按文字生成' : '可修改'}`
+        ? `已填入照片识别的动作：${action.label}${propText}，${action.referenceImage ? '生成时会参考照片中的姿势、表情和道具，改动文字后只按文字生成' : '可修改'}`
         : '';
     }
   }

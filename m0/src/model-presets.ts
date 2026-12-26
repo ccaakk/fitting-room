@@ -60,7 +60,7 @@ export function findPosePreset(id: string): PosePreset | undefined {
 }
 
 /** 自定义动作描述的最大长度（字符）；前端 POSE_CUSTOM_MAX 与 index.html 的 maxlength 需同步。 */
-export const MAX_CUSTOM_POSE_PROMPT_LENGTH = 400;
+export const MAX_CUSTOM_POSE_PROMPT_LENGTH = 500;
 
 /** 自定义动作在存储里的统一 presetId。 */
 export const CUSTOM_POSE_PRESET_ID = 'custom';

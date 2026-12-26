@@ -23,7 +23,7 @@ import {
   legwearAuditWarnings,
   parseVisionOutput,
   planVisionCandidates,
-  resolveBbox,
+  resolvePoseReferenceRect,
   VisionCandidateStreamPlanner,
   type CropRect,
   type VisionAction,
@@ -370,9 +370,7 @@ export async function* streamWardrobeVisionParse(
     let poseReference: Buffer | undefined;
     if (action) {
       try {
-        const rect = parsed.subject?.bbox
-          ? resolveBbox(parsed.subject.bbox, context.width, context.height)
-          : undefined;
+        const rect = resolvePoseReferenceRect(parsed.subject, action.props, context.width, context.height);
         poseReference = await cropCandidate(
           context.normalized,
           rect ?? { left: 0, top: 0, width: context.width, height: context.height },

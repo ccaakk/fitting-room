@@ -47,12 +47,31 @@ const SUBJECT_LINES = [
   'No text, no logo, no watermark, no props, no extra people, no duplicated limbs, no extra fingers.',
 ];
 
+/** 自定义动作允许姿势指令点名的道具；除点名的道具外仍然禁止任何道具。 */
+const CUSTOM_SUBJECT_LINES = [
+  'The result must contain exactly one person, photorealistic with natural hands, fingers, legs and feet.',
+  'No text, no logo, no watermark, no extra people, no duplicated limbs, no extra fingers.',
+  'Only props explicitly named in the pose instruction may appear; do not add any other props, furniture or objects, and never invent extra props.',
+];
+
+/** 自定义动作的道具规则：只有指令点名的道具才出现，按原样复现并保持身体与道具的接触。 */
+const CUSTOM_PROP_LINES = [
+  'A prop may appear only if the pose instruction explicitly names it. If the instruction names no prop, include no props at all.',
+  'Reproduce every named prop faithfully with the same type, shape, material and color, and keep the exact hand, foot or body contact and weight support the instruction describes.',
+  'Keep the whole person and every named prop inside the frame; do not crop the prop.',
+];
+
 /**
  * 提示词按「先说改什么 → 再说保持什么 → 最后锁脸」的顺序拼装。
  * 锁脸后缀永远压在最后一行：脸是最容易漂移的部分，模型对末尾指令最敏感。
  */
-function composePrompt(lines: string[], extra: string, faceSuffix = FACE_IDENTITY_SUFFIX): string {
-  const all = [...lines, ...SUBJECT_LINES];
+function composePrompt(
+  lines: string[],
+  extra: string,
+  faceSuffix = FACE_IDENTITY_SUFFIX,
+  subjectLines: string[] = SUBJECT_LINES,
+): string {
+  const all = [...lines, ...subjectLines];
   if (extra) {
     all.push(`Additional requirements from the user (they may be in Chinese; follow them strictly together with the constraints above): ${extra}`);
   }
@@ -64,8 +83,8 @@ function composePrompt(lines: string[], extra: string, faceSuffix = FACE_IDENTIT
  * original：身份、服装、背景都不变，只改姿势；
  * studio：保留身份，整体换成白底棚拍和统一基础装，再摆姿势。
  * preservePrompt 是导入模特时填写的保真补充关键词，附加在锁脸后缀之前。
- * 自定义动作（preset.custom）的描述可能是中文，额外补一句提示让模型按语义执行。
- * hasPoseReference 为 true 时提示词多一张 Image 2：只作姿势/表情参考，不复制脸、服装、背景和道具。
+ * 自定义动作（preset.custom）的描述可能是中文，额外补一句提示让模型按语义执行；自定义动作还可以点名道具。
+ * hasPoseReference 为 true 时提示词多一张 Image 2：作姿势/表情参考，点名道具也从 Image 2 复现，不复制脸、服装、背景和其他道具。
  */
 export function buildPosePrompt(
   preset: PosePreset,
@@ -74,21 +93,26 @@ export function buildPosePrompt(
   hasPoseReference = false,
 ): string {
   const extra = preservePrompt.trim();
-  // 自定义动作的文字可能是中文，追加一句解释性提示，避免被忽略；自定义动作可同时描述表情。
+  const isCustom = Boolean(preset.custom);
+  const subjectLines = isCustom ? CUSTOM_SUBJECT_LINES : SUBJECT_LINES;
+  // 自定义动作的文字可能是中文，追加一句解释性提示，避免被忽略；自定义动作可同时描述表情和道具交互。
   // 只有自定义动作允许按描述改表情：内置预设照旧锁定原图表情。
   const customLine = preset.custom
-    ? 'The pose instruction above is a user description that may be written in Chinese; interpret it faithfully and reproduce the described pose, plus any facial expression it describes, as closely as possible while keeping every other constraint above unchanged. If it describes a facial expression, that expression replaces the reference expression; if it describes none, keep the reference expression from Image 1.'
+    ? 'The pose instruction above is a user description that may be written in Chinese; interpret it faithfully and reproduce the described pose, any facial expression and any prop interaction it describes, as closely as possible while keeping every other constraint above unchanged. If it describes a facial expression, that expression replaces the reference expression; if it describes none, keep the reference expression from Image 1.'
     : null;
   const poseLine = preset.custom
-    ? `Change only the pose and any facial expression described here: ${preset.prompt}`
+    ? `Change only the pose, any facial expression, and any prop interaction described here: ${preset.prompt}`
     : `Change only the pose: ${preset.prompt}`;
   const studioPoseLine = preset.custom
-    ? `3) Pose and any facial expression described here: ${preset.prompt}`
+    ? `3) Pose, any facial expression, and any prop interaction described here: ${preset.prompt}`
     : `3) Pose: ${preset.prompt}`;
   const faceSuffix = preset.custom ? faceIdentitySuffixForExpression() : FACE_IDENTITY_SUFFIX;
-  // Image 2 只提供姿势与表情：文字描述和图片冲突时以图片为准。
-  const poseReferenceCore = 'Image 2 is the pose reference photo: copy ONLY the person\'s body pose and facial expression from Image 2 — body angle and torso twist, shoulder and hip position, each arm and hand including elbow bend and fingers, leg stance, weight and foot placement, head tilt and turn, gaze direction and facial expression. Do not copy the face, identity, hair, clothes, accessories, background, lighting, props or objects from Image 2.';
-  const poseReferenceWin = 'When the text description and Image 2 differ, Image 2 wins for the pose and expression.';
+  // Image 2 提供姿势与表情；道具只在指令点名时从 Image 2 复现。文字描述和图片冲突时以图片为准。
+  const poseReferenceCore = 'Image 2 is the pose reference photo: copy ONLY the person\'s body pose and facial expression from Image 2 — body angle and torso twist, shoulder and hip position, each arm and hand including elbow bend and fingers, leg stance, weight and foot placement, head tilt and turn, gaze direction and facial expression — plus any prop explicitly named in the pose instruction (its type, shape, material, color and placement relative to the person). Do not copy the face, identity, hair, clothes, accessories, background, lighting, or any prop or object from Image 2 that the pose instruction does not name.';
+  const poseReferenceWin = 'When the text description and Image 2 differ, Image 2 wins for the pose, expression, and the appearance and placement of named props.';
+  const propSourceLine = hasPoseReference
+    ? 'When Image 2 shows a named prop, reproduce that prop from Image 2 as closely as possible and relight it to match the target scene; otherwise create it from the pose instruction.'
+    : 'Create every named prop from the pose instruction with a realistic size, material and appearance.';
 
   if (style === 'studio') {
     return composePrompt([
@@ -96,16 +120,25 @@ export function buildPosePrompt(
       ...(hasPoseReference
         ? [`${poseReferenceCore} Image 1 remains the only source for who the person is; the outfit and studio background follow the instructions above. ${poseReferenceWin}`]
         : []),
-      'Change ONLY these three things, and nothing else:',
+      preset.custom
+        ? 'Change ONLY these three things and any prop explicitly named in the pose instruction, and nothing else:'
+        : 'Change ONLY these three things, and nothing else:',
       '1) Outfit: replace the entire outfit with a plain white crew-neck T-shirt, plain dark straight-leg trousers and plain white low-top sneakers. Remove the original clothing, hats, bags, jewelry and other accessories.',
       '2) Background: Remove the original background completely. Place the person in front of a seamless plain bright white studio backdrop with soft, even studio lighting and a subtle natural floor shadow.',
       studioPoseLine,
       ...(customLine ? [customLine] : []),
+      ...(isCustom
+        ? [
+            ...CUSTOM_PROP_LINES,
+            propSourceLine,
+            'Place any named prop where the pose puts it — in the person\'s hands, under the person or on the white studio floor — at a realistic scale with a natural contact shadow.',
+          ]
+        : []),
       'Keep everything else exactly as in Image 1: the same hair, skin tone and body shape.',
       BODY_LOCK_LINE,
       ...REAL_PHOTO_LINES,
       'Show the whole body from the top of the head to the feet, centered, with a little space above the head and below the feet. Do not crop the body.',
-    ], extra, faceSuffix);
+    ], extra, faceSuffix, subjectLines);
   }
 
   return composePrompt([
@@ -115,12 +148,21 @@ export function buildPosePrompt(
       : []),
     poseLine,
     ...(customLine ? [customLine] : []),
+    ...(isCustom
+      ? [
+          ...CUSTOM_PROP_LINES,
+          propSourceLine,
+          'Place any named prop naturally in the scene from Image 1, matching its perspective, scale, lighting and shadows.',
+        ]
+      : []),
     'Keep the same outfit, shoes and accessories, with their exact colors, patterns, fit and details. Do not change the clothing.',
-    'Keep the same background, lighting, camera angle and photographic style.',
+    isCustom
+      ? 'Apart from the named prop, keep the same background, lighting, camera angle and photographic style.'
+      : 'Keep the same background, lighting, camera angle and photographic style.',
     BODY_LOCK_LINE,
     ...REAL_PHOTO_LINES,
     'Show the whole body from the top of the head to the feet, with a little space above the head and below the feet. Do not crop the body.',
-  ], extra, faceSuffix);
+  ], extra, faceSuffix, subjectLines);
 }
 
 export function buildPoseRequest(

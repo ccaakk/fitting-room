@@ -175,8 +175,8 @@ test('makeCustomPosePreset normalizes text, truncates the label and rejects empt
   assert.ok(preset.name.startsWith('自定义：'));
   assert.ok(preset.name.length <= '自定义：'.length + 13);
   assert.throws(() => makeCustomPosePreset('   '), /请填写/);
-  assert.throws(() => makeCustomPosePreset('姿'.repeat(401)), /400/);
-  assert.equal(makeCustomPosePreset('姿'.repeat(400)).prompt.length, 400);
+  assert.throws(() => makeCustomPosePreset('姿'.repeat(501)), /500/);
+  assert.equal(makeCustomPosePreset('姿'.repeat(500)).prompt.length, 500);
 });
 
 test('makeCustomPosePreset accepts an optional Chinese label for photo-recognized actions', () => {
@@ -213,16 +213,29 @@ test('custom pose prompt keeps identity lock and adds a Chinese-instruction hint
     assert.ok(prompt.endsWith(expressionSuffix));
     assert.ok(!prompt.endsWith(FACE_IDENTITY_SUFFIX));
     assert.equal(prompt.split("Keep the person's face").length - 1, 1);
-    assert.match(prompt, /pose and any facial expression described here/i);
+    assert.match(prompt, /pose, any facial expression, and any prop interaction described here/i);
     assert.match(prompt, /If it describes a facial expression, that expression replaces the reference expression/);
     assert.match(prompt, /if it describes none, keep the reference expression from Image 1/);
     assert.doesNotMatch(prompt, /Change only the pose:/);
+    // 自定义动作只允许指令点名的道具，没有参考图时不能提到 Image 2。
+    assert.match(prompt, /A prop may appear only if the pose instruction explicitly names it/);
+    assert.match(prompt, /Only props explicitly named in the pose instruction may appear/);
+    assert.doesNotMatch(prompt, /no props, no extra people/);
+    assert.doesNotMatch(prompt, /Image 2/);
+    // 道具放置位置随风格不同。
+    if (mode === 'studio') {
+      assert.match(prompt, /under the person or on the white studio floor/);
+    } else {
+      assert.match(prompt, /Place any named prop naturally in the scene from Image 1/);
+    }
   }
-  // 内置预设不应带自定义提示行，仍锁定原图表情。
+  // 内置预设不应带自定义提示行，仍锁定原图表情、仍然禁止任何道具。
   const builtin = buildPosePrompt(findPosePreset('walking')!, 'original');
   assert.doesNotMatch(builtin, /may be written in Chinese/i);
   assert.ok(builtin.endsWith(FACE_IDENTITY_SUFFIX));
   assert.match(builtin, /Change only the pose:/);
+  assert.match(builtin, /no props, no extra people/);
+  assert.doesNotMatch(builtin, /named prop/i);
 });
 
 test('custom pose with a photo reference sends Image 2 pose guidance without copying its identity or outfit', () => {
@@ -231,8 +244,10 @@ test('custom pose with a photo reference sends Image 2 pose guidance without cop
     const withRef = buildPosePrompt(preset, mode, '', true);
     assert.match(withRef, /Image 2 is the pose reference photo/i);
     assert.match(withRef, /copy ONLY the person's body pose and facial expression from Image 2/i);
-    assert.match(withRef, /Do not copy the face, identity, hair, clothes, accessories, background, lighting, props or objects from Image 2/i);
-    assert.match(withRef, /Image 2 wins for the pose and expression/i);
+    assert.match(withRef, /plus any prop explicitly named in the pose instruction/i);
+    assert.match(withRef, /Do not copy the face, identity, hair, clothes, accessories, background, lighting, or any prop or object from Image 2 that the pose instruction does not name/i);
+    assert.match(withRef, /Image 2 wins for the pose, expression, and the appearance and placement of named props/i);
+    assert.match(withRef, /When Image 2 shows a named prop, reproduce that prop from Image 2/i);
     assert.ok(withRef.endsWith(faceIdentitySuffixForExpression()));
     // 没有参考图时完全不带 Image 2。
     assert.doesNotMatch(buildPosePrompt(preset, mode), /Image 2/);
