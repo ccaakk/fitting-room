@@ -17,6 +17,7 @@ import { asRecord, describeError, errorSnippet, HttpError, requestJson, sleep } 
 import type { Category, ProviderRunResult, TestCase } from '../types.ts';
 import { buildShapeBlueprint, buildShapeBlueprintSheet } from '../garment-shape-spec.ts';
 import { BAG_CARRY_RULES, collectCarryExceptions, renderCarryExceptions } from './carry-exceptions.ts';
+import { runOpenAiImages } from './relay-openai-images.ts';
 import { RELAY_MAX_GARMENTS, RELAY_MAX_IMAGES, type RelayContinuationContext } from './relay-stages.ts';
 
 export const RELAY_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -1837,13 +1838,14 @@ export async function runGeminiGenerate(
   };
 }
 
-/** 按当前中转协议分发：gemini 走同步 generateContent，media 走原 /v1/media/generate 任务轮询。 */
+/** 按当前中转协议分发：gemini 走同步 generateContent，openai-images 走 /v1/images 下的 generations|edits async 提交 + tasks 轮询，media 走原 /v1/media/generate 任务轮询。 */
 export async function runRelayRequest(
   config: AppConfig,
   body: Record<string, unknown>,
   model: string = config.relay.model,
 ): Promise<ProviderRunResult> {
   if (config.relay.protocol === 'gemini') return runGeminiGenerate(config, body, model);
+  if (config.relay.protocol === 'openai-images') return runOpenAiImages(config, body, model);
   return runRelayMedia(config, body);
 }
 

@@ -113,6 +113,9 @@ test('model photo check asks for full-body parts, sends a normalized JPEG and re
   assert.match(prompt, /wide-leg/i);
   assert.match(prompt, /soles touching/i);
   assert.match(prompt, /only false when/i);
+  assert.match(prompt, /subjectGender/);
+  assert.match(prompt, /"unknown"/);
+  assert.match(prompt, /wrong guess/i);
   const imageUrl = messages[0]!.content[1]!.image_url!.url;
   assert.match(imageUrl, /^data:image\/jpeg;base64,/);
   assert.deepEqual(seen.response_format, { type: 'json_object' });
@@ -284,6 +287,29 @@ test('model photo check accepts a passing verdict without a usable head box', as
   }
 });
 
+test('model photo check parses subjectGender leniently and never rejects on it', async () => {
+  const cases: Array<[unknown, 'female' | 'male' | undefined]> = [
+    ['male', 'male'],
+    [' Female ', 'female'],
+    ['unknown', undefined],
+    ['robot', undefined],
+    [42, undefined],
+    [undefined, undefined],
+  ];
+  for (const [value, expected] of cases) {
+    const result = await checkModelPhoto({
+      image: await sampleImage(),
+      config: makeConfig(),
+      recordLedger: () => {},
+      execute: async () => ok(verdict(value === undefined ? {} : { subjectGender: value })),
+    });
+    assert.equal(result.status, 'passed', String(value));
+    if (result.status !== 'passed') continue;
+    assert.equal(result.subjectGender, expected, String(value));
+    if (expected === undefined) assert.equal(Object.hasOwn(result, 'subjectGender'), false);
+  }
+});
+
 test('model photo check retries once without JSON mode when the relay rejects response_format', async () => {
   const bodies: Record<string, unknown>[] = [];
   const { recorder, settled, reservations } = makeRecorder();
@@ -438,6 +464,7 @@ test('model photo check requests modeled-figure classification only when enabled
   assert.match(modeledPrompt, /single .*view|one .*view/i);
   assert.match(modeledPrompt, /same character/i);
   assert.match(modeledPrompt, /clothing-only|garment-only/i);
+  assert.match(modeledPrompt, /subjectGender/);
 });
 
 test('model photo check accepts a modeled character sheet showing head and upper body', async () => {

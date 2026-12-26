@@ -6,6 +6,7 @@ import { parseGarmentAttributes, type GarmentAttributes } from './garment-attrib
 import {
   BUILTIN_POSES_FILE,
   ModelStore,
+  sanitizeModelGender,
   type ModelPersistence,
   type ModelPose,
   type ModelProfile,
@@ -45,6 +46,7 @@ interface ModelRow {
   id: string;
   name: string;
   style: string;
+  gender: string;
   reference_file: string;
   source_pose_id: string;
   preserve_prompt: string;
@@ -69,7 +71,7 @@ export function dbModelPersistence(db: Db, userId: number): ModelPersistence {
     loadCustom(): ModelProfile[] {
       const modelRows = db
         .prepare(
-          `SELECT id, name, style, reference_file, source_pose_id, preserve_prompt, created_at
+          `SELECT id, name, style, gender, reference_file, source_pose_id, preserve_prompt, created_at
            FROM models WHERE user_id = ? ORDER BY created_at, id`,
         )
         .all(userId) as unknown as ModelRow[];
@@ -95,17 +97,21 @@ export function dbModelPersistence(db: Db, userId: number): ModelPersistence {
         list.push(pose);
         posesByModel.set(row.model_id, list);
       }
-      return modelRows.map((row) => ({
-        id: row.id,
-        name: row.name,
-        builtin: false,
-        style: row.style === 'studio' ? 'studio' : 'original',
-        createdAt: row.created_at ?? undefined,
-        referenceFile: row.reference_file,
-        sourcePoseId: row.source_pose_id,
-        preservePrompt: row.preserve_prompt,
-        poses: posesByModel.get(row.id) ?? [],
-      }));
+      return modelRows.map((row) => {
+        const gender = sanitizeModelGender(row.gender);
+        return {
+          id: row.id,
+          name: row.name,
+          builtin: false,
+          style: row.style === 'studio' ? 'studio' : 'original',
+          ...(gender ? { gender } : {}),
+          createdAt: row.created_at ?? undefined,
+          referenceFile: row.reference_file,
+          sourcePoseId: row.source_pose_id,
+          preservePrompt: row.preserve_prompt,
+          poses: posesByModel.get(row.id) ?? [],
+        };
+      });
     },
 
     saveCustom(models: ModelProfile[]): void {
@@ -113,8 +119,8 @@ export function dbModelPersistence(db: Db, userId: number): ModelPersistence {
         // model_poses 通过外键级联删除。
         db.prepare('DELETE FROM models WHERE user_id = ?').run(userId);
         const insertModel = db.prepare(
-          `INSERT INTO models (id, user_id, name, style, reference_file, source_pose_id, preserve_prompt, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO models (id, user_id, name, style, gender, reference_file, source_pose_id, preserve_prompt, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         );
         const insertPose = db.prepare(
           `INSERT INTO model_poses (model_id, id, user_id, preset_id, label, file, source, generated, created_at, custom_prompt, position)
@@ -126,6 +132,7 @@ export function dbModelPersistence(db: Db, userId: number): ModelPersistence {
             userId,
             model.name,
             model.style,
+            model.gender ?? '',
             model.referenceFile,
             model.sourcePoseId,
             model.preservePrompt,

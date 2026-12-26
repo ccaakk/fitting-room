@@ -11,7 +11,7 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { GarmentAttributes } from './garment-attributes.ts';
-import type { Category } from './types.ts';
+import type { Category, ModelGender } from './types.ts';
 
 export const LOOKSET_VERSION = 1;
 
@@ -173,6 +173,8 @@ export interface PrebuySet extends LookSetBase {
   looks: PrebuyLook[];
   /** 上次生成搭配建议因衣柜不足/凑不出 3 套失败；成功生成后清除。 */
   proposalsError?: { message: string; missing?: string[] };
+  /** 生成当前 proposals 时使用的模特性别；缺失表示未按性别筛选。切换模特时据此让旧建议失效。 */
+  proposalsGender?: ModelGender;
   savedWardrobe?: PrebuySavedWardrobe;
 }
 

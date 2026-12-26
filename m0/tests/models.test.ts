@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
-import { ModelStore, ModelError, MAX_IMPORTED_POSES_PER_MODEL, normalizeModelName } from '../src/models.ts';
+import { ModelStore, ModelError, MAX_IMPORTED_POSES_PER_MODEL, normalizeModelGender, normalizeModelName } from '../src/models.ts';
 import { findPosePreset, IMPORTED_POSE_PRESET_ID, makeCustomPosePreset, POSE_PRESETS } from '../src/model-presets.ts';
 import { cropFaceDetail, faceDetailBoxFromHeadBox, normalizeFaceDetailBox } from '../src/image-prep.ts';
 import type { AssetMap } from '../src/types.ts';
@@ -423,6 +423,84 @@ test('saved face detail survives reloads and is removed with the model', async (
 
     store.remove(model.id);
     assert.equal(existsSync(saved.file), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('builtin models carry gender and custom models persist an editable gender', async () => {
+  const { dir, store } = tempStore();
+  try {
+    assert.equal(store.get('modelFemale')!.gender, 'female');
+    assert.equal(store.get('modelMale')!.gender, 'male');
+
+    const detected = await store.add({ name: '自动识别' }, await tinyJpeg(), { gender: 'male' });
+    assert.equal(detected.gender, 'male');
+    const unset = await store.add({ name: '未设置' }, await tinyJpeg());
+    assert.equal(unset.gender, undefined);
+    const invalidImage = await tinyJpeg();
+    await assert.rejects(
+      () => store.add({ name: '非法性别' }, invalidImage, { gender: 'other' }),
+      /性别/,
+    );
+
+    // 重新加载后性别仍在。
+    const reloaded = new ModelStore(dir, ASSETS, null);
+    assert.equal(reloaded.get(detected.id)!.gender, 'male');
+    assert.equal(reloaded.get(unset.id)!.gender, undefined);
+
+    // 后续修改：设置、修改、清除；内置与不存在的模特拒绝。
+    assert.equal(store.setGender(unset.id, 'female').gender, 'female');
+    assert.equal(new ModelStore(dir, ASSETS, null).get(unset.id)!.gender, 'female');
+    assert.equal(store.setGender(unset.id, 'male').gender, 'male');
+    assert.equal(store.setGender(unset.id, 'unknown').gender, undefined);
+    assert.equal(new ModelStore(dir, ASSETS, null).get(unset.id)!.gender, undefined);
+    assert.throws(() => store.setGender(unset.id, 'other'), /性别/);
+    assert.throws(() => store.setGender('modelMale', 'female'), /内置/);
+    assert.throws(() => store.setGender('missing', 'male'), /找不到/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('legacy custom models drop unknown gender values', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-models-gender-legacy-'));
+  try {
+    const modelDir = join(dir, 'images', 'md-old');
+    mkdirSync(modelDir, { recursive: true });
+    const sourceFile = join(modelDir, 'source.jpg');
+    writeFileSync(sourceFile, await tinyJpeg());
+    writeFileSync(join(dir, 'library.json'), JSON.stringify([
+      {
+        id: 'md-old',
+        name: '旧模特',
+        builtin: false,
+        gender: 'robot',
+        sourcePoseId: 'source',
+        poses: [
+          { id: 'source', presetId: 'source', label: '原图', file: sourceFile, source: true, generated: false },
+        ],
+      },
+      {
+        id: 'md-male',
+        name: '旧男模特',
+        builtin: false,
+        gender: 'male',
+        sourcePoseId: 'source',
+        poses: [
+          { id: 'source', presetId: 'source', label: '原图', file: sourceFile, source: true, generated: false },
+        ],
+      },
+    ]));
+
+    const store = new ModelStore(dir, ASSETS, null);
+    assert.equal(store.get('md-old')!.gender, undefined);
+    assert.equal(store.get('md-male')!.gender, 'male');
+    assert.equal(normalizeModelGender(' Female '), 'female');
+    assert.equal(normalizeModelGender(''), undefined);
+    assert.equal(normalizeModelGender(null), undefined);
+    assert.equal(normalizeModelGender('auto'), undefined);
+    assert.throws(() => normalizeModelGender('robot'), /性别/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -11,6 +11,7 @@ import {
   buildPrebuyCatalog,
   buildProposalPrompt,
   composeFallbackProposals,
+  filterCatalogForModel,
   generatePrebuyProposals,
   isCompleteOutfit,
   runCandidateRecognition,
@@ -536,4 +537,116 @@ test('validateProposalText drops unknown items, invalid category mixes, incomple
   assert.equal(parsed.proposals.length, 1);
   assert.deepEqual(parsed.proposals.map((proposal) => proposal.title), ['基础']);
   assert.ok(parsed.proposals.every((proposal) => proposal.source === 'model'));
+});
+
+test('filterCatalogForModel removes female-only items for male models only', () => {
+  const catalog = [
+    entry('wd-hairtie', 'hair-tie', 'hair-accessories'),
+    entry('wd-hairclip', 'hair-clip', 'hair-accessories'),
+    entry('wd-headband', 'hairband', 'hair-accessories'),
+    entry('wd-dress', 'dress', 'dresses'),
+    entry('wd-skirt', 'skirt', 'bottoms'),
+    entry('wd-heels', 'heels', 'shoes'),
+    entry('wd-pumps', 'pumps', 'shoes'),
+    entry('wd-tights', 'tights', 'socks'),
+    entry('wd-jeans', 'jeans', 'bottoms'),
+    entry('wd-sneakers', 'sneakers', 'shoes'),
+    entry('wd-wig', 'wig', 'wigs'),
+    entry('wd-ring', 'ring', 'rings'),
+  ];
+  assert.deepEqual(
+    filterCatalogForModel(catalog, 'male').map((item) => item.itemId),
+    ['wd-jeans', 'wd-sneakers', 'wd-wig', 'wd-ring'],
+  );
+  assert.equal(filterCatalogForModel(catalog, 'female').length, catalog.length);
+  assert.equal(filterCatalogForModel(catalog).length, catalog.length);
+  assert.match(buildProposalPrompt(candidate, catalog, 'male'), /selected model is male/i);
+  assert.doesNotMatch(buildProposalPrompt(candidate, catalog), /selected model is male/i);
+});
+
+test('generatePrebuyProposals filters the catalog for male models and rejects their female-only picks', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'fitting-prebuy-male-'));
+  try {
+    const ledger: WardrobeRunRecord[] = [];
+    const calls: Array<Record<string, unknown>> = [];
+    const catalog = [
+      entry('wd-jeans', 'jeans', 'bottoms'),
+      entry('wd-sneakers', 'sneakers', 'shoes'),
+      entry('wd-hairtie', 'hair-tie', 'hair-accessories'),
+      entry('wd-skirt', 'skirt', 'bottoms'),
+      entry('wd-heels', 'heels', 'shoes'),
+    ];
+    const outcome = await generatePrebuyProposals({
+      candidate,
+      catalog,
+      modelGender: 'male',
+      config: makeConfig(),
+      runsDir: root,
+      recordLedger: (record) => ledger.push(record),
+      execute: async (_config, body) => {
+        calls.push(body);
+        return {
+          status: 'succeeded',
+          totalLatencyMs: 5,
+          usage: { cost: 0.01 },
+          // 故意让模型引用被过滤掉的发圈：整套应判无效，退回规则兜底。
+          content: JSON.stringify({
+            proposals: [
+              {
+                title: 'AI 发圈',
+                reason: 'x',
+                items: [
+                  { itemId: 'wd-jeans', variantId: 'main' },
+                  { itemId: 'wd-sneakers', variantId: 'main' },
+                  { itemId: 'wd-hairtie', variantId: 'main' },
+                ],
+              },
+            ],
+          }),
+        };
+      },
+    });
+
+    assert.equal(calls.length, 1);
+    const prompt = String((calls[0]!.messages as Array<{ content: unknown }>)[0]!.content);
+    assert.equal(prompt.includes('wd-hairtie'), false);
+    assert.equal(prompt.includes('wd-skirt'), false);
+    assert.equal(prompt.includes('wd-heels'), false);
+    assert.equal(prompt.includes('wd-jeans'), true);
+    assert.match(prompt, /selected model is male/i);
+
+    assert.equal(outcome.proposals.length, 1);
+    assert.equal(outcome.proposals[0]!.source, 'rules');
+    assert.deepEqual(
+      outcome.proposals[0]!.items.map((item) => item.itemId).sort(),
+      ['wd-jeans', 'wd-sneakers'],
+    );
+    assert.equal(ledger.length, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('generatePrebuyProposals rejects a male model when only female-coded items complete the outfit', async () => {
+  let called = false;
+  await assert.rejects(
+    generatePrebuyProposals({
+      candidate,
+      catalog: [entry('wd-skirt', 'skirt', 'bottoms'), entry('wd-heels', 'heels', 'shoes')],
+      modelGender: 'male',
+      config: makeConfig(),
+      execute: async () => {
+        called = true;
+        return { status: 'succeeded', totalLatencyMs: 1, content: '{}' };
+      },
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof PrebuyFeasibilityError);
+      assert.equal(error.status, 422);
+      assert.match(error.message, /男模特/);
+      assert.deepEqual(error.missing, ['下装', '鞋']);
+      return true;
+    },
+  );
+  assert.equal(called, false);
 });

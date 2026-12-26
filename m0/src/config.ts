@@ -26,8 +26,13 @@ export const BANANA_ESTIMATE_CNY = 0.2;
 
 const ALL_RELAY_VERSIONS: readonly RelayVersion[] = ['flare', 'sunburst', 'standard', 'highspeed'];
 
-/** 中转通道的接口协议：media 走 /v1/media/generate 异步任务，gemini 走 Gemini 兼容的 generateContent。 */
-export type RelayProtocol = 'media' | 'gemini';
+/** 中转通道的接口协议：media 走 /v1/media/generate 异步任务，gemini 走 Gemini 兼容的 generateContent，openai-images 走 /v1/images/edits/async multipart（文生图 /v1/images/generations/async）+ /v1/images/tasks/{id}。 */
+export type RelayProtocol = 'media' | 'gemini' | 'openai-images';
+
+/** 所有可选的中转出图协议（配置、设置文件与网页接口共用同一份校验）。 */
+export function isRelayProtocol(raw: unknown): raw is RelayProtocol {
+  return raw === 'media' || raw === 'gemini' || raw === 'openai-images';
+}
 
 /** 管理员配置的可选 AI 模型条目：每个模型自带接口协议。 */
 export interface RelayModelOption {
@@ -125,8 +130,8 @@ export function stripRelayApiSuffix(raw: string): string {
 
 export function resolveRelayProtocol(raw: string | undefined): RelayProtocol {
   if (!raw) return 'media';
-  if (raw === 'media' || raw === 'gemini') return raw;
-  throw new Error('RELAY_PROTOCOL 只允许 media 或 gemini');
+  if (isRelayProtocol(raw)) return raw;
+  throw new Error('RELAY_PROTOCOL 只允许 media、gemini 或 openai-images');
 }
 
 export function isBananaModel(model: string): boolean {

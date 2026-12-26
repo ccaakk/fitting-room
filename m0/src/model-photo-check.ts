@@ -11,7 +11,7 @@ import {
 } from './providers/relay-vision.ts';
 import type { RunRecorder } from './run-store.ts';
 import { RunBlockedError } from './run-service.ts';
-import type { WardrobeRunRecord } from './types.ts';
+import type { ModelGender, WardrobeRunRecord } from './types.ts';
 import type { VisionExecutor } from './wardrobe-vision.ts';
 
 export type ModelPhotoIssueCode =
@@ -37,7 +37,13 @@ export interface ModelPhotoCheckInput {
 }
 
 export type ModelPhotoCheckResult =
-  | { status: 'passed'; imageSize: { width: number; height: number }; headBox?: NormalizedImageBox }
+  | {
+      status: 'passed';
+      imageSize: { width: number; height: number };
+      headBox?: NormalizedImageBox;
+      /** 视觉模型判断的主体性别；线索不足或不确定时缺失。仅在导入模特时用于默认性别。 */
+      subjectGender?: ModelGender;
+    }
   | { status: 'rejected'; issues: ModelPhotoIssueCode[]; message: string }
   | { status: 'failed'; reason: 'request-failed' | 'invalid-response'; message: string };
 
@@ -47,7 +53,7 @@ const PHOTO_CHECK_PROMPT_LINES = [
   'You are checking whether an uploaded photo is usable as a full-body model or pose reference for a virtual fitting room.',
   'Be lenient: ordinary phone full-body photos are acceptable. The goal is to block clearly incomplete photos (for example half-body shots, a missing head, or a frame that ends above the ankles), not to require studio perfection.',
   'Return strict JSON only:',
-  '{"personCount": <integer>, "headInFrame": <boolean>, "upperBodyInFrame": <boolean>, "lowerBodyInFrame": <boolean>, "feetInFrame": <boolean>, "fullBodyInFrame": <boolean>, "issues": [<issue codes>], "headBox": [x0,y0,x1,y1] or null}',
+  '{"personCount": <integer>, "headInFrame": <boolean>, "upperBodyInFrame": <boolean>, "lowerBodyInFrame": <boolean>, "feetInFrame": <boolean>, "fullBodyInFrame": <boolean>, "issues": [<issue codes>], "headBox": [x0,y0,x1,y1] or null, "subjectGender": "female"|"male"|"unknown"}',
   'Rules:',
   '- personCount is the total number of clearly visible real people; ignore tiny distant background passersby. More than one person is allowed.',
   '- Identify the main subject: the largest, most prominent person in the foreground. Judge only the main subject; other people in the background or near the edges do not matter, even if they are cropped or partly out of frame. Ignore mirror reflections, people in posters, photos or screens, and background passersby; do not treat reflections as extra people or let them make the main subject unclear.',
@@ -62,6 +68,7 @@ const PHOTO_CHECK_PROMPT_LINES = [
   '- The main subject may face the camera or show their back.',
   '- issues: choose any that apply from ["no-person","head-incomplete","upper-body-incomplete","lower-body-incomplete","feet-incomplete","body-incomplete"].',
   '- headBox: [x0,y0,x1,y1] on a 0-1000 normalized scale tightly covering the head of the main subject from the top of the hair to the chin and both sides of the face; otherwise null.',
+  '- subjectGender: the apparent gender of the main subject from visible cues (face, hairstyle, build, overall presentation): "female", "male", or "unknown". Use "unknown" whenever cues are mixed or weak, when the main subject is a child, when only the back is visible, or when a modeled/illustrated character\'s gender is unclear. A wrong guess is worse than "unknown"; this only selects compatible styling categories.',
 ];
 
 const PHOTO_CHECK_PROMPT = PHOTO_CHECK_PROMPT_LINES.join('\n');
@@ -148,6 +155,7 @@ type ParsedVerdict =
       parts: Partial<Record<ModelPhotoIssueCode, boolean>>;
       fullBody: boolean;
       modeledFigure: boolean;
+      subjectGender?: ModelGender;
       headBox?: NormalizedImageBox;
     }
   | { ok: false };
@@ -162,6 +170,8 @@ function parseVerdict(content: string | undefined): ParsedVerdict {
   for (const key of flags) {
     if (typeof parsed[key] !== 'boolean') return { ok: false };
   }
+  const rawGender = typeof parsed.subjectGender === 'string' ? parsed.subjectGender.trim().toLowerCase() : '';
+  const subjectGender: ModelGender | undefined = rawGender === 'female' || rawGender === 'male' ? rawGender : undefined;
   return {
     ok: true,
     personCount,
@@ -173,6 +183,7 @@ function parseVerdict(content: string | undefined): ParsedVerdict {
     },
     fullBody: parsed.fullBodyInFrame === true,
     modeledFigure: parsed.isModeledFigure === true,
+    ...(subjectGender ? { subjectGender } : {}),
     headBox: normalizeFaceDetailBox(parsed.headBox),
   };
 }
@@ -185,6 +196,7 @@ function passedResult(
     status: 'passed',
     imageSize,
     ...(parsed.headBox ? { headBox: parsed.headBox } : {}),
+    ...(parsed.subjectGender ? { subjectGender: parsed.subjectGender } : {}),
   };
 }
 

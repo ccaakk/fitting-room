@@ -1360,12 +1360,51 @@
         : model.poses.length > 0
           ? `${model.poses.length} 个姿势`
           : model.style === 'studio' ? '等待生成…' : '暂无姿势';
-      body.append(nameRow, el('div', 'card-note', note));
+      const genderLabel = model.gender === 'male' ? '男' : model.gender === 'female' ? '女' : '';
+      body.append(nameRow, el('div', 'card-note', genderLabel ? `${note} · ${genderLabel}` : note));
       pick.append(body);
       pick.addEventListener('click', () => selectModel(model));
       wrap.append(pick);
 
       if (!model.builtin) {
+        const genderSelect = el('select', 'model-gender-select');
+        genderSelect.setAttribute('aria-label', `${model.name} 的性别`);
+        genderSelect.title = '用于买前试搭筛选搭配单品；内置男/女模特自动带性别。';
+        for (const [value, label] of [['', '性别未设置'], ['female', '女'], ['male', '男']]) {
+          const option = el('option', '', label);
+          option.value = value;
+          genderSelect.append(option);
+        }
+        genderSelect.value = model.gender || '';
+        genderSelect.addEventListener('click', (event) => event.stopPropagation());
+        genderSelect.addEventListener('change', async () => {
+          const previous = model.gender || '';
+          const next = genderSelect.value;
+          genderSelect.disabled = true;
+          try {
+            const response = await apiFetch(`/api/models/${encodeURIComponent(model.id)}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ gender: next }),
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+            if (data.budget) {
+              state.budget = data.budget;
+              renderHeader();
+            }
+            const index = state.models.findIndex((item) => item.id === model.id);
+            if (index >= 0) state.models[index] = data.model;
+            renderModels();
+            if (state.prebuySet) renderPrebuy();
+          } catch (error) {
+            genderSelect.value = previous;
+            genderSelect.disabled = false;
+            showError(error instanceof Error ? error.message : String(error));
+          }
+        });
+        wrap.append(genderSelect);
+
         const remove = el('button', 'model-remove ghost', '删除');
         remove.type = 'button';
         remove.title = '删除这个模特';
@@ -6255,12 +6294,14 @@
     try {
       const studio = $('model-studio').checked;
       const preservePrompt = preservePromptInput ? preservePromptInput.value.trim() : '';
+      // 空串表示自动识别；手动选择的女/男优先于视觉模型的识别结果。
+      const gender = $('model-gender') ? $('model-gender').value : '';
       // 模特原图保留到 2048 长边，生成姿势时细节更多；服务端还会再规范化一次。
       const dataUrl = await readImageForUpload(file, 2048);
       const response = await apiFetch('/api/models', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, dataUrl, studio, preservePrompt }),
+        body: JSON.stringify({ name, dataUrl, studio, preservePrompt, gender }),
       });
       data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `保存失败 HTTP ${response.status}`);
@@ -8027,6 +8068,16 @@
     markPrebuyPoseSelected(wanted);
   }
 
+  function syncPrebuyModelGenderNote(model) {
+    const note = $('prebuy-model-gender-note');
+    if (!note) return;
+    const male = model?.gender === 'male';
+    note.hidden = !male;
+    note.textContent = male
+      ? '已选男模特：搭配建议不会推荐裙装、高跟鞋、丝袜、发饰等女款单品；候选衣服本身照常保留。'
+      : '';
+  }
+
   function syncPrebuyPoseControls(model) {
     const strip = $('prebuy-pose-strip');
     const empty = $('prebuy-pose-empty');
@@ -8249,6 +8300,7 @@
     const model = state.models.find((item) => item.id === modelSelect.value);
     modelSelect.disabled = locked || prebuyBusy || prebuyModelChoices().length === 0;
     syncPrebuyPoseControls(model);
+    syncPrebuyModelGenderNote(model);
 
     const candidateImg = $('prebuy-candidate-img');
     candidateImg.src = thumbUrl(prebuySelectedImageUrl(set));
@@ -8630,6 +8682,7 @@
         choice.poseId = '';
       }
       fillPrebuyPoses(undefined);
+      syncPrebuyModelGenderNote(state.models.find((item) => item.id === prebuyModelSelect.value));
       syncPrebuyTryCandidateButton(state.prebuySet);
     });
   }
@@ -9444,8 +9497,27 @@
   const RELAY_MODEL_MAX_LENGTH = 100;
   const RELAY_MODELS_MAX_COUNT = 20;
 
+  const RELAY_PROTOCOLS = ['media', 'gemini', 'openai-images'];
+
+  function isRelayProtocolValue(value) {
+    return value === 'media' || value === 'gemini' || value === 'openai-images';
+  }
+
   function relayProtocolLabel(protocol) {
-    return protocol === 'gemini' ? 'Gemini' : '媒体';
+    if (protocol === 'gemini') return 'Gemini';
+    if (protocol === 'openai-images') return 'Images';
+    return '媒体';
+  }
+
+  function relayProtocolName(protocol) {
+    if (protocol === 'gemini') return 'Gemini 接口';
+    if (protocol === 'openai-images') return 'OpenAI Images 接口';
+    return '中转媒体接口';
+  }
+
+  function nextRelayProtocol(protocol) {
+    const index = RELAY_PROTOCOLS.indexOf(protocol);
+    return RELAY_PROTOCOLS[(index + 1) % RELAY_PROTOCOLS.length];
   }
 
   /** 兼容旧服务端/旧缓存返回的字符串条目：按模型名推断协议。 */
@@ -9454,12 +9526,18 @@
       return { model: item, protocol: /banana/i.test(item) ? 'gemini' : 'media' };
     }
     if (item && typeof item === 'object' && typeof item.model === 'string') {
-      const protocol = item.protocol === 'media' || item.protocol === 'gemini'
+      const protocol = isRelayProtocolValue(item.protocol)
         ? item.protocol
         : (/banana/i.test(item.model) ? 'gemini' : 'media');
       return { model: item.model, protocol };
     }
     return null;
+  }
+
+  /** 读取接口协议下拉的当前值（只接受三个已知协议，其他回退 media）。 */
+  function readProtocolSelect(id) {
+    const raw = $(id).value;
+    return isRelayProtocolValue(raw) ? raw : 'media';
   }
 
   function cloneRelayModelEntries(entries) {
@@ -9507,10 +9585,11 @@
       const protocolBtn = el('button', 'relay-model-protocol', relayProtocolLabel(entry.protocol));
       protocolBtn.type = 'button';
       protocolBtn.classList.toggle('gemini', entry.protocol === 'gemini');
-      protocolBtn.title = '点击切换接口协议（中转媒体接口 / Gemini 接口）';
+      protocolBtn.classList.toggle('openai-images', entry.protocol === 'openai-images');
+      protocolBtn.title = '点击切换接口协议（中转媒体接口 → Gemini 接口 → OpenAI Images 接口）';
       protocolBtn.setAttribute('aria-label', `切换模型 ${entry.model} 的接口协议，当前${relayProtocolLabel(entry.protocol)}`);
       protocolBtn.addEventListener('click', () => {
-        const nextProtocol = entry.protocol === 'gemini' ? 'media' : 'gemini';
+        const nextProtocol = nextRelayProtocol(entry.protocol);
         const model = entry.model;
         relaySettingsModels = relaySettingsModels.map((item) =>
           item.model === model ? { ...item, protocol: nextProtocol } : item);
@@ -9556,15 +9635,17 @@
     const mismatch = Boolean(entry && entry.protocol !== protocol);
     hint.classList.toggle('warning', mismatch || (isBanana && protocol === 'media'));
     if (mismatch) {
-      const entryLabel = entry.protocol === 'gemini' ? 'Gemini 接口' : '中转媒体接口';
-      const selectLabel = protocol === 'gemini' ? 'Gemini 接口' : '中转媒体接口';
+      const entryLabel = relayProtocolName(entry.protocol);
+      const selectLabel = relayProtocolName(protocol);
       hint.textContent = `列表里 ${model} 标注为${entryLabel}，当前协议下拉为${selectLabel}；可点该模型的协议标签或重新选择模型同步。`;
     } else if (isBanana && protocol === 'media') {
       hint.textContent = `当前模型 ${model} 属于 banana 系列，中转媒体接口可能不支持，请确认是否应选择 Gemini generateContent 接口（可点该模型的协议标签切换）。`;
     } else if (isBanana) {
       hint.textContent = `当前模型 ${model} 将调用 /v1beta/models/${model}:generateContent（x-goog-api-key），不使用版本参数。普通用户选择该模型时也按列表条目的协议调用。`;
+    } else if (protocol === 'openai-images') {
+      hint.textContent = `当前模型 ${model} 将调用 /v1/images/edits/async（OpenAI Images 异步接口，multipart 上传参考图），再轮询 /v1/images/tasks/{id} 取结果，不传版本参数。普通用户选择其他模型时按各模型条目自己的协议调用。`;
     } else {
-      hint.textContent = '当前默认模型使用此协议；普通用户选择其他模型时按各模型条目自己的协议调用。banana 系列（如 banana-3）选 Gemini 接口；tt-image 等选默认的中转媒体接口。';
+      hint.textContent = '当前默认模型使用此协议；普通用户选择其他模型时按各模型条目自己的协议调用。banana 系列（如 banana-3）选 Gemini 接口；tt-image 等选默认的中转媒体接口；SSSAiCode 等网关的 gpt-image 系列选 OpenAI Images 接口。';
     }
   }
 
@@ -9592,7 +9673,7 @@
       showRelaySettingsError(`AI 模型列表最多 ${RELAY_MODELS_MAX_COUNT} 个模型`);
       return;
     }
-    const protocol = protocolSelect.value === 'gemini' ? 'gemini' : 'media';
+    const protocol = readProtocolSelect('relay-settings-model-add-protocol');
     relaySettingsModels = [...relaySettingsModels, { model: raw, protocol }];
     input.value = '';
     protocolSelect.value = 'media';
@@ -9651,14 +9732,12 @@
       ? `已配置${relay.keyHint ? `（${relay.keyHint}）` : ''}，留空保持不变。`
       : '未配置；填写后保存，下一次试衣立即生效。';
     $('relay-settings-base-url').value = relay?.baseUrl ?? '';
-    $('relay-settings-protocol').value = relay?.protocol === 'gemini' ? 'gemini' : 'media';
+    const currentProtocol = isRelayProtocolValue(relay?.protocol) ? relay.protocol : 'media';
+    $('relay-settings-protocol').value = currentProtocol;
     const rawChoices = Array.isArray(relay?.models) ? relay.models : [];
     const modelChoices = rawChoices.map(normalizeRelayModelEntry).filter(Boolean);
     if (relay?.model && !modelChoices.some((entry) => entry.model === relay.model)) {
-      modelChoices.unshift({
-        model: relay.model,
-        protocol: relay.protocol === 'gemini' ? 'gemini' : 'media',
-      });
+      modelChoices.unshift({ model: relay.model, protocol: currentProtocol });
     }
     relaySettingsModels = cloneRelayModelEntries(modelChoices);
     relaySettingsModelsOriginal = cloneRelayModelEntries(modelChoices);
@@ -9707,7 +9786,7 @@
     updateRelayProtocolHint();
   });
   $('relay-settings-protocol').addEventListener('change', () => {
-    const protocol = $('relay-settings-protocol').value === 'gemini' ? 'gemini' : 'media';
+    const protocol = readProtocolSelect('relay-settings-protocol');
     const model = $('relay-settings-model').value;
     if (model) {
       relaySettingsModels = relaySettingsModels.map((entry) =>
@@ -9742,7 +9821,7 @@
       showRelaySettingsError('请先添加并选择一个模型');
       return;
     }
-    const protocol = $('relay-settings-protocol').value === 'gemini' ? 'gemini' : 'media';
+    const protocol = readProtocolSelect('relay-settings-protocol');
     const payload = {
       baseUrl: $('relay-settings-base-url').value.trim(),
       model,
@@ -10699,7 +10778,7 @@
       steps: [
         { title: '选候选衣', body: '点「选择衣服图或模特图」上传照片，再点「开始识别」。单件衣服会直接识别；模特图里穿着的多件单品都会识别出来，但只能选 1 件作为本次候选，其它结果不会加入衣柜。选中的候选会自动填好品类、颜色和图案，也可以手动修改。' },
         { title: '选模特和姿势', body: '选好「试衣模特」和「姿势」。如果提示这个模特还没有姿势，先去「试衣」页生成。' },
-        { title: '生成搭配建议', body: '点「生成 1 套搭配建议」，系统只从「我的衣柜」（不含临时衣柜）里配 1 套方案。开始试衣前，不满意可以重新生成。' },
+        { title: '生成搭配建议', body: '点「生成 1 套搭配建议」，系统只从「我的衣柜」（不含临时衣柜）里配 1 套方案。选男模特时会自动跳过裙装、高跟鞋、丝袜、发饰等女款单品，候选衣服本身不受影响；自定义模特的性别在导入时按照片自动识别，也可在模特卡片上修改。开始试衣前，不满意可以重新生成。' },
         { title: '开始试衣', body: '点「开始试衣」生成试穿图，切换页面不会中断，回来继续看。也可以随时点「仅试穿候选」，只试候选这一件。开始正式试衣后不能再切换候选。' },
         { title: '保存与换一件', body: '候选衣服默认只用于本次试搭；想之后在「试衣」里继续用，点「加入临时衣柜」保留 7 天。其它识别出的单品不会自动保存。想换一件点「换一件」，结果可在「作品」查看和下载。' },
       ],

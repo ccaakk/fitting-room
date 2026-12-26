@@ -27,6 +27,8 @@ import {
   isCostumeCompanionCategory,
   isDressCompanionCategory,
   isFrontShapeStale,
+  isSubcategoryFemaleOnly,
+  isSubcategorySuitableForGender,
   isWardrobeSlot,
   normalizeWardrobeInput,
   queryWardrobe,
@@ -1275,4 +1277,69 @@ test('new sock subcategories get layering defaults', () => {
   assert.equal(sockLayerRankOf('no-show-socks'), 0);
   assert.equal(sockLayerRankOf('over-knee-socks'), 4);
   assert.ok(sockLayerRankOf('no-show-socks') < sockLayerRankOf('slouch-socks'));
+});
+
+test('female-only subcategories are excluded for male models only', () => {
+  const femaleOnly = [
+    'hairband',
+    'hair-clip',
+    'hair-tie',
+    'dress',
+    'qipao-dress',
+    'high-low-dress',
+    'slip-dress',
+    'shirt-dress',
+    'pinafore-dress',
+    'skirt',
+    'high-low-skirt',
+    'a-line-skirt',
+    'pencil-skirt',
+    'pleated-skirt',
+    'wrap-skirt',
+    'pumps',
+    'flats',
+    'mary-janes',
+    'heels',
+    'knee-high-socks',
+    'over-knee-socks',
+    'stockings',
+    'fishnet-stockings',
+    'tights',
+  ];
+  for (const id of femaleOnly) {
+    assert.equal(isSubcategoryFemaleOnly(id), true, id);
+    assert.equal(isSubcategorySuitableForGender(id, 'male'), false, id);
+    assert.equal(isSubcategorySuitableForGender(id, 'female'), true, id);
+    assert.equal(isSubcategorySuitableForGender(id), true, id);
+  }
+  const unisex = [
+    'tshirt',
+    'shirt',
+    'coat',
+    'jeans',
+    'shorts',
+    'leggings',
+    'sneakers',
+    'boots',
+    'sandals',
+    'loafers',
+    'socks',
+    'crew-socks',
+    'slouch-socks',
+    'cap',
+    'handbag',
+    'eyeglasses',
+    'tie',
+    'necklace',
+    'ring',
+    'wig',
+    'costume',
+  ];
+  for (const id of unisex) {
+    assert.equal(isSubcategoryFemaleOnly(id), false, id);
+    assert.equal(isSubcategorySuitableForGender(id, 'male'), true, id);
+  }
+  // 未知细分保守放行。
+  assert.equal(isSubcategoryFemaleOnly('unknown-item'), false);
+  assert.equal(isSubcategorySuitableForGender('unknown-item', 'male'), true);
 });

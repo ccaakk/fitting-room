@@ -49,12 +49,17 @@ test('models persist to the database per user and isolate users', async () => {
   const ctx = await setup();
   try {
     const aliceModels = createUserModelStore(ctx.db, ctx.dir, ctx.alice, {});
-    const model = await aliceModels.add({ name: '模特A' }, await tinyJpeg(), { style: 'original' });
+    const model = await aliceModels.add({ name: '模特A' }, await tinyJpeg(), { style: 'original', gender: 'male' });
     assert.ok(model.poses[0]?.file.startsWith(userPaths(ctx.dir, ctx.alice).modelsDir));
 
-    // 新实例从数据库读回同一份数据。
+    // 新实例从数据库读回同一份数据（含性别）。
     const reloaded = createUserModelStore(ctx.db, ctx.dir, ctx.alice, {});
     assert.equal(reloaded.get(model.id)?.name, '模特A');
+    assert.equal(reloaded.get(model.id)?.gender, 'male');
+    reloaded.setGender(model.id, 'female');
+    assert.equal(createUserModelStore(ctx.db, ctx.dir, ctx.alice, {}).get(model.id)?.gender, 'female');
+    reloaded.setGender(model.id, '');
+    assert.equal(createUserModelStore(ctx.db, ctx.dir, ctx.alice, {}).get(model.id)?.gender, undefined);
     const pose = reloaded.addGeneratedPose(model.id, 'hand-hip', await tinyJpeg('#00ff00'));
     assert.ok(reloaded.get(model.id)?.poses.some((item) => item.id === pose.id));
 

@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { basename, dirname, join } from 'node:path';
 import {
   isBananaModel,
+  isRelayProtocol,
   ROOT,
   resolveRelayVersion,
   type AppConfig,
@@ -47,7 +48,7 @@ export interface RelaySettings {
   model?: string;
   /** 未设置时按模型名自动推断。 */
   version?: RelayVersion;
-  /** 接口协议：media（/v1/media/generate 异步任务）或 gemini（generateContent 同步）；未设置时跟随 .env，默认 media。 */
+  /** 接口协议：media（/v1/media/generate 异步任务）、gemini（generateContent 同步）或 openai-images（/v1/images/edits/async multipart + /v1/images/tasks/{id}）；未设置时跟随 .env，默认 media。 */
   protocol?: RelayProtocol;
   /** 自定义的可选 AI 模型列表（每条带接口协议）；未设置时用 DEFAULT_RELAY_MODELS。 */
   models?: RelayModelOption[];
@@ -137,10 +138,10 @@ export function normalizeRelayModelOptions(raw: unknown): RelayModelOption[] {
     let protocol: RelayProtocol;
     if (rawProtocol === undefined) {
       protocol = isBananaModel(model) ? 'gemini' : 'media';
-    } else if (rawProtocol === 'media' || rawProtocol === 'gemini') {
+    } else if (isRelayProtocol(rawProtocol)) {
       protocol = rawProtocol;
     } else {
-      throw new RelaySettingsError(`${position}：protocol 只允许 media 或 gemini`);
+      throw new RelaySettingsError(`${position}：protocol 只允许 media、gemini 或 openai-images`);
     }
     if (!result.some((entry) => entry.model === model)) result.push({ model, protocol });
   });
@@ -238,8 +239,8 @@ function parseOverride(label: string, parsed: unknown): RelaySettings {
     override.version = raw.version;
   }
   if (raw.protocol !== undefined) {
-    if (raw.protocol !== 'media' && raw.protocol !== 'gemini') {
-      throw new RelaySettingsError(`${name} 里的 relay.protocol 只允许 media 或 gemini`);
+    if (!isRelayProtocol(raw.protocol)) {
+      throw new RelaySettingsError(`${name} 里的 relay.protocol 只允许 media、gemini 或 openai-images`);
     }
     override.protocol = raw.protocol;
   }

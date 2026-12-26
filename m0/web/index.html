@@ -380,6 +380,7 @@
                   <div id="prebuy-pose-strip" class="pose-strip prebuy-pose-strip" role="group" aria-label="选择姿势"></div>
                   <p id="prebuy-pose-empty" class="hint" hidden>这个模特还没有可用姿势，请先在“试衣”页生成姿势。</p>
                 </fieldset>
+                <p id="prebuy-model-gender-note" class="hint" hidden></p>
                 <p class="hint prebuy-lock-note" id="prebuy-lock-note" hidden>已经开始试衣，候选信息和搭配建议已锁定。</p>
                 <div class="prebuy-actions">
                   <button type="button" id="prebuy-propose" class="primary small">生成 1 套搭配建议</button>
@@ -592,6 +593,14 @@
         <label>名字
           <input id="model-name" maxlength="30" placeholder="例如 我自己" />
         </label>
+        <label>性别
+          <select id="model-gender">
+            <option value="">自动识别（默认）</option>
+            <option value="female">女</option>
+            <option value="male">男</option>
+          </select>
+          <span class="preserve-hint">用于买前试搭筛选搭配单品：男模特不会推荐裙装、高跟鞋、丝袜、发饰等女款。选择自动识别时会按模特照片判断，保存后也可在模特卡片上修改。</span>
+        </label>
         <label class="model-photo-picker">模特照片（必填）
           <input type="file" id="model-photo" accept="image/jpeg,image/png,image/webp" />
         </label>
@@ -777,7 +786,7 @@
         </label>
         <label>中转地址
           <input id="relay-settings-base-url" autocomplete="off" spellcheck="false" placeholder="https://api.lk888.ai" />
-          <span class="settings-field-hint">填中转根地址，自动补接口路径（/v1/media/generate 或 /v1beta/models/{model}:generateContent）；留空则用 .env 的值。</span>
+          <span class="settings-field-hint">填中转根地址，自动补接口路径（/v1/media/generate、/v1beta/models/{model}:generateContent 或 /v1/images/edits/async）；留空则用 .env 的值。</span>
         </label>
         <label>模型
           <select id="relay-settings-model"></select>
@@ -791,11 +800,12 @@
             <select id="relay-settings-model-add-protocol" aria-label="新模型的接口协议">
               <option value="media">中转媒体接口</option>
               <option value="gemini">Gemini 接口</option>
+              <option value="openai-images">OpenAI Images 接口</option>
             </select>
             <button type="button" class="ghost small" id="relay-settings-model-add-btn">添加</button>
           </div>
           <div class="relay-models-foot">
-            <span class="settings-field-hint">非管理员可在页面顶部从此列表下拉选择自己使用的模型（按账号记住）；每个模型的协议可点击标签切换。默认列表：tt-image-2.5（媒体）、tt-image-3（媒体）、banana-3（Gemini）；增删改后点“保存”生效。</span>
+            <span class="settings-field-hint">非管理员可在页面顶部从此列表下拉选择自己使用的模型（按账号记住）；每个模型的协议可点击标签循环切换（媒体 → Gemini → Images）。默认列表：tt-image-2.5（媒体）、tt-image-3（媒体）、banana-3（Gemini）；增删改后点“保存”生效。</span>
             <button type="button" class="ghost small" id="relay-settings-models-reset" hidden>恢复默认列表</button>
           </div>
         </div>
@@ -807,6 +817,7 @@
           <select id="relay-settings-protocol">
             <option value="media">中转媒体接口（/v1/media/generate，异步轮询）</option>
             <option value="gemini">Gemini generateContent 接口（/v1beta/models/{model}:generateContent，同步）</option>
+            <option value="openai-images">OpenAI Images 异步接口（/v1/images/edits/async + /v1/images/tasks/{id}）</option>
           </select>
           <span class="settings-field-hint" id="relay-settings-protocol-hint">当前模型的接口协议；普通用户选择其他模型时按各模型条目自己的协议调用。banana 系列（如 banana-3）选 Gemini 接口，tt-image 等选默认的中转媒体接口。</span>
         </label>

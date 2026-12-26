@@ -8,7 +8,7 @@ import {
   type GarmentAttributes,
 } from './garment-attributes.ts';
 import { normalizeUploadImage, UPLOAD_MAX_BYTES } from './image-prep.ts';
-import type { Category } from './types.ts';
+import type { Category, ModelGender } from './types.ts';
 
 export const WARDROBE_DIR = join(ROOT, 'wardrobe');
 export const WARDROBE_ITEMS_FILE = join(WARDROBE_DIR, 'items.json');
@@ -55,6 +55,8 @@ export interface GarmentSubcategory {
   en: string;
   /** 对应的试衣接口大类。 */
   category: Category;
+  /** 仅推荐给女模特：男模特生成搭配建议时排除；缺省表示男女通用。不限制用户手动选择或试穿。 */
+  femaleOnly?: boolean;
 }
 
 export interface GarmentGroup {
@@ -103,24 +105,24 @@ export const GARMENT_TAXONOMY: GarmentGroup[] = [
       { id: 'sweatpants', name: '运动裤', en: 'sweatpants', category: 'bottoms' },
       { id: 'leggings', name: '打底裤', en: 'leggings', category: 'bottoms' },
       { id: 'shorts', name: '短裤', en: 'shorts', category: 'bottoms' },
-      { id: 'skirt', name: '半身裙', en: 'skirt', category: 'bottoms' },
-      { id: 'high-low-skirt', name: '前短后长半身裙', en: 'high-low skirt', category: 'bottoms' },
-      { id: 'a-line-skirt', name: 'A 字裙', en: 'A-line skirt', category: 'bottoms' },
-      { id: 'pencil-skirt', name: '包臀裙', en: 'pencil skirt', category: 'bottoms' },
-      { id: 'pleated-skirt', name: '百褶裙', en: 'pleated skirt', category: 'bottoms' },
-      { id: 'wrap-skirt', name: '裹身裙', en: 'wrap skirt', category: 'bottoms' },
+      { id: 'skirt', name: '半身裙', en: 'skirt', category: 'bottoms', femaleOnly: true },
+      { id: 'high-low-skirt', name: '前短后长半身裙', en: 'high-low skirt', category: 'bottoms', femaleOnly: true },
+      { id: 'a-line-skirt', name: 'A 字裙', en: 'A-line skirt', category: 'bottoms', femaleOnly: true },
+      { id: 'pencil-skirt', name: '包臀裙', en: 'pencil skirt', category: 'bottoms', femaleOnly: true },
+      { id: 'pleated-skirt', name: '百褶裙', en: 'pleated skirt', category: 'bottoms', femaleOnly: true },
+      { id: 'wrap-skirt', name: '裹身裙', en: 'wrap skirt', category: 'bottoms', femaleOnly: true },
     ],
   },
   {
     id: 'dresses',
     name: '连衣裙',
     subcategories: [
-      { id: 'dress', name: '连衣裙', en: 'dress', category: 'dresses' },
-      { id: 'qipao-dress', name: '旗袍裙', en: 'qipao dress', category: 'dresses' },
-      { id: 'high-low-dress', name: '前短后长连衣裙', en: 'high-low dress', category: 'dresses' },
-      { id: 'slip-dress', name: '吊带裙', en: 'slip dress', category: 'dresses' },
-      { id: 'shirt-dress', name: '衬衫裙', en: 'shirt dress', category: 'dresses' },
-      { id: 'pinafore-dress', name: '背带裙', en: 'pinafore dress', category: 'dresses' },
+      { id: 'dress', name: '连衣裙', en: 'dress', category: 'dresses', femaleOnly: true },
+      { id: 'qipao-dress', name: '旗袍裙', en: 'qipao dress', category: 'dresses', femaleOnly: true },
+      { id: 'high-low-dress', name: '前短后长连衣裙', en: 'high-low dress', category: 'dresses', femaleOnly: true },
+      { id: 'slip-dress', name: '吊带裙', en: 'slip dress', category: 'dresses', femaleOnly: true },
+      { id: 'shirt-dress', name: '衬衫裙', en: 'shirt dress', category: 'dresses', femaleOnly: true },
+      { id: 'pinafore-dress', name: '背带裙', en: 'pinafore dress', category: 'dresses', femaleOnly: true },
     ],
   },
   {
@@ -136,12 +138,12 @@ export const GARMENT_TAXONOMY: GarmentGroup[] = [
     subcategories: [
       { id: 'sneakers', name: '运动鞋', en: 'sneakers', category: 'shoes' },
       { id: 'leather-shoes', name: '系带皮鞋', en: 'leather shoes', category: 'shoes' },
-      { id: 'pumps', name: '浅口单鞋', en: 'pumps', category: 'shoes' },
-      { id: 'flats', name: '平底鞋', en: 'flats', category: 'shoes' },
+      { id: 'pumps', name: '浅口单鞋', en: 'pumps', category: 'shoes', femaleOnly: true },
+      { id: 'flats', name: '平底鞋', en: 'flats', category: 'shoes', femaleOnly: true },
       { id: 'loafers', name: '乐福鞋', en: 'loafers', category: 'shoes' },
-      { id: 'mary-janes', name: '玛丽珍鞋', en: 'Mary Jane shoes', category: 'shoes' },
+      { id: 'mary-janes', name: '玛丽珍鞋', en: 'Mary Jane shoes', category: 'shoes', femaleOnly: true },
       { id: 'boots', name: '靴子', en: 'boots', category: 'shoes' },
-      { id: 'heels', name: '高跟鞋', en: 'high heels', category: 'shoes' },
+      { id: 'heels', name: '高跟鞋', en: 'high heels', category: 'shoes', femaleOnly: true },
       { id: 'sandals', name: '凉鞋', en: 'sandals', category: 'shoes' },
       { id: 'slippers', name: '拖鞋', en: 'slippers', category: 'shoes' },
       // 兜底：旧衣柜数据存的都是 shoes，识别不出具体鞋型时也用它。
@@ -216,12 +218,12 @@ export const GARMENT_TAXONOMY: GarmentGroup[] = [
       { id: 'socks', name: '短袜', en: 'socks', category: 'socks' },
       { id: 'no-show-socks', name: '船袜', en: 'no-show socks', category: 'socks' },
       { id: 'crew-socks', name: '中筒袜', en: 'crew socks', category: 'socks' },
-      { id: 'knee-high-socks', name: '长筒袜', en: 'knee-high socks', category: 'socks' },
-      { id: 'over-knee-socks', name: '过膝袜', en: 'over-knee socks', category: 'socks' },
+      { id: 'knee-high-socks', name: '长筒袜', en: 'knee-high socks', category: 'socks', femaleOnly: true },
+      { id: 'over-knee-socks', name: '过膝袜', en: 'over-knee socks', category: 'socks', femaleOnly: true },
       { id: 'slouch-socks', name: '堆堆袜', en: 'slouch socks', category: 'socks' },
-      { id: 'stockings', name: '丝袜', en: 'stockings', category: 'socks' },
-      { id: 'fishnet-stockings', name: '渔网袜', en: 'fishnet stockings', category: 'socks' },
-      { id: 'tights', name: '连裤袜', en: 'tights', category: 'socks' },
+      { id: 'stockings', name: '丝袜', en: 'stockings', category: 'socks', femaleOnly: true },
+      { id: 'fishnet-stockings', name: '渔网袜', en: 'fishnet stockings', category: 'socks', femaleOnly: true },
+      { id: 'tights', name: '连裤袜', en: 'tights', category: 'socks', femaleOnly: true },
     ],
   },
   {
@@ -241,9 +243,9 @@ export const GARMENT_TAXONOMY: GarmentGroup[] = [
     name: '发饰',
     accessory: true,
     subcategories: [
-      { id: 'hairband', name: '发箍', en: 'headband', category: 'hair-accessories' },
-      { id: 'hair-clip', name: '发夹', en: 'hair clip', category: 'hair-accessories' },
-      { id: 'hair-tie', name: '发圈', en: 'hair tie', category: 'hair-accessories' },
+      { id: 'hairband', name: '发箍', en: 'headband', category: 'hair-accessories', femaleOnly: true },
+      { id: 'hair-clip', name: '发夹', en: 'hair clip', category: 'hair-accessories', femaleOnly: true },
+      { id: 'hair-tie', name: '发圈', en: 'hair tie', category: 'hair-accessories', femaleOnly: true },
     ],
   },
   {
@@ -267,6 +269,20 @@ const ACCESSORY_CATEGORIES: ReadonlySet<Category> = new Set(
 
 export function isAccessoryCategory(category: Category): boolean {
   return ACCESSORY_CATEGORIES.has(category);
+}
+
+/** 细分是否只推荐给女模特（发饰、裙装、高跟鞋、丝袜等）。未知细分按通用处理。 */
+export function isSubcategoryFemaleOnly(subcategoryId: string): boolean {
+  return findSubcategory(subcategoryId)?.femaleOnly === true;
+}
+
+/** 该细分是否适合推荐给指定性别的模特：女模特和未知性别全部放行，男模特排除 femaleOnly。 */
+export function isSubcategorySuitableForGender(
+  subcategoryId: string,
+  gender?: ModelGender,
+): boolean {
+  if (gender !== 'male') return true;
+  return !isSubcategoryFemaleOnly(subcategoryId);
 }
 
 /** 可与连衣裙同时选择的品类：配饰（含袜子）和鞋；上装、外套、下装、整套搭配不行。 */

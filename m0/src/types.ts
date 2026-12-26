@@ -8,6 +8,13 @@ import type {
 
 export type ProviderName = 'bailian' | 'aidge' | 'relay';
 
+/** 模特性别：用于买前试搭推荐时排除不适合的女款/男款单品；未设置表示不按性别筛选。 */
+export type ModelGender = 'female' | 'male';
+
+export function isModelGender(value: unknown): value is ModelGender {
+  return value === 'female' || value === 'male';
+}
+
 export type Category =
   | 'tops'
   | 'outwear'

@@ -4,7 +4,8 @@ import { loadAssets } from './assets.ts';
 import { ROOT } from './config.ts';
 import { cropFaceDetail, normalizeFaceDetailBox, normalizeUploadImage, type NormalizedImageBox } from './image-prep.ts';
 import { findPosePreset, IMPORTED_POSE_PRESET_ID, type PosePreset } from './model-presets.ts';
-import type { AssetMap } from './types.ts';
+import type { AssetMap, ModelGender } from './types.ts';
+import { isModelGender } from './types.ts';
 
 export const MODELS_DIR = join(ROOT, 'models');
 export const MODEL_IMAGES_DIR = join(MODELS_DIR, 'images');
@@ -16,9 +17,9 @@ const SOURCE_FACE_DETAIL_META_FILE = 'source-face.json';
 
 /** 内置模板：正面图仍登记在 assets.json，额外姿势登记在 fixtures/models/poses.json。 */
 export const BUILTIN_MODEL_DEFS = [
-  { id: 'modelFemale', name: '女模特' },
-  { id: 'modelMale', name: '男模特' },
-] as const;
+  { id: 'modelFemale', name: '女模特', gender: 'female' },
+  { id: 'modelMale', name: '男模特', gender: 'male' },
+] as const satisfies ReadonlyArray<{ id: string; name: string; gender: ModelGender }>;
 
 export interface ModelPose {
   id: string;
@@ -49,6 +50,8 @@ export interface ModelProfile {
   name: string;
   builtin: boolean;
   style: ModelStyle;
+  /** 性别：买前试搭推荐时用来排除不适合的单品；未设置表示不按性别筛选。 */
+  gender?: ModelGender;
   createdAt?: string;
   /** 上传原图的私有路径：只给生成流程读取，不登记成姿势，也不通过媒体路由暴露。 */
   referenceFile: string;
@@ -117,6 +120,28 @@ export function normalizeModelName(raw: unknown): string {
   if (!name) throw new ModelError('请填写模特名字');
   if (name.length > 30) throw new ModelError('模特名字不能超过 30 个字符');
   return name;
+}
+
+/** 读取旧数据时清洗性别：只保留合法的女/男，其它值丢弃且不抛错。 */
+export function sanitizeModelGender(raw: unknown): ModelGender | undefined {
+  return isModelGender(raw) ? raw : undefined;
+}
+
+/**
+ * 表单/接口传入的性别：女/男（去空白、忽略大小写）；空串、null、auto、unknown 视为未设置；
+ * 其它值视为非法输入。
+ */
+export function normalizeModelGender(raw: unknown): ModelGender | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') throw new ModelError('性别只能选择女或男');
+  const value = raw.trim().toLowerCase();
+  if (!value || value === 'auto' || value === 'unknown') return undefined;
+  if (isModelGender(value)) return value;
+  throw new ModelError('性别只能选择女或男');
+}
+
+export function modelGenderOf(model: ModelProfile | undefined): ModelGender | undefined {
+  return sanitizeModelGender(model?.gender);
 }
 
 /** 保真补充关键词可选；去掉首尾空白并限制长度。 */
@@ -233,6 +258,7 @@ export class ModelStore {
         name: def.name,
         builtin: true,
         style: 'studio',
+        gender: def.gender,
         referenceFile: source.file,
         sourcePoseId: 'front',
         preservePrompt: '',
@@ -254,8 +280,11 @@ export class ModelStore {
       const referenceFile = typeof model.referenceFile === 'string' && model.referenceFile
         ? model.referenceFile
         : sourcePose?.file ?? '';
+      const gender = sanitizeModelGender(model.gender);
+      const { gender: _rawGender, ...rest } = model;
       return {
-        ...model,
+        ...rest,
+        ...(gender ? { gender } : {}),
         builtin: false,
         style,
         referenceFile,
@@ -386,10 +415,11 @@ export class ModelStore {
   async add(
     input: unknown,
     sourceImage: Buffer,
-    options: { style?: ModelStyle; preservePrompt?: unknown; faceDetailBox?: unknown } = {},
+    options: { style?: ModelStyle; preservePrompt?: unknown; faceDetailBox?: unknown; gender?: unknown } = {},
   ): Promise<ModelProfile> {
     const name = normalizeModelName(input);
     const preservePrompt = normalizePreservePrompt(options.preservePrompt);
+    const gender = normalizeModelGender(options.gender);
     const style = options.style ?? 'original';
     if (style !== 'original' && style !== 'studio') throw new ModelError('未知的模特风格');
     if (!sourceImage || sourceImage.length === 0) throw new ModelError('请上传一张全身照');
@@ -419,6 +449,7 @@ export class ModelStore {
       name,
       builtin: false,
       style,
+      ...(gender ? { gender } : {}),
       createdAt,
       referenceFile: file,
       // 棚拍套图全部要生成：上传原图只作参考，不先塞一个“原图”姿势占位。
@@ -579,6 +610,18 @@ export class ModelStore {
     const absolute = resolve(ROOT, pose.file);
     if (isInside(this.imagesDir, absolute)) rmSync(absolute, { force: true });
     return true;
+  }
+
+  /** 设置或清除自定义模特的性别；raw 为空/auto/unknown 时清除。内置模特不可修改。 */
+  setGender(modelId: string, raw: unknown): ModelProfile {
+    const model = this.get(modelId);
+    if (!model) throw new ModelError('找不到这个模特', 404);
+    if (model.builtin) throw new ModelError('内置模特不能在本机修改，请用命令行生成候选后登记', 409);
+    const gender = normalizeModelGender(raw);
+    if (gender) model.gender = gender;
+    else delete model.gender;
+    this.saveCustom();
+    return model;
   }
 
   remove(modelId: string): boolean {

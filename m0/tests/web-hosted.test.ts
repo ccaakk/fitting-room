@@ -806,6 +806,7 @@ test('preferred model persists per account, falls back when removed, resurrects 
         models: [
           { model: 'tt-image-3', protocol: 'media' },
           { model: 'banana-3', protocol: 'gemini' },
+          { model: 'gpt-image-2.6-flare', protocol: 'openai-images' },
         ],
       },
     });
@@ -821,6 +822,25 @@ test('preferred model persists per account, falls back when removed, resurrects 
     });
     assert.equal(tryon1.status, 200, JSON.stringify(tryon1.json));
     assert.deepEqual(seen.at(-1), { model: 'banana-3', protocol: 'gemini', version: 'sunburst' });
+
+    // 普通用户选择带 openai-images 协议的模型时，按条目的协议调用。
+    const pickedImages = await call(ctx.port, 'PUT', '/api/me/model', {
+      cookie: aliceCookie,
+      body: { model: 'gpt-image-2.6-flare' },
+    });
+    assert.equal(pickedImages.status, 200, JSON.stringify(pickedImages.json));
+    const tryonImages = await call(ctx.port, 'POST', '/api/tryon', {
+      cookie: aliceCookie,
+      body: { personId: 'modelFemale', garmentIds: ['topTee'] },
+    });
+    assert.equal(tryonImages.status, 200, JSON.stringify(tryonImages.json));
+    assert.deepEqual(seen.at(-1), { model: 'gpt-image-2.6-flare', protocol: 'openai-images', version: 'flare' });
+    // 切回 banana-3，后续偏好持久化断言沿用原流程。
+    const repicked = await call(ctx.port, 'PUT', '/api/me/model', {
+      cookie: aliceCookie,
+      body: { model: 'banana-3' },
+    });
+    assert.equal(repicked.status, 200, JSON.stringify(repicked.json));
 
     // 重启后偏好仍在并继续生效。
     await ctx.stop();
@@ -1015,19 +1035,44 @@ test('model library and model media are isolated between users', async () => {
 
     const created = await call(ctx.port, 'POST', '/api/models', {
       cookie: aliceCookie,
-      body: { name: '我的模特', dataUrl: await jpegDataUrl() },
+      body: { name: '我的模特', dataUrl: await jpegDataUrl(), gender: 'female' },
     });
     assert.equal(created.status, 200, JSON.stringify(created.json));
+    assert.equal(created.json.model.gender, 'female');
     const modelId = created.json.model.id as string;
 
     assert.equal((await call(ctx.port, 'GET', `/media/model/${modelId}/source`, { cookie: aliceCookie })).status, 200);
     assert.equal((await call(ctx.port, 'GET', `/media/model/${modelId}/source`, { cookie: bobCookie })).status, 404);
     assert.equal((await call(ctx.port, 'DELETE', `/api/models/${modelId}`, { cookie: bobCookie })).status, 404);
 
+    // 模特性别可以修改，但只能改自己的，且改动落到数据库并对下一个会话可见。
+    const bobPatch = await call(ctx.port, 'PATCH', `/api/models/${modelId}`, {
+      cookie: bobCookie,
+      body: { gender: 'male' },
+    });
+    assert.equal(bobPatch.status, 404);
+    const alicePatch = await call(ctx.port, 'PATCH', `/api/models/${modelId}`, {
+      cookie: aliceCookie,
+      body: { gender: 'male' },
+    });
+    assert.equal(alicePatch.status, 200, JSON.stringify(alicePatch.json));
+    assert.equal(alicePatch.json.model.gender, 'male');
+
     const bobBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: bobCookie });
     const aliceBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
     assert.equal(bobBoot.json.catalog.models.hasOwnProperty(modelId), false);
-    assert.ok(aliceBoot.json.catalog.models.some((model: any) => model.id === modelId));
+    assert.equal(
+      aliceBoot.json.catalog.models.find((model: any) => model.id === modelId)?.gender,
+      'male',
+    );
+    assert.equal(
+      aliceBoot.json.catalog.models.find((model: any) => model.id === 'modelMale')?.gender,
+      'male',
+    );
+    assert.equal(
+      aliceBoot.json.catalog.models.find((model: any) => model.id === 'modelFemale')?.gender,
+      'female',
+    );
   } finally {
     await ctx.close();
   }

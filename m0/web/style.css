@@ -2700,6 +2700,14 @@ button.ghost:disabled {
   color: #fff;
 }
 
+.model-gender-select {
+  display: block;
+  width: calc(100% - 16px);
+  margin: 6px 8px 8px;
+  padding: 2px 6px;
+  font-size: 12px;
+}
+
 .pose-panel {
   margin-top: 12px;
   padding: 12px;
@@ -3441,6 +3449,12 @@ button.ghost:disabled {
   border-color: var(--accent);
   color: var(--accent);
   background: var(--accent-soft);
+}
+
+.relay-model-protocol.openai-images {
+  border-color: var(--ok);
+  color: var(--ok);
+  background: var(--ok-soft);
 }
 
 .relay-model-remove {

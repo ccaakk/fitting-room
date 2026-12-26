@@ -2861,6 +2861,31 @@ test('preview server persists relay settings and applies them to later tryons wi
     assert.equal('protocol' in JSON.parse(readFileSync(file, 'utf8')).relay, false);
     assert.equal(JSON.parse(readFileSync(file, 'utf8')).relay.model, 'tt-image-3');
 
+    // 新协议 openai-images 可保存为当前协议与模型条目协议。
+    const openAiImages = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      protocol: 'openai-images',
+      models: [
+        { model: 'tt-image-3', protocol: 'media' },
+        { model: 'gpt-image-2.6-flare', protocol: 'openai-images' },
+      ],
+    });
+    assert.equal(openAiImages.status, 200, JSON.stringify(openAiImages.json));
+    assert.equal(openAiImages.json.relay.protocol, 'openai-images');
+    assert.equal(openAiImages.json.relay.model, 'tt-image-3');
+    assert.deepEqual(openAiImages.json.relay.models, [
+      { model: 'tt-image-3', protocol: 'media' },
+      { model: 'gpt-image-2.6-flare', protocol: 'openai-images' },
+    ]);
+    assert.equal(config.relay.protocol, 'openai-images');
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).relay.protocol, 'openai-images');
+    // 还原协议与模型列表覆盖，后续用例沿用原状态。
+    const restoredProtocol = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      protocol: 'gemini',
+      models: [],
+    });
+    assert.equal(restoredProtocol.status, 200, JSON.stringify(restoredProtocol.json));
+    assert.equal(restoredProtocol.json.relay.protocol, 'gemini');
+
     // 清空 Key 后不回退 .env，试衣被拒绝。
     const clearedKey = await jsonRequest(port, 'PUT', '/api/settings/relay', { clearApiKey: true });
     assert.equal(clearedKey.status, 200);
@@ -7112,6 +7137,188 @@ test('photo import jobs run in background and keep action available while garmen
     candidateGate.resolve();
     doneGate.resolve();
     garmentGate.resolve(generatedBytes);
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('prebuy proposals follow the selected model gender and invalidate stale suggestions', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-prebuy-gender-web-'));
+  const models = new ModelStore(join(dir, 'models'), ASSETS, null);
+  const wardrobe = new WardrobeStore(join(dir, 'wardrobe'));
+  const jeans = await wardrobe.add({ subcategory: 'jeans', brand: 'Levi' }, { front: await tinyJpeg() });
+  const sneakers = await wardrobe.add({ subcategory: 'sneakers', brand: 'Nike' }, { front: await tinyJpeg() });
+  const hairTie = await wardrobe.add({ subcategory: 'hair-tie', brand: 'Scrunchie' }, { front: await tinyJpeg() });
+  const sets = new LookSetStore(join(dir, 'sets'));
+  const proposeInputs: ProposalGenerationInput[] = [];
+  const proposals = [
+    {
+      id: 'proposal-1',
+      title: '配饰点睛',
+      reason: '加一个发圈',
+      source: 'rules' as const,
+      items: [
+        { itemId: jeans.id, variantId: 'main' },
+        { itemId: sneakers.id, variantId: 'main' },
+        { itemId: hairTie.id, variantId: 'main' },
+      ],
+    },
+  ];
+  const server = createPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models,
+    wardrobe,
+    lookSets: sets,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    recognizeCandidate: async () => ({
+      candidates: [
+        {
+          candidate: { subcategory: 'tshirt', category: 'tops', color: '白色', source: 'vision' },
+          image: await tinyJpeg(),
+          cropped: true,
+        },
+      ],
+    }),
+    proposePrebuy: async (input) => {
+      proposeInputs.push(input);
+      return { proposals };
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const created = await jsonRequest(port, 'POST', '/api/looksets/prebuy', { dataUrl: await jpegDataUrl() });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    const setId: string = created.json.set.id;
+
+    // 选男模特后生成：传给生成器的输入带男模特性别。
+    const patchedMale = await jsonRequest(port, 'PATCH', `/api/looksets/${setId}`, { modelId: 'modelMale' });
+    assert.equal(patchedMale.status, 200, JSON.stringify(patchedMale.json));
+    const maleProposals = await jsonRequest(port, 'POST', `/api/looksets/${setId}/proposals`);
+    assert.equal(maleProposals.status, 200, JSON.stringify(maleProposals.json));
+    assert.equal(proposeInputs[0]!.modelGender, 'male');
+
+    // 男→女：旧建议里的单品对女模特都适用，保留建议。
+    const patchedFemale = await jsonRequest(port, 'PATCH', `/api/looksets/${setId}`, { modelId: 'modelFemale' });
+    assert.equal(patchedFemale.status, 200, JSON.stringify(patchedFemale.json));
+    assert.equal(patchedFemale.json.set.proposals.length, 1);
+
+    const femaleProposals = await jsonRequest(port, 'POST', `/api/looksets/${setId}/proposals`);
+    assert.equal(femaleProposals.status, 200, JSON.stringify(femaleProposals.json));
+    assert.equal(proposeInputs[1]!.modelGender, 'female');
+
+    // 女→男：旧建议可能含发圈，切到男模特时清空，需要重新生成。
+    const toMale = await jsonRequest(port, 'PATCH', `/api/looksets/${setId}`, { modelId: 'modelMale' });
+    assert.equal(toMale.status, 200, JSON.stringify(toMale.json));
+    assert.equal(toMale.json.set.proposals.length, 0);
+    assert.deepEqual(toMale.json.set.looks, []);
+
+    // 未重新生成就直接试衣：女模特生成、含发圈的建议不能直接用于男模特。
+    const backToFemale = await jsonRequest(port, 'PATCH', `/api/looksets/${setId}`, { modelId: 'modelFemale' });
+    assert.equal(backToFemale.status, 200);
+    assert.equal((await jsonRequest(port, 'POST', `/api/looksets/${setId}/proposals`)).status, 200);
+    assert.equal(proposeInputs[2]!.modelGender, 'female');
+    const staleRender = await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, {
+      modelId: 'modelMale',
+      poseId: models.get('modelMale')!.poses[0]!.id,
+    });
+    assert.equal(staleRender.status, 400, JSON.stringify(staleRender.json));
+    assert.match(staleRender.json.error, /不适合/);
+
+    // 男模特下重新生成：再次清空并以男模特性别生成。
+    const maleAgain = await jsonRequest(port, 'PATCH', `/api/looksets/${setId}`, { modelId: 'modelMale' });
+    assert.equal(maleAgain.status, 200, JSON.stringify(maleAgain.json));
+    assert.equal(maleAgain.json.set.proposals.length, 0);
+    assert.equal((await jsonRequest(port, 'POST', `/api/looksets/${setId}/proposals`)).status, 200);
+    assert.equal(proposeInputs[3]!.modelGender, 'male');
+    assert.equal(proposeInputs.length, 4);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('model import uses explicit gender first and photo-check subjectGender otherwise', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-model-gender-web-'));
+  const models = new ModelStore(join(dir, 'models'), ASSETS, null);
+  let detectedGender: 'female' | 'male' | undefined = 'male';
+  const detectedCheck: ModelPhotoCheckFn = async () => ({
+    status: 'passed',
+    imageSize: { width: 8, height: 8 },
+    ...(detectedGender ? { subjectGender: detectedGender } : {}),
+  });
+  const server = createRawPreviewServer({
+    config: makeConfig(),
+    assets: ASSETS,
+    models,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    checkModelPhoto: detectedCheck,
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    // 非法性别在视觉校验前就被拒绝。
+    const invalid = await jsonRequest(port, 'POST', '/api/models', {
+      name: '非法',
+      dataUrl: await jpegDataUrl(),
+      gender: 'robot',
+    });
+    assert.equal(invalid.status, 400, JSON.stringify(invalid.json));
+    assert.match(invalid.json.error, /性别/);
+
+    // 显式选择覆盖识别结果。
+    const explicit = await jsonRequest(port, 'POST', '/api/models', {
+      name: '显式女',
+      dataUrl: await jpegDataUrl(),
+      gender: 'female',
+    });
+    assert.equal(explicit.status, 200, JSON.stringify(explicit.json));
+    assert.equal(explicit.json.model.gender, 'female');
+
+    // 未填 gender 时用照片校验的识别结果。
+    const detected = await jsonRequest(port, 'POST', '/api/models', {
+      name: '自动男',
+      dataUrl: await jpegDataUrl(),
+    });
+    assert.equal(detected.status, 200, JSON.stringify(detected.json));
+    assert.equal(detected.json.model.gender, 'male');
+    const detectedId = detected.json.model.id as string;
+
+    // 识别不出性别时保持未设置。
+    detectedGender = undefined;
+    const unknown = await jsonRequest(port, 'POST', '/api/models', {
+      name: '看不出',
+      dataUrl: await jpegDataUrl(),
+    });
+    assert.equal(unknown.status, 200, JSON.stringify(unknown.json));
+    assert.equal(Object.hasOwn(unknown.json.model, 'gender'), false);
+
+    // PATCH 修改/清除性别，内置模特不可改。
+    const cleared = await jsonRequest(port, 'PATCH', `/api/models/${detectedId}`, { gender: '' });
+    assert.equal(cleared.status, 200, JSON.stringify(cleared.json));
+    assert.equal(cleared.json.model.gender, undefined);
+    const setFemale = await jsonRequest(port, 'PATCH', `/api/models/${detectedId}`, { gender: 'female' });
+    assert.equal(setFemale.status, 200, JSON.stringify(setFemale.json));
+    assert.equal(setFemale.json.model.gender, 'female');
+    assert.equal((await jsonRequest(port, 'PATCH', `/api/models/${detectedId}`, { gender: 'unknown' })).json.model.gender, undefined);
+    assert.equal((await jsonRequest(port, 'PATCH', `/api/models/${detectedId}`, { gender: 'robot' })).status, 400);
+    assert.equal((await jsonRequest(port, 'PATCH', `/api/models/${detectedId}`, {})).status, 400);
+    assert.equal((await jsonRequest(port, 'PATCH', '/api/models/modelMale', { gender: 'female' })).status, 409);
+    assert.equal((await jsonRequest(port, 'PATCH', '/api/models/missing', { gender: 'male' })).status, 404);
+    assert.equal((await jsonRequest(port, 'PATCH', `/api/models/${detectedId}/poses`, { gender: 'male' })).status, 404);
+
+    // 重新加载模特库后性别仍在，bootstrap 同时输出内置与自定义模特的性别。
+    const reloaded = new ModelStore(join(dir, 'models'), ASSETS, null);
+    assert.equal(reloaded.get(detectedId)!.gender, undefined);
+    assert.equal(reloaded.get(explicit.json.model.id)!.gender, 'female');
+    const boot = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.equal(boot.json.catalog.models.find((model: any) => model.id === 'modelMale')?.gender, 'male');
+    assert.equal(boot.json.catalog.models.find((model: any) => model.id === 'modelFemale')?.gender, 'female');
+    assert.equal(boot.json.catalog.models.find((model: any) => model.id === explicit.json.model.id)?.gender, 'female');
+  } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
   }

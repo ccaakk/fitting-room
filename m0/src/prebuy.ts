@@ -14,10 +14,11 @@ import {
 } from './providers/relay-vision.ts';
 import type { RunRecorder } from './run-store.ts';
 import { MAX_TRYON_GARMENTS, validateTryonCategories } from './tryon-rules.ts';
-import type { Category, WardrobeRunRecord } from './types.ts';
+import type { Category, ModelGender, WardrobeRunRecord } from './types.ts';
 import {
   findSubcategory,
   isAccessoryCategory,
+  isSubcategorySuitableForGender,
   isWardrobeItemExpired,
   wardrobeDisplayName,
   type WardrobeItem,
@@ -164,6 +165,18 @@ export function buildPrebuyCatalog(items: WardrobeItem[]): PrebuyCatalogEntry[] 
     }
   }
   return catalog;
+}
+
+/**
+ * 按所选模特性别过滤搭配目录：男模特排除女款细分（裙装、高跟鞋、丝袜、发饰等）。
+ * 候选衣服不在目录里，永远不会被过滤；女模特和未知性别原样返回。
+ */
+export function filterCatalogForModel(
+  catalog: PrebuyCatalogEntry[],
+  gender?: ModelGender,
+): PrebuyCatalogEntry[] {
+  if (gender !== 'male') return catalog;
+  return catalog.filter((entry) => isSubcategorySuitableForGender(entry.subcategory, gender));
 }
 
 // ---------- 可行性与确定性兜底 ----------
@@ -470,23 +483,28 @@ export function composeFallbackProposals(
 
 const PREBUY_PROPOSAL_COUNT = 1;
 
+const MALE_GENDER_FILTER_NOTE =
+  '（男模特不会推荐裙装、高跟鞋、丝袜、发饰等女款单品，请先在衣柜添加男款或男女通用单品后再试）';
+
 function assertFallbackFeasible(
   candidate: CandidateGarment,
   catalog: PrebuyCatalogEntry[],
+  options: { genderFiltered?: boolean } = {},
 ): PrebuyProposal[] {
   if (!isCandidateReady(candidate)) {
     throw new PrebuyFeasibilityError('请先选择候选衣服的品类');
   }
   const fallback = composeFallbackProposals(candidate, catalog, PREBUY_PROPOSAL_COUNT);
   if (fallback.proposals.length < PREBUY_PROPOSAL_COUNT) {
+    const note = options.genderFiltered ? MALE_GENDER_FILTER_NOTE : '';
     if (fallback.missing.length > 0) {
       throw new PrebuyFeasibilityError(
-        `衣柜里还缺少${fallback.missing.join('、')}，无法配出一套完整搭配`,
+        `衣柜里还缺少${fallback.missing.join('、')}，无法配出一套完整搭配${note}`,
         fallback.missing,
       );
     }
     throw new PrebuyFeasibilityError(
-      '衣柜里的单品还不足以配出一套完整搭配，请再添加一些单品',
+      `衣柜里的单品还不足以配出一套完整搭配，请再添加一些单品${note}`,
     );
   }
   return fallback.proposals;
@@ -494,7 +512,11 @@ function assertFallbackFeasible(
 
 // ---------- 文本模型搭配建议 ----------
 
-export function buildProposalPrompt(candidate: CandidateGarment, catalog: PrebuyCatalogEntry[]): string {
+export function buildProposalPrompt(
+  candidate: CandidateGarment,
+  catalog: PrebuyCatalogEntry[],
+  modelGender?: ModelGender,
+): string {
   const subcategory = findSubcategory(candidate.subcategory);
   const candidateInfo = {
     subcategory: candidate.subcategory,
@@ -524,6 +546,9 @@ export function buildProposalPrompt(candidate: CandidateGarment, catalog: Prebuy
     '- A complete outfit is: a costume alone (only bags, glasses or a wig may be added), OR a dress with shoes (only accessories, shoes or a wig may be added), OR a top/outerwear with bottoms and shoes. A wig may accompany any of these: it replaces the hairstyle and may be used at most once per outfit.',
     '- If the candidate is outerwear, also include a top as the inner layer.',
     '- At most 2 socks. Do not mix a dress with tops/bottoms/outerwear.',
+    ...(modelGender === 'male'
+      ? ['- The selected model is male; the catalog already excludes dresses, skirts, high heels, stockings, tights and hair accessories. Never mention or suggest them.']
+      : []),
     'Prefer color coordination and a complete, wearable look.',
     'Return strict JSON with this exact shape and Chinese titles/reasons:',
     '{"proposals":[{"title":"<short Chinese title>","reason":"<one Chinese sentence explaining the styling>","items":[{"itemId":"...","variantId":"..."}]}]}',
@@ -597,6 +622,8 @@ export function validateProposalText(
 export interface ProposalGenerationInput {
   candidate: CandidateGarment;
   catalog: PrebuyCatalogEntry[];
+  /** 所选模特的性别；男模特会先过滤掉女款单品再生成建议，未传则不过滤。 */
+  modelGender?: ModelGender;
   config: AppConfig;
   execute?: VisionExecutor;
   runsDir?: string;
@@ -628,8 +655,10 @@ function renumberProposals(proposals: PrebuyProposal[]): PrebuyProposal[] {
 export async function generatePrebuyProposals(
   input: ProposalGenerationInput,
 ): Promise<ProposalGenerationOutcome> {
-  const { candidate, catalog, config } = input;
-  const fallbackProposals = assertFallbackFeasible(candidate, catalog);
+  const { candidate, config, modelGender } = input;
+  const catalog = filterCatalogForModel(input.catalog, modelGender);
+  const genderFiltered = modelGender === 'male' && catalog.length < input.catalog.length;
+  const fallbackProposals = assertFallbackFeasible(candidate, catalog, { genderFiltered });
 
   const visionModel = config.relay.visionModel?.trim();
   if (!visionModel || !config.relay.apiKey) {
@@ -660,7 +689,7 @@ export async function generatePrebuyProposals(
   const runDir = join(runsRoot, runId);
   mkdirSync(runDir, { recursive: true });
 
-  const prompt = buildProposalPrompt(candidate, catalog);
+  const prompt = buildProposalPrompt(candidate, catalog, modelGender);
   const execute = input.execute ?? runChatCompletion;
   let result: ChatCompletionResult = { status: 'failed', totalLatencyMs: 0, error: '未执行' };
   let modelProposals: PrebuyProposal[] = [];

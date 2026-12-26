@@ -16,6 +16,7 @@ import {
   type SessionUser,
 } from './auth.ts';
 import {
+  isRelayProtocol,
   loadConfig,
   ROOT,
   relayEstimateCostCny,
@@ -43,8 +44,10 @@ import {
 import { findPosePreset, makeCustomPosePreset, POSE_PRESETS, type PosePreset } from './model-presets.ts';
 import {
   assertImportedQuota,
+  modelGenderOf,
   ModelError,
   ModelStore,
+  normalizeModelGender,
   normalizeModelName,
   normalizePreservePrompt,
   type ModelPose,
@@ -233,6 +236,7 @@ import {
   findWardrobeVariant,
   GARMENT_TAXONOMY,
   isFrontShapeStale,
+  isSubcategorySuitableForGender,
   isWardrobeScope,
   isWardrobeSlot,
   isWardrobeVariantFrontShapeStale,
@@ -1492,6 +1496,7 @@ function modelPayload(model: ModelProfile, models?: ModelStore): Record<string, 
     name: model.name,
     builtin: model.builtin,
     style: model.style,
+    ...(model.gender ? { gender: model.gender } : {}),
     sourcePoseId: model.sourcePoseId,
     preservePrompt: model.preservePrompt,
     createdAt: model.createdAt,
@@ -2851,6 +2856,7 @@ async function handleModelImport(req: IncomingMessage, res: ServerResponse, deps
   // 先校验字段，避免无效表单也发起付费视觉校验。
   normalizeModelName(root);
   const preservePrompt = normalizePreservePrompt(root.preservePrompt);
+  const requestedGender = normalizeModelGender(root.gender);
   const bytes = decodeUploadDataUrl(root.dataUrl);
 
   // 一次视觉调用同时完成主体校验和头部定位；导入模特放行建模图，校验不通过不保存模特、不写文件。
@@ -2866,9 +2872,12 @@ async function handleModelImport(req: IncomingMessage, res: ServerResponse, deps
     faceDetailBox = undefined;
   }
 
+  // 用户手动指定的性别优先；否则用本次照片校验的视觉模型识别结果。
+  const gender = requestedGender ?? check.subjectGender;
   const model = await models.add({ name: root.name }, bytes, {
     style: root.studio === true ? 'studio' : 'original',
     preservePrompt,
+    ...(gender ? { gender } : {}),
     ...(faceDetailBox ? { faceDetailBox } : {}),
   });
   sendJson(res, 200, { model: modelPayload(model, models), budget: budgetOf(deps) });
@@ -2884,6 +2893,19 @@ async function handleModelFaceDetailSave(
   const root = asObject(await readBody(req));
   const saved = await models.saveSourceFaceDetail(modelId, root.box);
   sendJson(res, 200, { faceDetailReady: true, faceDetailBox: saved.box });
+}
+
+async function handleModelPatch(
+  req: IncomingMessage,
+  res: ServerResponse,
+  modelId: string,
+  deps: ServerDeps,
+): Promise<void> {
+  const models = requireModels(deps);
+  const body = asObject(await readBody(req));
+  if (!('gender' in body)) throw new WebError('请提供要修改的字段');
+  const model = models.setGender(modelId, body.gender);
+  sendJson(res, 200, { model: modelPayload(model, models), budget: budgetOf(deps) });
 }
 
 function handleModelDelete(res: ServerResponse, modelId: string, deps: ServerDeps): void {
@@ -3775,6 +3797,7 @@ async function handleLookSetPatch(
         if (current.kind !== 'prebuy') return current;
         const {
           proposalsError: _oldError,
+          proposalsGender: _oldGender,
           savedWardrobe: _oldSaved,
           job: _oldJob,
           ...rest
@@ -3852,6 +3875,9 @@ async function handleLookSetPatch(
     sendJson(res, 200, { set: lookSetPayload(set, store, deps), budget: budgetOf(deps) });
     return;
   }
+  const nextModelGender = modelId && deps.models
+    ? modelGenderOf(deps.models.get(modelId))
+    : undefined;
   const nextCandidate: CandidateGarment = {
     subcategory,
     category,
@@ -3865,7 +3891,11 @@ async function handleLookSetPatch(
     const { modelId: _oldModel, poseId: _oldPose, ...rest } = current;
     // 候选本身变了，旧搭配建议和候选结果都失效；只改模特/姿势时，建议仍有效。
     if (candidateChanged) {
-      const { proposalsError: _oldError, ...withoutError } = rest;
+      const {
+        proposalsError: _oldError,
+        proposalsGender: _oldGender,
+        ...withoutError
+      } = rest;
       const selectedId = current.selectedCandidateId ?? current.candidates?.[0]?.id;
       const nextCandidates = current.candidates?.map((item) =>
         item.id === selectedId ? { ...item, candidate: nextCandidate } : item,
@@ -3874,6 +3904,27 @@ async function handleLookSetPatch(
         ...withoutError,
         candidate: nextCandidate,
         ...(nextCandidates ? { candidates: nextCandidates } : {}),
+        ...(modelId ? { modelId } : {}),
+        ...(poseId ? { poseId } : {}),
+        proposals: [],
+        looks: [],
+      };
+    }
+    // 换成男模特时，旧建议可能包含女款单品（原先未按性别筛选或给女模特生成），清掉后重新生成。
+    // 男模特→女模特或未知性别不需要清：原建议里的单品对女模特都适用。
+    const genderNeedsRegenerate =
+      current.proposals.length > 0 &&
+      nextModelGender === 'male' &&
+      current.proposalsGender !== 'male';
+    if (genderNeedsRegenerate) {
+      const {
+        proposalsError: _oldError,
+        proposalsGender: _oldGender,
+        ...withoutProposals
+      } = rest;
+      return {
+        ...withoutProposals,
+        candidate: nextCandidate,
         ...(modelId ? { modelId } : {}),
         ...(poseId ? { poseId } : {}),
         proposals: [],
@@ -3900,12 +3951,17 @@ async function handlePrebuyProposals(res: ServerResponse, setId: string, deps: S
   if (!isCandidateReady(set.candidate)) throw new WebError('请先选择候选衣服的品类');
 
   const catalog = buildPrebuyCatalog(requireWardrobe(deps).list('permanent'));
+  // 部分测试环境不提供模特库或尚未选模特：此时视为未知性别，不做筛选。
+  const modelGender = deps.models && set.modelId
+    ? modelGenderOf(deps.models.get(set.modelId))
+    : undefined;
   const propose = deps.proposePrebuy ?? generatePrebuyProposals;
   let outcome: ProposalGenerationOutcome;
   try {
     outcome = await propose({
       candidate: set.candidate,
       catalog,
+      ...(modelGender ? { modelGender } : {}),
       config: deps.config,
       ...(deps.runsDir ? { runsDir: deps.runsDir } : {}),
       ...(deps.recorder ? { recorder: deps.recorder } : {}),
@@ -3932,12 +3988,17 @@ async function handlePrebuyProposals(res: ServerResponse, setId: string, deps: S
   }
   const updated = store.update(setId, (current) => {
     if (current.kind !== 'prebuy') return current;
-    const { proposalsError: _old, ...rest } = current;
+    const { proposalsError: _old, proposalsGender: _oldGender, ...rest } = current;
     // 生成建议不改变候选条件：保留独立槽位里的候选结果，只清掉旧建议结果。
     const looks = current.looks.filter(
       (look) => look.proposalId === CANDIDATE_ONLY_PROPOSAL_ID && look.slot === CANDIDATE_LOOK_SLOT,
     );
-    return { ...rest, proposals: outcome.proposals, looks };
+    return {
+      ...rest,
+      proposals: outcome.proposals,
+      looks,
+      ...(modelGender ? { proposalsGender: modelGender } : {}),
+    };
   });
   sendJson(res, 200, {
     set: lookSetPayload(updated, store, deps),
@@ -4206,6 +4267,7 @@ async function handlePrebuyRender(
   const model = models.get(modelId);
   if (!model) throw new WebError('请选择一个有效的模特');
   if (poseId && !models.getPose(model.id, poseId)) throw new WebError('这个姿势不属于所选模特');
+  const modelGender = modelGenderOf(model);
 
   // 已成功的套（且图片仍在）绝不重跑；只补缺失/失败的。
   const pending: Array<{ proposal: PrebuyProposal; slot: LookSlot }> = [];
@@ -4226,6 +4288,7 @@ async function handlePrebuyRender(
     const wardrobe = requireWardrobe(deps);
     const missingItemIds = new Set<string>();
     const missingVariants: Array<{ itemId: string; variantId: string }> = [];
+    const unsuitableNames: string[] = [];
     for (const { proposal } of pending) {
       for (const entry of proposal.items) {
         const item = wardrobe.get(entry.itemId);
@@ -4235,7 +4298,18 @@ async function handlePrebuyRender(
         }
         const variant = findWardrobeVariant(item, entry.variantId);
         if (!variant || variant.id !== entry.variantId) missingVariants.push(entry);
+        if (!isSubcategorySuitableForGender(item.subcategory, modelGender)) {
+          const label = findSubcategory(item.subcategory)?.name ?? item.subcategory;
+          if (!unsuitableNames.includes(label)) unsuitableNames.push(label);
+        }
       }
+    }
+    if (unsuitableNames.length > 0) {
+      throw new WebError(
+        `当前模特不适合这套搭配建议里的${unsuitableNames.join('、')}，请重新生成搭配建议`,
+        400,
+        { code: 'PREBUY_PROPOSALS_STALE', unsuitableCategories: unsuitableNames },
+      );
     }
     if (missingItemIds.size > 0 || missingVariants.length > 0) {
       const parts: string[] = [];
@@ -4795,11 +4869,11 @@ function parseVersionPatch(raw: unknown): RelaySettingsPatch['version'] {
 
 function parseProtocolPatch(raw: unknown): RelaySettingsPatch['protocol'] {
   if (raw === undefined) return undefined;
-  if (typeof raw !== 'string') throw new WebError('protocol 必须是 media、gemini 或 auto');
+  if (typeof raw !== 'string') throw new WebError('protocol 必须是 media、gemini、openai-images 或 auto');
   const value = raw.trim();
   if (value === '' || value === 'auto') return '';
-  if (value === 'media' || value === 'gemini') return value;
-  throw new WebError('protocol 只允许 media、gemini 或 auto');
+  if (isRelayProtocol(value)) return value;
+  throw new WebError('protocol 只允许 media、gemini、openai-images 或 auto');
 }
 
 /** 保存本机中转设置：留空的 Key 保持原值，空串的地址/模型回退 .env。 */
@@ -4843,7 +4917,7 @@ async function handleRelaySettingsSave(req: IncomingMessage, res: ServerResponse
       const entry = item as Record<string, unknown>;
       if (typeof entry.model !== 'string') throw new WebError('models 每项的 model 必须是文本');
       if (entry.protocol !== undefined && typeof entry.protocol !== 'string') {
-        throw new WebError('models 每项的 protocol 必须是 media 或 gemini');
+        throw new WebError('models 每项的 protocol 必须是 media、gemini 或 openai-images');
       }
     }
     // 规范化（空项、空白、超长、超条数、协议值）在 store.update 里统一做，失败抛 RelaySettingsError。
@@ -5481,6 +5555,14 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
     const jobMatch = /^([^/]+)\/pose-jobs$/.exec(rest);
     if (jobMatch) {
       await handlePoseJobStart(req, res, decodeURIComponent(jobMatch[1]!), deps);
+      return;
+    }
+  }
+  if (req.method === 'PATCH' && path.startsWith('/api/models/')) {
+    const rest = path.slice('/api/models/'.length);
+    const modelMatch = /^([^/]+)$/.exec(rest);
+    if (modelMatch) {
+      await handleModelPatch(req, res, decodeURIComponent(modelMatch[1]!), deps);
       return;
     }
   }
