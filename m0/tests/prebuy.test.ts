@@ -90,6 +90,12 @@ function keyOf(proposal: PrebuyProposal): string {
 test('parseCandidateRecognition accepts taxonomy JSON and rejects unknown subcategories', () => {
   assert.match(buildRecognitionPrompt(), /subcategory/);
   assert.match(buildRecognitionPrompt(), /tshirt/);
+  // 假发也可作为候选识别，并说明假发常展示在支架/头模上。
+  assert.match(buildRecognitionPrompt(), /wig（整顶假发）/);
+  assert.match(buildRecognitionPrompt(), /identify the wig itself, not the stand or the head/);
+  const wig = parseCandidateRecognition('{"subcategory":"wig","color":"银色","confidence":0.9}');
+  assert.equal(wig.ok, true);
+  assert.equal(wig.ok && wig.candidate.category, 'wigs');
 
   const parsed = parseCandidateRecognition(
     '```json\n{"subcategory":"tshirt","color":" 白色 ","pattern":"纯色","confidence":0.92}\n```',

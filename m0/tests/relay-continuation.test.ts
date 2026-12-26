@@ -4,6 +4,8 @@ import {
   buildRelayContinuationPrompt,
   prepareRelayStageShape,
   TRYON_COSTUME_HANDS_LINE,
+  TRYON_EDIT_SCOPE_WIG_LINE,
+  WIG_HAIR_PRIORITY_LINE,
 } from '../src/providers/relay-media.ts';
 import type { Category, TestCase } from '../src/types.ts';
 
@@ -224,6 +226,63 @@ test('continuation prompt replaces the outfit and hair with a costume using cost
   });
   assert.doesNotMatch(topPrompt, /Hands and arms come from Image 1 only/);
   assert.doesNotMatch(topPrompt, /outfit-only photo/);
+});
+
+test('continuation prompt replaces the current hairstyle with a wig and releases the hair lock', () => {
+  const wig = { asset: { url: 'https://example.com/wig.jpg' }, categories: ['wigs' as const], subcategory: 'wig', detail: 'a wig in "银色"' };
+  const prompt = buildRelayContinuationPrompt(
+    makeCase([wig]),
+    undefined,
+    {
+      priorGarmentCount: 1,
+      priorUpperCount: 0,
+      priorLegwearCount: 0,
+      priorShoeCount: 0,
+      priorCategories: ['tops'],
+    },
+  );
+  assert.match(
+    prompt,
+    /Image 2: a wig in "银色"\. Replace the hairstyle currently shown in Image 1 with this wig — remove the hair currently shown completely and keep only the wig from its reference image with the same colour, length, cut, bangs, parting and fibre\./,
+  );
+  assert.match(prompt, /This wig wins over any instruction to keep the existing hairstyle unchanged\./);
+  assert.match(prompt, /except the hairstyle, which the wig line below replaces completely/);
+  assert.ok(prompt.includes(TRYON_EDIT_SCOPE_WIG_LINE));
+  assert.ok(prompt.includes(WIG_HAIR_PRIORITY_LINE));
+  assert.match(prompt, /Hairstyle and hair colour follow the wig reference image, not Image 3\./);
+  assert.match(prompt, /Do not copy the hairstyle or hair colour from Image 3: the hairstyle, hair colour and any wig come from the wig reference image\./);
+  assert.match(prompt, /the hairstyle, hair colour and any wig come from the wig reference image\./);
+  assert.doesNotMatch(prompt, /the face, facial structure, hairline, hairstyle, skin tone and skin texture/);
+  assert.doesNotMatch(prompt, /expression and hairstyle exactly as in Image 3/);
+  assert.doesNotMatch(prompt, /follow the costume reference image/);
+});
+
+test('continuation costume plus a separate wig only takes non-hair parts from the costume', () => {
+  const costume = { asset: { url: 'https://example.com/costume.jpg' }, categories: ['costume' as const], subcategory: 'costume', detail: 'a costume in "红色"' };
+  const wig = { asset: { url: 'https://example.com/wig.jpg' }, categories: ['wigs' as const], subcategory: 'wig', detail: 'a wig in "银色"' };
+  const prompt = buildRelayContinuationPrompt(
+    makeCase([costume, wig], false),
+    undefined,
+    {
+      priorGarmentCount: 1,
+      priorUpperCount: 0,
+      priorLegwearCount: 0,
+      priorShoeCount: 0,
+      priorCategories: ['tops'],
+    },
+  );
+  assert.match(
+    prompt,
+    /Image 2: a costume in "红色"\. Replace the clothing, accessories and non-hair parts currently worn in Image 1 with this costume — including its footwear, headwear, jewelry and scarf\/tie — and do not keep the previously worn non-hair accessories\./,
+  );
+  assert.match(prompt, /Do not take the hairstyle or hair colour from this costume reference: the separate wig replaces the hair\./);
+  assert.match(prompt, /Image 3: a wig in "银色"\. Replace the hairstyle currently shown in Image 1 with this wig/);
+  assert.doesNotMatch(prompt, /Replace the clothing, accessories and hair currently worn in Image 1 with this costume/);
+  assert.doesNotMatch(prompt, /follow the costume reference image/);
+  assert.ok(prompt.includes(TRYON_COSTUME_HANDS_LINE));
+  assert.ok(prompt.includes(TRYON_EDIT_SCOPE_WIG_LINE));
+  assert.ok(prompt.includes(WIG_HAIR_PRIORITY_LINE));
+  assert.match(prompt, /hairstyle and hair colour follow the wig reference image, not Image 1\./);
 });
 
 test('continuation prompt with a headshot identity reference keeps the pose and body on Image 1', () => {

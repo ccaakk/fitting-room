@@ -60,12 +60,19 @@ test('taxonomy maps subcategories to provider categories', () => {
   assert.equal(categoryOfSubcategory('costume'), 'costume');
   assert.equal(findGroupOfSubcategory('costume')?.id, 'costumes');
   assert.equal(findSubcategory('costume')?.name, '戏服 / Cosplay');
-  // 整套造型已含衣服、鞋袜、帽子、首饰、围巾、领带和假发，只有包和眼镜可以另搭。
+  // 整套造型已含衣服、鞋袜、帽子、首饰、围巾、领带和假发，只有包、眼镜和假发可以另搭。
   assert.equal(isCostumeCompanionCategory('bags'), true);
   assert.equal(isCostumeCompanionCategory('glasses'), true);
+  assert.equal(isCostumeCompanionCategory('wigs'), true);
   for (const category of ['tops', 'outwear', 'bottoms', 'dresses', 'costume', 'socks', 'shoes', 'hats', 'earrings', 'necklaces', 'scarves', 'ties'] as const) {
     assert.equal(isCostumeCompanionCategory(category), false, category);
   }
+  // 假发：独立配饰大类，整顶假发归到 wigs。
+  assert.equal(categoryOfSubcategory('wig'), 'wigs');
+  assert.equal(findGroupOfSubcategory('wig')?.id, 'wigs');
+  assert.equal(findGroupOfSubcategory('wig')?.accessory, true);
+  assert.equal(findSubcategory('wig')?.name, '整顶假发');
+  assert.equal(applicableGarmentAttributeFields('wigs').length, 0);
   // 鞋：6 个具体鞋型 + 保留的 shoes 兜底，category 都是 shoes（互斥、连衣裙搭配、无蓝图不变）。
   for (const id of ['sneakers', 'leather-shoes', 'boots', 'heels', 'sandals', 'slippers', 'shoes']) {
     assert.equal(categoryOfSubcategory(id), 'shoes');
@@ -202,6 +209,7 @@ test('garment detail appends fit attributes when present', () => {
 test('costume full looks have no single-garment shape attributes', () => {
   // 整套造型是一整身 look，没有单件下摆/袖长/版型；旧数据里残留的版型字段会被过滤掉。
   assert.deepEqual(applicableGarmentAttributeFields('costume'), []);
+  assert.deepEqual(applicableGarmentAttributeFields('wigs'), []);
   assert.equal(
     filterGarmentAttributesByCategory(
       { fit: 'loose', silhouette: 'a-line', hemLandmark: 'knee', sleeveLength: 'long', cuffLandmark: 'wrist', drape: 'medium' },
@@ -1224,6 +1232,7 @@ test('remaining garment and accessory groups expose specific subcategories', () 
     ['hairband', 'hair-accessories', 'hair-accessories'],
     ['hair-clip', 'hair-accessories', 'hair-accessories'],
     ['hair-tie', 'hair-accessories', 'hair-accessories'],
+    ['wig', 'wigs', 'wigs'],
   ] as const) {
     assert.equal(findSubcategory(id)?.category, category, `missing subcategory ${id}`);
     assert.equal(findGroupOfSubcategory(id)?.id, group, `wrong group for ${id}`);
@@ -1231,10 +1240,10 @@ test('remaining garment and accessory groups expose specific subcategories', () 
   assert.equal(findGroupOfSubcategory('outerwear')?.id, 'tops');
   assert.equal(findGroupOfSubcategory('cardigan')?.accessory, undefined);
   assert.equal(findGroupOfSubcategory('hairband')?.accessory, true);
-  assert.ok(['bracelets', 'rings', 'brooches', 'hair-accessories'].every((category) =>
+  assert.ok(['bracelets', 'rings', 'brooches', 'hair-accessories', 'wigs'].every((category) =>
     isAccessoryCategory(category as never),
   ));
-  assert.ok(['bracelets', 'rings', 'brooches', 'hair-accessories'].every((category) =>
+  assert.ok(['bracelets', 'rings', 'brooches', 'hair-accessories', 'wigs'].every((category) =>
     isDressCompanionCategory(category as never),
   ));
   assert.ok(['bracelets', 'rings', 'brooches', 'hair-accessories'].every((category) =>

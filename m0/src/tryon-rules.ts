@@ -6,7 +6,7 @@ export const MAX_TRYON_GARMENTS = 9;
 /** 袜子叠穿最多 2 件（例如连裤丝袜 + 短袜），按筒长自动决定内外层。 */
 export const MAX_LAYERED_SOCKS = 2;
 
-export type TryonRuleCode = 'EMPTY' | 'TOO_MANY' | 'COSTUME' | 'DRESS' | 'SOCKS';
+export type TryonRuleCode = 'EMPTY' | 'TOO_MANY' | 'COSTUME' | 'DRESS' | 'WIG' | 'SOCKS';
 
 /** 公开试衣和搭配建议共用的品类规则错误；message 可直接展示给用户。 */
 export class TryonRuleError extends Error {
@@ -21,8 +21,8 @@ export class TryonRuleError extends Error {
 
 /**
  * 校验一组单品的品类组合是否可试衣。
- * 规则与页面提示一致：整套造型只能加包/眼镜；连衣裙只能加配饰/鞋；
- * 袜子最多叠穿 2 件；总数 1–9 件。
+ * 规则与页面提示一致：整套造型只能加包/眼镜/假发；连衣裙只能加配饰/鞋；
+ * 假发同时只能选 1 件；袜子最多叠穿 2 件；总数 1–9 件。
  */
 export function validateTryonCategories(categories: Category[]): void {
   if (categories.length === 0) {
@@ -32,7 +32,7 @@ export function validateTryonCategories(categories: Category[]): void {
     throw new TryonRuleError('TOO_MANY', `最多同时选择 ${MAX_TRYON_GARMENTS} 件衣服`);
   }
 
-  // 整套造型已包含衣服、鞋袜、帽子、首饰、围巾、领带和假发；只能另外搭配包和眼镜。
+  // 整套造型已包含衣服、鞋袜、帽子、首饰、围巾、领带和假发；只能另外搭配包、眼镜和假发。
   const costumeCount = categories.filter((category) => category === 'costume').length;
   const costumeBlockingCount = categories.filter(
     (category) => category !== 'costume' && !isCostumeCompanionCategory(category),
@@ -40,8 +40,14 @@ export function validateTryonCategories(categories: Category[]): void {
   if (costumeCount > 1 || (costumeCount > 0 && costumeBlockingCount > 0)) {
     throw new TryonRuleError(
       'COSTUME',
-      '整套造型只能另外搭配包和眼镜，不能和衣服、鞋袜、帽子、首饰、围巾、领带或另一套整套造型一起选',
+      '整套造型只能另外搭配包、眼镜和假发，不能和衣服、鞋袜、帽子、首饰、围巾、领带或另一套整套造型一起选',
     );
+  }
+
+  // 假发整顶替换发型，同时只能选 1 件。
+  const wigCount = categories.filter((category) => category === 'wigs').length;
+  if (wigCount > 1) {
+    throw new TryonRuleError('WIG', '假发同时只能选 1 件');
   }
 
   // 连衣裙可以和配饰（含袜子）、鞋同选，不能和上装/外套/下装/整套搭配或另一件整身衣服一起选。

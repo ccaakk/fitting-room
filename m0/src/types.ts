@@ -24,6 +24,7 @@ export type Category =
   | 'rings'
   | 'brooches'
   | 'hair-accessories'
+  | 'wigs'
   | 'scarves'
   | 'ties'
   | 'bags'

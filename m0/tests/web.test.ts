@@ -27,7 +27,7 @@ import {
   WEB_HOST,
   WebError,
 } from '../src/web.ts';
-import type { ModelPhotoCheckFn } from '../src/model-photo-check.ts';
+import type { ModelPhotoCheckFn, ModelPhotoCheckInput } from '../src/model-photo-check.ts';
 
 const passPhotoCheck: ModelPhotoCheckFn = async () => ({
   status: 'passed',
@@ -237,12 +237,26 @@ test('tryon selection allows accessories, socks and shoes with a dress but not o
   );
 });
 
-test('tryon selection lets a costume pair only with bags and glasses', async () => {
+test('tryon selection lets a costume pair only with bags, glasses and wigs', async () => {
   const upload = (subcategory: string) => ({ dataUrl: 'data:image/jpeg;base64,AAAA', subcategory });
 
   // 整套造型单独选可以；不能和上装、下装、连衣裙一起选。
   const alone = parseTryonSelection({ personId: 'modelFemale', upload: upload('costume') });
   assert.equal(alone.upload?.subcategory, 'costume');
+
+  // 假发可搭配普通穿搭、连衣裙和整套造型。
+  const wigWithTop = parseTryonSelection({
+    personId: 'modelFemale',
+    garmentIds: ['topTee', 'bottomJeans'],
+    upload: upload('wig'),
+  });
+  assert.equal(wigWithTop.upload?.subcategory, 'wig');
+  const wigWithDress = parseTryonSelection({
+    personId: 'modelFemale',
+    garmentIds: ['dress'],
+    upload: upload('wig'),
+  });
+  assert.equal(wigWithDress.upload?.subcategory, 'wig');
   for (const garmentIds of [['topTee'], ['bottomJeans'], ['dress']]) {
     assert.throws(
       () => parseTryonSelection({ personId: 'modelFemale', garmentIds, upload: upload('costume') }),
@@ -251,7 +265,7 @@ test('tryon selection lets a costume pair only with bags and glasses', async () 
     );
   }
 
-  // 按品类逐个验证：套装已含衣服、鞋袜、帽子、首饰、围巾、领带和假发，只有包和眼镜能另搭。
+  // 按品类逐个验证：套装已含衣服、鞋袜、帽子、首饰、围巾、领带和假发，包、眼镜和假发能另搭。
   const dir = mkdtempSync(join(ROOT, '.tmp-costume-selection-'));
   try {
     writeFileSync(join(dir, 'front.jpg'), await tinyJpeg());
@@ -260,6 +274,8 @@ test('tryon selection lets a costume pair only with bags and glasses', async () 
       { id: 'wd-costume-2', category: 'costume', subcategory: 'costume' },
       { id: 'wd-bag', category: 'bags', subcategory: 'handbag' },
       { id: 'wd-glasses', category: 'glasses', subcategory: 'sunglasses' },
+      { id: 'wd-wig', category: 'wigs', subcategory: 'wig' },
+      { id: 'wd-wig-2', category: 'wigs', subcategory: 'wig' },
       ...[
         ['tshirt', 'tops'],
         ['outerwear', 'outwear'],
@@ -281,14 +297,30 @@ test('tryon selection lets a costume pair only with bags and glasses', async () 
     }))), 'utf8');
     const store = new WardrobeStore(dir);
 
-    // 包和眼镜可以各自和整套造型一起选。
-    for (const companion of ['wd-bag', 'wd-glasses']) {
+    // 包、眼镜和假发可以各自和整套造型一起选。
+    for (const companion of ['wd-bag', 'wd-glasses', 'wd-wig']) {
       const selection = parseTryonSelection({
         personId: 'modelFemale',
         wardrobeIds: ['wd-costume', companion],
       }, store);
       assert.deepEqual(selection.wardrobeIds, ['wd-costume', companion]);
     }
+    // 上传的假发也可以和衣柜里的整套造型同选。
+    const wigUploadWithCostume = parseTryonSelection({
+      personId: 'modelFemale',
+      wardrobeIds: ['wd-costume'],
+      upload: upload('wig'),
+    }, store);
+    assert.equal(wigUploadWithCostume.upload?.subcategory, 'wig');
+    // 同时只能选一顶假发（即使配整套造型）。
+    assert.throws(
+      () => parseTryonSelection({ personId: 'modelFemale', wardrobeIds: ['wd-costume', 'wd-wig', 'wd-wig-2'] }, store),
+      /假发同时只能选 1 件/,
+    );
+    assert.throws(
+      () => parseTryonSelection({ personId: 'modelFemale', wardrobeIds: ['wd-wig', 'wd-wig-2'] }, store),
+      /假发同时只能选 1 件/,
+    );
 
     // 另一套整套造型、其他衣服和配饰都拒绝。
     for (const other of ['wd-costume-2', 'wd-tshirt', 'wd-outerwear', 'wd-jeans', 'wd-dress', 'wd-socks', 'wd-shoes', 'wd-cap', 'wd-earrings', 'wd-necklace', 'wd-scarf', 'wd-tie']) {
@@ -1692,6 +1724,7 @@ test('preview server serves bootstrap, media whitelist and tryon', async () => {
     assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.rings, []);
     assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.brooches, []);
     assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory['hair-accessories'], []);
+    assert.deepEqual(bootstrap.json.catalog.attributeFieldsByCategory.wigs, []);
     // 前端用同一份筒长配置推断袜子叠穿顺序。
     assert.deepEqual(bootstrap.json.catalog.sockLayering, {
       lengths: ['no-show', 'ankle', 'mid-calf', 'knee', 'over-knee', 'waist'],

@@ -1741,6 +1741,7 @@ const ATTRIBUTE_FIELD_CATEGORIES: Category[] = [
   'rings',
   'brooches',
   'hair-accessories',
+  'wigs',
 ];
 
 function catalogPayload(assets: AssetMap, models?: ModelStore): Record<string, unknown> {

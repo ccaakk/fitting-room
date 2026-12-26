@@ -125,7 +125,7 @@ export const GARMENT_TAXONOMY: GarmentGroup[] = [
   },
   {
     // 戏服 / Cosplay 这类整身造型不硬塞进具体单品：识别成一整套（含配饰和假发），
-    // 试衣时整身替换，除了包和眼镜以外和所有品类互斥。
+    // 试衣时整身替换，除了包、眼镜和假发以外和所有品类互斥。
     id: 'costumes',
     name: '整套造型',
     subcategories: [{ id: 'costume', name: '戏服 / Cosplay', en: 'costume', category: 'costume' }],
@@ -246,6 +246,16 @@ export const GARMENT_TAXONOMY: GarmentGroup[] = [
       { id: 'hair-tie', name: '发圈', en: 'hair tie', category: 'hair-accessories' },
     ],
   },
+  {
+    // 假发是可穿戴单品，可配任意穿搭（含整套造型）；试衣时整顶替换人物发型。
+    // 整套造型照里可见的假发仍属于 costume 的一部分，识别时另单独列一件假发。
+    id: 'wigs',
+    name: '假发',
+    accessory: true,
+    subcategories: [
+      { id: 'wig', name: '整顶假发', en: 'wig', category: 'wigs' },
+    ],
+  },
 ];
 
 /** 配饰大类对应的试衣接口 category；由品类表推导，前后端共用这一份。 */
@@ -264,9 +274,12 @@ export function isDressCompanionCategory(category: Category): boolean {
   return isAccessoryCategory(category) || category === 'shoes';
 }
 
-/** 整套造型已经包含衣服、鞋袜、帽子、首饰、围巾、领带和假发；只有包和眼镜可以另外搭配。 */
+/**
+ * 整套造型已经包含衣服、鞋袜、帽子、首饰、围巾、领带和假发；
+ * 只有包、眼镜和假发可以另外搭配：单独选的假发会替换整套造型自带的发型。
+ */
 export function isCostumeCompanionCategory(category: Category): boolean {
-  return category === 'bags' || category === 'glasses';
+  return category === 'bags' || category === 'glasses' || category === 'wigs';
 }
 
 /** 衣柜筛选按大类（组）匹配：首饰组含项链/耳环、上装组含外套(outwear)；未知细分回落到存储的 category。 */

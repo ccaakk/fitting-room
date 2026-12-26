@@ -1218,7 +1218,7 @@
       budgetEl.append(el('span', 'muted', `已花 ${money(spent)}`));
     }
 
-    $('limit-hint').textContent = `单品照最多 ${state.maxGarments} 件；连衣裙可搭配配饰、袜子和鞋，整套造型只能再搭包和眼镜`;
+    $('limit-hint').textContent = `单品照最多 ${state.maxGarments} 件；连衣裙可搭配配饰、袜子和鞋，整套造型还能另搭包、眼镜和假发`;
     syncPhotoImportEntry();
   }
 
@@ -1696,12 +1696,12 @@
   const SOCKS_LAYERING_LIMIT = 2;
   const SOCKS_LAYERING_LIMIT_MESSAGE = `袜子最多叠穿 ${SOCKS_LAYERING_LIMIT} 件，请先取消一件`;
 
-  /** 整套造型已经包含衣服、鞋袜、帽子、首饰、围巾、领带和假发；只有包和眼镜可以另搭。 */
+  /** 整套造型已经包含衣服、鞋袜、帽子、首饰、围巾、领带和假发；包、眼镜和假发可以另搭（假发会替换自带发型）。 */
   function isCostumeCompanionCategory(category) {
-    return category === 'bags' || category === 'glasses';
+    return category === 'bags' || category === 'glasses' || category === 'wigs';
   }
 
-  const COSTUME_COMPANION_SLOTS = new Set(['accessory:bags', 'accessory:glasses']);
+  const COSTUME_COMPANION_SLOTS = new Set(['accessory:bags', 'accessory:glasses', 'accessory:wigs']);
 
   /** 非上装品类的槽位：配饰按品类各占一个，其余按品类；上装层次由层次求解器处理。 */
   function slotOfCategory(category) {
@@ -1715,7 +1715,7 @@
 
   /**
    * 非上装槽位是否互斥；连衣裙与服务端一致：可与配饰、袜子、鞋同选，和上装/下装/整套搭配互斥。
-   * 整套造型独占：除了包和眼镜，和所有品类（含另一套整套造型）互斥。
+   * 整套造型独占：除了包、眼镜和假发，和所有品类（含另一套整套造型）互斥。
    */
   function slotsConflict(a, b) {
     if (a === b) return true;

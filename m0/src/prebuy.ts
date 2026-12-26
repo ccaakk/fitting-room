@@ -58,8 +58,9 @@ export function buildRecognitionPrompt(): string {
     group.subcategories.map((sub) => `${sub.id}（${sub.name}）`),
   ).join('、');
   return [
-    'You are identifying the single garment in this photo for a virtual fitting room.',
+    'You are identifying the single garment, accessory or wig in this photo for a virtual fitting room.',
     'If several garments appear, identify the main foreground garment only.',
+    'A wig may be shown on a wig stand or a mannequin head — identify the wig itself, not the stand or the head.',
     `Choose subcategory ONLY from this list: ${options}`,
     'Return strict JSON with this exact shape:',
     '{"subcategory":"<id from the list>","color":"<short color in Chinese>","pattern":"<short pattern in Chinese, or empty string>","confidence":0.0}',
@@ -292,7 +293,7 @@ export function isCompleteOutfit(candidateCategory: Category | '', categories: C
 /** 候选衣服要组成完整搭配还缺哪些大类；available 应包含候选自身的大类。 */
 function missingCategoriesFor(candidateCategory: Category, available: Set<Category>): string[] {
   if (candidateCategory === 'costume') return [];
-  if (candidateCategory === 'bags' || candidateCategory === 'glasses') {
+  if (candidateCategory === 'bags' || candidateCategory === 'glasses' || candidateCategory === 'wigs') {
     if (available.has('costume')) return [];
   }
   const missing: string[] = [];
@@ -354,9 +355,15 @@ const ACCESSORY_POOL_CAP = 8;
 function catalogPools(catalog: PrebuyCatalogEntry[]): CatalogPools {
   const byCategory = (category: Category): PrebuyCatalogEntry[] =>
     catalog.filter((entry) => entry.category === category);
+  // 假发容易被大量配饰挤出配饰池：先保留最多 2 件假发，再按顺序补足其余配饰。
   const accessories: PrebuyCatalogEntry[] = [];
   for (const entry of catalog) {
-    if (!isAccessoryCategory(entry.category)) continue;
+    if (entry.category !== 'wigs') continue;
+    if (accessories.length >= 2) break;
+    accessories.push(entry);
+  }
+  for (const entry of catalog) {
+    if (!isAccessoryCategory(entry.category) || entry.category === 'wigs') continue;
     if (accessories.length >= ACCESSORY_POOL_CAP) break;
     accessories.push(entry);
   }
@@ -406,7 +413,7 @@ function baseSetsForCandidate(candidateCategory: Category, pools: CatalogPools):
       }
       break;
     default: {
-      const costumeCompanion = candidateCategory === 'bags' || candidateCategory === 'glasses';
+      const costumeCompanion = candidateCategory === 'bags' || candidateCategory === 'glasses' || candidateCategory === 'wigs';
       if (costumeCompanion) {
         for (const costume of costumes) bases.push([costume]);
       }

@@ -480,6 +480,28 @@ test('shoe blueprint prompt uses side-view wording with heel and boot shaft heig
   assert.doesNotMatch(fallback, /GARMENT FIT AND SHAPE — HIGHEST PRIORITY/);
 });
 
+test('wig garment prompt extracts only the wig and never uses the single-garment or blueprint template', () => {
+  const prompt = buildGarmentPrompt('wig', '银色', { fit: 'loose', silhouette: 'a-line' }, 0, { blueprint: true });
+  assert.match(prompt, /Extract only the wig from Image 1 and turn it into a clean standalone white-background product photo of a wig in "银色"/);
+  assert.match(prompt, /Remove the person, face, head, mannequin, stand, body, hands, clothing, natural hair and background completely; keep only the wig itself\./);
+  assert.match(prompt, /Keep the wig's exact colour, highlights, roots, length, cut, bangs, parting, curls or waves, ponytail or bun, fibre and volume\./);
+  assert.match(prompt, /Keep hair accessories that are attached to or part of the wig; do not add accessories that are not shown\./);
+  assert.match(prompt, /Never include the person's face, scalp, ears, neck or natural hair\./);
+  assert.match(prompt, /Show the whole wig from the crown and hairline to the ends/);
+  assert.match(prompt, /No text, no logo, no watermark, no props, no extra items, no people, no mannequins, no stands\./);
+  assert.match(prompt, /Output a square product photo\./);
+  // 假发不套单件衣物版型 / 蓝图模板。
+  assert.doesNotMatch(prompt, /Extract the garment from Image 1/);
+  assert.doesNotMatch(prompt, /Keep only this single garment/);
+  assert.doesNotMatch(prompt, /silhouette blueprint in Image 1/);
+  assert.doesNotMatch(prompt, /shoulder seam position/);
+  assert.doesNotMatch(prompt, /hem landing/);
+  // 带细节特写时同样要求只保留假发，不抄细节图里的脸、支架或头模。
+  const withDetail = buildGarmentPrompt('wig', '银色', undefined, 1);
+  assert.match(withDetail, /Image 2 is a close-up detail photo of the same wig\./);
+  assert.match(withDetail, /Do not copy the background, face, hands, stand or mannequin head from the detail photo\./);
+});
+
 test('costume garment prompt keeps the whole look from headwear to shoes and ignores old shape attributes', () => {
   const prompt = buildGarmentPrompt(
     'costume',

@@ -191,6 +191,34 @@ function buildCostumeGarmentPrompt(
 }
 
 /**
+ * 整顶假发的白底单品图提示词：参考图可能是人物佩戴、头模、支架或平铺，
+ * 只保留假发本身，去掉脸、头模、支架和身体，避免试衣参考图把别人的人脸带进来。
+ */
+function buildWigGarmentPrompt(
+  color: string | undefined,
+  pattern: string | undefined,
+  detailCount: number,
+): string {
+  const detail = describeGarmentDetail('wig', color, undefined, pattern);
+  const detailBlock = detailCount === 0
+    ? []
+    : [
+        `${detailCount === 1 ? 'Image 2 is a close-up detail photo' : `Images 2-${detailCount + 1} are close-up detail photos`} of the same wig. Use ${detailCount === 1 ? 'it' : 'them'} to reproduce the exact fibre, colour, highlights, bangs and parting ${detailCount === 1 ? 'it shows' : 'they show'}. Where a detail photo and Image 1 show the same detail differently, follow the detail photo. Do not copy the background, face, hands, stand or mannequin head from the detail ${detailCount === 1 ? 'photo' : 'photos'}.`,
+      ];
+  return [
+    `Extract only the wig from Image 1 and turn it into a clean standalone white-background product photo of ${detail}.`,
+    'Image 1 may show the wig worn by a person, on a mannequin head, on a wig stand, or laid flat. Remove the person, face, head, mannequin, stand, body, hands, clothing, natural hair and background completely; keep only the wig itself.',
+    "Keep the wig's exact colour, highlights, roots, length, cut, bangs, parting, curls or waves, ponytail or bun, fibre and volume. Do not shorten, thin, restyle or redesign the hair. Keep hair accessories that are attached to or part of the wig; do not add accessories that are not shown.",
+    "Never include the person's face, scalp, ears, neck or natural hair. If Image 1 shows the wig on a head, do not reproduce that head or face — show only the wig, front view, centered, filling about 80% of the frame.",
+    'Show the whole wig from the crown and hairline to the ends, including long strands, bangs, ponytail or bun; never crop the ends.',
+    ...detailBlock,
+    'Pure plain white background with soft, even studio lighting and a subtle natural shadow. Photorealistic hair fibre texture.',
+    'No text, no logo, no watermark, no props, no extra items, no people, no mannequins, no stands.',
+    'Output a square product photo.',
+  ].join('\n');
+}
+
+/**
  * 把裁剪图/单品照还原成干净的白底商品图。
  * 带版型属性时以属性为准重塑版型（用户可在衣柜里改属性）；没有版型属性时保留 Image 1 的真实版型。
  * 被遮挡的单品按可见部分补全，绝不抄外层衣服。
@@ -203,15 +231,19 @@ export function buildGarmentPrompt(
   detailCount = 0,
   options: GarmentPromptOptions = {},
 ): string {
+  const category = findSubcategory(subcategory)?.category;
+  // 假发只保留假发本身（去脸/头模/支架），不套单件版型蓝图和通用单件衣物的措辞。
+  if (category === 'wigs') {
+    return buildWigGarmentPrompt(color, options.pattern, detailCount);
+  }
   // 整套造型是一整身 look，有自己的整身提示词；即使旧数据带了单件版型属性或蓝图也不使用。
-  if (findSubcategory(subcategory)?.category === 'costume') {
+  if (category === 'costume') {
     return buildCostumeGarmentPrompt(color, options.pattern, detailCount);
   }
   if (options.blueprint)
     return buildBlueprintGarmentPrompt(subcategory, color, attributes, detailCount, options.pattern);
   const detail = describeGarmentDetail(subcategory, color, undefined, options.pattern);
   const shape = describeGarmentShapeInstructionsEn(attributes);
-  const category = findSubcategory(subcategory)?.category;
   // 围巾 / 领带只谈尺寸与宽度，鞋只谈鞋跟/靴筒，不提肩缝、袖长、下摆这类上衣措辞。
   const accessoryShape = category === 'scarves' || category === 'ties' || category === 'shoes';
   const occluded = canReconstructOccludedGarment(attributes, category);

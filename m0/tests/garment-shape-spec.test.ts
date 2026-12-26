@@ -13,6 +13,9 @@ const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
 test('shape blueprint is only produced for shape-bearing garment categories with attributes', () => {
   assert.equal(shapeGeometryFor(['shoes'], { fit: 'slim', hemLandmark: 'ankle' }), undefined);
   assert.equal(shapeGeometryFor(['bags'], { fit: 'loose' }), undefined);
+  assert.equal(shapeGeometryFor(['wigs'], { fit: 'loose', hemLandmark: 'knee' }), undefined);
+  assert.equal(shapeSignature(['wigs'], { fit: 'loose', hemLandmark: 'knee' }), undefined);
+  assert.equal(buildShapeBlueprintSvg({ categories: ['wigs'], attributes: { fit: 'loose', hemLandmark: 'knee' } }), undefined);
   assert.equal(shapeGeometryFor(['tops'], undefined), undefined);
   // 下装不画袖子：只有袖长字段时不构成可画的版型。
   assert.equal(shapeGeometryFor(['bottoms'], { sleeveLength: 'short' }), undefined);

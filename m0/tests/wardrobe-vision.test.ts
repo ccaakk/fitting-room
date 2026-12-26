@@ -114,10 +114,23 @@ test('vision prompt lists every taxonomy subcategory id and asks for JSON with n
   assert.match(prompt, /Never output sockLength, sockSheerness, sockStyle, heelHeight or bootShaftHeight for a costume either/);
   assert.match(prompt, /\(6\) a costume look lists exactly one "costume" item and no separate legwear, shoe, hat, headwear, jewelry, hair accessory, scarf, tie, glove or clothing item/);
   assert.doesNotMatch(prompt, /unless the whole look is listed as one "costume" item/);
-  // 光腿 cos 造型示例：只有一条 costume，hosiery 为 none，没有单独袜类/鞋；示例 JSON 可被正常解析。
+  // 假发：独立品类，整套造型里可见的真假发另列一件 wig；自然头发永远不算假发。
+  assert.match(prompt, /WIGS \(假发\) — a visible wig is a wearable item and gets its own item with subcategory "wig"/);
+  assert.match(prompt, /Natural hair growing from the person's scalp is never a wig/);
+  assert.match(prompt, /if you cannot tell whether the hair is a wig or natural hair, do not list a wig/);
+  assert.match(prompt, /In a COSTUME LOOK, still list the costume exactly as described above, and ALSO list its visible real wig as a separate "wig" item/);
+  assert.match(prompt, /This duplication is intended: the costume keeps its own wig\/hairstyle/);
+  assert.match(prompt, /The costume bbox must still start above the top of the wig and include the hair in the costume crop; the "wig" item has its own tight bbox around only the wig/);
+  assert.match(prompt, /A wig alone does not make an everyday outfit a costume/);
+  assert.match(prompt, /For a standalone wig photo \(subject type "garment" — on a wig stand, a mannequin head or laid flat\), list one "wig" item/);
+  assert.match(prompt, /List at most one "wig" item/);
+  assert.match(prompt, /"bbox" encloses that person from the top of the hair, wig or headwear down to the feet/);
+  assert.match(prompt, /\(7\) a "wig" item appears only when a real wig is visible, never for natural hair, and its bbox covers only the wig/);
+  assert.match(prompt, /Hair accessories that are attached to or part of a wig stay inside its "wig" item/);
+  // 光腿 cos 造型示例：一条 costume + 一件独立 wig，hosiery 为 none，没有单独袜类/鞋；示例 JSON 可被正常解析。
   assert.match(
     prompt,
-    /Example for a bare-legged cosplay look \(ONE costume item, bare legs are skin, "hosiery" is "none", no separate legwear or shoe items\)/,
+    /Example for a bare-legged cosplay look \(ONE costume item plus the separate wig item, bare legs are skin, "hosiery" is "none", no separate legwear or shoe items\)/,
   );
   const cosplayLine = prompt.split('\n').find((line) => line.startsWith('Example for a bare-legged cosplay look'));
   assert.ok(cosplayLine, '提示词里应有光腿 cos 造型示例');
@@ -126,8 +139,14 @@ test('vision prompt lists every taxonomy subcategory id and asks for JSON with n
   assert.equal(cosplayParsed.ok, true);
   assert.deepEqual(
     cosplayParsed.ok && cosplayParsed.items.map((item) => (item as { subcategory?: string }).subcategory),
-    ['costume'],
+    ['costume', 'wig'],
   );
+  // 独立假发单品照示例同样可解析。
+  const wigLine = prompt.split('\n').find((line) => line.startsWith('Example for a standalone wig photo'));
+  assert.ok(wigLine, '提示词里应有假发单品照示例');
+  const wigParsed = parseVisionOutput(wigLine.slice(wigLine.indexOf('): ') + 3).replace(/\.$/, ''));
+  assert.equal(wigParsed.ok, true);
+  assert.match(wigLine, /"subcategory":"wig","color":"银色"/);
   assert.equal(cosplayParsed.ok && cosplayParsed.legwearCheck?.hosiery, 'none');
   assert.equal(cosplayParsed.ok && cosplayParsed.legwearCheck?.legsVisible, true);
   // 鞋组先按鞋面结构选鞋型，鞋跟高度单独记录。
@@ -376,6 +395,69 @@ test('planVisionCandidates maps subcategories, trims colors and crops only when 
   assert.deepEqual(planVisionCandidates([], 1000, 1000).candidates, []);
 });
 
+test('planVisionCandidates keeps a wig alongside a costume and drops background wigs', () => {
+  const person = personSubject([60, 20, 940, 990]);
+  // 整套照：costume 覆盖整身（含假发），wig 只框头发；两件都保留，wig 无版型属性。
+  const planned = planVisionCandidates(
+    [
+      { subcategory: 'costume', color: '红色', bbox: [70, 30, 930, 980] },
+      { subcategory: 'wig', color: '银色', bbox: [300, 30, 700, 260], garmentAttributes: { fit: 'loose', silhouette: 'a-line' } },
+    ],
+    1000,
+    1000,
+    person,
+  );
+  assert.deepEqual(planned.candidates.map((candidate) => candidate.subcategory), ['costume', 'wig']);
+  assert.equal(planned.cropped, true);
+  assert.deepEqual(planned.candidates[1], {
+    subcategory: 'wig',
+    category: 'wigs',
+    color: '银色',
+    rect: resolveBbox([300, 30, 700, 260], 1000, 1000),
+  });
+  assert.equal(planned.candidates[1]!.garmentAttributes, undefined);
+
+  // 主体之外（背景其他人/展示）的假发被主体过滤掉。
+  const background = planVisionCandidates(
+    [
+      { subcategory: 'tshirt', color: '白色', bbox: [200, 200, 700, 500] },
+      { subcategory: 'wig', color: '粉色', bbox: [60, 500, 140, 620] },
+    ],
+    1000,
+    1000,
+    personSubject([200, 200, 800, 900]),
+  );
+  assert.deepEqual(background.candidates.map((candidate) => candidate.subcategory), ['tshirt']);
+  assert.ok(background.warnings.some((warning) => warning.includes('不属于画面主体')));
+});
+
+test('planVisionCandidates crops a standalone wig photo to the wig and matches stream planning', () => {
+  const planned = planVisionCandidates(
+    [{ subcategory: 'wig', color: '银色', bbox: [180, 60, 820, 940] }],
+    1000,
+    1000,
+    garmentSubject([120, 40, 880, 960]),
+  );
+  assert.equal(planned.candidates.length, 1);
+  assert.equal(planned.cropped, true);
+  assert.equal(planned.candidates[0]!.subcategory, 'wig');
+  assert.equal(planned.candidates[0]!.category, 'wigs');
+  assert.deepEqual(planned.candidates[0]!.rect, resolveBbox([180, 60, 820, 940], 1000, 1000));
+
+  // 流式规划与批量结果一致：costume 先到先挂起，wig 到达后一起放出。
+  const subject = personSubject([60, 20, 940, 990]);
+  const items = [
+    { subcategory: 'costume', color: '红色', bbox: [70, 30, 930, 980] },
+    { subcategory: 'wig', color: '银色', bbox: [300, 30, 700, 260] },
+  ];
+  const planner = new VisionCandidateStreamPlanner(1000, 1000);
+  planner.setSubject(subject);
+  assert.deepEqual(planner.pushItem(items[0]), []);
+  const released = planner.pushItem(items[1]);
+  assert.deepEqual(planner.closeItems(), []);
+  assert.deepEqual(released, planVisionCandidates(items, 1000, 1000, subject).candidates);
+});
+
 test('vision prompt asks for occluded inner layers and real fit attributes', () => {
   const prompt = buildVisionPrompt();
   assert.match(prompt, /an inner garment that is mostly covered by another garment is still a separate item/);
@@ -422,7 +504,7 @@ test('vision prompt asks for occluded inner layers and real fit attributes', () 
     /For items in the 鞋 group only: "heelHeight" \(how high the heel is\), one of "flat", "low", "mid", "high"; "bootShaftHeight" \(where the top of the boot shaft ends on the leg; boots only\), one of "ankle", "mid-calf", "knee", "over-knee"/,
   );
   assert.match(prompt, /Never output heelHeight or bootShaftHeight for items outside the 鞋 group/);
-  assert.match(prompt, /Hats, bags, glasses and jewelry have no shape attributes, and shoes have only heelHeight and bootShaftHeight/);
+  assert.match(prompt, /Hats, bags, glasses, jewelry and wigs have no shape attributes, and shoes have only heelHeight and bootShaftHeight/);
 });
 
 test('vision prompt requires a legwear audit and shows legwear in the output example', () => {

@@ -44,6 +44,11 @@ test('hasRelayBlueprint is true for shoes with shoe attributes and false otherwi
   assert.equal(hasRelayBlueprint(garment('shoes')), false);
   assert.equal(hasRelayBlueprint({ ...garment('shoes'), garmentAttributes: { fit: 'loose' as const } }), false);
   assert.equal(hasRelayBlueprint(garment('socks')), false);
+  // 假发没有版型蓝图。
+  assert.equal(
+    hasRelayBlueprint({ ...garment('wigs'), garmentAttributes: { fit: 'loose', hemLandmark: 'knee' } }),
+    false,
+  );
   // 整套造型是一整身 look：即使旧数据带单件版型属性也不出蓝图。
   assert.equal(
     hasRelayBlueprint({
@@ -122,6 +127,23 @@ test('relay stage planner keeps socks before shoes and clothing before accessori
 
   const topOrder = [2, 5, 6, 7, 8].map(orderOf);
   assert.deepEqual(topOrder, [...topOrder].sort((a, b) => a - b));
+});
+
+test('relay stage planner puts a wig in a later accessory stage, including alongside a costume', () => {
+  const testCase = makeCase([
+    ...Array.from({ length: 6 }, () => ({ category: 'tops' as const, blueprint: true })),
+    { category: 'costume' },
+    { category: 'bottoms' },
+    { category: 'wigs' },
+  ]);
+  const chain = planRelayStages(testCase);
+  assert.equal(chain.split, true);
+  assert.equal(chain.stages.length, 2);
+  // 整套造型（index 6）和衣服同步，假发（index 8）作为配饰落在下一步。
+  assert.ok(chain.stages[0]!.garmentIndexes.includes(6));
+  assert.deepEqual(chain.stages[1]!.garmentIndexes, [8]);
+  const stageCase = buildStageCase(testCase, chain.stages[1]!);
+  assert.deepEqual(stageCase.garmentImages.map((item) => item.categories), [['wigs']]);
 });
 
 test('buildStageCase keeps identity, options and only the stage garments', () => {
