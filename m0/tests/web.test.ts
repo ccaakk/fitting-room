@@ -13,6 +13,7 @@ import { ModelStore } from '../src/models.ts';
 import type { CasePlan, TryonChainPlan } from '../src/plan.ts';
 import { RunBlockedError } from '../src/run-service.ts';
 import { RelaySettingsStore } from '../src/settings.ts';
+import { FileRelayProfileStore } from '../src/relay-profiles.ts';
 import type { AssetMap, PoseRunRecord, RunRecord, ShotRunRecord, StoredRunRecord, WardrobeRunRecord } from '../src/types.ts';
 import { LookSetStore, type OotdPlanShot } from '../src/looksets.ts';
 import { PrebuyFeasibilityError, type ProposalGenerationInput } from '../src/prebuy.ts';
@@ -2952,6 +2953,225 @@ test('preview server persists relay settings and applies them to later tryons wi
     });
     assert.equal(backToTt.status, 200, JSON.stringify(backToTt.json));
     assert.equal(backToTt.json.relay.unitCostCny, 0.05);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('preview server saves redacted relay profiles and applies them with their own key', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-web-profiles-'));
+  const settingsFile = join(dir, 'settings.local.json');
+  const profilesFile = join(dir, 'relay-profiles.local.json');
+  const config = makeConfig();
+  const profileAKey = 'profile-a-key-123456';
+  let server = createPreviewServer({
+    config,
+    assets: ASSETS,
+    settings: new RelaySettingsStore(settingsFile, { ...config.relay }),
+    relayProfiles: new FileRelayProfileStore(profilesFile),
+    listRuns: () => [],
+  });
+  try {
+    await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+    let port = (server.address() as { port: number }).port;
+
+    const empty = await jsonRequest(port, 'GET', '/api/settings/relay/profiles');
+    assert.equal(empty.status, 200);
+    assert.deepEqual(empty.json.profiles, []);
+
+    const createdA = await jsonRequest(port, 'POST', '/api/settings/relay/profiles', {
+      name: '主配置',
+      baseUrl: 'https://profile-a.example/v1/',
+      model: 'tt-image-3',
+      protocol: 'gemini',
+      version: 'flare',
+      models: [
+        { model: 'tt-image-3', protocol: 'gemini' },
+        { model: 'custom-a', protocol: 'openai-images' },
+      ],
+      visionModel: 'vision-a',
+      apiKey: profileAKey,
+    });
+    assert.equal(createdA.status, 201, JSON.stringify(createdA.json));
+    const profileA = createdA.json.profile;
+    assert.match(profileA.id, /^rp_/);
+    assert.equal(profileA.name, '主配置');
+    assert.equal(profileA.baseUrl, 'https://profile-a.example');
+    assert.equal('apiKey' in profileA, false);
+    assert.equal(profileA.keyConfigured, true);
+    assert.equal(profileA.keyHint, '尾号 3456');
+    assert.equal(JSON.stringify(createdA.json).includes(profileAKey), false);
+
+    // 不填 Key 保存配置时复制当前生效 Key（这里来自 .env / config 默认值）。
+    const createdB = await jsonRequest(port, 'POST', '/api/settings/relay/profiles', {
+      name: '备用配置',
+      baseUrl: '',
+      model: 'banana-3',
+      protocol: 'gemini',
+      version: 'auto',
+      models: [{ model: 'banana-3', protocol: 'gemini' }],
+      visionModel: '',
+    });
+    assert.equal(createdB.status, 201, JSON.stringify(createdB.json));
+    const profileB = createdB.json.profile;
+    assert.equal(profileB.keyConfigured, true);
+    assert.equal(profileB.keyHint, undefined);
+    const storedProfiles = JSON.parse(readFileSync(profilesFile, 'utf8')) as {
+      profiles: { id: string; apiKey?: string }[];
+    };
+    assert.equal(storedProfiles.profiles.find((item) => item.id === profileA.id)!.apiKey, profileAKey);
+    assert.equal(storedProfiles.profiles.find((item) => item.id === profileB.id)!.apiKey, 'fake-key');
+
+    const duplicate = await jsonRequest(port, 'POST', '/api/settings/relay/profiles', {
+      name: '主配置',
+      model: 'tt-image-2.5',
+      protocol: 'media',
+    });
+    assert.equal(duplicate.status, 400);
+    assert.match(duplicate.json.error, /同名/);
+    const invalid = await jsonRequest(port, 'POST', '/api/settings/relay/profiles', {
+      name: '坏配置',
+      model: 'tt image',
+      protocol: 'media',
+    });
+    assert.equal(invalid.status, 400);
+
+    const list = await jsonRequest(port, 'GET', '/api/settings/relay/profiles');
+    assert.equal(list.status, 200);
+    assert.equal(list.json.profiles.length, 2);
+    assert.equal(JSON.stringify(list.json).includes(profileAKey), false);
+    assert.equal(JSON.stringify(list.json).includes('fake-key'), false);
+
+    // 读取只返回脱敏配置，不改变当前生效设置。
+    const activeBeforeRead = { ...config.relay };
+    const fetched = await jsonRequest(port, 'GET', `/api/settings/relay/profiles/${profileA.id}`);
+    assert.equal(fetched.status, 200);
+    assert.equal(fetched.json.profile.name, '主配置');
+    assert.equal(JSON.stringify(fetched.json).includes(profileAKey), false);
+    assert.deepEqual(config.relay, activeBeforeRead);
+    assert.equal(existsSync(settingsFile), false);
+
+    // 提交回填后的表单并引用配置 Key：完整切换地址、模型、协议、版本、列表、视觉模型和 Key。
+    const applied = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      baseUrl: fetched.json.profile.baseUrl,
+      model: fetched.json.profile.model,
+      protocol: fetched.json.profile.protocol,
+      version: fetched.json.profile.version,
+      models: fetched.json.profile.models,
+      visionModel: fetched.json.profile.visionModel,
+      apiKeyFromProfileId: profileA.id,
+    });
+    assert.equal(applied.status, 200, JSON.stringify(applied.json));
+    assert.equal(applied.json.relay.model, 'tt-image-3');
+    assert.equal(applied.json.relay.baseUrl, 'https://profile-a.example');
+    assert.equal(applied.json.relay.protocol, 'gemini');
+    assert.equal(applied.json.relay.version, 'flare');
+    assert.equal(applied.json.relay.keyConfigured, true);
+    assert.equal(applied.json.relay.keyHint, '尾号 3456');
+    assert.equal(JSON.stringify(applied.json).includes(profileAKey), false);
+    const activeAfterApply = JSON.parse(readFileSync(settingsFile, 'utf8')) as {
+      relay: { apiKey?: string; baseUrl?: string; models?: unknown[]; visionModel?: string };
+    };
+    assert.equal(activeAfterApply.relay.apiKey, profileAKey);
+    assert.equal(activeAfterApply.relay.baseUrl, 'https://profile-a.example');
+    assert.equal(activeAfterApply.relay.visionModel, 'vision-a');
+    assert.deepEqual(activeAfterApply.relay.models, [
+      { model: 'tt-image-3', protocol: 'gemini' },
+      { model: 'custom-a', protocol: 'openai-images' },
+    ]);
+    assert.equal(config.relay.apiKey, profileAKey);
+
+    // 显式输入 Key 优先于配置里的 Key。
+    const explicitKey = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      model: 'tt-image-3',
+      apiKey: 'override-key-999999',
+      apiKeyFromProfileId: profileA.id,
+    });
+    assert.equal(explicitKey.status, 200);
+    assert.equal(explicitKey.json.relay.keyHint, '尾号 9999');
+    assert.equal(config.relay.apiKey, 'override-key-999999');
+
+    // 引用的配置已被删除：报错且不修改当前生效设置。
+    const activeBeforeMissing = readFileSync(settingsFile, 'utf8');
+    const missingRef = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      model: 'banana-3',
+      apiKeyFromProfileId: 'rp_missing',
+    });
+    assert.equal(missingRef.status, 400);
+    assert.match(missingRef.json.error, /已不存在/);
+    assert.equal(readFileSync(settingsFile, 'utf8'), activeBeforeMissing);
+
+    // 覆盖保存：沿用该配置自己的 Key；新模型列表落地为完整快照。
+    const updated = await jsonRequest(port, 'PUT', `/api/settings/relay/profiles/${profileA.id}`, {
+      name: '主配置-更新',
+      baseUrl: 'https://profile-a.example',
+      model: 'tt-image-2.5',
+      protocol: 'media',
+      version: 'auto',
+      models: [{ model: 'tt-image-2.5', protocol: 'media' }],
+      visionModel: 'vision-b',
+      apiKeyFromProfileId: profileA.id,
+    });
+    assert.equal(updated.status, 200, JSON.stringify(updated.json));
+    assert.equal(updated.json.profile.id, profileA.id);
+    assert.equal(updated.json.profile.name, '主配置-更新');
+    assert.equal(updated.json.profile.version, 'auto');
+    assert.equal(updated.json.profile.keyConfigured, true);
+    assert.equal(updated.json.profile.keyHint, '尾号 3456');
+    assert.equal(JSON.stringify(updated.json).includes(profileAKey), false);
+    const storedAfterUpdate = JSON.parse(readFileSync(profilesFile, 'utf8')) as {
+      profiles: { id: string; apiKey?: string }[];
+    };
+    assert.equal(
+      storedAfterUpdate.profiles.find((item) => item.id === profileA.id)!.apiKey,
+      profileAKey,
+    );
+
+    const deleted = await jsonRequest(port, 'DELETE', `/api/settings/relay/profiles/${profileB.id}`);
+    assert.equal(deleted.status, 200);
+    assert.equal((await jsonRequest(port, 'GET', `/api/settings/relay/profiles/${profileB.id}`)).status, 404);
+
+    // 恢复 .env 不清配置；之后仍可读取配置并应用其 Key。
+    const profilesBeforeReset = readFileSync(profilesFile, 'utf8');
+    const reset = await jsonRequest(port, 'DELETE', '/api/settings/relay');
+    assert.equal(reset.status, 200);
+    assert.equal(existsSync(settingsFile), false);
+    assert.equal(readFileSync(profilesFile, 'utf8'), profilesBeforeReset);
+    const afterReset = await jsonRequest(port, 'GET', '/api/settings/relay/profiles');
+    assert.deepEqual(afterReset.json.profiles.map((item: { name: string }) => item.name), ['主配置-更新']);
+
+    const reapplied = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      baseUrl: updated.json.profile.baseUrl,
+      model: updated.json.profile.model,
+      protocol: updated.json.profile.protocol,
+      version: updated.json.profile.version,
+      models: updated.json.profile.models,
+      visionModel: updated.json.profile.visionModel,
+      apiKeyFromProfileId: profileA.id,
+    });
+    assert.equal(reapplied.status, 200, JSON.stringify(reapplied.json));
+    assert.equal(config.relay.apiKey, profileAKey);
+    assert.equal(config.relay.model, 'tt-image-2.5');
+    assert.equal(config.relay.protocol, 'media');
+
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+
+    // 重启服务后仍从同一文件读到已保存配置。
+    server = createPreviewServer({
+      config: makeConfig(),
+      assets: ASSETS,
+      settings: new RelaySettingsStore(settingsFile, { ...config.relay }),
+      relayProfiles: new FileRelayProfileStore(profilesFile),
+      listRuns: () => [],
+    });
+    await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+    port = (server.address() as { port: number }).port;
+    const restarted = await jsonRequest(port, 'GET', '/api/settings/relay/profiles');
+    assert.equal(restarted.status, 200);
+    assert.deepEqual(restarted.json.profiles.map((item: { name: string }) => item.name), ['主配置-更新']);
+    assert.equal(restarted.json.profiles[0].keyConfigured, true);
+    assert.equal(JSON.stringify(restarted.json).includes(profileAKey), false);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });

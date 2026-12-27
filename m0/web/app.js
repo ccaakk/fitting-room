@@ -9493,9 +9493,19 @@
   /** AI 模型列表草稿与打开弹窗时的服务端快照（用于判断是否要提交 models）；条目为 { model, protocol }。 */
   let relaySettingsModels = [];
   let relaySettingsModelsOriginal = [];
+  /** 已保存配置列表与当前回填来源；读取只回填表单，不会直接应用。 */
+  let relayProfiles = [];
+  let relayLoadedProfile = null;
+  let relayProfilesReady = false;
+  let relayProfilesLoading = false;
+  let relayProfilesBusy = false;
+  let relayProfilesRequestSeq = 0;
   /** 与服务端 settings.ts 保持一致（客户端先校验，服务端仍是最终权威）。 */
   const RELAY_MODEL_MAX_LENGTH = 100;
   const RELAY_MODELS_MAX_COUNT = 20;
+  const RELAY_PROFILE_PATH = '/api/settings/relay/profiles';
+  const RELAY_PROFILE_NAME_MAX_LENGTH = 40;
+  const RELAY_PROFILES_MAX_COUNT = 20;
 
   const RELAY_PROTOCOLS = ['media', 'gemini', 'openai-images'];
 
@@ -9686,6 +9696,295 @@
     relaySettingsError.hidden = !message;
   }
 
+  function relayProfileSummary(profile) {
+    const keyLabel = profile.keyConfigured
+      ? (profile.keyHint ? ` · ${profile.keyHint}` : ' · 已配置 Key')
+      : ' · 无 Key';
+    return `${profile.name}${keyLabel}`;
+  }
+
+  function setRelayProfileStatus(message, warning = false) {
+    const node = $('relay-profile-status');
+    node.textContent = message || '';
+    node.hidden = !message;
+    node.classList.toggle('warning', Boolean(message) && warning);
+  }
+
+  function setRelayLoadedProfile(profile) {
+    relayLoadedProfile = profile
+      ? {
+        id: profile.id,
+        name: profile.name,
+        keyConfigured: Boolean(profile.keyConfigured),
+        keyHint: profile.keyHint,
+      }
+      : null;
+  }
+
+  function syncRelayProfileButtons() {
+    const hasSelected = relayProfilesReady && Boolean($('relay-profile-select').value);
+    $('relay-profile-select').disabled = relayProfilesBusy || !relayProfilesReady;
+    $('relay-profile-load').disabled = relayProfilesBusy || !hasSelected;
+    $('relay-profile-delete').disabled = relayProfilesBusy || !hasSelected;
+    $('relay-profile-name').disabled = relayProfilesBusy || !relayProfilesReady;
+    $('relay-profile-save').disabled = relayProfilesBusy || !relayProfilesReady;
+  }
+
+  function renderRelayProfiles(preferredId) {
+    const select = $('relay-profile-select');
+    const target = preferredId !== undefined ? preferredId : select.value;
+    select.textContent = '';
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = !relayProfilesReady
+      ? (relayProfilesLoading ? '正在读取配置…' : '暂无可用配置')
+      : (relayProfiles.length > 0 ? '选择已保存的配置' : '暂无已保存配置');
+    select.append(placeholder);
+    if (relayProfilesReady) {
+      for (const profile of relayProfiles) {
+        const option = document.createElement('option');
+        option.value = profile.id;
+        option.textContent = relayProfileSummary(profile);
+        select.append(option);
+      }
+    }
+    if (target && relayProfiles.some((profile) => profile.id === target)) select.value = target;
+    syncRelayProfileButtons();
+  }
+
+  async function loadRelayProfiles(preferredId) {
+    const seq = ++relayProfilesRequestSeq;
+    relayProfilesLoading = true;
+    renderRelayProfiles();
+    try {
+      const response = await apiFetch(RELAY_PROFILE_PATH);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `读取配置列表失败 HTTP ${response.status}`);
+      if (seq !== relayProfilesRequestSeq) return false;
+      relayProfiles = Array.isArray(data.profiles)
+        ? data.profiles.filter((profile) => profile && typeof profile.id === 'string' && typeof profile.name === 'string')
+        : [];
+      relayProfilesReady = true;
+      relayProfilesLoading = false;
+      if (relayLoadedProfile && !relayProfiles.some((profile) => profile.id === relayLoadedProfile.id)) {
+        setRelayLoadedProfile(null);
+        updateRelayKeyHintForForm();
+        setRelayProfileStatus('当前读取的配置已被删除，表单内容保留；留空保存将保持当前生效的 Key。', true);
+      }
+      const target = preferredId !== undefined ? preferredId : relayLoadedProfile?.id;
+      renderRelayProfiles(target);
+      return true;
+    } catch (error) {
+      if (seq !== relayProfilesRequestSeq) return false;
+      relayProfiles = [];
+      relayProfilesReady = false;
+      relayProfilesLoading = false;
+      renderRelayProfiles();
+      setRelayProfileStatus(
+        `读取已保存配置失败：${error instanceof Error ? error.message : String(error)}`,
+        true,
+      );
+      return false;
+    }
+  }
+
+  function updateRelayKeyHintForForm() {
+    const keyInput = $('relay-settings-key');
+    const hint = $('relay-settings-key-hint');
+    if (relayLoadedProfile) {
+      const suffix = relayLoadedProfile.keyHint ? `（${relayLoadedProfile.keyHint}）` : '';
+      if (relayLoadedProfile.keyConfigured) {
+        keyInput.placeholder = '留空沿用该配置的 Key';
+        hint.textContent =
+          `配置“${relayLoadedProfile.name}”包含 Key${suffix}；留空并点“保存”时使用该 Key，输入新 Key 可替换。`;
+      } else {
+        keyInput.placeholder = '配置不带 Key，留空保持当前 Key';
+        hint.textContent = `配置“${relayLoadedProfile.name}”未保存 Key；留空保存时保持当前生效的 Key。`;
+      }
+      return;
+    }
+    const relay = state.relay;
+    keyInput.placeholder = relay?.keyConfigured ? '已配置，留空保持不变' : '未配置，填写中转 API Key';
+    hint.textContent = relay?.keyConfigured
+      ? `已配置${relay.keyHint ? `（${relay.keyHint}）` : ''}，留空保持不变。`
+      : '未配置；填写后保存，下一次试衣立即生效。';
+  }
+
+  function applyRelayProfileToForm(profile) {
+    $('relay-settings-base-url').value = profile.baseUrl ?? '';
+    const protocol = isRelayProtocolValue(profile.protocol) ? profile.protocol : 'media';
+    const modelChoices = (Array.isArray(profile.models) ? profile.models : [])
+      .map(normalizeRelayModelEntry)
+      .filter(Boolean);
+    const selected = profile.model
+      ? modelChoices.find((entry) => entry.model === profile.model)
+      : undefined;
+    if (profile.model && selected) selected.protocol = protocol;
+    else if (profile.model) modelChoices.unshift({ model: profile.model, protocol });
+    relaySettingsModels = cloneRelayModelEntries(modelChoices);
+    $('relay-settings-model-add').value = '';
+    $('relay-settings-model-add-protocol').value = 'media';
+    renderRelayModelEditor(profile.model, { syncProtocol: true });
+    const version = profile.version === 'flare' ||
+      profile.version === 'sunburst' ||
+      profile.version === 'standard' ||
+      profile.version === 'highspeed'
+      ? profile.version
+      : 'auto';
+    $('relay-settings-version').value = version;
+    $('relay-settings-vision-model').value = typeof profile.visionModel === 'string' ? profile.visionModel : '';
+  }
+
+  async function loadSelectedRelayProfile() {
+    const id = $('relay-profile-select').value;
+    if (!id) {
+      showRelaySettingsError('请先选择一套已保存配置');
+      return;
+    }
+    relayProfilesBusy = true;
+    syncRelayProfileButtons();
+    showRelaySettingsError('');
+    try {
+      const response = await apiFetch(`${RELAY_PROFILE_PATH}/${encodeURIComponent(id)}`);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `读取配置失败 HTTP ${response.status}`);
+      const profile = data.profile;
+      if (!profile || typeof profile.id !== 'string') throw new Error('服务端没有返回配置内容');
+      applyRelayProfileToForm(profile);
+      setRelayLoadedProfile(profile);
+      setKeyVisible(false);
+      $('relay-settings-key').value = '';
+      $('relay-profile-name').value = profile.name;
+      updateRelayKeyHintForForm();
+      setRelayProfileStatus(`当前表单来自配置“${profile.name}”（尚未生效，点击“保存”应用）`);
+      renderRelayProfiles(profile.id);
+    } catch (error) {
+      showRelaySettingsError(error instanceof Error ? error.message : String(error));
+    } finally {
+      relayProfilesBusy = false;
+      syncRelayProfileButtons();
+    }
+  }
+
+  async function saveCurrentFormAsProfile() {
+    if (!relayProfilesReady) {
+      showRelaySettingsError('配置列表尚未读取成功，请稍后再试');
+      return;
+    }
+    if (relayProfilesBusy) return;
+    const nameInput = $('relay-profile-name');
+    const name = nameInput.value.trim();
+    if (!name) {
+      showRelaySettingsError('请填写配置名称');
+      nameInput.focus();
+      return;
+    }
+    if (name.length > RELAY_PROFILE_NAME_MAX_LENGTH) {
+      showRelaySettingsError(`配置名称不能超过 ${RELAY_PROFILE_NAME_MAX_LENGTH} 个字符`);
+      return;
+    }
+    const model = $('relay-settings-model').value;
+    if (!model) {
+      showRelaySettingsError('请先添加并选择一个模型');
+      return;
+    }
+    const existing = relayProfiles.find(
+      (profile) => typeof profile.name === 'string' && profile.name.trim().toLowerCase() === name.toLowerCase(),
+    );
+    if (existing && !window.confirm(`已存在同名配置“${existing.name}”，覆盖保存？`)) return;
+    if (!existing && relayProfiles.length >= RELAY_PROFILES_MAX_COUNT) {
+      showRelaySettingsError(`最多保存 ${RELAY_PROFILES_MAX_COUNT} 套配置`);
+      return;
+    }
+
+    const payload = {
+      name,
+      baseUrl: $('relay-settings-base-url').value.trim(),
+      model,
+      protocol: readProtocolSelect('relay-settings-protocol'),
+      version: $('relay-settings-version').value,
+      models: cloneRelayModelEntries(relaySettingsModels),
+      visionModel: $('relay-settings-vision-model').value.trim(),
+    };
+    const apiKey = $('relay-settings-key').value.trim();
+    if (apiKey) payload.apiKey = apiKey;
+    else if (relayLoadedProfile?.keyConfigured) payload.apiKeyFromProfileId = relayLoadedProfile.id;
+
+    relayProfilesBusy = true;
+    syncRelayProfileButtons();
+    showRelaySettingsError('');
+    try {
+      const url = existing
+        ? `${RELAY_PROFILE_PATH}/${encodeURIComponent(existing.id)}`
+        : RELAY_PROFILE_PATH;
+      const response = await apiFetch(url, {
+        method: existing ? 'PUT' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `保存配置失败 HTTP ${response.status}`);
+      const profile = data.profile;
+      if (!profile || typeof profile.id !== 'string') throw new Error('服务端没有返回保存后的配置');
+      if (existing) {
+        const index = relayProfiles.findIndex((item) => item.id === profile.id);
+        if (index >= 0) relayProfiles[index] = profile;
+        else relayProfiles.push(profile);
+      } else {
+        relayProfiles.push(profile);
+      }
+      setRelayLoadedProfile(profile);
+      nameInput.value = profile.name;
+      $('relay-settings-key').value = '';
+      setKeyVisible(false);
+      updateRelayKeyHintForForm();
+      setRelayProfileStatus(`已保存配置“${profile.name}”；尚未应用，点击“保存”生效。`);
+      renderRelayProfiles(profile.id);
+    } catch (error) {
+      showRelaySettingsError(error instanceof Error ? error.message : String(error));
+    } finally {
+      relayProfilesBusy = false;
+      syncRelayProfileButtons();
+    }
+  }
+
+  async function deleteSelectedRelayProfile() {
+    if (relayProfilesBusy) return;
+    const id = $('relay-profile-select').value;
+    const profile = relayProfiles.find((item) => item.id === id);
+    if (!profile) return;
+    if (!window.confirm(`删除已保存配置“${profile.name}”？其中的 API Key 也会删除，当前生效配置不受影响。`)) return;
+    relayProfilesBusy = true;
+    syncRelayProfileButtons();
+    showRelaySettingsError('');
+    try {
+      const response = await apiFetch(`${RELAY_PROFILE_PATH}/${encodeURIComponent(profile.id)}`, {
+        method: 'DELETE',
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `删除配置失败 HTTP ${response.status}`);
+      relayProfiles = relayProfiles.filter((item) => item.id !== profile.id);
+      const wasLoaded = relayLoadedProfile?.id === profile.id;
+      if (wasLoaded) {
+        setRelayLoadedProfile(null);
+        updateRelayKeyHintForForm();
+        setRelayProfileStatus(`已删除配置“${profile.name}”；表单内容保留，留空保存将保持当前生效的 Key。`);
+      } else if (relayLoadedProfile) {
+        setRelayProfileStatus(
+          `已删除配置“${profile.name}”。当前表单仍来自配置“${relayLoadedProfile.name}”（尚未生效）。`,
+        );
+      } else {
+        setRelayProfileStatus(`已删除配置“${profile.name}”。`);
+      }
+      renderRelayProfiles('');
+    } catch (error) {
+      showRelaySettingsError(error instanceof Error ? error.message : String(error));
+    } finally {
+      relayProfilesBusy = false;
+      syncRelayProfileButtons();
+    }
+  }
+
   function applyRelayPayload(relay) {
     if (!relay) return;
     state.relay = relay;
@@ -9719,18 +10018,23 @@
     const hosted = state.hosted;
     if (hosted) {
       $('relay-settings-hint').textContent =
-        '保存在服务器数据库，所有账号共享生效；保存后下一次试衣或生成姿势立即使用新配置。已保存的 Key 不回显明文。';
+        '当前生效配置保存在服务器数据库，所有账号共享生效；已保存的多套配置也存数据库，仅管理员可见。保存后下一次试衣或生成姿势立即使用新配置，Key 不回显明文。';
       $('relay-settings-reset').textContent = '恢复 .env 默认';
     } else {
       $('relay-settings-hint').innerHTML = relaySettingsHintLocal;
       $('relay-settings-reset').textContent = '恢复 .env 配置';
     }
+    relayLoadedProfile = null;
+    relayProfiles = [];
+    relayProfilesReady = false;
+    relayProfilesLoading = true;
+    relayProfilesBusy = false;
+    relayProfilesRequestSeq += 1;
+    $('relay-profile-name').value = '';
+    setRelayProfileStatus('');
     setKeyVisible(false);
     keyInput.value = '';
-    keyInput.placeholder = relay?.keyConfigured ? '已配置，留空保持不变' : '未配置，填写中转 API Key';
-    $('relay-settings-key-hint').textContent = relay?.keyConfigured
-      ? `已配置${relay.keyHint ? `（${relay.keyHint}）` : ''}，留空保持不变。`
-      : '未配置；填写后保存，下一次试衣立即生效。';
+    updateRelayKeyHintForForm();
     $('relay-settings-base-url').value = relay?.baseUrl ?? '';
     const currentProtocol = isRelayProtocolValue(relay?.protocol) ? relay.protocol : 'media';
     $('relay-settings-protocol').value = currentProtocol;
@@ -9746,10 +10050,12 @@
     renderRelayModelEditor(relay?.model);
     $('relay-settings-version').value = relay?.versionOverride ? relay.version : 'auto';
     $('relay-settings-vision-model').value = relay?.visionModel ?? '';
+    renderRelayProfiles('');
     showRelaySettingsError('');
     syncRelaySettingsButtons();
     openModalEl(relaySettingsModal);
     keyInput.focus();
+    void loadRelayProfiles();
   }
 
   /** 提交设置修改；成功时用返回值刷新顶栏和按钮，失败在弹窗内提示。 */
@@ -9778,6 +10084,21 @@
   }
 
   $('relay-settings-open').addEventListener('click', openRelaySettings);
+  $('relay-profile-load').addEventListener('click', () => {
+    void loadSelectedRelayProfile();
+  });
+  $('relay-profile-save').addEventListener('click', () => {
+    void saveCurrentFormAsProfile();
+  });
+  $('relay-profile-delete').addEventListener('click', () => {
+    void deleteSelectedRelayProfile();
+  });
+  $('relay-profile-select').addEventListener('change', syncRelayProfileButtons);
+  $('relay-profile-name').addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+    void saveCurrentFormAsProfile();
+  });
   $('relay-model-select').addEventListener('change', () => {
     void saveUserModel();
   });
@@ -9832,8 +10153,9 @@
     };
     // 只有改动过 AI 模型列表才提交 models，避免仅改其他字段时写入多余的覆盖。
     if (relayModelsChanged()) payload.models = relaySettingsModels;
-    // Key 留空表示保持原值，不覆盖已保存的 Key。
+    // Key 留空表示保持原值；若表单来自带 Key 的已保存配置，则用该配置的 Key。
     if (apiKey) payload.apiKey = apiKey;
+    else if (relayLoadedProfile?.keyConfigured) payload.apiKeyFromProfileId = relayLoadedProfile.id;
     if (!(await saveRelaySettings('PUT', payload))) return;
     closeModalEl(relaySettingsModal);
   });

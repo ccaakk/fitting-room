@@ -288,6 +288,25 @@ test('hosted bootstrap hides key details from regular users and relay settings a
     assert.equal(put.status, 403);
     const del = await call(ctx.port, 'DELETE', '/api/settings/relay', { cookie });
     assert.equal(del.status, 403);
+
+    const profileBody = { name: '普通用户配置', model: 'tt-image-3', protocol: 'media' };
+    assert.equal((await call(ctx.port, 'GET', '/api/settings/relay/profiles', { cookie })).status, 403);
+    assert.equal(
+      (await call(ctx.port, 'POST', '/api/settings/relay/profiles', { cookie, body: profileBody })).status,
+      403,
+    );
+    assert.equal(
+      (await call(ctx.port, 'GET', '/api/settings/relay/profiles/rp_x', { cookie })).status,
+      403,
+    );
+    assert.equal(
+      (await call(ctx.port, 'PUT', '/api/settings/relay/profiles/rp_x', { cookie, body: profileBody })).status,
+      403,
+    );
+    assert.equal(
+      (await call(ctx.port, 'DELETE', '/api/settings/relay/profiles/rp_x', { cookie })).status,
+      403,
+    );
   } finally {
     await ctx.close();
   }
@@ -507,6 +526,15 @@ test('a temp-password admin cannot change shared relay settings before changing 
     const res = await call(ctx.port, 'PUT', '/api/settings/relay', { cookie, body: { model: 'x' } });
     assert.equal(res.status, 403);
     assert.equal(res.json.code, 'password_change_required');
+    const profileList = await call(ctx.port, 'GET', '/api/settings/relay/profiles', { cookie });
+    assert.equal(profileList.status, 403);
+    assert.equal(profileList.json.code, 'password_change_required');
+    const profileCreate = await call(ctx.port, 'POST', '/api/settings/relay/profiles', {
+      cookie,
+      body: { name: '临时管理员配置', model: 'tt-image-3', protocol: 'media' },
+    });
+    assert.equal(profileCreate.status, 403);
+    assert.equal(profileCreate.json.code, 'password_change_required');
   } finally {
     await ctx.close();
   }
@@ -554,6 +582,156 @@ test('try-on uses the shared relay settings saved by the admin', async () => {
     assert.equal(seen[0]!.model, 'tt-image-3');
   } finally {
     await ctx.close();
+  }
+});
+
+test('hosted relay profiles are admin-only, apply their own shared key and persist across restarts', async () => {
+  const seen: Array<{ apiKey?: string; baseUrl: string; model: string; version: string }> = [];
+  const extraDeps = {
+    execute: async (_plan: unknown, liveConfig: AppConfig): Promise<RunRecord> => {
+      seen.push({ ...liveConfig.relay });
+      const now = new Date().toISOString();
+      return {
+        kind: 'tryon',
+        runId: 'hosted-profile-run',
+        caseId: 'hosted-profile-case',
+        provider: 'relay',
+        mode: 'single',
+        startedAt: now,
+        finishedAt: now,
+        durationMs: 10,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        estimatedSummary: '中转 single · 托管配置测试',
+      };
+    },
+  };
+  const ctx = await startHosted({ extraDeps });
+  let restarted: HostedCtx | undefined;
+  let stopped = false;
+  try {
+    const adminCookie = await login(ctx.port, 'admin', 'admin-password-1');
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const profileKey = 'hosted-profile-key-123456';
+    const profileBody = {
+      name: '托管主配置',
+      baseUrl: 'https://hosted-profile.example/v1/',
+      model: 'tt-image-3',
+      protocol: 'gemini',
+      version: 'flare',
+      models: [
+        { model: 'tt-image-3', protocol: 'gemini' },
+        { model: 'banana-3', protocol: 'gemini' },
+      ],
+      visionModel: 'vision-hosted',
+      apiKey: profileKey,
+    };
+
+    const noClientHeader = await call(ctx.port, 'POST', '/api/settings/relay/profiles', {
+      cookie: adminCookie,
+      headers: { 'X-FR-Client': '' },
+      body: profileBody,
+    });
+    assert.equal(noClientHeader.status, 403);
+
+    const created = await call(ctx.port, 'POST', '/api/settings/relay/profiles', {
+      cookie: adminCookie,
+      body: profileBody,
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.json));
+    const profile = created.json.profile;
+    assert.equal(profile.name, '托管主配置');
+    assert.equal(profile.baseUrl, 'https://hosted-profile.example');
+    assert.equal(profile.keyConfigured, true);
+    assert.equal(profile.keyHint, '尾号 3456');
+    assert.equal('apiKey' in profile, false);
+    assert.equal(JSON.stringify(created.json).includes(profileKey), false);
+
+    assert.equal(
+      (await call(ctx.port, 'GET', '/api/settings/relay/profiles', { cookie: aliceCookie })).status,
+      403,
+    );
+    const aliceBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
+    assert.equal(aliceBoot.status, 200);
+    const aliceBootJson = JSON.stringify(aliceBoot.json);
+    assert.equal(aliceBootJson.includes(profileKey), false);
+    assert.equal(aliceBootJson.includes('托管主配置'), false);
+    assert.equal('profiles' in aliceBoot.json, false);
+
+    const applied = await call(ctx.port, 'PUT', '/api/settings/relay', {
+      cookie: adminCookie,
+      body: {
+        baseUrl: profile.baseUrl,
+        model: profile.model,
+        protocol: profile.protocol,
+        version: profile.version,
+        models: profile.models,
+        visionModel: profile.visionModel,
+        apiKeyFromProfileId: profile.id,
+      },
+    });
+    assert.equal(applied.status, 200, JSON.stringify(applied.json));
+    assert.equal(applied.json.relay.model, 'tt-image-3');
+    assert.equal(applied.json.relay.baseUrl, 'https://hosted-profile.example');
+    assert.equal(applied.json.relay.protocol, 'gemini');
+    assert.equal(applied.json.relay.version, 'flare');
+    assert.equal(applied.json.relay.keyHint, '尾号 3456');
+    assert.equal(JSON.stringify(applied.json).includes(profileKey), false);
+
+    // 普通用户的试衣请求立即使用这套配置里的共享 Key 与地址。
+    const tryon = await call(ctx.port, 'POST', '/api/tryon', {
+      cookie: aliceCookie,
+      body: { personId: 'modelFemale', garmentIds: ['topTee'] },
+    });
+    assert.equal(tryon.status, 200, JSON.stringify(tryon.json));
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]!.apiKey, profileKey);
+    assert.equal(seen[0]!.baseUrl, 'https://hosted-profile.example');
+    assert.equal(seen[0]!.model, 'tt-image-3');
+    assert.equal(seen[0]!.version, 'flare');
+
+    // 恢复 .env 只清当前生效设置，不删除已保存配置。
+    const reset = await call(ctx.port, 'DELETE', '/api/settings/relay', { cookie: adminCookie });
+    assert.equal(reset.status, 200);
+    const afterReset = await call(ctx.port, 'GET', '/api/settings/relay/profiles', { cookie: adminCookie });
+    assert.equal(afterReset.status, 200);
+    assert.deepEqual(afterReset.json.profiles.map((item: { name: string }) => item.name), ['托管主配置']);
+
+    await ctx.stop();
+    stopped = true;
+    restarted = await startHosted({ dir: ctx.dir, seed: false, extraDeps });
+    const adminCookie2 = await login(restarted.port, 'admin', 'admin-password-1');
+    const aliceCookie2 = await login(restarted.port, 'alice', 'alice-password-1');
+    const persisted = await call(restarted.port, 'GET', '/api/settings/relay/profiles', { cookie: adminCookie2 });
+    assert.equal(persisted.status, 200);
+    assert.deepEqual(persisted.json.profiles.map((item: { name: string }) => item.name), ['托管主配置']);
+    assert.equal(persisted.json.profiles[0].keyConfigured, true);
+    assert.equal(JSON.stringify(persisted.json).includes(profileKey), false);
+
+    const reapplied = await call(restarted.port, 'PUT', '/api/settings/relay', {
+      cookie: adminCookie2,
+      body: {
+        baseUrl: persisted.json.profiles[0].baseUrl,
+        model: persisted.json.profiles[0].model,
+        protocol: persisted.json.profiles[0].protocol,
+        version: persisted.json.profiles[0].version,
+        models: persisted.json.profiles[0].models,
+        visionModel: persisted.json.profiles[0].visionModel,
+        apiKeyFromProfileId: persisted.json.profiles[0].id,
+      },
+    });
+    assert.equal(reapplied.status, 200, JSON.stringify(reapplied.json));
+    assert.equal(reapplied.json.relay.keyHint, '尾号 3456');
+    const adminBoot = await call(restarted.port, 'GET', '/api/bootstrap', { cookie: adminCookie2 });
+    assert.equal(adminBoot.json.relay.keyHint, '尾号 3456');
+    assert.equal(adminBoot.json.relay.baseUrl, 'https://hosted-profile.example');
+    const aliceBoot2 = await call(restarted.port, 'GET', '/api/bootstrap', { cookie: aliceCookie2 });
+    assert.equal(JSON.stringify(aliceBoot2.json).includes(profileKey), false);
+    assert.equal(JSON.stringify(aliceBoot2.json).includes('托管主配置'), false);
+  } finally {
+    if (restarted) await restarted.close();
+    else if (!stopped) await ctx.close();
+    else rmSync(ctx.dir, { recursive: true, force: true });
   }
 });
 

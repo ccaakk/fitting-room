@@ -137,6 +137,7 @@ import {
 import {
   applyRelaySettings,
   DbRelaySettingsStore,
+  normalizeApiKey,
   RelaySettingsError,
   RelaySettingsStore,
   resolveRelayModelChoices,
@@ -145,6 +146,18 @@ import {
   type RelaySettingsPatch,
   type RelaySettingsStoreLike,
 } from './settings.ts';
+import {
+  addRelayProfile,
+  DbRelayProfileStore,
+  deleteRelayProfile,
+  FileRelayProfileStore,
+  parseRelayProfileInput,
+  relayProfilePayload,
+  RelayProfileNotFoundError,
+  updateRelayProfile,
+  type RelayProfileRecord,
+  type RelayProfileStoreLike,
+} from './relay-profiles.ts';
 import { RUNS_DIR } from './ledger.ts';
 import { describeError } from './http.ts';
 import { LookSetJobConflictError, LookSetJobRegistry, markLookSetJobFatal, type LookSetJobRun } from './lookset-jobs.ts';
@@ -1291,6 +1304,8 @@ interface ServerDeps {
   wardrobeStores?: WardrobeStoreRegistry;
   /** 中转设置覆盖：本地模式是 settings.local.json，托管模式是数据库里的共享设置；未注入时相关接口返回 500。 */
   settings?: RelaySettingsStoreLike;
+  /** 已保存的模型设置配置；本地模式写独立文件，托管模式写数据库。 */
+  relayProfiles?: RelayProfileStoreLike;
   listRuns?: (query?: ListRunsOptions) => StoredRunRecord[];
   /** 历史结果总数统计（不受状态筛选影响）；未注入时按 listRuns/本地记录统计。 */
   countRuns?: (query?: CountRunsOptions) => { total: number; succeeded: number; failed: number };
@@ -1428,6 +1443,11 @@ function requireModels(deps: ServerDeps): ModelStore {
 function requireSettings(deps: ServerDeps): RelaySettingsStoreLike {
   if (!deps.settings) throw new WebError('中转设置未初始化', 500);
   return deps.settings;
+}
+
+function requireRelayProfiles(deps: ServerDeps): RelayProfileStoreLike {
+  if (!deps.relayProfiles) throw new WebError('模型配置库未初始化', 500);
+  return deps.relayProfiles;
 }
 
 /**
@@ -4876,11 +4896,143 @@ function parseProtocolPatch(raw: unknown): RelaySettingsPatch['protocol'] {
   throw new WebError('protocol 只允许 media、gemini、openai-images 或 auto');
 }
 
+const RELAY_PROFILES_PATH = '/api/settings/relay/profiles';
+
+function readRelayApiKeyInput(root: Record<string, unknown>): string | undefined {
+  if (root.apiKey === undefined) return undefined;
+  if (typeof root.apiKey !== 'string') throw new WebError('apiKey 必须是文本');
+  return normalizeApiKey(root.apiKey) || undefined;
+}
+
+function readApiKeyProfileRef(root: Record<string, unknown>): string | undefined {
+  if (root.apiKeyFromProfileId === undefined) return undefined;
+  if (typeof root.apiKeyFromProfileId !== 'string') {
+    throw new WebError('apiKeyFromProfileId 必须是文本');
+  }
+  const id = root.apiKeyFromProfileId.trim();
+  return id || undefined;
+}
+
+/** 配置保存时的 Key 来源：表单新输入 → 当前读取的配置 → 当前生效 Key。 */
+function resolveRelayProfileApiKey(
+  root: Record<string, unknown>,
+  profiles: readonly RelayProfileRecord[],
+  activeApiKey: string | undefined,
+): string | undefined {
+  const entered = readRelayApiKeyInput(root);
+  if (entered) return entered;
+  const sourceId = readApiKeyProfileRef(root);
+  if (sourceId) {
+    const source = profiles.find((item) => item.id === sourceId);
+    if (!source) throw new WebError('读取的配置已不存在，请重新读取', 400);
+    if (source.apiKey) return source.apiKey;
+  }
+  return activeApiKey || undefined;
+}
+
+function handleRelayProfileList(res: ServerResponse, deps: ServerDeps): void {
+  const profiles = requireRelayProfiles(deps).load();
+  sendJson(res, 200, { profiles: profiles.map(relayProfilePayload) });
+}
+
+function handleRelayProfileGet(res: ServerResponse, id: string, deps: ServerDeps): void {
+  const profile = requireRelayProfiles(deps).load().find((item) => item.id === id);
+  if (!profile) throw new RelayProfileNotFoundError();
+  sendJson(res, 200, { profile: relayProfilePayload(profile) });
+}
+
+async function handleRelayProfileCreate(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: ServerDeps,
+): Promise<void> {
+  const store = requireRelayProfiles(deps);
+  const root = asObject(await readBody(req));
+  const profiles = store.load();
+  const input = parseRelayProfileInput(root);
+  const apiKey = resolveRelayProfileApiKey(root, profiles, deps.config.relay.apiKey);
+  const result = addRelayProfile(profiles, input, apiKey);
+  store.save(result.profiles);
+  sendJson(res, 201, { profile: relayProfilePayload(result.profile) });
+}
+
+async function handleRelayProfileUpdate(
+  req: IncomingMessage,
+  res: ServerResponse,
+  id: string,
+  deps: ServerDeps,
+): Promise<void> {
+  const store = requireRelayProfiles(deps);
+  const root = asObject(await readBody(req));
+  const profiles = store.load();
+  if (!profiles.some((item) => item.id === id)) throw new RelayProfileNotFoundError();
+  const input = parseRelayProfileInput(root);
+  const apiKey = resolveRelayProfileApiKey(root, profiles, deps.config.relay.apiKey);
+  const result = updateRelayProfile(profiles, id, input, apiKey);
+  store.save(result.profiles);
+  sendJson(res, 200, { profile: relayProfilePayload(result.profile) });
+}
+
+function handleRelayProfileDelete(res: ServerResponse, id: string, deps: ServerDeps): void {
+  const store = requireRelayProfiles(deps);
+  const profiles = store.load();
+  store.save(deleteRelayProfile(profiles, id));
+  sendJson(res, 200, { deleted: true, id });
+}
+
+/** 处理 /api/settings/relay/profiles 及其子路径；不是该前缀时返回 false。 */
+async function handleRelayProfilesRoute(
+  req: IncomingMessage,
+  res: ServerResponse,
+  path: string,
+  deps: ServerDeps,
+): Promise<boolean> {
+  if (path !== RELAY_PROFILES_PATH && !path.startsWith(`${RELAY_PROFILES_PATH}/`)) return false;
+  const method = req.method ?? 'GET';
+
+  if (path === RELAY_PROFILES_PATH) {
+    if (method === 'GET') {
+      handleRelayProfileList(res, deps);
+      return true;
+    }
+    if (method === 'POST') {
+      await handleRelayProfileCreate(req, res, deps);
+      return true;
+    }
+    sendJson(res, 405, { error: '不支持的请求方法' });
+    return true;
+  }
+
+  const rest = path.slice(RELAY_PROFILES_PATH.length + 1);
+  if (!rest || rest.includes('/')) return false;
+  let id: string;
+  try {
+    id = decodeURIComponent(rest);
+  } catch {
+    throw new WebError('配置 id 无效', 400);
+  }
+  if (method === 'GET') {
+    handleRelayProfileGet(res, id, deps);
+    return true;
+  }
+  if (method === 'PUT') {
+    await handleRelayProfileUpdate(req, res, id, deps);
+    return true;
+  }
+  if (method === 'DELETE') {
+    handleRelayProfileDelete(res, id, deps);
+    return true;
+  }
+  sendJson(res, 405, { error: '不支持的请求方法' });
+  return true;
+}
+
 /** 保存本机中转设置：留空的 Key 保持原值，空串的地址/模型回退 .env。 */
 async function handleRelaySettingsSave(req: IncomingMessage, res: ServerResponse, deps: ServerDeps): Promise<void> {
   const store = requireSettings(deps);
   const root = asObject(await readBody(req));
   const patch: RelaySettingsPatch = {};
+  const apiKeyProfileId = readApiKeyProfileRef(root);
 
   if (root.apiKey !== undefined) {
     if (typeof root.apiKey !== 'string') throw new WebError('apiKey 必须是文本');
@@ -4922,6 +5074,13 @@ async function handleRelaySettingsSave(req: IncomingMessage, res: ServerResponse
     }
     // 规范化（空项、空白、超长、超条数、协议值）在 store.update 里统一做，失败抛 RelaySettingsError。
     patch.models = root.models as NonNullable<RelaySettingsPatch['models']>;
+  }
+
+  // 读取配置后留空 Key：沿用该配置里保存的 Key（不经过浏览器明文）。
+  if (patch.apiKey === undefined && apiKeyProfileId) {
+    const source = requireRelayProfiles(deps).load().find((item) => item.id === apiKeyProfileId);
+    if (!source) throw new WebError('读取的配置已不存在，请重新读取后再保存', 400);
+    if (source.apiKey !== undefined) patch.apiKey = source.apiKey;
   }
 
   // 校验失败抛 RelaySettingsError，不会落盘。
@@ -5706,6 +5865,7 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
       return;
     }
   }
+  if (await handleRelayProfilesRoute(req, res, path, deps)) return;
   if (path === '/api/history') {
     if (req.method === 'GET') {
       const page = historyPage(deps, parseHistoryQuery(url));
@@ -5891,20 +6051,29 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, deps: Se
     sendJson(res, 405, { error: '不支持的请求方法' });
     return;
   }
-  if (path === '/api/settings/relay') {
+  if (
+    path === '/api/settings/relay' ||
+    path === RELAY_PROFILES_PATH ||
+    path.startsWith(`${RELAY_PROFILES_PATH}/`)
+  ) {
     if (!user.isAdmin) {
       sendJson(res, 403, { error: '需要管理员权限' });
       return;
     }
-    if (method === 'PUT') {
-      await handleRelaySettingsSave(req, res, deps);
+    if (path === '/api/settings/relay') {
+      if (method === 'PUT') {
+        await handleRelaySettingsSave(req, res, deps);
+        return;
+      }
+      if (method === 'DELETE') {
+        handleRelaySettingsReset(res, deps);
+        return;
+      }
+      sendJson(res, 405, { error: '不支持的请求方法' });
       return;
     }
-    if (method === 'DELETE') {
-      handleRelaySettingsReset(res, deps);
-      return;
-    }
-    sendJson(res, 405, { error: '不支持的请求方法' });
+    if (await handleRelayProfilesRoute(req, res, path, deps)) return;
+    sendJson(res, 404, { error: '没有这个接口' });
     return;
   }
 
@@ -5931,6 +6100,7 @@ function sendError(res: ServerResponse, error: unknown): void {
     error instanceof RunBlockedError ||
     error instanceof ModelError ||
     error instanceof RelaySettingsError ||
+    error instanceof RelayProfileNotFoundError ||
     error instanceof UserError ||
     error instanceof QuotaExceededError ||
     error instanceof LookSetJobConflictError ||
@@ -5976,6 +6146,9 @@ export function createPreviewServer(provided: ServerDeps): Server {
     applyRelaySettings(deps.config, settings);
     deps = { ...deps, settings };
   }
+  if (deps.hosted && !deps.relayProfiles) {
+    deps = { ...deps, relayProfiles: new DbRelayProfileStore(deps.hosted.db) };
+  }
   if (deps.productImports === undefined) {
     deps = { ...deps, productImports: createDefaultProductImports(deps) };
   }
@@ -5990,6 +6163,8 @@ async function main(): Promise<void> {
   // .env 解析结果作为默认值；settings.local.json（预览页“模型设置”保存）覆盖它。
   const settings = new RelaySettingsStore(SETTINGS_FILE, { ...config.relay });
   applyRelaySettings(config, settings);
+  // 已保存的模型设置配置放独立文件，避免恢复 .env 时连带清掉。
+  const relayProfiles = new FileRelayProfileStore();
   const portRaw = process.env.M0_WEB_PORT?.trim();
   const port = portRaw ? Number(portRaw) : WEB_PORT;
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
@@ -6003,6 +6178,7 @@ async function main(): Promise<void> {
     models: new ModelStore(),
     wardrobe,
     settings,
+    relayProfiles,
   });
   // 端口被占用时给出可操作的中文提示，而不是直接抛 EADDRINUSE。
   server.on('error', (error: NodeJS.ErrnoException) => {

@@ -7,6 +7,7 @@ import { openDb } from './db.ts';
 import { DEFAULT_DAILY_AT, pruneExpiredRuns, startDailySchedule } from './retention.ts';
 import { markInterruptedRuns } from './run-store.ts';
 import { applyRelaySettings, DbRelaySettingsStore } from './settings.ts';
+import { DbRelayProfileStore } from './relay-profiles.ts';
 import { createUserWardrobeStore } from './user-data.ts';
 import { createPreviewServer, WEB_HOST } from './web.ts';
 import { pruneExpiredTemporaryWardrobe, WardrobeStoreRegistry } from './wardrobe-registry.ts';
@@ -77,6 +78,7 @@ async function main(): Promise<void> {
   // .env 解析结果作为默认值；管理员在网页“模型设置”保存的共享设置存数据库，覆盖默认值并立即生效。
   const settings = new DbRelaySettingsStore(db, { ...config.relay });
   applyRelaySettings(config, settings);
+  const relayProfiles = new DbRelayProfileStore(db);
   // Web 请求和每日清理必须共用同一份每用户衣柜快照，避免清理结果被后续保存写回。
   const wardrobeStores = new WardrobeStoreRegistry((userId) =>
     createUserWardrobeStore(db, hostedEnv.dataDir, userId),
@@ -85,6 +87,7 @@ async function main(): Promise<void> {
     config,
     assets,
     settings,
+    relayProfiles,
     wardrobeStores,
     hosted: {
       db,

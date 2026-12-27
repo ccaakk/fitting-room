@@ -776,7 +776,21 @@
         <button type="button" class="ghost" data-close="relay-settings-modal">关闭</button>
       </div>
       <form id="relay-settings-form">
-        <p class="hint" id="relay-settings-hint">保存在本机 <code>settings.local.json</code>，覆盖 <code>.env</code> 里的 <code>RELAY_*</code> 配置；保存后下一次试衣或生成姿势立即生效。Key 只存本机，已保存的 Key 不回显明文。</p>
+        <p class="hint" id="relay-settings-hint">当前生效配置保存在本机 <code>settings.local.json</code>，覆盖 <code>.env</code> 里的 <code>RELAY_*</code> 配置；保存后下一次试衣或生成姿势立即生效。已保存的多套配置放在 <code>relay-profiles.local.json</code>（含 Key，仅本机）。Key 不回显明文。</p>
+        <div class="relay-profiles">
+          <span class="relay-profiles-label">已保存配置</span>
+          <div class="relay-profiles-row">
+            <select id="relay-profile-select" aria-label="已保存配置"></select>
+            <button type="button" class="ghost small" id="relay-profile-load" disabled>读取</button>
+            <button type="button" class="ghost small danger" id="relay-profile-delete" disabled>删除</button>
+          </div>
+          <div class="relay-profiles-row">
+            <input id="relay-profile-name" maxlength="40" autocomplete="off" spellcheck="false" placeholder="配置名称，例如 官方中转" aria-label="配置名称" />
+            <button type="button" class="ghost small" id="relay-profile-save" disabled>保存为配置</button>
+          </div>
+          <span class="settings-field-hint" id="relay-profile-status" hidden></span>
+          <span class="settings-field-hint">读取只回填表单，点“保存”才生效；保存为配置会把当前表单连同 Key 存成一套配置，同名会覆盖。</span>
+        </div>
         <label>API Key
           <span class="key-field">
             <input id="relay-settings-key" type="password" autocomplete="off" spellcheck="false" placeholder="未配置" />

@@ -166,7 +166,7 @@ export function resolveRelayModelChoices(
   return choices;
 }
 
-function normalizeApiKey(raw: string): string {
+export function normalizeApiKey(raw: string): string {
   const key = raw.trim();
   if (key.length > API_KEY_MAX_LENGTH) {
     throw new RelaySettingsError(`API Key 不能超过 ${API_KEY_MAX_LENGTH} 个字符`);
@@ -191,7 +191,7 @@ function describeFile(file: string): string {
   return basename(file);
 }
 
-function writeJsonAtomic(path: string, value: unknown): void {
+export function writeJsonAtomic(path: string, value: unknown): void {
   mkdirSync(dirname(path), { recursive: true });
   const temp = `${path}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
   writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
