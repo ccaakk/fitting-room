@@ -256,6 +256,13 @@ const BASE_SLOT_FILES: Readonly<Record<string, string>> = {
   'shot-street-sprite': 'shot-street-sprite.png',
   'shot-cafe-sprite': 'shot-cafe-sprite.png',
   'shot-studio-sprite': 'shot-studio-sprite.png',
+  'shot-1-sprite-gif': 'shot-1-sprite.gif',
+  'shot-2-sprite-gif': 'shot-2-sprite.gif',
+  'shot-3-sprite-gif': 'shot-3-sprite.gif',
+  'shot-4-sprite-gif': 'shot-4-sprite.gif',
+  'shot-street-sprite-gif': 'shot-street-sprite.gif',
+  'shot-cafe-sprite-gif': 'shot-cafe-sprite.gif',
+  'shot-studio-sprite-gif': 'shot-studio-sprite.gif',
   card: 'card-v2.png',
   'card-plan': 'card-v3.png',
   'card-anim': 'card-anim.webp',
@@ -329,6 +336,18 @@ export function shotSpriteSlot(slot: ShotSlot): string {
 export function shotSlotOfSpriteSlot(slot: string): ShotSlot | undefined {
   if (!slot.endsWith('-sprite')) return undefined;
   const base = slot.slice(0, -'-sprite'.length);
+  return isShotSlot(base) ? base : undefined;
+}
+
+/** 某张多拍图的精灵动图（GIF 缓存）槽位名（如 shot-1 → shot-1-sprite-gif）。 */
+export function shotSpriteGifSlot(slot: ShotSlot): string {
+  return `${slot}-sprite-gif`;
+}
+
+/** 判断槽位是否是精灵图 GIF 缓存槽位，并返回它对应的多拍图槽位；不是则返回 undefined。 */
+export function shotSlotOfSpriteGifSlot(slot: string): ShotSlot | undefined {
+  if (!slot.endsWith('-sprite-gif')) return undefined;
+  const base = slot.slice(0, -'-sprite-gif'.length);
   return isShotSlot(base) ? base : undefined;
 }
 

@@ -7992,6 +7992,7 @@
         sprite: shot.sprite,
         spriteUrl: shot.spriteUrl,
         spriteDownloadUrl: shot.spriteDownloadUrl,
+        spriteGifDownloadUrl: shot.spriteGifDownloadUrl,
       })),
     ];
     for (const panel of panels) {
@@ -8035,10 +8036,10 @@
             regen.disabled = spriteActive || ootdBusy;
             regen.title = `重新调用 1 次图像模型生成灵动图${spriteCostText ? `（约 ${moneyFine(spriteCost)}）` : ''}`;
             regen.addEventListener('click', () => void requestOotdShotSprite(shotSlot));
-            const download = el('a', 'ootd-sprite-download', '下载');
-            download.href = panel.spriteDownloadUrl || panel.spriteUrl;
+            const download = el('a', 'ootd-sprite-download', '下载动图');
+            download.href = panel.spriteGifDownloadUrl || panel.spriteUrl;
             download.download = '';
-            download.title = '下载精灵图';
+            download.title = '下载 6 帧循环 GIF 动图';
             actions.append(toggleButton, regen, download);
             cell.append(media, actions);
             if (slotSpriteFailed && spriteJobForSlot?.error) {

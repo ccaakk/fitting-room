@@ -117,6 +117,46 @@ export async function normalizeOotdSprite(input: Buffer): Promise<NormalizedOotd
   return { png: resized.data, width: resized.info.width, height: resized.info.height };
 }
 
+export interface OotdSpriteGifOptions {
+  cols: number;
+  rows: number;
+  frameMs: number;
+}
+
+/**
+ * 把 3×2 精灵图切成等大的格子并按帧时长合成无限循环 GIF（下载用）。
+ * 各帧取固定 cellW × cellH（忽略右侧/底部不足一格的零头像素），保证 GIF 帧尺寸一致。
+ */
+export async function composeOotdSpriteGif(png: Buffer, options: OotdSpriteGifOptions): Promise<Buffer> {
+  const { cols, rows, frameMs } = options;
+  if (!Number.isInteger(cols) || cols < 1 || !Number.isInteger(rows) || rows < 1) {
+    throw new Error('精灵图行列数不合法');
+  }
+  if (cols * rows < 2) throw new Error('合成动图至少需要 2 帧');
+  if (!Number.isFinite(frameMs) || frameMs <= 0) throw new Error('帧时长不合法');
+  const meta = await sharp(png).metadata();
+  const width = meta.width ?? 0;
+  const height = meta.height ?? 0;
+  if (width < cols || height < rows) throw new Error(`精灵图尺寸过小（${width}×${height}），无法切格合成动图`);
+  const cellW = Math.floor(width / cols);
+  const cellH = Math.floor(height / rows);
+  const frames: Buffer[] = [];
+  for (let row = 0; row < rows; row += 1) {
+    for (let col = 0; col < cols; col += 1) {
+      frames.push(
+        await sharp(png)
+          .extract({ left: col * cellW, top: row * cellH, width: cellW, height: cellH })
+          .png()
+          .toBuffer(),
+      );
+    }
+  }
+  const delay = Math.max(1, Math.round(frameMs));
+  return sharp(frames, { join: { animated: true } })
+    .gif({ delay: frames.map(() => delay), loop: 0 })
+    .toBuffer();
+}
+
 function sha256Hex(value: Buffer | string): string {
   return createHash('sha256').update(value).digest('hex');
 }

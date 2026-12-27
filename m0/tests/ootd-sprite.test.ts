@@ -9,6 +9,7 @@ import type { OotdIdentityReference } from '../src/ootd.ts';
 import {
   buildOotdSpritePrompt,
   buildOotdSpriteRequest,
+  composeOotdSpriteGif,
   normalizeOotdSprite,
   OOTD_SPRITE_COLS,
   OOTD_SPRITE_FRAME_MS,
@@ -239,4 +240,39 @@ test('runOotdShotSprite records a failed run when the result is not a valid squa
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+test('composeOotdSpriteGif slices a 3x2 sprite sheet into a looping 6-frame GIF', async () => {
+  const colors = ['#ff0000', '#00ff00', '#0000ff', '#ffff00', '#00ffff', '#ff00ff'];
+  const rects = colors
+    .map((color, index) => {
+      const col = index % 3;
+      const row = Math.floor(index / 3);
+      return `<rect x="${col * 100}" y="${row * 100}" width="100" height="100" fill="${color}"/>`;
+    })
+    .join('');
+  const sprite = await sharp(
+    Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200">${rects}</svg>`),
+  )
+    .png()
+    .toBuffer();
+  const gif = await composeOotdSpriteGif(sprite, { cols: 3, rows: 2, frameMs: 220 });
+  assert.equal(gif.subarray(0, 6).toString('latin1'), 'GIF89a');
+  const meta = await sharp(gif, { animated: true }).metadata();
+  assert.equal(meta.format, 'gif');
+  assert.equal(meta.pages, 6);
+  assert.equal(meta.width, 100);
+  assert.equal(meta.pageHeight, 100);
+  assert.deepEqual(meta.delay, [220, 220, 220, 220, 220, 220]);
+  assert.equal(meta.loop, 0);
+  // 按行优先顺序切格：第 1 帧来自左上角红块，第 2 帧来自顶部中间绿块。
+  const first = await sharp(gif, { page: 0 }).raw().toBuffer();
+  assert.ok(first[0]! > 200 && first[1]! < 60 && first[2]! < 60);
+  const second = await sharp(gif, { page: 1 }).raw().toBuffer();
+  assert.ok(second[1]! > 200 && second[0]! < 60 && second[2]! < 60);
+
+  await assert.rejects(() => composeOotdSpriteGif(sprite, { cols: 0, rows: 2, frameMs: 220 }), /行列数/);
+  await assert.rejects(() => composeOotdSpriteGif(sprite, { cols: 1, rows: 1, frameMs: 220 }), /至少需要 2 帧/);
+  await assert.rejects(() => composeOotdSpriteGif(sprite, { cols: 3, rows: 2, frameMs: 0 }), /帧时长/);
+  const tiny = await image(2, 2, 'png');
+  await assert.rejects(() => composeOotdSpriteGif(tiny, { cols: 3, rows: 2, frameMs: 220 }), /尺寸过小|行列数/);
 });

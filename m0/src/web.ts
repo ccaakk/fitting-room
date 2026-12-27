@@ -203,7 +203,9 @@ import {
   OOTD_SCENE_IDS,
   shotSlotForPlan,
   shotSlotForScene,
+  shotSlotOfSpriteGifSlot,
   shotSlotOfSpriteSlot,
+  shotSpriteGifSlot,
   shotSpriteSlot,
   type CandidateGarment,
   type LookSet,
@@ -240,6 +242,7 @@ import { composeOotdAnimation } from './ootd-anim.ts';
 import { generateOotdPlan, type OotdPlanInput, type OotdPlanOutcome } from './ootd-plan.ts';
 import {
   assertOotdSpriteReady,
+  composeOotdSpriteGif,
   OOTD_SPRITE_FRAME_MS,
   ootdSpriteInputKey,
   runOotdShotSprite,
@@ -1720,6 +1723,8 @@ function mediaTypeFor(filePath: string): string {
       return 'image/png';
     case '.webp':
       return 'image/webp';
+    case '.gif':
+      return 'image/gif';
     case '.js':
       return 'text/javascript; charset=utf-8';
     case '.css':
@@ -3176,10 +3181,13 @@ function lookSetPayload(set: LookSet, store: LookSetStore, deps: ServerDeps): Re
         ? set.shotSprites?.[shot.slot]
         : undefined;
       const spriteSlot = shotSpriteSlot(shot.slot);
+      const spriteGifSlot = shotSpriteGifSlot(shot.slot);
       const spriteUrl = spriteMeta && store.hasSlot(set.id, spriteSlot)
         ? {
             spriteUrl: `/media/lookset/${set.id}/${spriteSlot}`,
             spriteDownloadUrl: `/media/lookset/${set.id}/${spriteSlot}?download=1`,
+            spriteGifUrl: `/media/lookset/${set.id}/${spriteGifSlot}`,
+            spriteGifDownloadUrl: `/media/lookset/${set.id}/${spriteGifSlot}?download=1`,
             sprite: {
               cols: spriteMeta.cols,
               rows: spriteMeta.rows,
@@ -3530,6 +3538,8 @@ function startOotdShotSpriteJob(
         const tempPath = `${spritePath}.tmp-${Math.random().toString(36).slice(2, 8)}`;
         writeFileSync(tempPath, outcome.png);
         renameSync(tempPath, spritePath);
+        // 精灵图已更新：清掉该槽位旧的 GIF 动图缓存，下次下载时按新图重新合成。
+        rmSync(store.slotPath(set.id, shotSpriteGifSlot(slot)), { force: true });
         const meta: OotdSpriteMeta = {
           inputKey: ootdSpriteInputKey(shotBytes, identity),
           cols: outcome.record.cols,
@@ -4011,6 +4021,48 @@ async function serveOotdShotSprite(
   sendFile(res, spritePath, {
     noStore: true,
     ...(download ? { downloadFilename: `ootd-${set.id}-${spriteSlot}.png` } : {}),
+  });
+}
+
+/** 某张多拍图精灵图的循环 GIF 动图：按需把精灵图切成 6 帧合成并缓存到独立槽位。 */
+async function serveOotdShotSpriteGif(
+  res: ServerResponse,
+  store: LookSetStore,
+  set: LookSet,
+  baseSlot: ShotSlot,
+  url: URL,
+): Promise<void> {
+  if (set.kind !== 'ootd') {
+    sendText(res, 404, '没有这个图片');
+    return;
+  }
+  const meta = set.shotSprites?.[baseSlot];
+  const spritePath = store.slotPath(set.id, shotSpriteSlot(baseSlot));
+  if (!meta || !existsSync(spritePath)) {
+    sendText(res, 404, '没有这个图片');
+    return;
+  }
+  const gifSlot = shotSpriteGifSlot(baseSlot);
+  const gifPath = store.slotPath(set.id, gifSlot);
+  if (!existsSync(gifPath)) {
+    try {
+      const gif = await composeOotdSpriteGif(readFileSync(spritePath), {
+        cols: meta.cols,
+        rows: meta.rows,
+        frameMs: meta.frameMs,
+      });
+      const tempPath = `${gifPath}.tmp-${Math.random().toString(36).slice(2, 8)}`;
+      writeFileSync(tempPath, gif);
+      renameSync(tempPath, gifPath);
+    } catch (error) {
+      sendText(res, 500, `合成灵动图动图失败：${describeError(error)}`);
+      return;
+    }
+  }
+  const download = url.searchParams.get('download') === '1';
+  sendFile(res, gifPath, {
+    noStore: true,
+    ...(download ? { downloadFilename: `ootd-${set.id}-${baseSlot}-sprite.gif` } : {}),
   });
 }
 
@@ -4789,6 +4841,11 @@ async function serveLookSetMedia(
   }
   if (isPrebuyCandidateId(slot) && set.kind !== 'prebuy') {
     sendText(res, 404, '没有这个图片');
+    return;
+  }
+  const spriteGifBase = shotSlotOfSpriteGifSlot(slot);
+  if (spriteGifBase) {
+    await serveOotdShotSpriteGif(res, store, set, spriteGifBase, url);
     return;
   }
   const spriteBase = shotSlotOfSpriteSlot(slot);

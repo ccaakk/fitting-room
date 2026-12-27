@@ -11,7 +11,9 @@ import {
   isShotSlot,
   lookSetSlotFile,
   PREBUY_CANDIDATE_IDS,
+  shotSlotOfSpriteGifSlot,
   shotSlotOfSpriteSlot,
+  shotSpriteGifSlot,
   shotSpriteSlot,
   type CandidateGarment,
   type OotdPlanSet,
@@ -392,7 +394,14 @@ test('lookset store maps per-shot sprite slots and only allows sprite slots for 
     assert.equal(isShotSlot(slot), true);
     assert.equal(isShotSlot(shotSpriteSlot(slot)), false);
     assert.equal(lookSetSlotFile(shotSpriteSlot(slot)), `${slot}-sprite.png`);
+    assert.equal(lookSetSlotFile(shotSpriteGifSlot(slot)), `${slot}-sprite.gif`);
+    assert.equal(shotSlotOfSpriteGifSlot(shotSpriteGifSlot(slot)), slot);
+    assert.equal(shotSlotOfSpriteSlot(shotSpriteGifSlot(slot)), undefined);
+    assert.equal(shotSlotOfSpriteGifSlot(shotSpriteSlot(slot)), undefined);
   }
+  assert.equal(shotSlotOfSpriteGifSlot('shot-5-sprite-gif'), undefined);
+  assert.equal(shotSlotOfSpriteGifSlot('shot-1-sprite-gif'), 'shot-1');
+  assert.equal(shotSlotOfSpriteGifSlot('shot-1'), undefined);
 });
 
 test('lookset store marks a stale sprite job failed without touching shots or keeping sprite meta', () => {

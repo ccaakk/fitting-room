@@ -3917,7 +3917,14 @@ test('hosted OOTD shot sprites are isolated per user, recorded as sprite runs an
       const n = spriteCounter;
       const now = `2026-12-26T02:0${n}:00.000Z`;
       const runId = `hosted-sprite-${n}`;
-      const png = await sharp({ create: { width: 120, height: 120, channels: 3, background: n === 1 ? '#aa0000' : '#0000aa' } })
+      const cellColors = ['#ff0000', '#00ff00', '#0000ff', '#ffff00', '#00ffff', '#ff00ff'];
+      const rects = cellColors
+        .map((_, index) => {
+          const color = cellColors[(index + (n === 1 ? 0 : 3)) % 6];
+          return `<rect x="${(index % 3) * 40}" y="${Math.floor(index / 3) * 60}" width="40" height="60" fill="${color}"/>`;
+        })
+        .join('');
+      const png = await sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120">${rects}</svg>`))
         .png()
         .toBuffer();
       const record: OotdSpriteRunRecord = {
@@ -3995,6 +4002,8 @@ test('hosted OOTD shot sprites are isolated per user, recorded as sprite runs an
     assert.equal(spriteDone.job.status, 'succeeded');
     const shotOne = spriteDone.shots.find((shot: any) => shot.slot === 'shot-1');
     assert.equal(shotOne.spriteUrl, `/media/lookset/${setId}/shot-1-sprite`);
+    assert.equal(shotOne.spriteGifUrl, `/media/lookset/${setId}/shot-1-sprite-gif`);
+    assert.equal(shotOne.spriteGifDownloadUrl, `/media/lookset/${setId}/shot-1-sprite-gif?download=1`);
     assert.equal(shotOne.sprite.generatedAt, '2026-12-26T02:01:00.000Z');
     assert.equal(spriteDone.shots.find((shot: any) => shot.slot === 'shot-2').spriteUrl, undefined);
     assert.equal(spriteCalls.length, 1);
@@ -4014,6 +4023,22 @@ test('hosted OOTD shot sprites are isolated per user, recorded as sprite runs an
     );
     assert.deepEqual(spriteBytes, readFileSync(spritePath));
     assert.equal((await call(ctx.port, 'GET', `/media/lookset/${setId}/shot-1-sprite`, { cookie: bobCookie })).status, 404);
+
+    // GIF 动图：按需合成并缓存到当前用户的搭配集目录；其他用户访问 404。
+    const ownGifRes = await fetch(`http://${WEB_HOST}:${ctx.port}/media/lookset/${setId}/shot-1-sprite-gif`, { headers: { Cookie: aliceCookie } });
+    assert.equal(ownGifRes.status, 200);
+    assert.equal(ownGifRes.headers.get('content-type'), 'image/gif');
+    const gifBytes = Buffer.from(await ownGifRes.arrayBuffer());
+    assert.equal(gifBytes.subarray(0, 6).toString('latin1'), 'GIF89a');
+    const gifMeta = await sharp(gifBytes, { animated: true }).metadata();
+    assert.equal(gifMeta.pages, 6);
+    assert.equal(gifMeta.width, 40, '120 / 3');
+    assert.equal(gifMeta.pageHeight, 60, '120 / 2');
+    const gifPath = join(ctx.dir, 'users', String(ctx.aliceId), 'sets', setId, 'shot-1-sprite.gif');
+    assert.ok(existsSync(gifPath));
+    assert.deepEqual(readFileSync(gifPath), gifBytes);
+    assert.equal(existsSync(join(ctx.dir, 'users', String(ctx.bobId), 'sets', setId, 'shot-1-sprite.gif')), false);
+    assert.equal((await call(ctx.port, 'GET', `/media/lookset/${setId}/shot-1-sprite-gif`, { cookie: bobCookie })).status, 404);
     assert.equal((await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie: bobCookie })).status, 404);
 
     // 入库为 sprite 记录，按用户隔离，并计入月度花费与派生费用。

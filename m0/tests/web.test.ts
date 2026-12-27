@@ -8232,6 +8232,20 @@ test('OOTD shot sprite is opt-in per shot, validates, serves and downloads, and 
   }
   const calls: SpriteCall[] = [];
   let attempt = 0;
+  const spriteCellColors = ['#ff0000', '#00ff00', '#0000ff', '#ffff00', '#00ffff', '#ff00ff'];
+  const stripedSpritePng = async (size: number, shift: number): Promise<Buffer> => {
+    const cellW = Math.floor(size / 3);
+    const cellH = Math.floor(size / 2);
+    const rects = Array.from({ length: 6 }, (_, index) => {
+      const col = index % 3;
+      const row = Math.floor(index / 3);
+      const color = spriteCellColors[(index + shift) % 6];
+      return `<rect x="${col * cellW}" y="${row * cellH}" width="${cellW}" height="${cellH}" fill="${color}"/>`;
+    }).join('');
+    return sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}">${rects}</svg>`))
+      .png()
+      .toBuffer();
+  };
   let mode: 'ok' | 'defer' | 'fail' = 'ok';
   let release: (() => void) | undefined;
   const writeSummary = (record: OotdSpriteRunRecord): void => {
@@ -8291,9 +8305,7 @@ test('OOTD shot sprite is opt-in per shot, validates, serves and downloads, and 
         writeSummary(failed);
         return { record: failed };
       }
-      const png = await sharp({ create: { width: 60 + n, height: 60 + n, channels: 3, background: n === 1 ? '#ff0000' : '#0000ff' } })
-        .png()
-        .toBuffer();
+      const png = await stripedSpritePng(60 + n, n);
       const record: OotdSpriteRunRecord = { ...baseRecord, width: 60 + n, height: 60 + n };
       writeSummary(record);
       return { record, png, width: 60 + n, height: 60 + n };
@@ -8344,6 +8356,8 @@ test('OOTD shot sprite is opt-in per shot, validates, serves and downloads, and 
     assert.equal(street.url, `/media/lookset/${created.id}/shot-street`);
     assert.equal(street.spriteUrl, `/media/lookset/${created.id}/shot-street-sprite`);
     assert.equal(street.spriteDownloadUrl, `/media/lookset/${created.id}/shot-street-sprite?download=1`);
+    assert.equal(street.spriteGifUrl, `/media/lookset/${created.id}/shot-street-sprite-gif`);
+    assert.equal(street.spriteGifDownloadUrl, `/media/lookset/${created.id}/shot-street-sprite-gif?download=1`);
     assert.deepEqual(street.sprite, {
       cols: 3,
       rows: 2,
@@ -8378,6 +8392,34 @@ test('OOTD shot sprite is opt-in per shot, validates, serves and downloads, and 
     assert.equal((await fetch(`${base}/media/lookset/${created.id}/shot-studio-sprite`)).status, 404);
     assert.equal((await fetch(`${base}/media/lookset/${created.id}/shot-cafe-sprite`)).status, 404);
 
+    // 精灵动图：按需从精灵图 PNG 合成 6 帧循环 GIF 并缓存；下载带 .gif 文件名；未生成的槽位 404。
+    const gifRes = await fetch(`${base}/media/lookset/${created.id}/shot-street-sprite-gif`);
+    assert.equal(gifRes.status, 200);
+    assert.equal(gifRes.headers.get('content-type'), 'image/gif');
+    assert.match(String(gifRes.headers.get('cache-control')), /no-store/);
+    assert.equal(gifRes.headers.get('content-disposition'), null);
+    const firstGif = Buffer.from(await gifRes.arrayBuffer());
+    assert.equal(firstGif.subarray(0, 6).toString('latin1'), 'GIF89a');
+    const firstGifMeta = await sharp(firstGif, { animated: true }).metadata();
+    assert.equal(firstGifMeta.format, 'gif');
+    assert.equal(firstGifMeta.pages, 6);
+    assert.equal(firstGifMeta.width, 20, '61 / 3 向下取整');
+    assert.equal(firstGifMeta.pageHeight, 30, '61 / 2 向下取整');
+    assert.deepEqual(firstGifMeta.delay, [220, 220, 220, 220, 220, 220]);
+    assert.equal(firstGifMeta.loop, 0);
+    const gifPath = join(dir, 'sets', created.id, 'shot-street-sprite.gif');
+    assert.ok(existsSync(gifPath));
+    assert.deepEqual(readFileSync(gifPath), firstGif);
+    const gifAgain = await fetch(`${base}/media/lookset/${created.id}/shot-street-sprite-gif`);
+    assert.deepEqual(Buffer.from(await gifAgain.arrayBuffer()), firstGif, '第二次请求直接命中缓存');
+    const gifDownload = await fetch(`${base}/media/lookset/${created.id}/shot-street-sprite-gif?download=1`);
+    assert.equal(gifDownload.status, 200);
+    assert.equal(gifDownload.headers.get('content-type'), 'image/gif');
+    assert.equal(gifDownload.headers.get('content-disposition'), `attachment; filename="ootd-${created.id}-shot-street-sprite.gif"`);
+    assert.deepEqual(Buffer.from(await gifDownload.arrayBuffer()), firstGif);
+    assert.equal((await fetch(`${base}/media/lookset/${created.id}/shot-studio-sprite-gif`)).status, 404);
+    assert.equal((await fetch(`${base}/media/lookset/${created.id}/shot-cafe-sprite-gif`)).status, 404);
+
     // 派生费用把精灵图计入源结果的 derivedCost，不改 shot 次数。
     const history = await jsonRequest(port, 'GET', '/api/history');
     assert.equal(history.status, 200);
@@ -8400,12 +8442,25 @@ test('OOTD shot sprite is opt-in per shot, validates, serves and downloads, and 
     assert.equal(regenerated.job.status, 'succeeded');
     const secondPng = readFileSync(spritePath);
     assert.ok(!secondPng.equals(firstPng));
-    assert.deepEqual(secondPng, await sharp({ create: { width: 62, height: 62, channels: 3, background: '#0000ff' } }).png().toBuffer());
+    const secondPngMeta = await sharp(secondPng).metadata();
+    assert.equal(secondPngMeta.format, 'png');
+    assert.equal(secondPngMeta.width, 62);
+    assert.equal(secondPngMeta.height, 62);
     const streetAgain = regenerated.shots.find((shot: any) => shot.slot === 'shot-street');
     assert.equal(streetAgain.spriteUrl, `/media/lookset/${created.id}/shot-street-sprite`);
     assert.equal(streetAgain.sprite.generatedAt, '2026-12-26T00:02:00.000Z');
     assert.equal(streetAgain.sprite.width, 62);
     assert.deepEqual(Buffer.from(await (await fetch(`${base}/media/lookset/${created.id}/shot-street-sprite`)).arrayBuffer()), secondPng);
+    assert.equal(existsSync(gifPath), false, '重新生成后旧 GIF 缓存被清除');
+    const secondGifRes = await fetch(`${base}/media/lookset/${created.id}/shot-street-sprite-gif`);
+    assert.equal(secondGifRes.status, 200);
+    const secondGif = Buffer.from(await secondGifRes.arrayBuffer());
+    assert.ok(!secondGif.equals(firstGif), '按新精灵图重新合成');
+    const secondGifMeta = await sharp(secondGif, { animated: true }).metadata();
+    assert.equal(secondGifMeta.pages, 6);
+    assert.equal(secondGifMeta.width, 20);
+    assert.equal(secondGifMeta.pageHeight, 31, '62 / 2 向下取整');
+    assert.deepEqual(readFileSync(gifPath), secondGif);
     assert.equal(calls.length, 2);
 
     // 失败：任务标 failed 并带错误，旧精灵图仍保留并可访问；累计尝试计入派生费用。
@@ -8421,6 +8476,10 @@ test('OOTD shot sprite is opt-in per shot, validates, serves and downloads, and 
     assert.equal(streetAfterFail.spriteUrl, `/media/lookset/${created.id}/shot-street-sprite`, '失败保留旧图');
     assert.equal(streetAfterFail.sprite.generatedAt, '2026-12-26T00:02:00.000Z');
     assert.deepEqual(readFileSync(spritePath), secondPng);
+    assert.deepEqual(readFileSync(gifPath), secondGif, '失败保留旧 GIF 缓存');
+    const gifAfterFail = await fetch(`${base}/media/lookset/${created.id}/shot-street-sprite-gif`);
+    assert.equal(gifAfterFail.status, 200);
+    assert.deepEqual(Buffer.from(await gifAfterFail.arrayBuffer()), secondGif);
     const historyAfterFail = await jsonRequest(port, 'GET', '/api/history');
     const derivedAfterFail = historyAfterFail.json.items.find((item: any) => item.runId === sourceRunId).derivedCost;
     assert.equal(derivedAfterFail.spriteAttempts, 3);
