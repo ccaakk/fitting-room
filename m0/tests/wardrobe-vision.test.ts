@@ -108,7 +108,8 @@ test('vision prompt lists every taxonomy subcategory id and asks for JSON with n
   assert.match(prompt, /JK \/ school-uniform cosplay, a maid costume/);
   assert.match(prompt, /jewelry \(earrings, necklace, bracelet, ring, brooch\)/);
   assert.match(prompt, /never omit visible jewelry or a visible wig/);
-  assert.match(prompt, /never add socks, stockings, tights, gloves, headwear, jewelry or any other piece that is not in the photo/);
+  assert.match(prompt, /never add socks, stockings, tights, leg accessories, gloves, headwear, jewelry or any other piece that is not in the photo/);
+  assert.match(prompt, /shoes or boots, leg accessories \(garter belts, garters, leg rings, thigh straps, ankle chains or anklets\), gloves/);
   assert.match(prompt, /the bbox must start above the top of the wig, headpiece or hair — never at the neck or shoulders/);
   assert.match(prompt, /Handheld props such as weapons, wands, staffs, brooms, plush toys or signs are not wearable/);
   assert.match(prompt, /A costume photo without a person \(on a hanger, on a mannequin or laid flat, subject type "garment"\) is also ONE costume item/);

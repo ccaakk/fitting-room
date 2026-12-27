@@ -534,9 +534,12 @@ test('costume garment prompt removes bare legs and keeps legwear only up to its 
   assert.match(bare, /do NOT draw any legs, bare skin, mannequin legs, tights, stockings or white\/pale leg shapes/);
   assert.match(bare, /Never turn pale, white, smooth or body-painted bare legs into white stockings, white leggings or white legs\./);
   assert.match(bare, /There is no legwear in this look — do not add any socks, stockings or tights\./);
-  assert.match(bare, /lower-body garments \(trousers, skirt or shorts\), shoes, headwear or headpiece/);
+  assert.match(bare, /lower-body garments \(trousers, skirt or shorts\), shoes, leg accessories \(garter belts, garters, leg rings, thigh straps, ankle chains or anklets, leg bands or ribbons\), headwear or headpiece/);
   assert.doesNotMatch(bare, /socks or stockings/);
-  assert.match(bare, /leave the leg area empty, with no leg-shaped surface of any colour/);
+  assert.match(bare, /leave the leg area empty of legs and skin, with no leg-shaped surface of any colour/);
+  // 腿上的饰品属于造型：裸腿也要保留，单独呈现，不画腿和皮肤。
+  assert.match(bare, /Keep any leg accessories worn in Image 1 \(garter belts, garters, leg rings, thigh straps, ankle chains or anklets, leg bands or ribbons\) as part of the look: show them on their own at the same position in the outfit, floating or laid flat, with no leg, skin or leg-shaped form inside or under them — they are accessories, not legs\./);
+  assert.match(bare, /only leg accessories, if the look has any, are shown in that area as standalone items with no leg or skin under them/);
 
   // 自带袜类：袜子/丝袜/连裤袜要保留到各自在腿上的高度（短袜/及膝袜/过膝袜/连裤袜），袜口外的裸腿不能画。
   const hosiery = buildGarmentPrompt('costume', '白色', undefined, 0, { legsBare: false });
@@ -544,7 +547,8 @@ test('costume garment prompt removes bare legs and keeps legwear only up to its 
   assert.match(hosiery, /ending at the same height on the leg as in Image 1 — ankle socks, crew socks, knee-high or over-knee socks, thigh-high stockings, or waist-high tights or pantyhose/);
   assert.match(hosiery, /do NOT draw the bare legs, knees, thighs or skin above, below or beyond it/);
   assert.match(hosiery, /do not lengthen short socks into tights or shorten tights into shorter socks/);
-  assert.match(hosiery, /socks or stockings/);
+  assert.match(hosiery, /Keep any leg accessories worn in Image 1 .* shown on their own with no leg or skin under them, even when they sit above knee-high or thigh-high legwear\./);
+  assert.match(hosiery, /socks or stockings, shoes, leg accessories/);
   assert.doesNotMatch(hosiery, /There is no legwear in this look/);
 
   // 缺省（旧任务/手动上传）：兜底要求裸腿不当衣物，只在明确是穿着袜类时保留袜类。
@@ -552,6 +556,7 @@ test('costume garment prompt removes bare legs and keeps legwear only up to its 
   assert.match(unknown, /bare legs are the person's body, not clothing — never reproduce bare legs or bare skin/);
   assert.match(unknown, /Keep socks, stockings or tights only when they are clearly worn legwear in Image 1/);
   assert.match(unknown, /ending where they end on the leg \(ankle, knee, over-knee or thigh\)/);
+  assert.match(unknown, /Keep any leg accessories worn in Image 1 .* shown on their own with no leg or skin under them\./);
 
   // 非整套造型不使用这套腿部规则。
   const ordinary = buildGarmentPrompt('dress', '白色', undefined, 0, { legsBare: true });

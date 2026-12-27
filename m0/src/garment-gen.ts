@@ -159,10 +159,12 @@ function buildBlueprintGarmentPrompt(
   ].join('\n');
 }
 
+const LEG_ACCESSORIES =
+  'leg accessories (garter belts, garters, leg rings, thigh straps, ankle chains or anklets, leg bands or ribbons)';
 const COSTUME_LOOK_PARTS =
-  'the upper-body garments, the lower-body garments (trousers, skirt or shorts), socks or stockings, shoes, headwear or headpiece, jewelry, scarf, tie, and the wig or hairstyle';
+  `the upper-body garments, the lower-body garments (trousers, skirt or shorts), socks or stockings, shoes, ${LEG_ACCESSORIES}, headwear or headpiece, jewelry, scarf, tie, and the wig or hairstyle`;
 const COSTUME_LOOK_PARTS_WITHOUT_LEGWEAR =
-  'the upper-body garments, the lower-body garments (trousers, skirt or shorts), shoes, headwear or headpiece, jewelry, scarf, tie, and the wig or hairstyle';
+  `the upper-body garments, the lower-body garments (trousers, skirt or shorts), shoes, ${LEG_ACCESSORIES}, headwear or headpiece, jewelry, scarf, tie, and the wig or hairstyle`;
 
 /**
  * 整套造型（戏服 / Cosplay）的整身单品图提示词。
@@ -184,10 +186,10 @@ function buildCostumeGarmentPrompt(
   // 腿部规则：裸腿是身体不是造型，不能画进参考图；袜子/丝袜/连裤袜才是要保留的衣物，
   // 且只保留到它在腿上的实际高度（短袜、及膝袜、过膝袜、连裤袜），袜口之外露出的皮肤不能画。
   const legsRule = legsBare === true
-    ? 'LEGS AND SKIN — HIGHEST PRIORITY: the person\'s legs in Image 1 are bare skin, not part of the outfit. Remove the legs together with the person\'s body: do NOT draw any legs, bare skin, mannequin legs, tights, stockings or white/pale leg shapes in the output. Never turn pale, white, smooth or body-painted bare legs into white stockings, white leggings or white legs. There is no legwear in this look — do not add any socks, stockings or tights.'
+    ? 'LEGS AND SKIN — HIGHEST PRIORITY: the person\'s legs in Image 1 are bare skin, not part of the outfit. Remove the legs together with the person\'s body: do NOT draw any legs, bare skin, mannequin legs, tights, stockings or white/pale leg shapes in the output. Never turn pale, white, smooth or body-painted bare legs into white stockings, white leggings or white legs. There is no legwear in this look — do not add any socks, stockings or tights. Keep any leg accessories worn in Image 1 (garter belts, garters, leg rings, thigh straps, ankle chains or anklets, leg bands or ribbons) as part of the look: show them on their own at the same position in the outfit, floating or laid flat, with no leg, skin or leg-shaped form inside or under them — they are accessories, not legs.'
     : legsBare === false
-      ? 'LEGS AND SKIN — HIGHEST PRIORITY: Image 1 shows legwear (socks, stockings or tights) as part of this look. Keep exactly the legwear that is visibly worn, ending at the same height on the leg as in Image 1 — ankle socks, crew socks, knee-high or over-knee socks, thigh-high stockings, or waist-high tights or pantyhose. Keep only the legwear itself: do NOT draw the bare legs, knees, thighs or skin above, below or beyond it (for knee-high or thigh-high legwear the bare leg above the top band must not appear). Never show a person, bare legs or skin, and do not lengthen short socks into tights or shorten tights into shorter socks.'
-      : 'LEGS AND SKIN — HIGHEST PRIORITY: bare legs are the person\'s body, not clothing — never reproduce bare legs or bare skin in the outfit photo. Keep socks, stockings or tights only when they are clearly worn legwear in Image 1 (a visible top band or edge, mesh or knit texture, or an opaque legwear surface distinct from the skin), ending where they end on the leg (ankle, knee, over-knee or thigh); if the legs are bare, remove them with the body and do not draw any legs, mannequin legs, tights, stockings or white leg shapes.';
+      ? 'LEGS AND SKIN — HIGHEST PRIORITY: Image 1 shows legwear (socks, stockings or tights) as part of this look. Keep exactly the legwear that is visibly worn, ending at the same height on the leg as in Image 1 — ankle socks, crew socks, knee-high or over-knee socks, thigh-high stockings, or waist-high tights or pantyhose. Keep only the legwear itself: do NOT draw the bare legs, knees, thighs or skin above, below or beyond it (for knee-high or thigh-high legwear the bare leg above the top band must not appear). Never show a person, bare legs or skin, and do not lengthen short socks into tights or shorten tights into shorter socks. Keep any leg accessories worn in Image 1 (garter belts, garters, leg rings, thigh straps, ankle chains or anklets, leg bands or ribbons) as part of the look, shown on their own with no leg or skin under them, even when they sit above knee-high or thigh-high legwear.'
+      : 'LEGS AND SKIN — HIGHEST PRIORITY: bare legs are the person\'s body, not clothing — never reproduce bare legs or bare skin in the outfit photo. Keep socks, stockings or tights only when they are clearly worn legwear in Image 1 (a visible top band or edge, mesh or knit texture, or an opaque legwear surface distinct from the skin), ending where they end on the leg (ankle, knee, over-knee or thigh); if the legs are bare, remove them with the body and do not draw any legs, mannequin legs, tights, stockings or white leg shapes. Keep any leg accessories worn in Image 1 (garter belts, garters, leg rings, thigh straps, ankle chains or anklets, leg bands or ribbons) as part of the look, shown on their own with no leg or skin under them.';
   return [
     `Extract the complete look from Image 1 and turn it into a clean standalone white-background full-body outfit photo of ${detail}.`,
     'Image 1 shows a complete coordinated look. Remove the person, face, hands, body and the background completely, but keep the whole look together as one outfit.',
@@ -195,7 +197,7 @@ function buildCostumeGarmentPrompt(
     'If the look has a wig or hairstyle, keep it as part of the outfit — do not remove it as hair.',
     legsRule,
     legsBare === true
-      ? 'Show the whole outfit from head to shoes — headwear or hair at the top and shoes at the bottom — laid out together in a flat-lay or on an invisible clothing form, in one full-length front view, centered, filling about 80% of the frame. Never draw a person, a mannequin body, mannequin legs or any skin; between the lower garment and the shoes leave the leg area empty, with no leg-shaped surface of any colour.'
+      ? 'Show the whole outfit from head to shoes — headwear or hair at the top and shoes at the bottom — laid out together in a flat-lay or on an invisible clothing form, in one full-length front view, centered, filling about 80% of the frame. Never draw a person, a mannequin body, mannequin legs or any skin; between the lower garment and the shoes leave the leg area empty of legs and skin, with no leg-shaped surface of any colour — only leg accessories, if the look has any, are shown in that area as standalone items with no leg or skin under them.'
       : 'Show the whole outfit from head to shoes — headwear or hair at the top and shoes at the bottom — laid out together or on an invisible clothing form, in one full-length front view, centered, filling about 80% of the frame. Never draw a person, a visible mannequin body, bare legs or skin.',
     'Keep the exact same color, pattern, print, fabric texture and design details as in Image 1. Do not redesign these design details.',
     ...detailBlock,
