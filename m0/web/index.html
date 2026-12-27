@@ -436,16 +436,16 @@
         <h2 id="photo-import-title">从照片导入</h2>
         <button type="button" class="ghost" data-close="photo-import-modal">关闭</button>
       </div>
-      <p class="hint">上传模特穿搭照或单件衣服照片，视觉模型只识别画面主体上的单品；识别出的每件单品都可以单独手动加入“我的衣柜”，缺品类或保存失败的可就地补选、重试。识别和单品图生成都在后台进行：可以关掉弹窗去做别的，再点“从照片导入”回到当前进度；点“完成”才会清空。</p>
+      <p class="hint">上传模特穿搭照或单件衣服照片，视觉模型只识别画面主体上的单品；识别出的每件单品都可以单独手动加入“我的衣柜”，缺品类或保存失败的可就地补选、重试。识别和单品图生成都在后台进行：可以关掉弹窗去做别的，再点“从照片导入”回到当前进度；识别结果出来后也可以直接点“换一张”重新选照片，点“完成”才会清空并关闭弹窗。</p>
       <details class="more-info">
         <summary>识别说明</summary>
         <p>视觉模型会先确认画面主体（画面里最主要的人物，或正在展示的单件衣物），背景里的路人、挂放的其他衣物和杂物不计入，被忽略的物品会在识别结果里提示。</p>
         <p>照片会发送给视觉模型服务识别，可能需要几十秒；照片本身不会存入衣柜。识别结果会一边返回一边显示，每件单品由你手动点击加入衣柜；单品图也只在你点“重新生成单品图”时逐件生成。生成单品图时仍然可以去点“填入姿势弹窗”生成动作，两者互不等待。中途失败时已加入的不会撤回。</p>
       </details>
       <div class="photo-import-source">
-        <label class="upload-btn">
+        <label class="upload-btn" id="photo-import-file-pick">
           <input type="file" id="photo-import-file" accept="image/jpeg,image/png,image/webp" hidden />
-          选择照片
+          <span id="photo-import-file-label">选择照片</span>
         </label>
         <button type="button" id="photo-import-parse" class="primary small" disabled>开始识别</button>
         <span id="photo-import-file-name" class="muted"></span>

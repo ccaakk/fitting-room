@@ -5426,6 +5426,8 @@
 
   const photoImportModal = $('photo-import-modal');
   const photoImportFile = $('photo-import-file');
+  const photoImportFilePick = $('photo-import-file-pick');
+  const photoImportFileLabel = $('photo-import-file-label');
   const photoImportParseBtn = $('photo-import-parse');
   const photoImportDoneBtn = $('photo-import-done');
   const photoImportPreview = $('photo-import-preview');
@@ -5464,6 +5466,7 @@
     newFileName: '',
     selecting: false,
     starting: false,
+    dismissing: false,
     composing: false,
     pendingRender: false,
   };
@@ -5579,21 +5582,34 @@
   function syncPhotoImportControls() {
     const job = state.photoImport;
     const parsing = job?.parse?.status === 'running';
+    const saving = Boolean(job?.candidates?.some(photoImportSaving));
+    const fileBusy = photoImportUi.selecting
+      || photoImportUi.starting
+      || photoImportUi.dismissing
+      || saving;
     photoImportParseBtn.disabled = Boolean(job)
       || photoImportUi.starting
       || photoImportUi.selecting
+      || photoImportUi.dismissing
       || !photoImportUi.newSource;
     photoImportParseBtn.textContent = parsing
       ? '识别中…'
       : photoImportUi.starting ? '正在开始…' : '开始识别';
     photoImportParseBtn.classList.toggle('is-loading', Boolean(parsing));
-    photoImportFile.disabled = Boolean(job) || photoImportUi.selecting || photoImportUi.starting;
-    photoImportDoneBtn.disabled = !job || job.candidates.some(photoImportSaving);
+    photoImportFile.disabled = fileBusy;
+    photoImportFilePick.classList.toggle('is-disabled', fileBusy);
+    photoImportFilePick.setAttribute('aria-disabled', String(fileBusy));
+    photoImportFileLabel.textContent = job ? '换一张' : '选择照片';
+    photoImportDoneBtn.disabled = !job
+      || photoImportUi.selecting
+      || photoImportUi.starting
+      || photoImportUi.dismissing
+      || saving;
     photoImportActionUse.disabled = !job
       || job.parse.status !== 'succeeded'
       || !job.parse.action
       || photoImportActionModel.options.length === 0;
-    // 关闭只隐藏弹窗，任何后台进行中都不拦着；真正清空由“完成”负责。
+    // 关闭只隐藏弹窗，任何后台进行中都不拦着；真正清空由“完成”或“换一张”负责。
     for (const button of photoImportModal.querySelectorAll('[data-close="photo-import-modal"]')) {
       button.disabled = false;
     }
@@ -6301,10 +6317,16 @@
     void openPhotoImportModal();
   });
 
-  photoImportFile.addEventListener('change', async () => {
-    if (state.photoImport || photoImportUi.selecting || photoImportUi.starting) return;
-    const file = photoImportFile.files && photoImportFile.files[0];
-    if (!file) return;
+  function confirmPhotoImportReplace(job) {
+    if (!job.active && job.candidates.length === 0) return true;
+    const message = job.active
+      ? '换一张会停止正在进行的识别或单品图生成，并清空这次导入尚未加入衣柜的结果；已加入衣柜的单品不会撤回。确定要换吗？'
+      : '换一张会清空这次照片导入的识别结果；已加入衣柜的单品不会撤回。确定要换吗？';
+    return window.confirm(message);
+  }
+
+  async function selectPhotoImportFile(file) {
+    if (state.photoImport || photoImportUi.selecting || photoImportUi.starting || photoImportUi.dismissing) return;
     showPhotoImportError('');
     setPhotoImportStatus('');
     photoImportUi.selecting = true;
@@ -6319,12 +6341,86 @@
     } catch (error) {
       photoImportUi.newSource = undefined;
       photoImportUi.newFileName = '';
-      photoImportFile.value = '';
       showPhotoImportError(error instanceof Error ? error.message : String(error));
     } finally {
       photoImportUi.selecting = false;
       renderPhotoImportSource();
       syncPhotoImportControls();
+    }
+  }
+
+  async function replacePhotoImportWithFile(file) {
+    const job = state.photoImport;
+    if (!job || photoImportUi.selecting || photoImportUi.starting || photoImportUi.dismissing) return;
+    if (job.candidates.some(photoImportSaving)) {
+      showPhotoImportError('有单品正在加入衣柜，等它完成后再换一张');
+      syncPhotoImportControls();
+      return;
+    }
+    showPhotoImportError('');
+    photoImportUi.selecting = true;
+    syncPhotoImportControls();
+    let source;
+    try {
+      source = await readImageForUpload(file, 1600);
+    } catch (error) {
+      photoImportUi.selecting = false;
+      showPhotoImportError(error instanceof Error ? error.message : String(error));
+      syncPhotoImportControls();
+      return;
+    }
+    const currentJob = state.photoImport;
+    if (!currentJob || currentJob.id !== job.id) {
+      photoImportUi.selecting = false;
+      syncPhotoImportControls();
+      await refreshPhotoImportJob();
+      return;
+    }
+    if (currentJob.candidates.some(photoImportSaving)) {
+      photoImportUi.selecting = false;
+      showPhotoImportError('有单品正在加入衣柜，等它完成后再换一张');
+      syncPhotoImportControls();
+      await refreshPhotoImportJob();
+      return;
+    }
+    if (!confirmPhotoImportReplace(currentJob)) {
+      photoImportUi.selecting = false;
+      syncPhotoImportControls();
+      return;
+    }
+    try {
+      await photoImportRequest(`/api/photo-import/tasks/${encodeURIComponent(job.id)}`, { method: 'DELETE' });
+    } catch (error) {
+      photoImportUi.selecting = false;
+      showPhotoImportError(error instanceof Error ? error.message : String(error));
+      syncPhotoImportControls();
+      await refreshPhotoImportJob();
+      return;
+    }
+    if (state.photoImport && state.photoImport.id !== job.id) {
+      // 删除在途时另一个标签页已建了新任务，不能把新任务清掉。
+      photoImportUi.selecting = false;
+      syncPhotoImportControls();
+      await refreshPhotoImportJob();
+      return;
+    }
+    applyPhotoImportJob(null);
+    photoImportUi.newSource = source;
+    photoImportUi.newFileName = file.name || '';
+    photoImportUi.selecting = false;
+    showPhotoImportError('');
+    setPhotoImportStatus('');
+    renderPhotoImportModalIfOpen();
+  }
+
+  photoImportFile.addEventListener('change', async () => {
+    const file = photoImportFile.files && photoImportFile.files[0];
+    photoImportFile.value = '';
+    if (!file) return;
+    if (state.photoImport) {
+      await replacePhotoImportWithFile(file);
+    } else {
+      await selectPhotoImportFile(file);
     }
   });
 
@@ -6395,17 +6491,23 @@
       closePhotoImportModal();
       return;
     }
+    if (photoImportUi.selecting || photoImportUi.starting || photoImportUi.dismissing) return;
     if (job.active && !window.confirm('识别或单品图生成还在进行，点“完成”会清空本次导入并放弃未完成内容。确定吗？')) {
       return;
     }
     showPhotoImportError('');
+    photoImportUi.dismissing = true;
+    syncPhotoImportControls();
     try {
       await photoImportRequest(`/api/photo-import/tasks/${encodeURIComponent(job.id)}`, { method: 'DELETE' });
-      applyPhotoImportJob(null);
+      if (!state.photoImport || state.photoImport.id === job.id) applyPhotoImportJob(null);
       closePhotoImportModal();
     } catch (error) {
       showPhotoImportError(error instanceof Error ? error.message : String(error));
       await refreshPhotoImportJob();
+    } finally {
+      photoImportUi.dismissing = false;
+      syncPhotoImportControls();
     }
   });
 
@@ -12022,7 +12124,7 @@
       intro: '把衣服收进来、管起来，再拿去试衣。',
       steps: [
         { title: '导入衣服', body: '点「导入衣服」，选好品类并上传正面图（必填，背面图和细节图可选）。同一款的不同颜色或图案可点「+ 添加配色 / 图案」加为多个配色，保存后进入「我的衣柜」。' },
-        { title: '从照片导入', body: '点「从照片导入」上传穿搭照或单件衣服照，识别出的单品会逐件列出，由你确认后再加入衣柜。' },
+        { title: '从照片导入', body: '点「从照片导入」上传穿搭照或单件衣服照，识别出的单品会逐件列出，由你确认后再加入衣柜；识别结果出来后也可以直接点「换一张」重新选照片。' },
         { title: '查找与整理', body: '用搜索框找品牌、型号、颜色或备注，用分类标签筛选；卡片上可以查看详情、编辑或删除；「批量管理」可以一次勾选多件删除。' },
         { title: '临时衣柜', body: '临时衣柜的衣服保留 7 天，到期自动清理；在衣服详情里点「存到我的衣柜」可提前转为永久。买前试搭加入的候选衣服也会先放在这里。' },
         { title: '拿去试衣', body: '切到「试衣」页，在 02「选择衣服」里点「我的衣柜」或「临时衣柜」挑选，再点「开始试衣」。' },

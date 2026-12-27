@@ -245,7 +245,7 @@ export class PhotoImportRegistry {
   start(ownerKey: string, request: PhotoImportStartRequest, runners: PhotoImportRunners): PhotoImportSnapshot {
     this.pruneOwner(ownerKey);
     if (this.currentJobs.has(ownerKey)) {
-      throw new PhotoImportJobError('已有一份照片导入进度，先点“完成”清空后再开始新的导入', 409);
+      throw new PhotoImportJobError('已有一份照片导入进度，先点“完成”或“换一张”清空后再开始新的导入', 409);
     }
     this.counter += 1;
     const timestamp = this.now();
