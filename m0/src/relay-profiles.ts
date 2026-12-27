@@ -25,7 +25,7 @@ export const RELAY_PROFILES_KEY = 'relay_profiles';
 export const RELAY_PROFILE_NAME_MAX_LENGTH = 40;
 export const RELAY_PROFILES_MAX_COUNT = 20;
 
-/** 表单级快照：空 baseUrl / 空 visionModel 表示保存后回退，缺省 version 表示自动。 */
+/** 表单级快照：空 baseUrl / visionBaseUrl / visionModel 表示保存后回退，缺省 version 表示自动。 */
 export interface RelayProfileInput {
   name: string;
   baseUrl: string;
@@ -34,6 +34,7 @@ export interface RelayProfileInput {
   version?: RelayVersion;
   models: RelayModelOption[];
   visionModel: string;
+  visionBaseUrl: string;
 }
 
 export interface RelayProfileRecord extends RelayProfileInput {
@@ -53,6 +54,7 @@ export interface RelayProfilePayload {
   version: RelayVersion | 'auto';
   models: RelayModelOption[];
   visionModel: string;
+  visionBaseUrl: string;
   keyConfigured: boolean;
   keyHint?: string;
   createdAt: string;
@@ -139,6 +141,12 @@ export function parseRelayProfileInput(root: unknown): RelayProfileInput {
     if (raw.visionModel.trim()) visionModel = normalizeRelayModel(raw.visionModel);
   }
 
+  let visionBaseUrl = '';
+  if (raw.visionBaseUrl !== undefined) {
+    if (typeof raw.visionBaseUrl !== 'string') throw new RelaySettingsError('视觉模型地址必须是文本');
+    if (raw.visionBaseUrl.trim()) visionBaseUrl = normalizeRelayBaseUrl(raw.visionBaseUrl, '视觉模型地址');
+  }
+
   const input: RelayProfileInput = {
     name,
     baseUrl,
@@ -146,6 +154,7 @@ export function parseRelayProfileInput(root: unknown): RelayProfileInput {
     protocol,
     models: normalizedModels.map((entry) => ({ ...entry })),
     visionModel,
+    visionBaseUrl,
   };
   if (version) input.version = version;
   return input;
@@ -172,6 +181,7 @@ function cloneProfileInput(input: RelayProfileInput): RelayProfileInput {
     protocol: input.protocol,
     models: input.models.map((entry) => ({ ...entry })),
     visionModel: input.visionModel,
+    visionBaseUrl: input.visionBaseUrl,
   };
   if (input.version) copy.version = input.version;
   return copy;
@@ -256,6 +266,7 @@ export function relayProfilePayload(record: RelayProfileRecord): RelayProfilePay
     version: record.version ?? 'auto',
     models: record.models.map((entry) => ({ ...entry })),
     visionModel: record.visionModel,
+    visionBaseUrl: record.visionBaseUrl,
     keyConfigured: Boolean(record.apiKey),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,

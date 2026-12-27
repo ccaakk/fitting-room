@@ -40,6 +40,7 @@ function sampleInput(overrides: Partial<RelayProfileInput> = {}): RelayProfileIn
     version: 'sunburst',
     models: [{ model: 'tt-image-3', protocol: 'gemini' }],
     visionModel: 'gemini-2.5-flash',
+    visionBaseUrl: 'https://vision.example',
     ...overrides,
   };
 }
@@ -60,6 +61,7 @@ test('parseRelayProfileInput normalizes fields and resolves a concrete model cat
     version: 'auto',
     models: ['banana-3'],
     visionModel: ' gemini-2.5-flash ',
+    visionBaseUrl: ' https://vision.example/v1beta/ ',
   });
   assert.deepEqual(input, {
     name: '备用',
@@ -71,6 +73,7 @@ test('parseRelayProfileInput normalizes fields and resolves a concrete model cat
       { model: 'banana-3', protocol: 'gemini' },
     ],
     visionModel: 'gemini-2.5-flash',
+    visionBaseUrl: 'https://vision.example',
   });
   assert.equal('version' in input, false);
 
@@ -85,6 +88,15 @@ test('parseRelayProfileInput normalizes fields and resolves a concrete model cat
   assert.throws(
     () => parseRelayProfileInput({ name: 'x', baseUrl: 'ftp://relay.example', model: 'tt-image-3', protocol: 'media' }),
     /http/,
+  );
+  assert.throws(
+    () => parseRelayProfileInput({
+      name: 'x',
+      model: 'tt-image-3',
+      protocol: 'media',
+      visionBaseUrl: 'ftp://vision.example',
+    }),
+    /视觉模型地址/,
   );
 });
 
@@ -149,6 +161,7 @@ test('relayProfilePayload never includes the API key', () => {
   assert.equal('apiKey' in payload, false);
   assert.equal(payload.keyConfigured, true);
   assert.equal(payload.keyHint, '尾号 7890');
+  assert.equal(payload.visionBaseUrl, 'https://vision.example');
   assert.equal(JSON.stringify(payload).includes('key-1234567890'), false);
 
   const short = addRelayProfile([], sampleInput({ name: '短 Key' }), 'short').profile;
@@ -181,6 +194,16 @@ test('FileRelayProfileStore persists independently from active relay settings', 
     assert.equal(existsSync(settingsFile), false);
     assert.equal(new FileRelayProfileStore(profileFile).load().length, 1);
     assert.equal(new FileRelayProfileStore(profileFile).load()[0]!.apiKey, 'profile-key-123456');
+
+    // 旧配置没有 visionBaseUrl 时按留空读取，回填后沿用当前中转地址。
+    const legacy = JSON.parse(JSON.stringify({ profiles })) as {
+      profiles: Array<Record<string, unknown>>;
+    };
+    delete legacy.profiles[0]!.visionBaseUrl;
+    writeFileSync(profileFile, JSON.stringify(legacy), 'utf8');
+    const legacyLoaded = store.load();
+    assert.equal(legacyLoaded[0]!.visionBaseUrl, '');
+    assert.equal(legacyLoaded[0]!.apiKey, 'profile-key-123456');
 
     store.save([]);
     assert.equal(existsSync(profileFile), false);

@@ -2733,6 +2733,8 @@ test('preview server persists relay settings and applies them to later tryons wi
     assert.equal(initial.status, 200);
     assert.equal(initial.json.relay.model, 'tt-image-2.5');
     assert.equal(initial.json.relay.baseUrl, 'https://relay.invalid');
+    // 未保存视觉地址时返回空串，不把图像中转地址写进来。
+    assert.equal(initial.json.relay.visionBaseUrl, '');
     assert.equal(initial.json.relay.overrideActive, false);
     assert.equal(initial.json.relay.versionOverride, false);
     assert.equal(initial.json.relay.protocol, 'media');
@@ -2749,10 +2751,14 @@ test('preview server persists relay settings and applies them to later tryons wi
       baseUrl: 'https://relay2.example/v1/',
       model: 'nano-banana-pro',
       version: 'auto',
+      visionModel: 'vision-a',
+      visionBaseUrl: 'https://vision-relay.example/v1beta/',
     });
     assert.equal(saved.status, 200);
     assert.equal(saved.json.relay.model, 'nano-banana-pro');
     assert.equal(saved.json.relay.baseUrl, 'https://relay2.example');
+    assert.equal(saved.json.relay.visionModel, 'vision-a');
+    assert.equal(saved.json.relay.visionBaseUrl, 'https://vision-relay.example');
     assert.equal(saved.json.relay.version, 'sunburst');
     assert.equal(saved.json.relay.keyConfigured, true);
     assert.equal(saved.json.relay.keyHint, '尾号 cdef');
@@ -2765,6 +2771,8 @@ test('preview server persists relay settings and applies them to later tryons wi
         apiKey: 'key-from-settings-abcdef',
         baseUrl: 'https://relay2.example',
         model: 'nano-banana-pro',
+        visionModel: 'vision-a',
+        visionBaseUrl: 'https://vision-relay.example',
       },
     });
 
@@ -2819,6 +2827,10 @@ test('preview server persists relay settings and applies them to later tryons wi
     for (const body of [
       { baseUrl: 'ftp://relay.example' },
       { baseUrl: 'https://relay.example/?x=1' },
+      { visionBaseUrl: 'ftp://vision.example' },
+      { visionBaseUrl: 'https://vision.example/?x=1' },
+      { visionBaseUrl: 42 },
+      { visionModel: 42 },
       { model: 'tt image' },
       { version: 'turbo' },
       { protocol: 'turbo' },
@@ -2862,6 +2874,21 @@ test('preview server persists relay settings and applies them to later tryons wi
     assert.equal('protocol' in JSON.parse(readFileSync(file, 'utf8')).relay, false);
     assert.equal(JSON.parse(readFileSync(file, 'utf8')).relay.model, 'tt-image-3');
 
+    // 空字符串移除视觉模型与视觉地址覆盖：接口返回空串，运行中的旧值被删除，视觉请求回退中转地址。
+    assert.equal(config.relay.visionModel, 'vision-a');
+    assert.equal(config.relay.visionBaseUrl, 'https://vision-relay.example');
+    const clearedVision = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      visionModel: '',
+      visionBaseUrl: '',
+    });
+    assert.equal(clearedVision.status, 200, JSON.stringify(clearedVision.json));
+    assert.equal(clearedVision.json.relay.visionModel, '');
+    assert.equal(clearedVision.json.relay.visionBaseUrl, '');
+    assert.equal('visionModel' in config.relay, false);
+    assert.equal('visionBaseUrl' in config.relay, false);
+    assert.equal('visionModel' in JSON.parse(readFileSync(file, 'utf8')).relay, false);
+    assert.equal('visionBaseUrl' in JSON.parse(readFileSync(file, 'utf8')).relay, false);
+
     // 新协议 openai-images 可保存为当前协议与模型条目协议。
     const openAiImages = await jsonRequest(port, 'PUT', '/api/settings/relay', {
       protocol: 'openai-images',
@@ -2902,6 +2929,7 @@ test('preview server persists relay settings and applies them to later tryons wi
     assert.equal(reset.status, 200);
     assert.equal(reset.json.relay.model, 'tt-image-2.5');
     assert.equal(reset.json.relay.baseUrl, 'https://relay.invalid');
+    assert.equal(reset.json.relay.visionBaseUrl, '');
     assert.equal(reset.json.relay.version, 'flare');
     assert.equal(reset.json.relay.protocol, 'media');
     assert.equal(reset.json.relay.keyConfigured, true);
@@ -2991,6 +3019,7 @@ test('preview server saves redacted relay profiles and applies them with their o
         { model: 'custom-a', protocol: 'openai-images' },
       ],
       visionModel: 'vision-a',
+      visionBaseUrl: 'https://vision-a.example/v1beta/',
       apiKey: profileAKey,
     });
     assert.equal(createdA.status, 201, JSON.stringify(createdA.json));
@@ -2998,6 +3027,7 @@ test('preview server saves redacted relay profiles and applies them with their o
     assert.match(profileA.id, /^rp_/);
     assert.equal(profileA.name, '主配置');
     assert.equal(profileA.baseUrl, 'https://profile-a.example');
+    assert.equal(profileA.visionBaseUrl, 'https://vision-a.example');
     assert.equal('apiKey' in profileA, false);
     assert.equal(profileA.keyConfigured, true);
     assert.equal(profileA.keyHint, '尾号 3456');
@@ -3012,9 +3042,11 @@ test('preview server saves redacted relay profiles and applies them with their o
       version: 'auto',
       models: [{ model: 'banana-3', protocol: 'gemini' }],
       visionModel: '',
+      visionBaseUrl: '',
     });
     assert.equal(createdB.status, 201, JSON.stringify(createdB.json));
     const profileB = createdB.json.profile;
+    assert.equal(profileB.visionBaseUrl, '');
     assert.equal(profileB.keyConfigured, true);
     assert.equal(profileB.keyHint, undefined);
     const storedProfiles = JSON.parse(readFileSync(profilesFile, 'utf8')) as {
@@ -3048,11 +3080,12 @@ test('preview server saves redacted relay profiles and applies them with their o
     const fetched = await jsonRequest(port, 'GET', `/api/settings/relay/profiles/${profileA.id}`);
     assert.equal(fetched.status, 200);
     assert.equal(fetched.json.profile.name, '主配置');
+    assert.equal(fetched.json.profile.visionBaseUrl, 'https://vision-a.example');
     assert.equal(JSON.stringify(fetched.json).includes(profileAKey), false);
     assert.deepEqual(config.relay, activeBeforeRead);
     assert.equal(existsSync(settingsFile), false);
 
-    // 提交回填后的表单并引用配置 Key：完整切换地址、模型、协议、版本、列表、视觉模型和 Key。
+    // 提交回填后的表单并引用配置 Key：完整切换地址、模型、协议、版本、列表、视觉模型/地址和 Key。
     const applied = await jsonRequest(port, 'PUT', '/api/settings/relay', {
       baseUrl: fetched.json.profile.baseUrl,
       model: fetched.json.profile.model,
@@ -3060,27 +3093,37 @@ test('preview server saves redacted relay profiles and applies them with their o
       version: fetched.json.profile.version,
       models: fetched.json.profile.models,
       visionModel: fetched.json.profile.visionModel,
+      visionBaseUrl: fetched.json.profile.visionBaseUrl,
       apiKeyFromProfileId: profileA.id,
     });
     assert.equal(applied.status, 200, JSON.stringify(applied.json));
     assert.equal(applied.json.relay.model, 'tt-image-3');
     assert.equal(applied.json.relay.baseUrl, 'https://profile-a.example');
+    assert.equal(applied.json.relay.visionBaseUrl, 'https://vision-a.example');
     assert.equal(applied.json.relay.protocol, 'gemini');
     assert.equal(applied.json.relay.version, 'flare');
     assert.equal(applied.json.relay.keyConfigured, true);
     assert.equal(applied.json.relay.keyHint, '尾号 3456');
     assert.equal(JSON.stringify(applied.json).includes(profileAKey), false);
     const activeAfterApply = JSON.parse(readFileSync(settingsFile, 'utf8')) as {
-      relay: { apiKey?: string; baseUrl?: string; models?: unknown[]; visionModel?: string };
+      relay: {
+        apiKey?: string;
+        baseUrl?: string;
+        models?: unknown[];
+        visionModel?: string;
+        visionBaseUrl?: string;
+      };
     };
     assert.equal(activeAfterApply.relay.apiKey, profileAKey);
     assert.equal(activeAfterApply.relay.baseUrl, 'https://profile-a.example');
     assert.equal(activeAfterApply.relay.visionModel, 'vision-a');
+    assert.equal(activeAfterApply.relay.visionBaseUrl, 'https://vision-a.example');
     assert.deepEqual(activeAfterApply.relay.models, [
       { model: 'tt-image-3', protocol: 'gemini' },
       { model: 'custom-a', protocol: 'openai-images' },
     ]);
     assert.equal(config.relay.apiKey, profileAKey);
+    assert.equal(config.relay.visionBaseUrl, 'https://vision-a.example');
 
     // 显式输入 Key 优先于配置里的 Key。
     const explicitKey = await jsonRequest(port, 'PUT', '/api/settings/relay', {
@@ -3111,12 +3154,14 @@ test('preview server saves redacted relay profiles and applies them with their o
       version: 'auto',
       models: [{ model: 'tt-image-2.5', protocol: 'media' }],
       visionModel: 'vision-b',
+      visionBaseUrl: 'https://vision-b.example/v1/',
       apiKeyFromProfileId: profileA.id,
     });
     assert.equal(updated.status, 200, JSON.stringify(updated.json));
     assert.equal(updated.json.profile.id, profileA.id);
     assert.equal(updated.json.profile.name, '主配置-更新');
     assert.equal(updated.json.profile.version, 'auto');
+    assert.equal(updated.json.profile.visionBaseUrl, 'https://vision-b.example');
     assert.equal(updated.json.profile.keyConfigured, true);
     assert.equal(updated.json.profile.keyHint, '尾号 3456');
     assert.equal(JSON.stringify(updated.json).includes(profileAKey), false);
@@ -3136,6 +3181,8 @@ test('preview server saves redacted relay profiles and applies them with their o
     const profilesBeforeReset = readFileSync(profilesFile, 'utf8');
     const reset = await jsonRequest(port, 'DELETE', '/api/settings/relay');
     assert.equal(reset.status, 200);
+    assert.equal(reset.json.relay.visionBaseUrl, '');
+    assert.equal('visionBaseUrl' in config.relay, false);
     assert.equal(existsSync(settingsFile), false);
     assert.equal(readFileSync(profilesFile, 'utf8'), profilesBeforeReset);
     const afterReset = await jsonRequest(port, 'GET', '/api/settings/relay/profiles');
@@ -3148,12 +3195,14 @@ test('preview server saves redacted relay profiles and applies them with their o
       version: updated.json.profile.version,
       models: updated.json.profile.models,
       visionModel: updated.json.profile.visionModel,
+      visionBaseUrl: updated.json.profile.visionBaseUrl,
       apiKeyFromProfileId: profileA.id,
     });
     assert.equal(reapplied.status, 200, JSON.stringify(reapplied.json));
     assert.equal(config.relay.apiKey, profileAKey);
     assert.equal(config.relay.model, 'tt-image-2.5');
     assert.equal(config.relay.protocol, 'media');
+    assert.equal(config.relay.visionBaseUrl, 'https://vision-b.example');
 
     await new Promise<void>((resolve) => server.close(() => resolve()));
 
@@ -3171,6 +3220,7 @@ test('preview server saves redacted relay profiles and applies them with their o
     assert.equal(restarted.status, 200);
     assert.deepEqual(restarted.json.profiles.map((item: { name: string }) => item.name), ['主配置-更新']);
     assert.equal(restarted.json.profiles[0].keyConfigured, true);
+    assert.equal(restarted.json.profiles[0].visionBaseUrl, 'https://vision-b.example');
     assert.equal(JSON.stringify(restarted.json).includes(profileAKey), false);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

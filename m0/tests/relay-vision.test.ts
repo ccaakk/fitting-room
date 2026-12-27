@@ -7,11 +7,13 @@ import {
   buildTextChatBody,
   buildVisionChatBody,
   extractChatContent,
+  resolveVisionBaseUrl,
+  runChatCompletion,
   runChatCompletionStream,
   sanitizeChatRequest,
 } from '../src/providers/relay-vision.ts';
 
-function streamConfig(baseUrl: string): AppConfig {
+function streamConfig(baseUrl: string, visionBaseUrl?: string): AppConfig {
   return {
     sampleModel: 'gpt-image-1',
     relay: {
@@ -22,6 +24,7 @@ function streamConfig(baseUrl: string): AppConfig {
       protocol: 'media',
       unitCostCny: 0.05,
       visionModel: 'gemini-2.5-flash',
+      ...(visionBaseUrl === undefined ? {} : { visionBaseUrl }),
     },
     dashscopeBaseUrl: 'https://dashscope.aliyuncs.com/api/v1',
     bailianModel: 'aitryon-plus',
@@ -34,7 +37,12 @@ function streamConfig(baseUrl: string): AppConfig {
 }
 
 async function withServer(
-  handler: (body: any, index: number, res: import('node:http').ServerResponse) => void,
+  handler: (
+    body: any,
+    index: number,
+    res: import('node:http').ServerResponse,
+    url: string,
+  ) => void,
   run: (baseUrl: string) => Promise<void>,
 ): Promise<void> {
   let count = 0;
@@ -45,7 +53,7 @@ async function withServer(
     });
     req.on('end', () => {
       count += 1;
-      handler(raw ? JSON.parse(raw) : {}, count, res);
+      handler(raw ? JSON.parse(raw) : {}, count, res, req.url ?? '');
     });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -64,6 +72,104 @@ function sseData(value: unknown): string {
 test('buildChatCompletionsUrl joins the relay root with /v1/chat/completions', () => {
   assert.equal(buildChatCompletionsUrl('https://api.lk888.ai'), 'https://api.lk888.ai/v1/chat/completions');
   assert.equal(buildChatCompletionsUrl('https://proxy.example/fitting/'), 'https://proxy.example/fitting/v1/chat/completions');
+});
+
+test('resolveVisionBaseUrl prefers visionBaseUrl and falls back to the image relay baseUrl', () => {
+  assert.equal(resolveVisionBaseUrl({ baseUrl: 'https://relay.example' }), 'https://relay.example');
+  assert.equal(resolveVisionBaseUrl({ baseUrl: 'https://relay.example', visionBaseUrl: '' }), 'https://relay.example');
+  assert.equal(
+    resolveVisionBaseUrl({ baseUrl: 'https://relay.example', visionBaseUrl: 'https://vision.example' }),
+    'https://vision.example',
+  );
+});
+
+test('runChatCompletion uses visionBaseUrl when set and falls back to baseUrl when blank', async () => {
+  const urls: string[] = [];
+  await withServer(
+    (_body, _index, res, url) => {
+      urls.push(url);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: '{"items":[]}' } }] }));
+    },
+    async (baseUrl) => {
+      const body = buildVisionChatBody({
+        model: 'gemini-2.5-flash',
+        prompt: 'p',
+        imageDataUrl: 'data:image/jpeg;base64,AA',
+      });
+
+      const fallback = await runChatCompletion(streamConfig(`${baseUrl}/image`), body);
+      assert.equal(fallback.status, 'succeeded');
+      assert.equal(urls.at(-1), '/image/v1/chat/completions');
+
+      const dedicated = await runChatCompletion(
+        streamConfig(`${baseUrl}/image`, `${baseUrl}/vision`),
+        body,
+      );
+      assert.equal(dedicated.status, 'succeeded');
+      assert.equal(urls.at(-1), '/vision/v1/chat/completions');
+
+      // 清除覆盖后立即回退到当前图像中转地址。
+      const config = streamConfig(`${baseUrl}/image`, `${baseUrl}/vision`);
+      config.relay.visionBaseUrl = undefined;
+      const cleared = await runChatCompletion(config, body);
+      assert.equal(cleared.status, 'succeeded');
+      assert.equal(urls.at(-1), '/image/v1/chat/completions');
+    },
+  );
+});
+
+test('runChatCompletionStream uses visionBaseUrl for streams and non-stream fallback', async () => {
+  const urls: string[] = [];
+  await withServer(
+    (body, _index, res, url) => {
+      urls.push(url);
+      if (url.startsWith('/reject') && body.stream) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'stream is not supported by this relay' } }));
+        return;
+      }
+      if (body.stream) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(
+          sseData({ choices: [{ delta: { content: '{"items":[]}' }, finish_reason: 'stop' }] })
+            + sseData('[DONE]'),
+        );
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: '{"items":[]}' } }] }));
+    },
+    async (baseUrl) => {
+      const body = buildVisionChatBody(
+        { model: 'm', prompt: 'p', imageDataUrl: 'data:image/jpeg;base64,AA' },
+        { stream: true, includeUsage: true },
+      );
+
+      const streamed = await runChatCompletionStream(
+        streamConfig(`${baseUrl}/image`, `${baseUrl}/vision`),
+        body,
+      );
+      assert.equal(streamed.status, 'succeeded');
+      assert.deepEqual(urls, ['/vision/v1/chat/completions']);
+
+      urls.length = 0;
+      const fallback = await runChatCompletionStream(
+        streamConfig(`${baseUrl}/reject-image`, `${baseUrl}/reject-vision`),
+        body,
+      );
+      assert.equal(fallback.status, 'succeeded');
+      assert.deepEqual(urls, [
+        '/reject-vision/v1/chat/completions',
+        '/reject-vision/v1/chat/completions',
+      ]);
+
+      urls.length = 0;
+      const blank = await runChatCompletionStream(streamConfig(`${baseUrl}/image`), body);
+      assert.equal(blank.status, 'succeeded');
+      assert.deepEqual(urls, ['/image/v1/chat/completions']);
+    },
+  );
 });
 
 test('buildTextChatBody sends a text-only message without image parts', () => {

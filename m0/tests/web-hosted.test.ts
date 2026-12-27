@@ -324,6 +324,7 @@ test('admin relay settings are shared with all users, persisted across restarts 
     const adminBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: adminCookie });
     assert.equal(adminBoot.status, 200);
     assert.equal(adminBoot.json.relay.baseUrl, 'https://relay.invalid');
+    assert.equal(adminBoot.json.relay.visionBaseUrl, '');
     assert.equal(adminBoot.json.relay.keyConfigured, true);
     assert.equal(adminBoot.json.relay.overrideActive, false);
     assert.equal(adminBoot.json.relay.versionOverride, false);
@@ -339,11 +340,19 @@ test('admin relay settings are shared with all users, persisted across restarts 
     const sharedKey = 'shared-secret-key-987654';
     const put = await call(ctx.port, 'PUT', '/api/settings/relay', {
       cookie: adminCookie,
-      body: { apiKey: sharedKey, baseUrl: 'https://shared.example/v1/', model: 'tt-image-3' },
+      body: {
+        apiKey: sharedKey,
+        baseUrl: 'https://shared.example/v1/',
+        model: 'tt-image-3',
+        visionModel: 'vision-shared',
+        visionBaseUrl: 'https://vision-shared.example/v1beta/',
+      },
     });
     assert.equal(put.status, 200, JSON.stringify(put.json));
     assert.equal(put.json.relay.model, 'tt-image-3');
     assert.equal(put.json.relay.baseUrl, 'https://shared.example');
+    assert.equal(put.json.relay.visionModel, 'vision-shared');
+    assert.equal(put.json.relay.visionBaseUrl, 'https://vision-shared.example');
     assert.equal(put.json.relay.keyConfigured, true);
     assert.equal(put.json.relay.keyHint, '尾号 7654');
     assert.equal(put.json.relay.overrideActive, true);
@@ -362,6 +371,9 @@ test('admin relay settings are shared with all users, persisted across restarts 
     const aliceBoot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
     assert.equal(aliceBoot.json.relay.model, 'tt-image-3');
     assert.equal('baseUrl' in aliceBoot.json.relay, false);
+    assert.equal('visionBaseUrl' in aliceBoot.json.relay, false);
+    assert.equal('visionModel' in aliceBoot.json.relay, false);
+    assert.equal(JSON.stringify(aliceBoot.json).includes('vision-shared.example'), false);
     assert.equal('keyConfigured' in aliceBoot.json.relay, false);
     assert.deepEqual(aliceBoot.json.relay.models, ['tt-image-2.5', 'tt-image-3', 'banana-3']);
     assert.equal(aliceBoot.json.relay.defaultModel, 'tt-image-3');
@@ -437,6 +449,9 @@ test('admin relay settings are shared with all users, persisted across restarts 
       { models: tooMany },
       { protocol: 'turbo' },
       { protocol: 42 },
+      { visionBaseUrl: 'ftp://vision.example' },
+      { visionBaseUrl: 42 },
+      { visionModel: 42 },
     ]) {
       const bad = await call(ctx.port, 'PUT', '/api/settings/relay', { cookie: adminCookie, body });
       assert.equal(bad.status, 400, JSON.stringify(body));
@@ -445,6 +460,7 @@ test('admin relay settings are shared with all users, persisted across restarts 
     assert.deepEqual(afterInvalid.json.relay.models, beforeInvalid.json.relay.models);
     assert.equal(afterInvalid.json.relay.model, 'gpt-image-1');
     assert.equal(afterInvalid.json.relay.protocol, 'gemini');
+    assert.equal(afterInvalid.json.relay.visionBaseUrl, 'https://vision-shared.example');
 
     // 重启后设置与自定义模型列表仍在（持久化在 SQLite）。
     await ctx.stop();
@@ -455,6 +471,8 @@ test('admin relay settings are shared with all users, persisted across restarts 
     const adminBoot2 = await call(restarted.port, 'GET', '/api/bootstrap', { cookie: adminCookie2 });
     assert.equal(adminBoot2.json.relay.model, 'gpt-image-1');
     assert.equal(adminBoot2.json.relay.baseUrl, 'https://shared.example');
+    assert.equal(adminBoot2.json.relay.visionBaseUrl, 'https://vision-shared.example');
+    assert.equal(adminBoot2.json.relay.visionModel, 'vision-shared');
     assert.equal(adminBoot2.json.relay.keyHint, '尾号 7654');
     assert.equal(adminBoot2.json.relay.overrideActive, true);
     assert.equal(adminBoot2.json.relay.protocol, 'gemini');
@@ -490,11 +508,21 @@ test('admin relay settings are shared with all users, persisted across restarts 
     assert.equal(aliceBoot3.json.relay.model, 'gpt-image-1');
     assert.deepEqual(aliceBoot3.json.relay.models, ['gpt-image-1', 'tt-image-2.5', 'tt-image-3', 'banana-3']);
 
+    // 清空视觉模型与视觉地址覆盖：接口返回空串，视觉请求回退图像中转地址。
+    const clearedVision = await call(restarted.port, 'PUT', '/api/settings/relay', {
+      cookie: adminCookie2,
+      body: { visionModel: '', visionBaseUrl: '' },
+    });
+    assert.equal(clearedVision.status, 200, JSON.stringify(clearedVision.json));
+    assert.equal(clearedVision.json.relay.visionModel, '');
+    assert.equal(clearedVision.json.relay.visionBaseUrl, '');
+
     // 恢复 .env 默认值。
     const reset = await call(restarted.port, 'DELETE', '/api/settings/relay', { cookie: adminCookie2 });
     assert.equal(reset.status, 200, JSON.stringify(reset.json));
     assert.equal(reset.json.relay.model, 'tt-image-2.5');
     assert.equal(reset.json.relay.baseUrl, 'https://relay.invalid');
+    assert.equal(reset.json.relay.visionBaseUrl, '');
     assert.equal(reset.json.relay.keyConfigured, true);
     assert.equal(reset.json.relay.overrideActive, false);
     assert.equal(reset.json.relay.protocol, 'media');
@@ -624,6 +652,7 @@ test('hosted relay profiles are admin-only, apply their own shared key and persi
         { model: 'banana-3', protocol: 'gemini' },
       ],
       visionModel: 'vision-hosted',
+      visionBaseUrl: 'https://vision-hosted-profile.example/v1/',
       apiKey: profileKey,
     };
 
@@ -642,6 +671,7 @@ test('hosted relay profiles are admin-only, apply their own shared key and persi
     const profile = created.json.profile;
     assert.equal(profile.name, '托管主配置');
     assert.equal(profile.baseUrl, 'https://hosted-profile.example');
+    assert.equal(profile.visionBaseUrl, 'https://vision-hosted-profile.example');
     assert.equal(profile.keyConfigured, true);
     assert.equal(profile.keyHint, '尾号 3456');
     assert.equal('apiKey' in profile, false);
@@ -656,6 +686,7 @@ test('hosted relay profiles are admin-only, apply their own shared key and persi
     const aliceBootJson = JSON.stringify(aliceBoot.json);
     assert.equal(aliceBootJson.includes(profileKey), false);
     assert.equal(aliceBootJson.includes('托管主配置'), false);
+    assert.equal(aliceBootJson.includes('vision-hosted-profile.example'), false);
     assert.equal('profiles' in aliceBoot.json, false);
 
     const applied = await call(ctx.port, 'PUT', '/api/settings/relay', {
@@ -667,12 +698,14 @@ test('hosted relay profiles are admin-only, apply their own shared key and persi
         version: profile.version,
         models: profile.models,
         visionModel: profile.visionModel,
+        visionBaseUrl: profile.visionBaseUrl,
         apiKeyFromProfileId: profile.id,
       },
     });
     assert.equal(applied.status, 200, JSON.stringify(applied.json));
     assert.equal(applied.json.relay.model, 'tt-image-3');
     assert.equal(applied.json.relay.baseUrl, 'https://hosted-profile.example');
+    assert.equal(applied.json.relay.visionBaseUrl, 'https://vision-hosted-profile.example');
     assert.equal(applied.json.relay.protocol, 'gemini');
     assert.equal(applied.json.relay.version, 'flare');
     assert.equal(applied.json.relay.keyHint, '尾号 3456');
@@ -693,6 +726,7 @@ test('hosted relay profiles are admin-only, apply their own shared key and persi
     // 恢复 .env 只清当前生效设置，不删除已保存配置。
     const reset = await call(ctx.port, 'DELETE', '/api/settings/relay', { cookie: adminCookie });
     assert.equal(reset.status, 200);
+    assert.equal(reset.json.relay.visionBaseUrl, '');
     const afterReset = await call(ctx.port, 'GET', '/api/settings/relay/profiles', { cookie: adminCookie });
     assert.equal(afterReset.status, 200);
     assert.deepEqual(afterReset.json.profiles.map((item: { name: string }) => item.name), ['托管主配置']);
@@ -706,6 +740,7 @@ test('hosted relay profiles are admin-only, apply their own shared key and persi
     assert.equal(persisted.status, 200);
     assert.deepEqual(persisted.json.profiles.map((item: { name: string }) => item.name), ['托管主配置']);
     assert.equal(persisted.json.profiles[0].keyConfigured, true);
+    assert.equal(persisted.json.profiles[0].visionBaseUrl, 'https://vision-hosted-profile.example');
     assert.equal(JSON.stringify(persisted.json).includes(profileKey), false);
 
     const reapplied = await call(restarted.port, 'PUT', '/api/settings/relay', {
@@ -717,16 +752,20 @@ test('hosted relay profiles are admin-only, apply their own shared key and persi
         version: persisted.json.profiles[0].version,
         models: persisted.json.profiles[0].models,
         visionModel: persisted.json.profiles[0].visionModel,
+        visionBaseUrl: persisted.json.profiles[0].visionBaseUrl,
         apiKeyFromProfileId: persisted.json.profiles[0].id,
       },
     });
     assert.equal(reapplied.status, 200, JSON.stringify(reapplied.json));
     assert.equal(reapplied.json.relay.keyHint, '尾号 3456');
+    assert.equal(reapplied.json.relay.visionBaseUrl, 'https://vision-hosted-profile.example');
     const adminBoot = await call(restarted.port, 'GET', '/api/bootstrap', { cookie: adminCookie2 });
     assert.equal(adminBoot.json.relay.keyHint, '尾号 3456');
     assert.equal(adminBoot.json.relay.baseUrl, 'https://hosted-profile.example');
+    assert.equal(adminBoot.json.relay.visionBaseUrl, 'https://vision-hosted-profile.example');
     const aliceBoot2 = await call(restarted.port, 'GET', '/api/bootstrap', { cookie: aliceCookie2 });
     assert.equal(JSON.stringify(aliceBoot2.json).includes(profileKey), false);
+    assert.equal(JSON.stringify(aliceBoot2.json).includes('vision-hosted-profile.example'), false);
     assert.equal(JSON.stringify(aliceBoot2.json).includes('托管主配置'), false);
   } finally {
     if (restarted) await restarted.close();

@@ -54,6 +54,8 @@ export interface RelaySettings {
   models?: RelayModelOption[];
   /** 照片解析用的视觉理解模型（OpenAI 兼容 /v1/chat/completions）；未设置时回退环境变量。 */
   visionModel?: string;
+  /** 视觉模型专用地址；未设置时沿用当前 baseUrl。 */
+  visionBaseUrl?: string;
 }
 
 /** 网页保存时的增量修改：undefined 表示保持不变。 */
@@ -72,23 +74,25 @@ export interface RelaySettingsPatch {
   models?: RelayModelOptionInput[];
   /** undefined = 保持；'' = 移除覆盖（回退环境变量）；其他 = 规范化后设置。 */
   visionModel?: string;
+  /** undefined = 保持；'' = 移除覆盖（视觉请求回退当前 baseUrl）；其他 = 规范化后设置。 */
+  visionBaseUrl?: string;
 }
 
 /** 中转根地址：只接受 http(s)，去掉尾部斜杠以及误粘的 /v1 及之后任何接口路径。 */
-export function normalizeRelayBaseUrl(raw: string): string {
+export function normalizeRelayBaseUrl(raw: string, label = '中转地址'): string {
   const trimmed = raw.trim();
-  if (!trimmed) throw new RelaySettingsError('中转地址不能为空');
+  if (!trimmed) throw new RelaySettingsError(`${label}不能为空`);
   let url: URL;
   try {
     url = new URL(trimmed);
   } catch {
-    throw new RelaySettingsError('中转地址不是合法 URL，例如 https://api.lk888.ai');
+    throw new RelaySettingsError(`${label}不是合法 URL，例如 https://api.lk888.ai`);
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    throw new RelaySettingsError('中转地址只支持 http:// 或 https://');
+    throw new RelaySettingsError(`${label}只支持 http:// 或 https://`);
   }
   if (url.search || url.hash) {
-    throw new RelaySettingsError('中转地址不要带查询参数或 #');
+    throw new RelaySettingsError(`${label}不要带查询参数或 #`);
   }
   let pathname = url.pathname.replace(/\/+$/, '');
   // /v1、/v1beta 及其后面都是具体接口路径（/v1/media/generate、/v1/images/generations、/v1beta/models/...:generateContent），只保留前面的根路径。
@@ -184,6 +188,10 @@ export function resolveRelayConfig(defaults: RelayConfig, override: RelaySetting
   const resolved: RelayConfig = { ...defaults, apiKey, baseUrl, model, version, protocol };
   const visionModel = override.visionModel || defaults.visionModel;
   if (visionModel) resolved.visionModel = visionModel;
+  else delete resolved.visionModel;
+  const visionBaseUrl = override.visionBaseUrl ?? defaults.visionBaseUrl;
+  if (visionBaseUrl) resolved.visionBaseUrl = visionBaseUrl;
+  else delete resolved.visionBaseUrl;
   return resolved;
 }
 
@@ -248,6 +256,12 @@ function parseOverride(label: string, parsed: unknown): RelaySettings {
     if (typeof raw.visionModel !== 'string') throw new RelaySettingsError(`${name} 里的 relay.visionModel 必须是文本`);
     if (raw.visionModel.trim()) override.visionModel = normalizeRelayModel(raw.visionModel);
   }
+  if (raw.visionBaseUrl !== undefined) {
+    if (typeof raw.visionBaseUrl !== 'string') {
+      throw new RelaySettingsError(`${name} 里的 relay.visionBaseUrl 必须是文本`);
+    }
+    if (raw.visionBaseUrl.trim()) override.visionBaseUrl = normalizeRelayBaseUrl(raw.visionBaseUrl, '视觉模型地址');
+  }
   if (raw.models !== undefined) {
     // 读取时宽松：手改文件/库里坏掉的列表直接忽略（回退默认列表），不让 bootstrap 因脏数据整体失败。
     try {
@@ -302,6 +316,14 @@ export function mergeRelaySettings(current: RelaySettings, patch: RelaySettingsP
     const visionModel = patch.visionModel.trim() ? normalizeRelayModel(patch.visionModel) : '';
     if (visionModel) next.visionModel = visionModel;
     else delete next.visionModel;
+  }
+
+  if (patch.visionBaseUrl !== undefined) {
+    const visionBaseUrl = patch.visionBaseUrl.trim()
+      ? normalizeRelayBaseUrl(patch.visionBaseUrl, '视觉模型地址')
+      : '';
+    if (visionBaseUrl) next.visionBaseUrl = visionBaseUrl;
+    else delete next.visionBaseUrl;
   }
 
   return next;
@@ -413,7 +435,16 @@ export class DbRelaySettingsStore implements RelaySettingsStoreLike {
   }
 }
 
+/** 用解析后的配置替换运行中的 relay 配置，并清掉已移除的可选覆盖字段。 */
+export function replaceRelayConfig(target: RelayConfig, next: RelayConfig): void {
+  const mutable = target as unknown as Record<string, unknown>;
+  for (const key of ['apiKey', 'visionModel', 'visionBaseUrl'] as const) {
+    if (next[key] === undefined) delete mutable[key];
+  }
+  Object.assign(target, next);
+}
+
 /** 原地更新 config.relay，让运行中的服务下一次请求立即使用新配置。 */
 export function applyRelaySettings(config: AppConfig, store: RelaySettingsStoreLike): void {
-  Object.assign(config.relay, store.effective());
+  replaceRelayConfig(config.relay, store.effective());
 }

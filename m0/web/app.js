@@ -9833,6 +9833,8 @@
       : 'auto';
     $('relay-settings-version').value = version;
     $('relay-settings-vision-model').value = typeof profile.visionModel === 'string' ? profile.visionModel : '';
+    $('relay-settings-vision-base-url').value =
+      typeof profile.visionBaseUrl === 'string' ? profile.visionBaseUrl : '';
   }
 
   async function loadSelectedRelayProfile() {
@@ -9905,6 +9907,7 @@
       version: $('relay-settings-version').value,
       models: cloneRelayModelEntries(relaySettingsModels),
       visionModel: $('relay-settings-vision-model').value.trim(),
+      visionBaseUrl: $('relay-settings-vision-base-url').value.trim(),
     };
     const apiKey = $('relay-settings-key').value.trim();
     if (apiKey) payload.apiKey = apiKey;
@@ -10050,6 +10053,7 @@
     renderRelayModelEditor(relay?.model);
     $('relay-settings-version').value = relay?.versionOverride ? relay.version : 'auto';
     $('relay-settings-vision-model').value = relay?.visionModel ?? '';
+    $('relay-settings-vision-base-url').value = relay?.visionBaseUrl ?? '';
     renderRelayProfiles('');
     showRelaySettingsError('');
     syncRelaySettingsButtons();
@@ -10150,6 +10154,8 @@
       version: $('relay-settings-version').value,
       // 留空表示移除视觉模型覆盖（回退 .env）；全站共享，仅管理员可改。
       visionModel: $('relay-settings-vision-model').value.trim(),
+      // 留空表示视觉请求沿用当前中转地址。
+      visionBaseUrl: $('relay-settings-vision-base-url').value.trim(),
     };
     // 只有改动过 AI 模型列表才提交 models，避免仅改其他字段时写入多余的覆盖。
     if (relayModelsChanged()) payload.models = relaySettingsModels;

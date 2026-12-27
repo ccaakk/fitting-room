@@ -49,6 +49,8 @@ export interface RelayConfig {
   unitCostCny: number;
   /** 照片解析用的视觉理解模型（OpenAI 兼容 /v1/chat/completions）；空表示功能关闭。 */
   visionModel?: string;
+  /** 视觉模型专用地址；未设置时沿用 baseUrl，设置后仅视觉请求使用。 */
+  visionBaseUrl?: string;
   /** 视觉解析单次预估费用（元），未设置时用默认值。 */
   visionUnitCostCny?: number;
   /** 生成后用视觉模型核对版型、必要时修补一次；默认开启，设为 false 关闭。 */

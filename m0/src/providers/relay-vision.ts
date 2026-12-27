@@ -1,9 +1,14 @@
-import type { AppConfig } from '../config.ts';
+import type { AppConfig, RelayConfig } from '../config.ts';
 import { asRecord, describeError, errorSnippet, requestJson } from '../http.ts';
 import type { ProviderRunResult } from '../types.ts';
 
 export function buildChatCompletionsUrl(baseUrl: string): string {
   return `${baseUrl.replace(/\/+$/, '')}/v1/chat/completions`;
+}
+
+/** 视觉请求优先用单独的 visionBaseUrl；未设置时沿用当前图像中转地址。 */
+export function resolveVisionBaseUrl(relay: Pick<RelayConfig, 'baseUrl' | 'visionBaseUrl'>): string {
+  return relay.visionBaseUrl || relay.baseUrl;
 }
 
 export interface VisionChatBodyInput {
@@ -142,7 +147,7 @@ export async function runChatCompletion(
   let response: Awaited<ReturnType<typeof requestJson>>;
   try {
     response = await requestJson(
-      buildChatCompletionsUrl(config.relay.baseUrl),
+      buildChatCompletionsUrl(resolveVisionBaseUrl(config.relay)),
       { method: 'POST', headers, body: JSON.stringify(body) },
       options.timeoutMs ?? Math.max(60_000, config.pollTimeoutMs),
     );
@@ -367,7 +372,7 @@ async function runStreamAttempt(
 
   let response: Response;
   try {
-    response = await fetch(buildChatCompletionsUrl(config.relay.baseUrl), {
+    response = await fetch(buildChatCompletionsUrl(resolveVisionBaseUrl(config.relay)), {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${config.relay.apiKey}`,

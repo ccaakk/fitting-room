@@ -138,6 +138,7 @@ import {
   applyRelaySettings,
   DbRelaySettingsStore,
   normalizeApiKey,
+  replaceRelayConfig,
   RelaySettingsError,
   RelaySettingsStore,
   resolveRelayModelChoices,
@@ -1471,6 +1472,8 @@ function relayPayload(deps: ServerDeps): Record<string, unknown> {
     overrideActive: Object.keys(override).length > 0,
     versionOverride: Boolean(override.version),
     visionModel: relay.visionModel ?? '',
+    // 只返回已保存的覆盖值；留空表示视觉请求沿用 baseUrl，不把回退地址写进来。
+    visionBaseUrl: relay.visionBaseUrl ?? '',
     visionConfigured: Boolean(relay.visionModel && relay.apiKey),
   };
 }
@@ -5059,6 +5062,10 @@ async function handleRelaySettingsSave(req: IncomingMessage, res: ServerResponse
     if (typeof root.visionModel !== 'string') throw new WebError('visionModel 必须是文本');
     patch.visionModel = root.visionModel;
   }
+  if (root.visionBaseUrl !== undefined) {
+    if (typeof root.visionBaseUrl !== 'string') throw new WebError('visionBaseUrl 必须是文本');
+    patch.visionBaseUrl = root.visionBaseUrl;
+  }
   if (root.models !== undefined) {
     if (!Array.isArray(root.models)) throw new WebError('models 必须是数组');
     for (const item of root.models) {
@@ -5085,7 +5092,7 @@ async function handleRelaySettingsSave(req: IncomingMessage, res: ServerResponse
 
   // 校验失败抛 RelaySettingsError，不会落盘。
   const next = store.update(patch);
-  Object.assign(deps.config.relay, next);
+  replaceRelayConfig(deps.config.relay, next);
   const body: Record<string, unknown> = { relay: relayPayload(deps) };
   // 托管模式下花费是按用户记的，这里不返回全局账本；本地模式保持原样。
   if (!deps.hosted) body.budget = budgetSnapshot();
@@ -5125,7 +5132,7 @@ async function handleMyModelSave(
 /** 删除中转设置覆盖，恢复 .env 里的中转配置。 */
 function handleRelaySettingsReset(res: ServerResponse, deps: ServerDeps): void {
   const store = requireSettings(deps);
-  Object.assign(deps.config.relay, store.clear());
+  replaceRelayConfig(deps.config.relay, store.clear());
   const body: Record<string, unknown> = { relay: relayPayload(deps) };
   if (!deps.hosted) body.budget = budgetSnapshot();
   sendJson(res, 200, body);
