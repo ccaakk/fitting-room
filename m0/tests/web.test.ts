@@ -5051,6 +5051,8 @@ test('OOTD creates a draft, plans four shots, renders the selected subset and se
     assert.deepEqual(done.shots.map((shot: any) => shot.status), ['succeeded', 'succeeded', 'succeeded']);
     assert.equal(done.cardUrl, `/media/lookset/${setId}/card`);
     assert.equal(done.cardDownloadUrl, `/media/lookset/${setId}/card?download=1`);
+    assert.equal(done.cardAnimUrl, `/media/lookset/${setId}/card-anim`);
+    assert.equal(done.cardAnimDownloadUrl, `/media/lookset/${setId}/card-anim?download=1`);
     assert.equal(done.costs.shotCny, 0.05);
 
     const lockedPlan = await jsonRequest(port, 'POST', `/api/looksets/${setId}/plan`);
@@ -5105,6 +5107,25 @@ test('OOTD creates a draft, plans four shots, renders the selected subset and se
     assert.equal(download.headers.get('content-disposition'), `attachment; filename="ootd-${setId}.png"`);
     assert.match(String(download.headers.get('cache-control')), /no-store/);
     assert.deepEqual(Buffer.from(await download.arrayBuffer()), cardOriginalBytes);
+
+    const anim = await fetch(`${base}/media/lookset/${setId}/card-anim`);
+    assert.equal(anim.status, 200);
+    assert.equal(anim.headers.get('content-type'), 'image/webp');
+    assert.match(String(anim.headers.get('cache-control')), /no-store/);
+    assert.equal(anim.headers.get('content-disposition'), null);
+    const animBytes = Buffer.from(await anim.arrayBuffer());
+    const animMeta = await sharp(animBytes, { animated: true }).metadata();
+    assert.equal(animMeta.format, 'webp');
+    assert.equal(animMeta.pageHeight, 810);
+    assert.equal(animMeta.pages, 16, '原图 + 3 张多拍，每张停顿帧 + 3 个过渡帧');
+    assert.ok(existsSync(join(dir, 'sets', setId, 'card-anim.webp')));
+    assert.deepEqual(readFileSync(join(dir, 'sets', setId, 'card-anim.webp')), animBytes);
+    const animDownload = await fetch(`${base}/media/lookset/${setId}/card-anim?download=1`);
+    assert.equal(animDownload.status, 200);
+    assert.equal(animDownload.headers.get('content-type'), 'image/webp');
+    assert.equal(animDownload.headers.get('content-disposition'), `attachment; filename="ootd-${setId}.webp"`);
+    assert.match(String(animDownload.headers.get('cache-control')), /no-store/);
+    assert.deepEqual(Buffer.from(await animDownload.arrayBuffer()), animBytes);
 
     const cardThumb = await fetch(`${base}/media/lookset/${setId}/card?w=640`);
     assert.equal(cardThumb.status, 200);
@@ -5191,7 +5212,9 @@ test('OOTD retry only regenerates failed selected shots and refuses a partial ca
     assert.deepEqual(failed.shots.map((shot: any) => shot.status), ['succeeded', 'failed', 'succeeded']);
     assert.match(failed.shots[1].error, /第二张生成失败/);
     assert.equal(failed.cardUrl, undefined);
+    assert.equal(failed.cardAnimUrl, undefined);
     assert.equal((await fetch(`${base}/media/lookset/${setId}/card`)).status, 409);
+    assert.equal((await fetch(`${base}/media/lookset/${setId}/card-anim`)).status, 409);
 
     failSecond = false;
     const retried = await jsonRequest(port, 'POST', `/api/looksets/${setId}/retry`);
@@ -5202,6 +5225,8 @@ test('OOTD retry only regenerates failed selected shots and refuses a partial ca
     assert.deepEqual(done.shots.map((shot: any) => shot.status), ['succeeded', 'succeeded', 'succeeded']);
     assert.equal((await fetch(`${base}/media/lookset/${setId}/card`)).status, 200);
     assert.ok(existsSync(join(dir, 'sets', setId, 'card-v3.png')));
+    assert.equal((await fetch(`${base}/media/lookset/${setId}/card-anim`)).status, 200);
+    assert.ok(existsSync(join(dir, 'sets', setId, 'card-anim.webp')));
 
     // 全部成功后再重试是空操作，不再调用厂商。
     const noop = await jsonRequest(port, 'POST', `/api/looksets/${setId}/retry`);
@@ -5361,6 +5386,7 @@ test('legacy OOTD sets keep the old fixed-scene flow, card cache and retry', asy
     assert.equal(got.json.set.mode, 'legacy');
     assert.deepEqual(got.json.set.shots.map((shot: any) => shot.title), ['街头漫步', '咖啡馆', '棚拍']);
     assert.equal(got.json.set.cardUrl, undefined);
+    assert.equal(got.json.set.cardAnimUrl, undefined);
     assert.equal((await jsonRequest(port, 'POST', `/api/looksets/${created.id}/plan`)).status, 400);
     assert.equal(
       (await jsonRequest(port, 'POST', `/api/looksets/${created.id}/render`, { planIds: ['plan-1', 'plan-2'] })).status,
@@ -5395,6 +5421,17 @@ test('legacy OOTD sets keep the old fixed-scene flow, card cache and retry', asy
     assert.equal(legacyDownload.status, 200);
     assert.match(String(legacyDownload.headers.get('content-disposition')), /^attachment/);
     assert.deepEqual(Buffer.from(await legacyDownload.arrayBuffer()), cardOriginalBytes);
+    assert.equal(done.cardAnimUrl, `/media/lookset/${created.id}/card-anim`);
+    const legacyAnim = await fetch(`${base}/media/lookset/${created.id}/card-anim`);
+    assert.equal(legacyAnim.status, 200);
+    assert.equal(legacyAnim.headers.get('content-type'), 'image/webp');
+    const legacyAnimMeta = await sharp(Buffer.from(await legacyAnim.arrayBuffer()), { animated: true }).metadata();
+    assert.equal(legacyAnimMeta.format, 'webp');
+    assert.equal(legacyAnimMeta.pages, 16);
+    assert.ok(existsSync(join(dir, 'sets', created.id, 'card-anim.webp')));
+    const legacyAnimDownload = await fetch(`${base}/media/lookset/${created.id}/card-anim?download=1`);
+    assert.equal(legacyAnimDownload.status, 200);
+    assert.equal(legacyAnimDownload.headers.get('content-disposition'), `attachment; filename="ootd-${created.id}.webp"`);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });

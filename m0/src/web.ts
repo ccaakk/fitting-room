@@ -219,6 +219,7 @@ import {
   type ProposalGenerationOutcome,
 } from './prebuy.ts';
 import { composeOotdCard, composeOotdPlanCard } from './ootd-card.ts';
+import { composeOotdAnimation } from './ootd-anim.ts';
 import { generateOotdPlan, type OotdPlanInput, type OotdPlanOutcome } from './ootd-plan.ts';
 import {
   assertOotdReady,
@@ -3161,6 +3162,8 @@ function lookSetPayload(set: LookSet, store: LookSetStore, deps: ServerDeps): Re
         ? {
             cardUrl: `/media/lookset/${set.id}/card`,
             cardDownloadUrl: `/media/lookset/${set.id}/card?download=1`,
+            cardAnimUrl: `/media/lookset/${set.id}/card-anim`,
+            cardAnimDownloadUrl: `/media/lookset/${set.id}/card-anim?download=1`,
           }
         : {}),
     };
@@ -3660,6 +3663,50 @@ function handleLookSetGet(res: ServerResponse, setId: string, deps: ServerDeps):
 /** 画册默认展示缩略图宽度（与页面内联预览一致）；灯箱会显式请求 1024。 */
 const OOTD_CARD_DEFAULT_WIDTH = 640;
 
+type OotdCardSlides =
+  | { ok: true; source: Buffer; shots: Array<{ buffer: Buffer; label: string }>; cardKey?: string }
+  | { ok: false; status: number; message: string };
+
+/** 静态画册与动态画册共用：校验图片完整、取出原图与各张多拍图（带标签）、计算新方案的缓存签名。 */
+function collectOotdCardSlides(store: LookSetStore, set: OotdSet): OotdCardSlides {
+  if (!store.hasSlot(set.id, 'source')) {
+    return { ok: false, status: 409, message: '原图缺失，暂时不能合成画册' };
+  }
+  const source = readFileSync(store.slotPath(set.id, 'source'));
+
+  if (isOotdPlanSet(set)) {
+    if (set.shots.length < OOTD_MIN_SHOTS) {
+      return { ok: false, status: 409, message: '还没有选择拍摄方案' };
+    }
+    const shots: Array<{ buffer: Buffer; label: string }> = [];
+    const keyParts: string[] = [set.planBatchId ?? ''];
+    for (const shot of set.shots) {
+      const plan = set.proposals.find((item) => item.id === shot.planId);
+      if (!plan || shot.status !== 'succeeded' || !store.hasSlot(set.id, shot.slot)) {
+        return { ok: false, status: 409, message: '还有多拍图片没有生成，暂时不能合成画册' };
+      }
+      shots.push({ buffer: readFileSync(store.slotPath(set.id, shot.slot)), label: plan.labelEn });
+      keyParts.push(`${shot.planId}:${shot.slot}:${shot.runId ?? ''}:${plan.labelEn}`);
+    }
+    return { ok: true, source, shots, cardKey: keyParts.join('|') };
+  }
+
+  const shots: Array<{ buffer: Buffer; label: string }> = [];
+  for (const sceneId of OOTD_SCENE_IDS) {
+    const slot = shotSlotForScene(sceneId);
+    const shot = set.shots.find((item) => item.sceneId === sceneId);
+    if (!shot || shot.status !== 'succeeded' || !store.hasSlot(set.id, slot)) {
+      return { ok: false, status: 409, message: '还有多拍图片没有生成，暂时不能合成画册' };
+    }
+    const scene = OOTD_SCENES.find((item) => item.id === sceneId);
+    shots.push({
+      buffer: readFileSync(store.slotPath(set.id, slot)),
+      label: scene?.labelEn ?? sceneId.toUpperCase(),
+    });
+  }
+  return { ok: true, source, shots };
+}
+
 /** 画册按需合成并缓存；旧数据用旧四格模板，新数据按选中方案动态排版。 */
 async function serveOotdCard(
   res: ServerResponse,
@@ -3671,36 +3718,19 @@ async function serveOotdCard(
     sendText(res, 404, '没有这个图片');
     return;
   }
-  if (!store.hasSlot(set.id, 'source')) {
-    sendText(res, 409, '原图缺失，暂时不能合成画册');
+  const download = url.searchParams.get('download') === '1';
+  const collected = collectOotdCardSlides(store, set);
+  if (!collected.ok) {
+    sendText(res, collected.status, collected.message);
     return;
   }
-  const download = url.searchParams.get('download') === '1';
 
   if (isOotdPlanSet(set)) {
-    if (set.shots.length < OOTD_MIN_SHOTS) {
-      sendText(res, 409, '还没有选择拍摄方案');
-      return;
-    }
-    const selected: Array<{ buffer: Buffer; label: string }> = [];
-    const keyParts: string[] = [set.planBatchId ?? ''];
-    for (const shot of set.shots) {
-      const plan = set.proposals.find((item) => item.id === shot.planId);
-      if (!plan || shot.status !== 'succeeded' || !store.hasSlot(set.id, shot.slot)) {
-        sendText(res, 409, '还有多拍图片没有生成，暂时不能合成画册');
-        return;
-      }
-      selected.push({ buffer: readFileSync(store.slotPath(set.id, shot.slot)), label: plan.labelEn });
-      keyParts.push(`${shot.planId}:${shot.slot}:${shot.runId ?? ''}:${plan.labelEn}`);
-    }
-    const cardKey = keyParts.join('|');
+    const cardKey = collected.cardKey!;
     const cardPath = store.slotPath(set.id, 'card-plan');
     if (!existsSync(cardPath) || set.cardKey !== cardKey) {
       try {
-        const png = await composeOotdPlanCard({
-          source: readFileSync(store.slotPath(set.id, 'source')),
-          shots: selected,
-        });
+        const png = await composeOotdPlanCard({ source: collected.source, shots: collected.shots });
         const tempPath = `${cardPath}.tmp-${Math.random().toString(36).slice(2, 8)}`;
         writeFileSync(tempPath, png);
         renameSync(tempPath, cardPath);
@@ -3721,20 +3751,14 @@ async function serveOotdCard(
     return;
   }
 
-  const shots = {} as Record<OotdSceneId, Buffer>;
-  for (const sceneId of OOTD_SCENE_IDS) {
-    const slot = shotSlotForScene(sceneId);
-    const shot = set.shots.find((item) => item.sceneId === sceneId);
-    if (!shot || shot.status !== 'succeeded' || !store.hasSlot(set.id, slot)) {
-      sendText(res, 409, '还有多拍图片没有生成，暂时不能合成画册');
-      return;
-    }
-    shots[sceneId] = readFileSync(store.slotPath(set.id, slot));
-  }
+  const [street, cafe, studio] = collected.shots;
   const cardPath = store.slotPath(set.id, 'card');
   if (!existsSync(cardPath)) {
     try {
-      const png = await composeOotdCard({ source: readFileSync(store.slotPath(set.id, 'source')), shots });
+      const png = await composeOotdCard({
+        source: collected.source,
+        shots: { street: street!.buffer, cafe: cafe!.buffer, studio: studio!.buffer },
+      });
       store.writeSlot(set.id, 'card', png);
     } catch (error) {
       sendText(res, 500, `合成画册失败：${describeError(error)}`);
@@ -3745,6 +3769,54 @@ async function serveOotdCard(
     download,
     downloadFilename: `ootd-${set.id}.png`,
     defaultWidth: OOTD_CARD_DEFAULT_WIDTH,
+  });
+}
+
+/** 动态画册：原图 + 各张多拍图的循环 WebP，纯本地合成，首次请求时生成并缓存。 */
+async function serveOotdAnimation(
+  res: ServerResponse,
+  store: LookSetStore,
+  set: LookSet,
+  url: URL,
+): Promise<void> {
+  if (set.kind !== 'ootd') {
+    sendText(res, 404, '没有这个图片');
+    return;
+  }
+  const download = url.searchParams.get('download') === '1';
+  const collected = collectOotdCardSlides(store, set);
+  if (!collected.ok) {
+    sendText(res, collected.status, collected.message);
+    return;
+  }
+  const animPath = store.slotPath(set.id, 'card-anim');
+  const stalePlan = isOotdPlanSet(set) && (set.cardKey !== collected.cardKey || !existsSync(animPath));
+  if (!existsSync(animPath) || stalePlan) {
+    try {
+      const webp = await composeOotdAnimation({
+        slides: [
+          { buffer: collected.source, label: 'ORIGINAL' },
+          ...collected.shots.map((shot) => ({ buffer: shot.buffer, label: shot.label })),
+        ],
+      });
+      const tempPath = `${animPath}.tmp-${Math.random().toString(36).slice(2, 8)}`;
+      writeFileSync(tempPath, webp);
+      renameSync(tempPath, animPath);
+      if (isOotdPlanSet(set)) {
+        const cardKey = collected.cardKey;
+        store.update(set.id, (current) => {
+          if (!isOotdPlanSet(current)) return current;
+          return { ...current, cardKey };
+        });
+      }
+    } catch (error) {
+      sendText(res, 500, `合成动态画册失败：${describeError(error)}`);
+      return;
+    }
+  }
+  sendFile(res, animPath, {
+    noStore: true,
+    ...(download ? { downloadFilename: `ootd-${set.id}.webp` } : {}),
   });
 }
 
@@ -4527,6 +4599,10 @@ async function serveLookSetMedia(
   }
   if (slot === 'card') {
     await serveOotdCard(res, store, set, url);
+    return;
+  }
+  if (slot === 'card-anim') {
+    await serveOotdAnimation(res, store, set, url);
     return;
   }
   if (!store.hasSlot(setId, slot)) {

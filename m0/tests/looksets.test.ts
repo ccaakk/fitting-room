@@ -180,6 +180,7 @@ test('lookset store only accepts safe ids and allowlisted slots', () => {
     assert.equal(lookSetSlotFile('shot-4'), 'shot-4.jpg');
     assert.equal(lookSetSlotFile('card'), 'card-v2.png');
     assert.equal(lookSetSlotFile('card-plan'), 'card-v3.png');
+    assert.equal(lookSetSlotFile('card-anim'), 'card-anim.webp');
     assert.equal(lookSetSlotFile('../../secret'), undefined);
     assert.equal(lookSetSlotFile('manifest'), undefined);
 

@@ -232,6 +232,7 @@ const BASE_SLOT_FILES: Readonly<Record<string, string>> = {
   'shot-studio': 'shot-studio.jpg',
   card: 'card-v2.png',
   'card-plan': 'card-v3.png',
+  'card-anim': 'card-anim.webp',
 };
 
 const PREBUY_CANDIDATE_SLOT_FILES: Readonly<Record<PrebuyCandidateId, string>> = {

@@ -3208,6 +3208,7 @@ test('hosted OOTD sets and media are isolated per user and quota is preflighted'
     assert.deepEqual((await call(ctx.port, 'GET', '/api/looksets?kind=ootd', { cookie: bobCookie })).json.sets, []);
     assert.equal((await call(ctx.port, 'GET', `/media/lookset/${setId}/source`, { cookie: bobCookie })).status, 404);
     assert.equal((await call(ctx.port, 'GET', `/media/lookset/${setId}/card`, { cookie: bobCookie })).status, 404);
+    assert.equal((await call(ctx.port, 'GET', `/media/lookset/${setId}/card-anim`, { cookie: bobCookie })).status, 404);
     const bobSteal = await call(ctx.port, 'POST', '/api/looksets/ootd', {
       cookie: bobCookie,
       body: { sourceRunId: 'run-alice-ootd' },
@@ -3229,6 +3230,11 @@ test('hosted OOTD sets and media are isolated per user and quota is preflighted'
     assert.equal(ownCardThumb.status, 200);
     assert.equal(ownCardThumb.headers['content-type'], 'image/jpeg');
     assert.equal(ownCardThumb.headers['cache-control'], 'private, max-age=2592000, immutable');
+    const ownAnim = await call(ctx.port, 'GET', `/media/lookset/${setId}/card-anim?download=1`, { cookie: aliceCookie });
+    assert.equal(ownAnim.status, 200);
+    assert.equal(ownAnim.headers['content-type'], 'image/webp');
+    assert.equal(ownAnim.headers['content-disposition'], `attachment; filename="ootd-${setId}.webp"`);
+    assert.match(String(ownAnim.headers['cache-control']), /no-store/);
 
     // 超额度的用户仍可打开草稿，但方案分析按视觉费用预检后被拒绝。
     const cap = await call(ctx.port, 'PATCH', `/api/admin/users/${ctx.bobId}`, {

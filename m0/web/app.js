@@ -3840,7 +3840,7 @@
   }
 
   /**
-   * 搭配选项里的两级尺寸选择：摘要（2K · 2:3）→ 第一级分辨率（1K/2K/4K）→ 第二级画幅（9:16 等）。
+   * 试衣按钮旁的两级尺寸选择：摘要（2K · 2:3）→ 第一级分辨率（1K/2K/4K）→ 第二级画幅（9:16 等）。
    * 目录完全来自后端配置，前端不写死选项。
    */
   function renderImageSizePicker() {
@@ -3938,7 +3938,6 @@
 
   /** 底栏「搭配选项」里的各组本次设置；只在有内容时显示，点开才浮出，不占据固定高度。 */
   const COMBO_OPTION_GROUPS = [
-    'image-size-options',
     'combo-variants',
     'upper-layer',
     'outerwear-wear',
@@ -3982,9 +3981,13 @@
   /** 底栏的两个浮层（搭配选项 / 展开全部）点栏外或 Esc 时一起收起。 */
   function closeComboPopovers() {
     let changed = false;
+    if (imageSizeStep !== 'summary') {
+      resetImageSizeStep();
+      renderImageSizePicker();
+      changed = true;
+    }
     if (comboOptionsOpen) {
       comboOptionsOpen = false;
-      resetImageSizeStep();
       syncComboOptions();
       changed = true;
     }
@@ -4082,7 +4085,6 @@
   if (comboOptionsToggle && comboOptionsPanel) {
     comboOptionsToggle.addEventListener('click', () => {
       comboOptionsOpen = !comboOptionsOpen;
-      if (!comboOptionsOpen) resetImageSizeStep();
       if (comboOptionsOpen && comboFullOpen) {
         comboFullOpen = false;
         syncComboFull();
@@ -4115,8 +4117,8 @@
     });
     document.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape') return;
-      // 尺寸选择器在二级时，Esc 先退回上一级而不是直接收起整个弹层。
-      if (comboOptionsOpen && imageSizeStep !== 'summary') {
+      // 尺寸选择器展开到二级时，Esc 先退回上一级而不是直接收起弹层。
+      if (imageSizeStep !== 'summary') {
         imageSizeStep = imageSizeStep === 'ratio' ? 'resolution' : 'summary';
         if (imageSizeStep === 'summary') imageSizePendingResolution = undefined;
         renderImageSizePicker();
@@ -7719,6 +7721,9 @@
     const statusEl = $('ootd-status');
     const preview = $('ootd-card-preview');
     const previewImg = $('ootd-card-img');
+    const animPreview = $('ootd-anim-preview');
+    const animImg = $('ootd-anim-img');
+    const animDownload = $('ootd-anim-download');
     const sourcePreview = $('ootd-source-preview');
     const sourceImg = $('ootd-source-img');
     const planActions = $('ootd-plan-actions');
@@ -7746,6 +7751,10 @@
     download.removeAttribute('href');
     preview.hidden = true;
     previewImg.removeAttribute('src');
+    animPreview.hidden = true;
+    animImg.removeAttribute('src');
+    animDownload.hidden = true;
+    animDownload.removeAttribute('href');
     statusEl.textContent = '';
     if (!set) {
       if (!note.textContent) note.hidden = true;
@@ -7846,6 +7855,12 @@
       );
       download.href = set.cardDownloadUrl;
       download.hidden = false;
+      if (set.cardAnimUrl) {
+        animPreview.hidden = false;
+        animImg.src = `${set.cardAnimUrl}?v=${encodeURIComponent(set.updatedAt || '')}`;
+        animDownload.href = set.cardAnimDownloadUrl;
+        animDownload.hidden = false;
+      }
     } else {
       preview.hidden = true;
       previewImg.removeAttribute('src');
@@ -11376,7 +11391,7 @@
         { title: '选衣服', body: '在 02「选择衣服」里从「内置样图」「我的衣柜」「临时衣柜」里挑选，也可以点「临时上传衣服图」临时试一件（不存入衣柜）。可选件数以页面提示为准。' },
         { title: '调整搭配', body: '在 03 查看已选组合；需要时展开「搭配选项」，设置本次的配色 / 图案、穿着层次、外套穿法、包包携带方式等。点「清空」可以重选。' },
         { title: '开始试衣', body: '点「开始试衣」，通常 30–90 秒完成，最长约 7 分钟。生成期间可以切换到其他页面，任务会在后台继续。' },
-        { title: '看结果', body: '成功后右侧「试衣结果」可「下载原图」，或点「一套多拍」生成 OOTD 画册；结果同时收进「作品」，保留最近 3 个月。' },
+        { title: '看结果', body: '成功后右侧「试衣结果」可「下载原图」，或点「一套多拍」生成 OOTD 画册与动态图；结果同时收进「作品」，保留最近 3 个月。' },
       ],
     },
     wardrobe: {
@@ -11396,7 +11411,7 @@
       steps: [
         { title: '自动收集', body: '每次试衣和买前试搭的结果都会留在这里，只保留最近 3 个月；想留的图请及时「下载原图」。' },
         { title: '筛选查找', body: '可按模特名搜索、按日期范围筛选，或用状态标签筛选；点「清除筛选」恢复全部。' },
-        { title: '放大与再创作', body: '点图片可放大查看；卡片上可以下载原图，也可以对成功的结果点「一套多拍」生成 OOTD 画册。' },
+        { title: '放大与再创作', body: '点图片可放大查看；卡片上可以下载原图，也可以对成功的结果点「一套多拍」生成 OOTD 画册和动态画册。' },
         { title: '整理记录', body: '点「批量管理」勾选多条后删除，也可以单条删除。删除会连带结果文件和多拍画册一起清理，无法恢复。' },
       ],
     },

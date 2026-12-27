@@ -176,10 +176,6 @@
         >展开全部</button>
         <div class="combo-full" id="combo-full" aria-label="已选单品" hidden></div>
         <div class="combo-options" id="combo-options" aria-label="本次搭配选项" hidden>
-          <div class="outerwear-wear" id="image-size-options" hidden>
-            <span class="outerwear-wear-title">出图尺寸</span>
-            <div id="image-size-list"></div>
-          </div>
           <div class="outerwear-wear" id="combo-variants" hidden>
             <span class="outerwear-wear-title">本次配色 / 图案</span>
             <div id="combo-variants-list"></div>
@@ -211,6 +207,10 @@
           </div>
         </div>
         <div class="combo-dock-foot">
+          <div class="outerwear-wear" id="image-size-options" hidden>
+            <span class="outerwear-wear-title">出图尺寸</span>
+            <div id="image-size-list"></div>
+          </div>
           <button id="start" class="primary" disabled>开始试衣</button>
         </div>
       </div>
@@ -722,7 +722,7 @@
         <h2 id="ootd-title">一套多拍 · OOTD 画册</h2>
         <button type="button" class="ghost" data-close="ootd-modal">关闭</button>
       </div>
-      <p class="hint">先让 AI 看这套穿搭生成 4 个拍摄方案，由 AI 决定每张的场景、景别、人物占比、构图和光线；你从中选 2–4 张后再生成图片，最后和原图拼成画册。人物和整套穿搭保持不变。关闭弹窗不会中断后台任务。</p>
+      <p class="hint">先让 AI 看这套穿搭生成 4 个拍摄方案，由 AI 决定每张的场景、景别、人物占比、构图和光线；你从中选 2–4 张后再生成图片，最后和原图拼成画册。人物和整套穿搭保持不变。画册完成后还会在本地合成循环播放的动态图（不消耗出图费用）。关闭弹窗不会中断后台任务。</p>
       <p class="hint" id="ootd-note" role="status" hidden></p>
       <p class="hint" id="ootd-size" hidden></p>
       <div id="ootd-error" class="error" role="alert" hidden></div>
@@ -745,13 +745,19 @@
         </div>
       </div>
       <div class="ootd-grid" id="ootd-grid" hidden></div>
-      <div class="ootd-card-preview" id="ootd-card-preview" hidden>
-        <img id="ootd-card-img" alt="OOTD 画册预览" />
+      <div class="ootd-previews">
+        <div class="ootd-card-preview" id="ootd-card-preview" hidden>
+          <img id="ootd-card-img" alt="OOTD 画册预览" />
+        </div>
+        <div class="ootd-anim-preview" id="ootd-anim-preview" hidden>
+          <img id="ootd-anim-img" alt="动态画册预览" />
+        </div>
       </div>
       <div class="ootd-foot">
         <span class="muted" id="ootd-status" role="status"></span>
         <button type="button" class="primary small" id="ootd-retry" hidden>重试未完成</button>
         <a id="ootd-download" class="download-link" download hidden>下载画册</a>
+        <a id="ootd-anim-download" class="download-link" download hidden>下载动图</a>
       </div>
     </div>
   </div>
