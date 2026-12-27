@@ -5,6 +5,7 @@ import type {
   ScarfWearStyle,
   TieWearStyle,
 } from './garment-attributes.ts';
+import type { ImageSize } from './sizes.ts';
 
 export type ProviderName = 'bailian' | 'aidge' | 'relay';
 
@@ -188,6 +189,8 @@ export interface RunRecord {
   shapeCheck?: ShapeCheckSummary;
   /** 按校验差异做的一次定向修补；没触发时没有。 */
   shapeRepair?: ShapeRepairSummary;
+  /** 本次试衣实际使用的出图尺寸；老记录或非 relay 记录没有。 */
+  imageSize?: ImageSize;
 }
 
 export interface ShapeCheckSummary {

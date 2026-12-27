@@ -354,3 +354,23 @@ test('ootd set manifest keeps plan run ids across updates', () => {
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('lookset store keeps the OOTD image size locked at creation', () => {
+  const root = tempRoot();
+  try {
+    const store = new LookSetStore(root, { now: fixedClock('2026-12-26T12:00:00.000Z') });
+    const set = store.createOotd({
+      sourceRunId: 'run-1',
+      sourceImage: Buffer.from('source'),
+      imageSize: { resolution: '4K', aspectRatio: '16:9' },
+    });
+    assert.deepEqual(set.imageSize, { resolution: '4K', aspectRatio: '16:9' });
+    const reloaded = new LookSetStore(root).get(set.id) as OotdPlanSet;
+    assert.deepEqual(reloaded.imageSize, { resolution: '4K', aspectRatio: '16:9' });
+
+    const legacy = store.createOotd({ sourceRunId: 'run-2', sourceImage: Buffer.from('source') });
+    assert.equal('imageSize' in legacy, false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

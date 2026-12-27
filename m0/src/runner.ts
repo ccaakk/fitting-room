@@ -7,6 +7,7 @@ import { DashScopeTempStore } from './dashscope-temp.ts';
 import { describeError, redactUrlsDeep, redactUrlsInText } from './http.ts';
 import { downloadImage } from './image-download.ts';
 import { appendLedger, ensureRunsDir, RUNS_DIR } from './ledger.ts';
+import { imageSizeFromCaseOptions } from './sizes.ts';
 import { OssAssetStore } from './oss.ts';
 import type { RunRecorder } from './run-store.ts';
 import type { CasePlan } from './plan.ts';
@@ -418,6 +419,10 @@ export async function executeCase(
       const filePath = writeResultFile(runDir, stage.image);
       resultFile = relative(ROOT, filePath).replaceAll('\\', '/');
     }
+    const imageSize = imageSizeFromCaseOptions(
+      testCase.options?.relayResolution,
+      testCase.options?.relayAspectRatio,
+    );
     const record: RunRecord = {
       kind: 'tryon',
       runId,
@@ -437,6 +442,7 @@ export async function executeCase(
       error: stage.error,
       estimatedSummary: plan.summary,
       notes: testCase.notes,
+      ...(imageSize ? { imageSize } : {}),
       ...(stage.blueprintUsed ? { blueprintUsed: true } : {}),
       ...(stage.blueprintSkipped ? { blueprintSkipped: stage.blueprintSkipped } : {}),
       ...(stage.shapeCheck ? { shapeCheck: stage.shapeCheck } : {}),

@@ -19,6 +19,7 @@ import {
   toDataUrl,
 } from './providers/relay-media.ts';
 import { RunBlockedError } from './run-service.ts';
+import type { ImageSize } from './sizes.ts';
 import type { RunRecorder } from './run-store.ts';
 import type { PoseRunRecord, ProviderRunResult } from './types.ts';
 
@@ -186,7 +187,10 @@ export function buildPoseStyleRequest(
   prompt: string,
   entries: Array<{ image: PoseSource; label: string }>,
   config: RelayConfig,
+  size?: ImageSize,
 ): Record<string, unknown> {
+  const aspectRatio = size?.aspectRatio ?? POSE_ASPECT_RATIO;
+  const resolution = size?.resolution ?? POSE_RESOLUTION;
   for (const { image, label } of entries) {
     const name = label === 'source' ? '原图' : label === 'identity' ? '面部细节参考图' : '姿势参考图';
     if (image.bytes.length === 0) fail(`${name}为空`);
@@ -196,7 +200,7 @@ export function buildPoseStyleRequest(
   const model = config.model;
   if (config.protocol === 'gemini') {
     const images = entries.map(({ image, label }) => ({ label, mime: image.mime, bytes: image.bytes }));
-    return buildGeminiImageBody(prompt, images, { aspectRatio: POSE_ASPECT_RATIO, imageSize: POSE_RESOLUTION });
+    return buildGeminiImageBody(prompt, images, { aspectRatio, imageSize: resolution });
   }
 
   const isBanana = /banana/i.test(model);
@@ -206,8 +210,8 @@ export function buildPoseStyleRequest(
   const params: Record<string, unknown> = {
     images: dataUrls,
     ...(isBanana
-      ? { aspectRatio: POSE_ASPECT_RATIO, imageSize: POSE_RESOLUTION }
-      : { aspect_ratio: POSE_ASPECT_RATIO, resolution: POSE_RESOLUTION, quality: 'auto' }),
+      ? { aspectRatio, imageSize: resolution }
+      : { aspect_ratio: aspectRatio, resolution, quality: 'auto' }),
   };
   const version = relayVersionParam(model, config.version);
   if (version) params.version = version;

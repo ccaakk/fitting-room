@@ -27,6 +27,18 @@ import {
   type RelayModelOption,
 } from './config.ts';
 import { ensureThumb, parseThumbWidth, THUMB_CACHE_CONTROL } from './thumbs.ts';
+import {
+  DEFAULT_IMAGE_SIZE,
+  IMAGE_ASPECT_RATIOS,
+  IMAGE_RESOLUTIONS,
+  imageSizeCatalogOf,
+  parseImageSize,
+  resolveImageSize,
+  isImageSizeInCatalog,
+  ImageSizeError,
+  type ImageSize,
+  type ImageSizeCatalog,
+} from './sizes.ts';
 import type { Db } from './db.ts';
 import sharp from 'sharp';
 import {
@@ -395,6 +407,8 @@ export interface TryonSelection {
   bagCarry?: BagCarrySelection[];
   scarfWear?: ScarfWearSelection[];
   tieWear?: TieWearSelection[];
+  /** 本次试衣的出图尺寸；缺省时用配置里的默认尺寸。 */
+  imageSize?: ImageSize;
 }
 
 interface SelectedUpperEntry {
@@ -833,6 +847,16 @@ export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, mod
     }
   }
 
+  let imageSize: ImageSize | undefined;
+  if (root.imageSize !== undefined && root.imageSize !== null) {
+    try {
+      imageSize = parseImageSize(root.imageSize);
+    } catch (error) {
+      if (error instanceof ImageSizeError) throw new WebError(error.message, 400);
+      throw error;
+    }
+  }
+
   return {
     personId,
     poseId,
@@ -845,6 +869,7 @@ export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, mod
     bagCarry,
     scarfWear,
     tieWear,
+    ...(imageSize ? { imageSize } : {}),
   };
 }
 
@@ -982,6 +1007,7 @@ export async function buildTryonCase(
   uploadsDir: string = UPLOADS_DIR,
   productImports?: Pick<ProductImportServiceLike, 'resolveForTryon'>,
   productImportOwner = 'local',
+  imageSize?: ImageSize,
 ): Promise<BuiltTryon> {
   const webId = makeWebId();
   const caseId = webId;
@@ -1226,6 +1252,7 @@ export async function buildTryonCase(
       orderedGarments[slot.index] = garments[sortedSocks[position]!.index]!;
     });
   }
+  const effectiveSize = imageSize ?? selection.imageSize ?? DEFAULT_IMAGE_SIZE;
   const testCase: TestCase = {
     id: caseId,
     provider: 'relay',
@@ -1237,8 +1264,8 @@ export async function buildTryonCase(
     ...(identityRef ? { identityReference: identityRef } : {}),
     garmentImages: orderedGarments,
     options: {
-      relayAspectRatio: '2:3',
-      relayResolution: '2K',
+      relayAspectRatio: effectiveSize.aspectRatio,
+      relayResolution: effectiveSize.resolution,
       ...(preservePrompt ? { preservePrompt } : {}),
       ...(identityHeadshot ? { identityHeadshot: true } : {}),
     },
@@ -1410,6 +1437,15 @@ function relayConfigForChoice(relay: RelayConfig, override: RelaySettings, entry
   };
 }
 
+/** 出图尺寸目录的网页载荷：启用的选项 + 内置支持的全部选项（管理员设置页用来勾选启用）。 */
+function imageSizeCatalogPayload(relay: RelayConfig): Record<string, unknown> {
+  return {
+    ...imageSizeCatalogOf(relay),
+    supportedResolutions: [...IMAGE_RESOLUTIONS],
+    supportedAspectRatios: [...IMAGE_ASPECT_RATIOS],
+  };
+}
+
 /** 普通用户公开的中转信息：只有名称和结果，不含协议、Key、地址、覆盖状态。 */
 function publicRelayPayload(
   relay: RelayConfig,
@@ -1424,6 +1460,8 @@ function publicRelayPayload(
     models: [...models],
     defaultModel,
     preferredModel,
+    // 出图尺寸目录是出图选项，不涉及接口地址/Key，普通用户也需要它来渲染选择器。
+    imageSize: imageSizeCatalogPayload(relay),
   };
 }
 
@@ -1475,6 +1513,8 @@ function relayPayload(deps: ServerDeps): Record<string, unknown> {
     // 只返回已保存的覆盖值；留空表示视觉请求沿用 baseUrl，不把回退地址写进来。
     visionBaseUrl: relay.visionBaseUrl ?? '',
     visionConfigured: Boolean(relay.visionModel && relay.apiKey),
+    imageSize: imageSizeCatalogPayload(relay),
+    imageSizeOverride: Boolean(override.imageSize),
   };
 }
 
@@ -3103,6 +3143,7 @@ function lookSetPayload(set: LookSet, store: LookSetStore, deps: ServerDeps): Re
       mode: plan ? 'plan' : 'legacy',
       sourceRunId: set.sourceRunId,
       ...(set.personName ? { personName: set.personName } : {}),
+      ...(set.imageSize ? { imageSize: set.imageSize } : {}),
       sourceUrl: `/media/lookset/${set.id}/source`,
       ...(plan
         ? {
@@ -3313,6 +3354,8 @@ function startOotdJob(
   targets: OotdJobTarget[],
   identity?: OotdIdentityReference,
 ): LookSetJobRun {
+  // 优先用 set 创建时锁定的尺寸；管理员后来把该尺寸从可选目录移除时回退当前默认。
+  const imageSize = resolveImageSize(set.imageSize, imageSizeCatalogOf(deps.config.relay));
   try {
     return looksetJobsOf(deps).start(
       ownerKeyOf(deps),
@@ -3331,6 +3374,7 @@ function startOotdJob(
             ...(target.scene ? { scene: target.scene } : {}),
             source: { bytes: sourceBytes, mime: 'image/jpeg' },
             ...(identity ? { identity } : {}),
+            imageSize,
             config: deps.config,
             ...(deps.runsDir ? { runsDir: deps.runsDir } : {}),
             ...(deps.recorder ? { recorder: deps.recorder } : {}),
@@ -3436,11 +3480,31 @@ async function handleOotdCreate(req: IncomingMessage, res: ServerResponse, deps:
     return;
   }
 
+  // 当前结果入口会带用户刚选的尺寸；历史入口不带，则继承源试衣记录的尺寸，再否则用配置默认。
+  const sizeCatalog = imageSizeCatalogOf(deps.config.relay);
+  let requestedSize: ImageSize | undefined;
+  if (body.imageSize !== undefined && body.imageSize !== null) {
+    try {
+      requestedSize = parseImageSize(body.imageSize);
+    } catch (error) {
+      if (error instanceof ImageSizeError) throw new WebError(error.message, 400);
+      throw error;
+    }
+    if (!isImageSizeInCatalog(requestedSize, sizeCatalog)) {
+      throw new WebError('所选出图尺寸已不在可选范围内，请重新选择', 400);
+    }
+  }
+  const inheritedSize = record.imageSize && isImageSizeInCatalog(record.imageSize, sizeCatalog)
+    ? record.imageSize
+    : undefined;
+  const imageSize = requestedSize ?? inheritedSize ?? sizeCatalog.default;
+
   const set = store.createOotd({
     sourceRunId,
     sourceImage: readFileSync(resultFile),
     ...(record.personName ? { personName: record.personName } : {}),
     ...(record.personId ? { personId: record.personId } : {}),
+    imageSize,
   });
   sendJson(res, 200, {
     set: lookSetPayload(store.get(set.id) ?? set, store, deps),
@@ -4787,6 +4851,11 @@ interface PreparedTryon {
 
 /** 把已经校验好的选择准备成可执行用例（落盘上传图、生成用例、检查凭证），不做额度预检。 */
 async function prepareTryonSelection(selection: TryonSelection, deps: ServerDeps): Promise<PreparedTryon> {
+  const sizeCatalog = imageSizeCatalogOf(deps.config.relay);
+  if (selection.imageSize && !isImageSizeInCatalog(selection.imageSize, sizeCatalog)) {
+    throw new WebError('所选出图尺寸已不在可选范围内，请重新选择', 400);
+  }
+  const imageSize = resolveImageSize(selection.imageSize, sizeCatalog);
   const built = await buildTryonCase(
     selection,
     deps.assets,
@@ -4795,6 +4864,7 @@ async function prepareTryonSelection(selection: TryonSelection, deps: ServerDeps
     deps.uploadsDir ?? UPLOADS_DIR,
     deps.productImports || undefined,
     productImportOwner(deps),
+    imageSize,
   );
 
   const chain = planTryonChain(built.testCase, built.assets, deps.config, { allowedRoots: deps.allowedRoots });
@@ -5065,6 +5135,13 @@ async function handleRelaySettingsSave(req: IncomingMessage, res: ServerResponse
   if (root.visionBaseUrl !== undefined) {
     if (typeof root.visionBaseUrl !== 'string') throw new WebError('visionBaseUrl 必须是文本');
     patch.visionBaseUrl = root.visionBaseUrl;
+  }
+  if (root.imageSize !== undefined) {
+    // 规范化（空列表、未知画幅、默认不在启用列表）在 store.update 里统一做，失败抛 RelaySettingsError。
+    if (root.imageSize !== null && (typeof root.imageSize !== 'object' || Array.isArray(root.imageSize))) {
+      throw new WebError('imageSize 必须是尺寸目录对象或 null');
+    }
+    patch.imageSize = root.imageSize === null ? null : (root.imageSize as ImageSizeCatalog);
   }
   if (root.models !== undefined) {
     if (!Array.isArray(root.models)) throw new WebError('models 必须是数组');

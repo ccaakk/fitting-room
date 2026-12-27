@@ -12,6 +12,11 @@ import {
   type RelayVersion,
 } from './config.ts';
 import { transaction, type Db } from './db.ts';
+import {
+  ImageSizeError,
+  normalizeImageSizeCatalog,
+  type ImageSizeCatalog,
+} from './sizes.ts';
 
 /** 本机覆盖配置：优先级高于 .env，不进仓库。 */
 export const SETTINGS_FILE = join(ROOT, 'settings.local.json');
@@ -56,6 +61,8 @@ export interface RelaySettings {
   visionModel?: string;
   /** 视觉模型专用地址；未设置时沿用当前 baseUrl。 */
   visionBaseUrl?: string;
+  /** 网页试衣 / 一套多拍的出图尺寸目录与默认值；未设置时回退 .env / 内置目录。 */
+  imageSize?: ImageSizeCatalog;
 }
 
 /** 网页保存时的增量修改：undefined 表示保持不变。 */
@@ -76,6 +83,8 @@ export interface RelaySettingsPatch {
   visionModel?: string;
   /** undefined = 保持；'' = 移除覆盖（视觉请求回退当前 baseUrl）；其他 = 规范化后设置。 */
   visionBaseUrl?: string;
+  /** undefined = 保持；null = 移除覆盖（回退 .env / 内置目录）；对象 = 规范化后设置。 */
+  imageSize?: ImageSizeCatalog | null;
 }
 
 /** 中转根地址：只接受 http(s)，去掉尾部斜杠以及误粘的 /v1 及之后任何接口路径。 */
@@ -192,6 +201,9 @@ export function resolveRelayConfig(defaults: RelayConfig, override: RelaySetting
   const visionBaseUrl = override.visionBaseUrl ?? defaults.visionBaseUrl;
   if (visionBaseUrl) resolved.visionBaseUrl = visionBaseUrl;
   else delete resolved.visionBaseUrl;
+  const imageSize = override.imageSize ?? defaults.imageSize;
+  if (imageSize) resolved.imageSize = imageSize;
+  else delete resolved.imageSize;
   return resolved;
 }
 
@@ -271,6 +283,14 @@ function parseOverride(label: string, parsed: unknown): RelaySettings {
       // Ignore malformed stored model list.
     }
   }
+  if (raw.imageSize !== undefined) {
+    // 读取时宽松：坏掉的尺寸目录直接忽略（回退 .env / 内置目录），不让 bootstrap 失败。
+    try {
+      override.imageSize = normalizeImageSizeCatalog(raw.imageSize);
+    } catch {
+      // Ignore malformed stored image size catalog.
+    }
+  }
   return override;
 }
 
@@ -324,6 +344,19 @@ export function mergeRelaySettings(current: RelaySettings, patch: RelaySettingsP
       : '';
     if (visionBaseUrl) next.visionBaseUrl = visionBaseUrl;
     else delete next.visionBaseUrl;
+  }
+
+  if (patch.imageSize !== undefined) {
+    if (patch.imageSize === null) {
+      delete next.imageSize;
+    } else {
+      try {
+        next.imageSize = normalizeImageSizeCatalog(patch.imageSize);
+      } catch (error) {
+        if (error instanceof ImageSizeError) throw new RelaySettingsError(error.message);
+        throw error;
+      }
+    }
   }
 
   return next;
@@ -438,7 +471,7 @@ export class DbRelaySettingsStore implements RelaySettingsStoreLike {
 /** 用解析后的配置替换运行中的 relay 配置，并清掉已移除的可选覆盖字段。 */
 export function replaceRelayConfig(target: RelayConfig, next: RelayConfig): void {
   const mutable = target as unknown as Record<string, unknown>;
-  for (const key of ['apiKey', 'visionModel', 'visionBaseUrl'] as const) {
+  for (const key of ['apiKey', 'visionModel', 'visionBaseUrl', 'imageSize'] as const) {
     if (next[key] === undefined) delete mutable[key];
   }
   Object.assign(target, next);

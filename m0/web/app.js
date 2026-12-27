@@ -84,6 +84,8 @@
     scarfWear: new Map(),
     /** 本次试衣的领带系法：单品身份 → classic | loose；未记录按标准系法。 */
     tieWear: new Map(),
+    /** 本次试衣/多拍手选的出图尺寸 { resolution, aspectRatio }；undefined 表示跟随配置默认。 */
+    imageSizeChoice: undefined,
     /** 已选文件但还没选品类时暂存，选完品类自动读取，避免丢文件。 */
     pendingUploadFile: undefined,
     /** 商品链接解析：{ loading, seq, result, error, fallback }。 */
@@ -1224,6 +1226,9 @@
       if (!response.ok) throw new Error(data.error || `切换模型失败 HTTP ${response.status}`);
       if (data.relay) {
         state.relay = data.relay;
+        syncImageSizeChoice();
+        renderImageSizePicker();
+        syncComboOptions();
         renderHeader();
       }
     } catch (error) {
@@ -3784,8 +3789,156 @@
     }
   }
 
+  /** 出图尺寸目录来自 bootstrap.relay.imageSize；缺省/旧载荷时选择器隐藏。 */
+  function imageSizeCatalog() {
+    const catalog = state.relay && state.relay.imageSize;
+    if (!catalog || !Array.isArray(catalog.resolutions) || !Array.isArray(catalog.aspectRatios) || !catalog.default) {
+      return undefined;
+    }
+    return catalog;
+  }
+
+  function isImageSizeInCatalog(size, catalog) {
+    return Boolean(
+      catalog &&
+      size &&
+      catalog.resolutions.includes(size.resolution) &&
+      catalog.aspectRatios.includes(size.aspectRatio),
+    );
+  }
+
+  /** 当前生效尺寸：显式选择仍有效则用它，否则跟随配置默认。 */
+  function effectiveImageSize() {
+    const catalog = imageSizeCatalog();
+    if (!catalog) return undefined;
+    return isImageSizeInCatalog(state.imageSizeChoice, catalog) ? state.imageSizeChoice : catalog.default;
+  }
+
+  /** 只有用户显式选了且仍有效时才在请求里发送尺寸；没动过选择器就不发，跟随服务端默认。 */
+  function explicitImageSizePayload() {
+    const catalog = imageSizeCatalog();
+    return isImageSizeInCatalog(state.imageSizeChoice, catalog) ? state.imageSizeChoice : undefined;
+  }
+
+  function imageSizeLabel(size) {
+    return `${size.resolution} · ${size.aspectRatio}`;
+  }
+
+  let imageSizeStep = 'summary';
+  let imageSizePendingResolution = undefined;
+
+  function resetImageSizeStep() {
+    imageSizeStep = 'summary';
+    imageSizePendingResolution = undefined;
+  }
+
+  /** 目录/默认值变化后丢掉失效的显式选择。 */
+  function syncImageSizeChoice() {
+    const catalog = imageSizeCatalog();
+    if (!isImageSizeInCatalog(state.imageSizeChoice, catalog)) state.imageSizeChoice = undefined;
+    if (imageSizeStep !== 'summary') resetImageSizeStep();
+  }
+
+  /**
+   * 搭配选项里的两级尺寸选择：摘要（2K · 2:3）→ 第一级分辨率（1K/2K/4K）→ 第二级画幅（9:16 等）。
+   * 目录完全来自后端配置，前端不写死选项。
+   */
+  function renderImageSizePicker() {
+    const section = $('image-size-options');
+    const list = $('image-size-list');
+    if (!section || !list) return;
+    const catalog = imageSizeCatalog();
+    const effective = effectiveImageSize();
+    if (!catalog || !effective) {
+      section.hidden = true;
+      list.textContent = '';
+      resetImageSizeStep();
+      return;
+    }
+    if (imageSizeStep !== 'summary' && !catalog.resolutions.includes(imageSizePendingResolution)) {
+      resetImageSizeStep();
+    }
+    section.hidden = false;
+    list.textContent = '';
+    const locked = wardrobeLocked();
+
+    if (imageSizeStep === 'summary') {
+      const row = el('div', 'image-size-row');
+      const button = el('button', 'chip image-size-summary', imageSizeLabel(effective));
+      button.type = 'button';
+      button.disabled = locked;
+      button.title = '选择出图分辨率和画幅';
+      button.setAttribute('aria-haspopup', 'true');
+      button.addEventListener('click', () => {
+        imageSizePendingResolution = effective.resolution;
+        imageSizeStep = 'resolution';
+        renderImageSizePicker();
+      });
+      row.append(button);
+      list.append(row);
+      return;
+    }
+
+    const head = el('div', 'image-size-head');
+    const back = el('button', 'ghost small image-size-back', imageSizeStep === 'resolution' ? '‹ 返回' : '‹ 返回');
+    back.type = 'button';
+    back.setAttribute('aria-label', '返回上一级');
+    back.addEventListener('click', () => {
+      if (imageSizeStep === 'ratio') {
+        imageSizeStep = 'resolution';
+      } else {
+        resetImageSizeStep();
+      }
+      renderImageSizePicker();
+    });
+    const heading = el(
+      'span',
+      'image-size-heading',
+      imageSizeStep === 'resolution' ? '选择分辨率' : `${imageSizePendingResolution} · 选择比例`,
+    );
+    head.append(back, heading);
+    list.append(head);
+
+    const row = el('div', 'chips image-size-chips');
+    if (imageSizeStep === 'resolution') {
+      for (const resolution of catalog.resolutions) {
+        const active = resolution === effective.resolution;
+        const chip = el('button', 'chip', resolution);
+        chip.type = 'button';
+        chip.classList.toggle('active', active);
+        chip.setAttribute('aria-pressed', String(active));
+        chip.disabled = locked;
+        chip.addEventListener('click', () => {
+          imageSizePendingResolution = resolution;
+          imageSizeStep = 'ratio';
+          renderImageSizePicker();
+        });
+        row.append(chip);
+      }
+    } else {
+      for (const aspectRatio of catalog.aspectRatios) {
+        const active = imageSizePendingResolution === effective.resolution && aspectRatio === effective.aspectRatio;
+        const chip = el('button', 'chip', aspectRatio);
+        chip.type = 'button';
+        chip.classList.toggle('active', active);
+        chip.setAttribute('aria-pressed', String(active));
+        chip.disabled = locked;
+        chip.addEventListener('click', () => {
+          state.imageSizeChoice = { resolution: imageSizePendingResolution, aspectRatio };
+          resetImageSizeStep();
+          persistSelectionSnapshot();
+          renderImageSizePicker();
+          syncComboOptions();
+        });
+        row.append(chip);
+      }
+    }
+    list.append(row);
+  }
+
   /** 底栏「搭配选项」里的各组本次设置；只在有内容时显示，点开才浮出，不占据固定高度。 */
   const COMBO_OPTION_GROUPS = [
+    'image-size-options',
     'combo-variants',
     'upper-layer',
     'outerwear-wear',
@@ -3831,6 +3984,7 @@
     let changed = false;
     if (comboOptionsOpen) {
       comboOptionsOpen = false;
+      resetImageSizeStep();
       syncComboOptions();
       changed = true;
     }
@@ -3928,6 +4082,7 @@
   if (comboOptionsToggle && comboOptionsPanel) {
     comboOptionsToggle.addEventListener('click', () => {
       comboOptionsOpen = !comboOptionsOpen;
+      if (!comboOptionsOpen) resetImageSizeStep();
       if (comboOptionsOpen && comboFullOpen) {
         comboFullOpen = false;
         syncComboFull();
@@ -3959,7 +4114,15 @@
       closeComboPopovers();
     });
     document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape') closeComboPopovers();
+      if (event.key !== 'Escape') return;
+      // 尺寸选择器在二级时，Esc 先退回上一级而不是直接收起整个弹层。
+      if (comboOptionsOpen && imageSizeStep !== 'summary') {
+        imageSizeStep = imageSizeStep === 'ratio' ? 'resolution' : 'summary';
+        if (imageSizeStep === 'summary') imageSizePendingResolution = undefined;
+        renderImageSizePicker();
+        return;
+      }
+      closeComboPopovers();
     });
     window.addEventListener('resize', scheduleComboOverflowMeasure);
   }
@@ -3972,6 +4135,7 @@
     renderScarfWear();
     renderTieWear();
     renderBagCarry();
+    renderImageSizePicker();
     syncComboOptions();
     persistSelectionSnapshot();
     comboEl.textContent = '';
@@ -7295,6 +7459,7 @@
       ...(bagCarry.length > 0 ? { bagCarry } : {}),
       ...(scarfWear.length > 0 ? { scarfWear } : {}),
       ...(tieWear.length > 0 ? { tieWear } : {}),
+      ...(explicitImageSizePayload() ? { imageSize: explicitImageSizePayload() } : {}),
     };
 
     try {
@@ -7560,11 +7725,18 @@
     const planBtn = $('ootd-plan-btn');
     const analysis = $('ootd-analysis');
     const proposalsSection = $('ootd-proposals-section');
+    const sizeEl = $('ootd-size');
     const set = state.ootdSet;
 
     resetOotdSelection(set);
     grid.textContent = '';
     grid.hidden = true;
+    if (sizeEl) {
+      sizeEl.hidden = !(set && set.imageSize);
+      sizeEl.textContent = set && set.imageSize
+        ? `出图尺寸：${imageSizeLabel(set.imageSize)}（创建多拍时锁定）`
+        : '';
+    }
     sourcePreview.hidden = true;
     planActions.hidden = true;
     analysis.hidden = true;
@@ -7723,7 +7895,7 @@
     ensureOotdPolling();
   }
 
-  async function openOotdForRun(runId) {
+  async function openOotdForRun(runId, imageSize) {
     if (!runId) return;
     stopOotdPolling();
     state.ootdSet = undefined;
@@ -7740,7 +7912,8 @@
       const response = await apiFetch('/api/looksets/ootd', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sourceRunId: runId }),
+        // 当前结果入口带上刚选的尺寸；历史入口不带，由服务端继承该试衣记录的尺寸。
+        body: JSON.stringify({ sourceRunId: runId, ...(imageSize ? { imageSize } : {}) }),
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
@@ -7813,7 +7986,7 @@
 
   if (resultOotd) {
     resultOotd.addEventListener('click', () => {
-      void openOotdForRun(state.resultRunId);
+      void openOotdForRun(state.resultRunId, effectiveImageSize());
     });
   }
 
@@ -9493,6 +9666,9 @@
   /** AI 模型列表草稿与打开弹窗时的服务端快照（用于判断是否要提交 models）；条目为 { model, protocol }。 */
   let relaySettingsModels = [];
   let relaySettingsModelsOriginal = [];
+  /** 出图尺寸目录草稿与打开弹窗时的快照（用于只提交改动过的 imageSize）。 */
+  let relaySettingsImageSize = undefined;
+  let relaySettingsImageSizeOriginal = undefined;
   /** 已保存配置列表与当前回填来源；读取只回填表单，不会直接应用。 */
   let relayProfiles = [];
   let relayLoadedProfile = null;
@@ -9996,6 +10172,9 @@
   function applyRelayPayload(relay) {
     if (!relay) return;
     state.relay = relay;
+    syncImageSizeChoice();
+    renderImageSizePicker();
+    syncComboOptions();
     // 管理员/本机模式的 relay 载荷带 visionConfigured；普通用户的公开载荷不含，沿用 bootstrap.vision。
     if (typeof relay.visionConfigured === 'boolean') {
       state.vision = { available: relay.visionConfigured, model: relay.visionModel || undefined };
@@ -10018,6 +10197,92 @@
     toggle.textContent = visible ? '隐藏' : '显示';
     toggle.setAttribute('aria-pressed', visible ? 'true' : 'false');
     toggle.setAttribute('aria-label', visible ? '隐藏 API Key' : '显示 API Key');
+  }
+
+  function cloneSizeCatalog(value) {
+    return JSON.parse(JSON.stringify(value));
+  }
+
+  /** 设置弹窗的尺寸目录：启用列表 + 内置支持列表（用于把停用的选项也画出来供重新启用）。 */
+  function relaySizeEditorCatalog(relay) {
+    const raw = relay && relay.imageSize;
+    if (!raw || !raw.default || !Array.isArray(raw.resolutions) || !Array.isArray(raw.aspectRatios)) return undefined;
+    const supportedResolutions = Array.isArray(raw.supportedResolutions) && raw.supportedResolutions.length > 0
+      ? raw.supportedResolutions
+      : raw.resolutions;
+    const supportedAspectRatios = Array.isArray(raw.supportedAspectRatios) && raw.supportedAspectRatios.length > 0
+      ? raw.supportedAspectRatios
+      : raw.aspectRatios;
+    return {
+      default: { resolution: raw.default.resolution, aspectRatio: raw.default.aspectRatio },
+      resolutions: [...raw.resolutions],
+      aspectRatios: [...raw.aspectRatios],
+      supportedResolutions: [...supportedResolutions],
+      supportedAspectRatios: [...supportedAspectRatios],
+    };
+  }
+
+  function initRelaySizeEditor(relay) {
+    const editor = $('relay-settings-size-editor');
+    const catalog = relaySizeEditorCatalog(relay);
+    editor.hidden = !catalog;
+    relaySettingsImageSize = catalog ? cloneSizeCatalog(catalog) : undefined;
+    relaySettingsImageSizeOriginal = catalog ? cloneSizeCatalog(catalog) : undefined;
+    $('relay-settings-size-reset').hidden = !catalog || !relay?.imageSizeOverride;
+    if (catalog) renderRelaySizeEditor();
+  }
+
+  function relaySizeChanged() {
+    if (!relaySettingsImageSize) return false;
+    return JSON.stringify(relaySettingsImageSize) !== JSON.stringify(relaySettingsImageSizeOriginal);
+  }
+
+  function renderRelaySizeEditor() {
+    const draft = relaySettingsImageSize;
+    if (!draft) return;
+
+    // 默认值必须在启用列表里；去掉当前默认项时把默认换到剩余第一项。
+    if (!draft.resolutions.includes(draft.default.resolution)) draft.default.resolution = draft.resolutions[0];
+    if (!draft.aspectRatios.includes(draft.default.aspectRatio)) draft.default.aspectRatio = draft.aspectRatios[0];
+
+    const fillSelect = (selectId, listKey, defaultKey) => {
+      const select = $(selectId);
+      select.textContent = '';
+      for (const item of draft[listKey]) {
+        const option = el('option', null, item);
+        option.value = item;
+        select.append(option);
+      }
+      select.value = draft.default[defaultKey];
+    };
+    fillSelect('relay-settings-size-default-resolution', 'resolutions', 'resolution');
+    fillSelect('relay-settings-size-default-aspect', 'aspectRatios', 'aspectRatio');
+
+    const renderChips = (wrapId, listKey, supportedKey) => {
+      const wrap = $(wrapId);
+      wrap.textContent = '';
+      for (const value of draft[supportedKey]) {
+        const active = draft[listKey].includes(value);
+        const chip = el('button', 'chip', value);
+        chip.type = 'button';
+        chip.classList.toggle('active', active);
+        chip.setAttribute('aria-pressed', String(active));
+        chip.title = active ? '点击停用' : '点击启用';
+        chip.addEventListener('click', () => {
+          const list = draft[listKey];
+          if (list.includes(value)) {
+            if (list.length === 1) return;
+            draft[listKey] = list.filter((item) => item !== value);
+          } else {
+            draft[listKey] = draft[supportedKey].filter((item) => item === value || list.includes(item));
+          }
+          renderRelaySizeEditor();
+        });
+        wrap.append(chip);
+      }
+    };
+    renderChips('relay-settings-size-resolutions', 'resolutions', 'supportedResolutions');
+    renderChips('relay-settings-size-aspects', 'aspectRatios', 'supportedAspectRatios');
   }
 
   function openRelaySettings() {
@@ -10059,6 +10324,7 @@
     $('relay-settings-version').value = relay?.versionOverride ? relay.version : 'auto';
     $('relay-settings-vision-model').value = relay?.visionModel ?? '';
     $('relay-settings-vision-base-url').value = relay?.visionBaseUrl ?? '';
+    initRelaySizeEditor(relay);
     renderRelayProfiles('');
     showRelaySettingsError('');
     syncRelaySettingsButtons();
@@ -10143,6 +10409,21 @@
     if (await saveRelaySettings('PUT', { models: [] })) openRelaySettings();
   });
 
+  $('relay-settings-size-default-resolution').addEventListener('change', (event) => {
+    if (!relaySettingsImageSize) return;
+    const value = event.target.value;
+    if (relaySettingsImageSize.resolutions.includes(value)) relaySettingsImageSize.default.resolution = value;
+  });
+  $('relay-settings-size-default-aspect').addEventListener('change', (event) => {
+    if (!relaySettingsImageSize) return;
+    const value = event.target.value;
+    if (relaySettingsImageSize.aspectRatios.includes(value)) relaySettingsImageSize.default.aspectRatio = value;
+  });
+  $('relay-settings-size-reset').addEventListener('click', async () => {
+    if (!window.confirm('把出图尺寸恢复为 .env / 内置默认目录？其他中转设置保持不变。')) return;
+    if (await saveRelaySettings('PUT', { imageSize: null })) openRelaySettings();
+  });
+
   relaySettingsForm.addEventListener('submit', async (event) => {
     event.preventDefault();
     const apiKey = $('relay-settings-key').value.trim();
@@ -10164,6 +10445,14 @@
     };
     // 只有改动过 AI 模型列表才提交 models，避免仅改其他字段时写入多余的覆盖。
     if (relayModelsChanged()) payload.models = relaySettingsModels;
+    // 同理：只有改动过尺寸目录才提交 imageSize，读取配置后直接保存不会覆盖全局尺寸。
+    if (relaySizeChanged()) {
+      payload.imageSize = {
+        default: relaySettingsImageSize.default,
+        resolutions: relaySettingsImageSize.resolutions,
+        aspectRatios: relaySettingsImageSize.aspectRatios,
+      };
+    }
     // Key 留空表示保持原值；若表单来自带 Key 的已保存配置，则用该配置的 Key。
     if (apiKey) payload.apiKey = apiKey;
     else if (relayLoadedProfile?.keyConfigured) payload.apiKeyFromProfileId = relayLoadedProfile.id;
@@ -10898,6 +11187,7 @@
         scarfWear: Object.fromEntries(state.scarfWear),
         tieWear: Object.fromEntries(state.tieWear),
         resolvedLayers: Object.fromEntries(state.resolvedLayers),
+        imageSize: state.imageSizeChoice ?? null,
       };
       window.localStorage.setItem(selectionStorageKey(), JSON.stringify(snapshot));
     } catch {
@@ -10941,6 +11231,11 @@
     try {
       const saved = readSelectionSnapshot();
       if (!saved) return;
+
+      // 出图尺寸：只恢复当前配置目录里仍然有效的显式选择；否则跟随配置默认。
+      const savedImageSize = saved.imageSize;
+      const sizeCatalog = imageSizeCatalog();
+      state.imageSizeChoice = isImageSizeInCatalog(savedImageSize, sizeCatalog) ? savedImageSize : undefined;
 
       // 模特与各模特选中的姿势：只恢复仍存在的模特和有效姿势。
       const savedPoses = isPlainRecord(saved.poseByModel) ? saved.poseByModel : {};

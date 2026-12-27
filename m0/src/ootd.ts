@@ -16,6 +16,7 @@ import {
   tryonSmallFaceLine,
 } from './providers/relay-media.ts';
 import { RunBlockedError } from './run-service.ts';
+import type { ImageSize } from './sizes.ts';
 import type { RunRecorder } from './run-store.ts';
 import type { ProviderRunResult, ShotRunRecord } from './types.ts';
 
@@ -174,8 +175,14 @@ export function buildOotdRequest(
   source: OotdSource,
   config: RelayConfig,
   identity?: OotdIdentityReference,
+  imageSize?: ImageSize,
 ): Record<string, unknown> {
-  return buildPoseStyleRequest(buildOotdPrompt(scene, identity), ootdRequestImages(source, identity), config);
+  return buildPoseStyleRequest(
+    buildOotdPrompt(scene, identity),
+    ootdRequestImages(source, identity),
+    config,
+    imageSize,
+  );
 }
 
 export function buildOotdPlanRequest(
@@ -183,8 +190,14 @@ export function buildOotdPlanRequest(
   source: OotdSource,
   config: RelayConfig,
   identity?: OotdIdentityReference,
+  imageSize?: ImageSize,
 ): Record<string, unknown> {
-  return buildPoseStyleRequest(buildOotdPlanPrompt(plan, identity), ootdRequestImages(source, identity), config);
+  return buildPoseStyleRequest(
+    buildOotdPlanPrompt(plan, identity),
+    ootdRequestImages(source, identity),
+    config,
+    imageSize,
+  );
 }
 
 export type OotdExecutor = (config: AppConfig, body: Record<string, unknown>) => Promise<ProviderRunResult>;
@@ -198,6 +211,8 @@ export interface OotdShotInput {
   source: OotdSource;
   /** 模特面部细节参考图（Image 2）：有则五官按它锁，服装/姿势仍按 Image 1。 */
   identity?: OotdIdentityReference;
+  /** 出图尺寸；缺省沿用 2:3 / 2K 旧默认。 */
+  imageSize?: ImageSize;
   config: AppConfig;
   execute?: OotdExecutor;
   runsDir?: string;
@@ -264,8 +279,8 @@ export async function runOotdShot(input: OotdShotInput): Promise<OotdShotOutcome
 
   try {
     const body = plan
-      ? buildOotdPlanRequest(plan, source, config.relay, input.identity)
-      : buildOotdRequest(scene!, source, config.relay, input.identity);
+      ? buildOotdPlanRequest(plan, source, config.relay, input.identity, input.imageSize)
+      : buildOotdRequest(scene!, source, config.relay, input.identity, input.imageSize);
     writeJson(join(runDir, 'request.json'), sanitizeRelayRequest(body));
     const execute = input.execute ?? runRelayRequest;
     result = await execute(config, body);

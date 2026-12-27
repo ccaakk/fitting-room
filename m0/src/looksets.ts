@@ -11,6 +11,7 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { GarmentAttributes } from './garment-attributes.ts';
+import type { ImageSize } from './sizes.ts';
 import type { Category, ModelGender } from './types.ts';
 
 export const LOOKSET_VERSION = 1;
@@ -192,6 +193,8 @@ export interface OotdPlanSet extends LookSetBase {
   analysis?: string;
   shots: OotdShot[];
   cardKey?: string;
+  /** 多拍出图尺寸；创建时锁定，重试/渲染沿用。旧搭配集没有该字段。 */
+  imageSize?: ImageSize;
 }
 
 export interface LegacyOotdSet extends LookSetBase {
@@ -202,6 +205,7 @@ export interface LegacyOotdSet extends LookSetBase {
   /** 旧搭配集通常没有；有则用于找回模特的面部细节参考。 */
   personId?: string;
   shots: LegacyOotdShot[];
+  imageSize?: ImageSize;
 }
 
 export type OotdSet = OotdPlanSet | LegacyOotdSet;
@@ -384,6 +388,7 @@ export class LookSetStore {
     sourceImage: Buffer;
     personName?: string;
     personId?: string;
+    imageSize?: ImageSize;
   }): OotdPlanSet {
     const id = newLookSetId();
     const timestamp = this.now().toISOString();
@@ -397,6 +402,7 @@ export class LookSetStore {
       sourceRunId: input.sourceRunId,
       ...(input.personName ? { personName: input.personName } : {}),
       ...(input.personId ? { personId: input.personId } : {}),
+      ...(input.imageSize ? { imageSize: input.imageSize } : {}),
       proposals: [],
       shots: [],
     };

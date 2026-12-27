@@ -3,6 +3,7 @@ import { join, relative } from 'node:path';
 import { ROOT, type AppConfig } from './config.ts';
 import { normalizeChainBaseImage, UPLOAD_MAX_BYTES } from './image-prep.ts';
 import { appendLedger, ensureRunsDir, RUNS_DIR } from './ledger.ts';
+import { imageSizeFromCaseOptions } from './sizes.ts';
 import type { TryonChainPlan } from './plan.ts';
 import {
   AssetUrlResolver,
@@ -165,6 +166,10 @@ export async function executeTryonChain(
   const error = failedAt
     ? `第 ${failedAt.index}/${chain.stages.length} 步失败：${failedAt.error}`
     : undefined;
+  const imageSize = imageSizeFromCaseOptions(
+    testCase.options?.relayResolution,
+    testCase.options?.relayAspectRatio,
+  );
   const record: RunRecord = {
     kind: 'tryon',
     runId,
@@ -184,6 +189,7 @@ export async function executeTryonChain(
     ...(error ? { error } : {}),
     estimatedSummary: `${chain.stages[0]?.plan.summary ?? ''} · 分 ${chain.stages.length} 步`,
     ...(testCase.notes ? { notes: testCase.notes } : {}),
+    ...(imageSize ? { imageSize } : {}),
     ...(blueprintUsed ? { blueprintUsed: true } : {}),
     stageCount: chain.stages.length,
     stages: stageSummaries,

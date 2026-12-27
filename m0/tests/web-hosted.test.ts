@@ -282,6 +282,11 @@ test('hosted bootstrap hides key details from regular users and relay settings a
     assert.equal(boot.json.relay.defaultModel, 'tt-image-2.5');
     assert.equal(boot.json.relay.preferredModel, null);
     assert.equal('modelsOverride' in boot.json.relay, false);
+    // 普通用户也能拿到出图尺寸目录（用于渲染选择器），但不含管理员覆盖标记。
+    assert.deepEqual(boot.json.relay.imageSize.default, { resolution: '2K', aspectRatio: '2:3' });
+    assert.deepEqual(boot.json.relay.imageSize.resolutions, ['1K', '2K', '4K']);
+    assert.ok(boot.json.relay.imageSize.aspectRatios.includes('9:16'));
+    assert.equal('imageSizeOverride' in boot.json.relay, false);
     assert.equal(JSON.stringify(boot.json).includes('fake-key'), false);
 
     const put = await call(ctx.port, 'PUT', '/api/settings/relay', { cookie, body: { model: 'x' } });
@@ -3708,6 +3713,38 @@ test('hosted photo import jobs and media are isolated per owner', async () => {
       (await call(ctx.port, 'DELETE', `/api/photo-import/tasks/${jobId}`, { cookie: aliceCookie })).status,
       200,
     );
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('admin image size settings propagate to regular users through bootstrap', async () => {
+  const ctx = await startHosted();
+  try {
+    const adminCookie = await login(ctx.port, 'admin', 'admin-password-1');
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const custom = {
+      default: { resolution: '4K', aspectRatio: '16:9' },
+      resolutions: ['1K', '4K'],
+      aspectRatios: ['9:16', '16:9'],
+    };
+    const saved = await call(ctx.port, 'PUT', '/api/settings/relay', { cookie: adminCookie, body: { imageSize: custom } });
+    assert.equal(saved.status, 200, JSON.stringify(saved.json));
+    assert.equal(saved.json.relay.imageSizeOverride, true);
+    assert.deepEqual(saved.json.relay.imageSize.default, custom.default);
+
+    const alice = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
+    assert.equal(alice.status, 200);
+    assert.deepEqual(alice.json.relay.imageSize.default, custom.default);
+    assert.deepEqual(alice.json.relay.imageSize.resolutions, custom.resolutions);
+    assert.deepEqual(alice.json.relay.imageSize.aspectRatios, custom.aspectRatios);
+    assert.equal('imageSizeOverride' in alice.json.relay, false);
+    assert.equal('protocol' in alice.json.relay, false);
+
+    // 普通用户切换模型拿到的公开载荷也带同一尺寸目录。
+    const switched = await call(ctx.port, 'PUT', '/api/me/model', { cookie: aliceCookie, body: { model: 'banana-3' } });
+    assert.equal(switched.status, 200, JSON.stringify(switched.json));
+    assert.deepEqual(switched.json.relay.imageSize.default, custom.default);
   } finally {
     await ctx.close();
   }

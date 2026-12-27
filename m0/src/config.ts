@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadEnvFile } from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { imageSizeCatalogFromEnv, type ImageSizeCatalog } from './sizes.ts';
 
 export const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const ENV_FILE = join(ROOT, '.env');
@@ -55,6 +56,8 @@ export interface RelayConfig {
   visionUnitCostCny?: number;
   /** 生成后用视觉模型核对版型、必要时修补一次；默认开启，设为 false 关闭。 */
   shapeCheck?: boolean;
+  /** 网页试衣 / 一套多拍的出图尺寸目录与默认值；缺省时使用内置 1K/2K/4K × 常用画幅、默认 2K + 2:3。 */
+  imageSize?: ImageSizeCatalog;
 }
 
 /** 视觉解析单次预估费用默认值。 */
@@ -220,6 +223,7 @@ export function loadConfig(): AppConfig {
   const relayModel = optionalEnv('RELAY_TRYON_MODEL') ?? 'tt-image-2.5';
   const relayVersion = resolveRelayVersion(optionalEnv('RELAY_VERSION'), relayModel);
   const relayProtocol = resolveRelayProtocol(optionalEnv('RELAY_PROTOCOL'));
+  const imageSize = imageSizeCatalogFromEnv(optionalEnv);
   const relayUnitCostRaw = optionalEnv('RELAY_UNIT_COST_CNY');
   let relayUnitCostCny = 0.05;
   if (relayUnitCostRaw !== undefined) {
@@ -256,6 +260,7 @@ export function loadConfig(): AppConfig {
       visionModel,
       visionUnitCostCny,
       shapeCheck,
+      imageSize,
     },
     dashscopeApiKey: optionalEnv('DASHSCOPE_API_KEY'),
     dashscopeBaseUrl: (optionalEnv('DASHSCOPE_BASE_URL') ?? 'https://dashscope.aliyuncs.com/api/v1').replace(/\/+$/, ''),

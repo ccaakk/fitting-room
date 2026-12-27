@@ -95,6 +95,50 @@ test('buildOotdRequest embeds the source image for media and gemini protocols', 
   assert.ok(contents[0]!.parts.some((part) => typeof part.text === 'string'));
 });
 
+test('buildOotdRequest honors an explicit image size and keeps the old default when omitted', () => {
+  const scene = OOTD_SCENES[1]!;
+  const source = { bytes: Buffer.from('source'), mime: 'image/jpeg' };
+  const size = { resolution: '4K' as const, aspectRatio: '9:16' };
+
+  const media = buildOotdRequest(scene, source, makeConfig().relay, undefined, size);
+  const params = media.params as { aspect_ratio: string; resolution: string; quality: string };
+  assert.equal(params.aspect_ratio, '9:16');
+  assert.equal(params.resolution, '4K');
+  assert.equal(params.quality, 'auto');
+
+  const banana = buildOotdRequest(
+    scene,
+    source,
+    makeConfig({ model: 'banana-3' }).relay,
+    undefined,
+    size,
+  );
+  const bananaParams = banana.params as { aspectRatio: string; imageSize: string };
+  assert.equal(bananaParams.aspectRatio, '9:16');
+  assert.equal(bananaParams.imageSize, '4K');
+
+  const gemini = buildOotdRequest(
+    scene,
+    source,
+    makeConfig({ protocol: 'gemini', model: 'banana-3' }).relay,
+    undefined,
+    size,
+  );
+  const generationConfig = gemini.generationConfig as { imageConfig: { aspectRatio: string; imageSize: string } };
+  assert.deepEqual(generationConfig.imageConfig, { aspectRatio: '9:16', imageSize: '4K' });
+
+  const plan = { prompt: 'A studio portrait.' };
+  const planned = buildOotdPlanRequest(plan, source, makeConfig().relay, undefined, { resolution: '1K', aspectRatio: '1:1' });
+  const planParams = planned.params as { aspect_ratio: string; resolution: string };
+  assert.equal(planParams.aspect_ratio, '1:1');
+  assert.equal(planParams.resolution, '1K');
+
+  const fallback = buildOotdRequest(scene, source, makeConfig().relay);
+  const fallbackParams = fallback.params as { aspect_ratio: string; resolution: string };
+  assert.equal(fallbackParams.aspect_ratio, '2:3');
+  assert.equal(fallbackParams.resolution, '2K');
+});
+
 test('runOotdShot records a shot run and writes the normalized result without touching models', async () => {
   const root = mkdtempSync(join(tmpdir(), 'fitting-ootd-'));
   try {
@@ -105,6 +149,7 @@ test('runOotdShot records a shot run and writes the normalized result without to
       sourceRunId: 'run-source',
       scene: OOTD_SCENES[2]!,
       source: { bytes: source, mime: 'image/jpeg' },
+      imageSize: { resolution: '4K', aspectRatio: '16:9' },
       config: makeConfig(),
       runsDir: root,
       execute: async () => ({
@@ -126,6 +171,11 @@ test('runOotdShot records a shot run and writes the normalized result without to
     assert.equal(ledger.length, 1);
     assert.equal(ledger[0]!.kind, 'shot');
     assert.ok(existsSync(join(root, outcome.record.runId, 'request.json')));
+    const request = JSON.parse(readFileSync(join(root, outcome.record.runId, 'request.json'), 'utf8')) as {
+      params: { aspect_ratio: string; resolution: string };
+    };
+    assert.equal(request.params.aspect_ratio, '16:9');
+    assert.equal(request.params.resolution, '4K');
     assert.ok(existsSync(join(root, outcome.record.runId, 'summary.json')));
     const summary = JSON.parse(readFileSync(join(root, outcome.record.runId, 'summary.json'), 'utf8')) as ShotRunRecord;
     assert.equal(summary.sourceRunId, 'run-source');

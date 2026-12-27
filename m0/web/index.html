@@ -176,6 +176,10 @@
         >展开全部</button>
         <div class="combo-full" id="combo-full" aria-label="已选单品" hidden></div>
         <div class="combo-options" id="combo-options" aria-label="本次搭配选项" hidden>
+          <div class="outerwear-wear" id="image-size-options" hidden>
+            <span class="outerwear-wear-title">出图尺寸</span>
+            <div id="image-size-list"></div>
+          </div>
           <div class="outerwear-wear" id="combo-variants" hidden>
             <span class="outerwear-wear-title">本次配色 / 图案</span>
             <div id="combo-variants-list"></div>
@@ -720,6 +724,7 @@
       </div>
       <p class="hint">先让 AI 看这套穿搭生成 4 个拍摄方案，由 AI 决定每张的场景、景别、人物占比、构图和光线；你从中选 2–4 张后再生成图片，最后和原图拼成画册。人物和整套穿搭保持不变。关闭弹窗不会中断后台任务。</p>
       <p class="hint" id="ootd-note" role="status" hidden></p>
+      <p class="hint" id="ootd-size" hidden></p>
       <div id="ootd-error" class="error" role="alert" hidden></div>
       <div class="ootd-source-preview" id="ootd-source-preview" hidden>
         <img id="ootd-source-img" alt="试衣结果原图" />
@@ -851,6 +856,25 @@
           </select>
           <span class="settings-field-hint">tt-image 系列用 flare / sunburst；minimax 系列用 standard / highspeed（自动时默认 standard）；banana 系列和未知模型不传 version。</span>
         </label>
+        <div class="relay-models-editor" id="relay-settings-size-editor" hidden>
+          <span class="relay-models-label">出图尺寸（试衣 / 一套多拍）</span>
+          <div class="relay-size-defaults">
+            <span class="relay-size-field">
+              <span class="muted">默认分辨率</span>
+              <select id="relay-settings-size-default-resolution" aria-label="默认出图分辨率"></select>
+            </span>
+            <span class="relay-size-field">
+              <span class="muted">默认画幅</span>
+              <select id="relay-settings-size-default-aspect" aria-label="默认出图画幅"></select>
+            </span>
+          </div>
+          <div id="relay-settings-size-resolutions" class="relay-models-chips" aria-label="启用的分辨率"></div>
+          <div id="relay-settings-size-aspects" class="relay-models-chips" aria-label="启用的画幅"></div>
+          <div class="relay-models-foot">
+            <span class="settings-field-hint">点击上方标签启用/停用可选分辨率与画幅，用户没手选时用默认尺寸。只影响网页试衣与一套多拍，动作生成和服装重生成不受影响；openai-images 协议忽略分辨率，画幅会映射到 1024/1536 三档。</span>
+            <button type="button" class="ghost small" id="relay-settings-size-reset" hidden>恢复 .env 尺寸</button>
+          </div>
+        </div>
         <div id="relay-settings-error" class="error" hidden></div>
         <div class="relay-settings-foot">
           <button type="button" class="ghost" id="relay-settings-clear-key">清除 Key</button>

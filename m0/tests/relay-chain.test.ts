@@ -118,6 +118,7 @@ test('multi-stage chain keeps intermediate images in memory and settles one comb
     assert.equal((reservations[0] as { estimatedCostCny: number }).estimatedCostCny, 0.1);
     assert.equal(settled.length, 1);
     assert.equal(record.status, 'succeeded');
+    assert.deepEqual(record.imageSize, { resolution: '2K', aspectRatio: '2:3' });
     assert.equal(record.estimatedCostCny, 0.1);
     assert.equal(record.actualCostCny, 0.08);
     assert.equal(record.durationMs, 200);

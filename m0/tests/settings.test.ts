@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { AppConfig, RelayConfig } from '../src/config.ts';
 import { openDb } from '../src/db.ts';
+import { DEFAULT_IMAGE_SIZE_CATALOG, type ImageSizeCatalog } from '../src/sizes.ts';
 import {
   applyRelaySettings,
   DEFAULT_RELAY_MODELS,
@@ -535,5 +536,66 @@ test('DbRelaySettingsStore rejects malformed stored JSON with a Chinese message'
     assert.throws(() => broken.load(), /apiKey 必须是文本/);
   } finally {
     db.close();
+  }
+});
+
+test('imageSize override normalizes, persists, and clears back to defaults', () => {
+  const custom: ImageSizeCatalog = {
+    default: { resolution: '4K', aspectRatio: '16:9' },
+    resolutions: ['1K', '4K'],
+    aspectRatios: ['1:1', '16:9'],
+  };
+  const saved = mergeRelaySettings({}, {
+    imageSize: {
+      default: { resolution: '4K', aspectRatio: '16:9' },
+      resolutions: ['4K', '1K', '4K'],
+      aspectRatios: ['16:9', '1:1', '16:9'],
+    },
+  });
+  assert.deepEqual(saved, { imageSize: custom });
+  assert.deepEqual(mergeRelaySettings(saved, { imageSize: null }), {});
+  assert.throws(
+    () => mergeRelaySettings({}, { imageSize: { ...custom, resolutions: [] } }),
+    RelaySettingsError,
+  );
+  assert.throws(
+    () => mergeRelaySettings({}, { imageSize: { ...custom, default: { resolution: '2K', aspectRatio: '16:9' } } }),
+    /默认分辨率必须在启用的分辨率列表里/,
+  );
+
+  const defaults: RelayConfig = { ...DEFAULTS, imageSize: DEFAULT_IMAGE_SIZE_CATALOG };
+  assert.deepEqual(resolveRelayConfig(defaults, {}).imageSize, DEFAULT_IMAGE_SIZE_CATALOG);
+  assert.deepEqual(resolveRelayConfig(defaults, { imageSize: custom }).imageSize, custom);
+  assert.equal('imageSize' in resolveRelayConfig(defaults, { imageSize: undefined }), true);
+
+  const { dir, file } = tempFile();
+  const db = openDb(':memory:');
+  try {
+    const fileStore = new RelaySettingsStore(file, defaults);
+    fileStore.update({ imageSize: custom });
+    const stored = JSON.parse(readFileSync(file, 'utf8'));
+    assert.deepEqual(stored.relay.imageSize, custom);
+    assert.deepEqual(fileStore.effective().imageSize, custom);
+    assert.deepEqual(fileStore.update({ imageSize: null }).imageSize, DEFAULT_IMAGE_SIZE_CATALOG);
+    assert.equal(existsSync(file), false);
+
+    const dbStore = new DbRelaySettingsStore(db, defaults);
+    dbStore.update({ imageSize: custom });
+    assert.deepEqual(dbStore.effective().imageSize, custom);
+    assert.deepEqual(dbStore.update({ imageSize: null }).imageSize, DEFAULT_IMAGE_SIZE_CATALOG);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('malformed stored imageSize catalogs are ignored leniently on read', () => {
+  const { dir, file } = tempFile();
+  try {
+    writeFileSync(file, JSON.stringify({ relay: { imageSize: { resolutions: [], aspectRatios: '2:3' } } }), 'utf8');
+    const store = new RelaySettingsStore(file, DEFAULTS);
+    assert.deepEqual(store.load(), {});
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

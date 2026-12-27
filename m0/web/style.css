@@ -657,6 +657,32 @@ button.ghost:hover {
   margin-bottom: 0;
 }
 
+/* 搭配选项里的两级出图尺寸选择：摘要 → 分辨率 → 画幅 */
+.image-size-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.image-size-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.image-size-heading {
+  font-size: 13px;
+  color: var(--ink-soft);
+}
+
+.image-size-back {
+  padding: 2px 8px;
+}
+
+.image-size-chips {
+  margin-bottom: 0;
+}
+
 /* ---------- 底部固定「确认组合」操作栏 ---------- */
 
 .panel-compose {
@@ -3442,6 +3468,22 @@ button.ghost:disabled {
   margin-bottom: 12px;
   font-size: 13px;
   color: var(--ink-soft);
+}
+
+.relay-size-defaults {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.relay-size-field {
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.relay-size-field select {
+  min-width: 96px;
 }
 
 .relay-models-chips {

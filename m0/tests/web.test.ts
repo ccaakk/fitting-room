@@ -972,6 +972,42 @@ test('generated result images keep up to 4096 edge instead of being shrunk to 20
   assert.equal(clampedMeta.height, 4096);
 });
 
+test('tryon selection accepts an explicit image size and buildTryonCase writes it into case options', async () => {
+  const parsed = parseTryonSelection({
+    personId: 'modelFemale',
+    garmentIds: ['topTee'],
+    imageSize: { resolution: '4K', aspectRatio: '9:16' },
+  });
+  assert.deepEqual(parsed.imageSize, { resolution: '4K', aspectRatio: '9:16' });
+  const built = await buildTryonCase(parsed, ASSETS);
+  assert.equal(built.testCase.options?.relayResolution, '4K');
+  assert.equal(built.testCase.options?.relayAspectRatio, '9:16');
+
+  const defaultBuilt = await buildTryonCase(
+    parseTryonSelection({ personId: 'modelFemale', garmentIds: ['topTee'] }),
+    ASSETS,
+  );
+  assert.equal(defaultBuilt.testCase.options?.relayResolution, '2K');
+  assert.equal(defaultBuilt.testCase.options?.relayAspectRatio, '2:3');
+
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      imageSize: { resolution: '8K', aspectRatio: '2:3' },
+    }),
+    /分辨率只允许/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      imageSize: { resolution: '2K', aspectRatio: '7:5' },
+    }),
+    /不支持的画幅/,
+  );
+});
+
 test('tryon case is built as a relay case with the right categories', async () => {
   let uploadFile: string | undefined;
   try {
@@ -7605,6 +7641,183 @@ test('model import uses explicit gender first and photo-check subjectGender othe
     assert.equal(boot.json.catalog.models.find((model: any) => model.id === 'modelMale')?.gender, 'male');
     assert.equal(boot.json.catalog.models.find((model: any) => model.id === 'modelFemale')?.gender, 'female');
     assert.equal(boot.json.catalog.models.find((model: any) => model.id === explicit.json.model.id)?.gender, 'female');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('preview server exposes, saves and resets the image size catalog through relay settings', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-web-size-settings-'));
+  const file = join(dir, 'settings.local.json');
+  const config = makeConfig();
+  const settings = new RelaySettingsStore(file, { ...config.relay });
+  const server = createPreviewServer({
+    config,
+    assets: ASSETS,
+    settings,
+    listRuns: () => [],
+    refreshReport: () => undefined,
+    execute: async () => ({
+      kind: 'tryon',
+      runId: 'web-size-run',
+      caseId: 'web-size',
+      provider: 'relay',
+      mode: 'single',
+      startedAt: '2026-12-21T00:00:00.000Z',
+      finishedAt: '2026-12-21T00:00:30.000Z',
+      durationMs: 30_000,
+      status: 'succeeded',
+      estimatedCostCny: 0.05,
+      estimatedSummary: '中转 single · 尺寸测试',
+    }),
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const initial = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.equal(initial.status, 200);
+    assert.deepEqual(initial.json.relay.imageSize.default, { resolution: '2K', aspectRatio: '2:3' });
+    assert.deepEqual(initial.json.relay.imageSize.resolutions, ['1K', '2K', '4K']);
+    assert.deepEqual(initial.json.relay.imageSize.supportedResolutions, ['1K', '2K', '4K']);
+    assert.ok(initial.json.relay.imageSize.supportedAspectRatios.includes('9:16'));
+    assert.equal(initial.json.relay.imageSizeOverride, false);
+
+    const custom = {
+      default: { resolution: '1K', aspectRatio: '1:1' },
+      resolutions: ['1K', '2K'],
+      aspectRatios: ['1:1', '16:9'],
+    };
+    const saved = await jsonRequest(port, 'PUT', '/api/settings/relay', { imageSize: custom });
+    assert.equal(saved.status, 200, JSON.stringify(saved.json));
+    assert.deepEqual(saved.json.relay.imageSize.default, custom.default);
+    assert.deepEqual(saved.json.relay.imageSize.resolutions, custom.resolutions);
+    assert.deepEqual(saved.json.relay.imageSize.aspectRatios, custom.aspectRatios);
+    assert.equal(saved.json.relay.imageSizeOverride, true);
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).relay.imageSize, custom);
+
+    const invalid = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      imageSize: { default: { resolution: '4K', aspectRatio: '9:16' }, resolutions: ['1K'], aspectRatios: ['1:1'] },
+    });
+    assert.equal(invalid.status, 400);
+    assert.match(invalid.json.error, /默认分辨率必须在启用的分辨率列表里/);
+    assert.deepEqual(settings.effective().imageSize, custom);
+
+    const reset = await jsonRequest(port, 'PUT', '/api/settings/relay', { imageSize: null });
+    assert.equal(reset.status, 200);
+    assert.equal(reset.json.relay.imageSizeOverride, false);
+    assert.deepEqual(reset.json.relay.imageSize.resolutions, ['1K', '2K', '4K']);
+    assert.deepEqual(reset.json.relay.imageSize.default, { resolution: '2K', aspectRatio: '2:3' });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('OOTD locks the image size at creation: body override, source-run inheritance, default, and render use', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-ootd-size-'));
+  const runsDir = join(dir, 'runs');
+  const sourcePath = join(runsDir, 'result.jpg');
+  mkdirSync(runsDir, { recursive: true });
+  writeFileSync(sourcePath, await ootdTestJpeg(60, 90, '#cc0000'));
+  const inheritedRunId = 'ootd-size-inherit';
+  const overrideRunId = 'ootd-size-override';
+  const legacyRunId = 'ootd-size-legacy';
+  const sets = new LookSetStore(join(dir, 'sets'));
+  const shotSizes: Array<{ resolution: string; aspectRatio: string } | undefined> = [];
+  const server = createPreviewServer({
+    config: ootdConfig(),
+    assets: ASSETS,
+    runsDir,
+    lookSets: sets,
+    listRuns: () => [
+      { ...ootdSourceRecord(inheritedRunId, sourcePath), imageSize: { resolution: '4K', aspectRatio: '9:16' } },
+      ootdSourceRecord(overrideRunId, sourcePath),
+      ootdSourceRecord(legacyRunId, sourcePath),
+    ],
+    refreshReport: () => undefined,
+    generateOotdPlan: async () => ({ proposals: ootdPlanList() }),
+    generateOotdShot: async (input) => {
+      shotSizes.push(input.imageSize);
+      const id = input.plan?.id ?? 'unknown';
+      return ootdShotOutcome(id, input.sourceRunId, await ootdTestJpeg(60, 90, '#00aa00'), input.plan?.title);
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const invalid = await jsonRequest(port, 'POST', '/api/looksets/ootd', {
+      sourceRunId: inheritedRunId,
+      imageSize: { resolution: '8K', aspectRatio: '2:3' },
+    });
+    assert.equal(invalid.status, 400);
+    assert.match(invalid.json.error, /分辨率只允许/);
+
+    const inherited = await jsonRequest(port, 'POST', '/api/looksets/ootd', { sourceRunId: inheritedRunId });
+    assert.equal(inherited.status, 200, JSON.stringify(inherited.json));
+    assert.deepEqual(inherited.json.set.imageSize, { resolution: '4K', aspectRatio: '9:16' });
+    const inheritedSetId: string = inherited.json.set.id;
+    await jsonRequest(port, 'POST', `/api/looksets/${inheritedSetId}/plan`);
+    await waitLookSet(port, inheritedSetId);
+    await jsonRequest(port, 'POST', `/api/looksets/${inheritedSetId}/render`, { planIds: ['plan-1', 'plan-2'] });
+    const inheritedDone = await waitLookSet(
+      port,
+      inheritedSetId,
+      (set) => set.shots.length === 2 && set.shots.every((shot: any) => shot.status === 'succeeded'),
+    );
+    assert.equal(inheritedDone.shots.length, 2);
+    assert.deepEqual(shotSizes, [
+      { resolution: '4K', aspectRatio: '9:16' },
+      { resolution: '4K', aspectRatio: '9:16' },
+    ]);
+
+    // 同一源 run 再次创建直接返回已有 set，尺寸保持首次锁定值。
+    const again = await jsonRequest(port, 'POST', '/api/looksets/ootd', {
+      sourceRunId: inheritedRunId,
+      imageSize: { resolution: '1K', aspectRatio: '1:1' },
+    });
+    assert.equal(again.status, 200);
+    assert.equal(again.json.set.id, inheritedSetId);
+    assert.deepEqual(again.json.set.imageSize, { resolution: '4K', aspectRatio: '9:16' });
+
+    shotSizes.length = 0;
+    const overridden = await jsonRequest(port, 'POST', '/api/looksets/ootd', {
+      sourceRunId: overrideRunId,
+      imageSize: { resolution: '1K', aspectRatio: '1:1' },
+    });
+    assert.equal(overridden.status, 200, JSON.stringify(overridden.json));
+    assert.deepEqual(overridden.json.set.imageSize, { resolution: '1K', aspectRatio: '1:1' });
+    const overrideSetId: string = overridden.json.set.id;
+    await jsonRequest(port, 'POST', `/api/looksets/${overrideSetId}/plan`);
+    await waitLookSet(port, overrideSetId);
+    await jsonRequest(port, 'POST', `/api/looksets/${overrideSetId}/render`, { planIds: ['plan-1', 'plan-2'] });
+    await waitLookSet(
+      port,
+      overrideSetId,
+      (set) => set.shots.length === 2 && set.shots.every((shot: any) => shot.status === 'succeeded'),
+    );
+    assert.deepEqual(shotSizes, [
+      { resolution: '1K', aspectRatio: '1:1' },
+      { resolution: '1K', aspectRatio: '1:1' },
+    ]);
+
+    shotSizes.length = 0;
+    const legacy = await jsonRequest(port, 'POST', '/api/looksets/ootd', { sourceRunId: legacyRunId });
+    assert.equal(legacy.status, 200, JSON.stringify(legacy.json));
+    assert.deepEqual(legacy.json.set.imageSize, { resolution: '2K', aspectRatio: '2:3' });
+    const legacySetId: string = legacy.json.set.id;
+    await jsonRequest(port, 'POST', `/api/looksets/${legacySetId}/plan`);
+    await waitLookSet(port, legacySetId);
+    await jsonRequest(port, 'POST', `/api/looksets/${legacySetId}/render`, { planIds: ['plan-1', 'plan-2'] });
+    await waitLookSet(
+      port,
+      legacySetId,
+      (set) => set.shots.length === 2 && set.shots.every((shot: any) => shot.status === 'succeeded'),
+    );
+    assert.deepEqual(shotSizes, [
+      { resolution: '2K', aspectRatio: '2:3' },
+      { resolution: '2K', aspectRatio: '2:3' },
+    ]);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
