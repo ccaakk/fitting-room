@@ -9507,21 +9507,23 @@
   const RELAY_PROFILE_NAME_MAX_LENGTH = 40;
   const RELAY_PROFILES_MAX_COUNT = 20;
 
-  const RELAY_PROTOCOLS = ['media', 'gemini', 'openai-images'];
+  const RELAY_PROTOCOLS = ['media', 'gemini', 'openai-images', 'openai-images-sync'];
 
   function isRelayProtocolValue(value) {
-    return value === 'media' || value === 'gemini' || value === 'openai-images';
+    return value === 'media' || value === 'gemini' || value === 'openai-images' || value === 'openai-images-sync';
   }
 
   function relayProtocolLabel(protocol) {
     if (protocol === 'gemini') return 'Gemini';
-    if (protocol === 'openai-images') return 'Images';
+    if (protocol === 'openai-images') return 'Images 异步';
+    if (protocol === 'openai-images-sync') return 'Images 同步';
     return '媒体';
   }
 
   function relayProtocolName(protocol) {
     if (protocol === 'gemini') return 'Gemini 接口';
-    if (protocol === 'openai-images') return 'OpenAI Images 接口';
+    if (protocol === 'openai-images') return 'OpenAI Images 异步接口';
+    if (protocol === 'openai-images-sync') return 'OpenAI Images 同步接口';
     return '中转媒体接口';
   }
 
@@ -9544,7 +9546,7 @@
     return null;
   }
 
-  /** 读取接口协议下拉的当前值（只接受三个已知协议，其他回退 media）。 */
+  /** 读取接口协议下拉的当前值（只接受已知协议，其他回退 media）。 */
   function readProtocolSelect(id) {
     const raw = $(id).value;
     return isRelayProtocolValue(raw) ? raw : 'media';
@@ -9596,7 +9598,8 @@
       protocolBtn.type = 'button';
       protocolBtn.classList.toggle('gemini', entry.protocol === 'gemini');
       protocolBtn.classList.toggle('openai-images', entry.protocol === 'openai-images');
-      protocolBtn.title = '点击切换接口协议（中转媒体接口 → Gemini 接口 → OpenAI Images 接口）';
+      protocolBtn.classList.toggle('openai-images-sync', entry.protocol === 'openai-images-sync');
+      protocolBtn.title = '点击切换接口协议（中转媒体接口 → Gemini 接口 → OpenAI Images 异步接口 → OpenAI Images 同步接口）';
       protocolBtn.setAttribute('aria-label', `切换模型 ${entry.model} 的接口协议，当前${relayProtocolLabel(entry.protocol)}`);
       protocolBtn.addEventListener('click', () => {
         const nextProtocol = nextRelayProtocol(entry.protocol);
@@ -9654,8 +9657,10 @@
       hint.textContent = `当前模型 ${model} 将调用 /v1beta/models/${model}:generateContent（x-goog-api-key），不使用版本参数。普通用户选择该模型时也按列表条目的协议调用。`;
     } else if (protocol === 'openai-images') {
       hint.textContent = `当前模型 ${model} 将调用 /v1/images/edits/async（OpenAI Images 异步接口，multipart 上传参考图），再轮询 /v1/images/tasks/{id} 取结果，不传版本参数。普通用户选择其他模型时按各模型条目自己的协议调用。`;
+    } else if (protocol === 'openai-images-sync') {
+      hint.textContent = `当前模型 ${model} 将调用标准同步 OpenAI Images 接口：有参考图 POST /v1/images/edits（multipart），纯文生图 POST /v1/images/generations（JSON），等待同步响应直接取 data[0] 图片，不轮询 /v1/images/tasks/{id}，不传版本参数。普通用户选择其他模型时按各模型条目自己的协议调用。`;
     } else {
-      hint.textContent = '当前默认模型使用此协议；普通用户选择其他模型时按各模型条目自己的协议调用。banana 系列（如 banana-3）选 Gemini 接口；tt-image 等选默认的中转媒体接口；SSSAiCode 等网关的 gpt-image 系列选 OpenAI Images 接口。';
+      hint.textContent = '当前默认模型使用此协议；普通用户选择其他模型时按各模型条目自己的协议调用。banana 系列（如 banana-3）选 Gemini 接口；tt-image 等选默认的中转媒体接口；SSSAiCode 等网关的 gpt-image 系列选 OpenAI Images 异步接口，必安等标准同步网关选 OpenAI Images 同步接口。';
     }
   }
 

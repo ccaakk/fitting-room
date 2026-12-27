@@ -109,7 +109,7 @@ export function parseRelayProfileInput(root: unknown): RelayProfileInput {
   const model = normalizeRelayModel(raw.model);
 
   if (!isRelayProtocol(raw.protocol)) {
-    throw new RelaySettingsError('protocol 只允许 media、gemini 或 openai-images');
+    throw new RelaySettingsError('protocol 只允许 media、gemini、openai-images 或 openai-images-sync');
   }
   const protocol = raw.protocol;
 

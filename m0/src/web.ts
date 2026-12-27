@@ -4892,11 +4892,11 @@ function parseVersionPatch(raw: unknown): RelaySettingsPatch['version'] {
 
 function parseProtocolPatch(raw: unknown): RelaySettingsPatch['protocol'] {
   if (raw === undefined) return undefined;
-  if (typeof raw !== 'string') throw new WebError('protocol 必须是 media、gemini、openai-images 或 auto');
+  if (typeof raw !== 'string') throw new WebError('protocol 必须是 media、gemini、openai-images、openai-images-sync 或 auto');
   const value = raw.trim();
   if (value === '' || value === 'auto') return '';
   if (isRelayProtocol(value)) return value;
-  throw new WebError('protocol 只允许 media、gemini、openai-images 或 auto');
+  throw new WebError('protocol 只允许 media、gemini、openai-images、openai-images-sync 或 auto');
 }
 
 const RELAY_PROFILES_PATH = '/api/settings/relay/profiles';
@@ -5076,7 +5076,7 @@ async function handleRelaySettingsSave(req: IncomingMessage, res: ServerResponse
       const entry = item as Record<string, unknown>;
       if (typeof entry.model !== 'string') throw new WebError('models 每项的 model 必须是文本');
       if (entry.protocol !== undefined && typeof entry.protocol !== 'string') {
-        throw new WebError('models 每项的 protocol 必须是 media、gemini 或 openai-images');
+        throw new WebError('models 每项的 protocol 必须是 media、gemini、openai-images 或 openai-images-sync');
       }
     }
     // 规范化（空项、空白、超长、超条数、协议值）在 store.update 里统一做，失败抛 RelaySettingsError。

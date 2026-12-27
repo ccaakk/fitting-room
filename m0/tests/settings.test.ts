@@ -93,6 +93,10 @@ test('normalizeRelayModelOptions accepts names/objects, infers protocols, dedupe
     normalizeRelayModelOptions([{ model: 'gpt-image-2.6-flare', protocol: 'openai-images' }]),
     [{ model: 'gpt-image-2.6-flare', protocol: 'openai-images' }],
   );
+  assert.deepEqual(
+    normalizeRelayModelOptions([{ model: 'gpt-image-2.6-sunburst', protocol: 'openai-images-sync' }]),
+    [{ model: 'gpt-image-2.6-sunburst', protocol: 'openai-images-sync' }],
+  );
   assert.deepEqual(normalizeRelayModelOptions([]), []);
   assert.deepEqual(DEFAULT_RELAY_MODELS, [
     { model: 'tt-image-2.5', protocol: 'media' },
@@ -106,7 +110,7 @@ test('normalizeRelayModelOptions accepts names/objects, infers protocols, dedupe
   assert.throws(() => normalizeRelayModelOptions([{ model: 42 }]), /第 1 项.*model 必须是文本/);
   assert.throws(
     () => normalizeRelayModelOptions([{ model: 'tt-image-3', protocol: 'turbo' }]),
-    /第 1 项.*protocol 只允许 media、gemini 或 openai-images/,
+    /第 1 项.*protocol 只允许 media、gemini、openai-images 或 openai-images-sync/,
   );
   assert.throws(() => normalizeRelayModelOptions(['tt-image-3', '  ']), /第 2 项.*不能为空/);
   assert.throws(() => normalizeRelayModelOptions(['tt image']), /第 1 项.*空白/);
@@ -282,6 +286,7 @@ test('relay protocol override resolves, validates and round-trips through both s
   assert.equal(resolveRelayConfig(geminiDefaults, {}).protocol, 'gemini');
   assert.equal(resolveRelayConfig(geminiDefaults, { protocol: 'media' }).protocol, 'media');
   assert.equal(resolveRelayConfig(DEFAULTS, { protocol: 'openai-images' }).protocol, 'openai-images');
+  assert.equal(resolveRelayConfig(DEFAULTS, { protocol: 'openai-images-sync' }).protocol, 'openai-images-sync');
 
   const saved = mergeRelaySettings({}, { protocol: 'gemini', model: 'banana-3' });
   assert.deepEqual(saved, { protocol: 'gemini', model: 'banana-3' });
@@ -302,18 +307,22 @@ test('relay protocol override resolves, validates and round-trips through both s
       assert.equal(images.protocol, 'openai-images');
       assert.equal(store.load().protocol, 'openai-images');
       assert.deepEqual(store.load().model, 'gpt-image-2.6-flare');
+      const imagesSync = store.update({ protocol: 'openai-images-sync', model: 'gpt-image-2.6-sunburst' });
+      assert.equal(imagesSync.protocol, 'openai-images-sync');
+      assert.equal(store.load().protocol, 'openai-images-sync');
+      assert.equal(store.load().model, 'gpt-image-2.6-sunburst');
       const back = store.update({ protocol: '' });
       assert.equal(back.protocol, 'media');
       assert.equal('protocol' in store.load(), false);
     }
 
     writeFileSync(file, JSON.stringify({ relay: { protocol: 'turbo' } }), 'utf8');
-    assert.throws(() => fileStore.load(), /relay\.protocol 只允许 media、gemini 或 openai-images/);
+    assert.throws(() => fileStore.load(), /relay\.protocol 只允许 media、gemini、openai-images 或 openai-images-sync/);
     db.prepare(
       `INSERT INTO app_settings (key, value, updated_at) VALUES ('relay', ?, '2026-01-01T00:00:00.000Z')
        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
     ).run(JSON.stringify({ relay: { protocol: 42 } }));
-    assert.throws(() => dbStore.load(), /relay\.protocol 只允许 media、gemini 或 openai-images/);
+    assert.throws(() => dbStore.load(), /relay\.protocol 只允许 media、gemini、openai-images 或 openai-images-sync/);
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });

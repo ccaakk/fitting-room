@@ -77,6 +77,19 @@ test('parseRelayProfileInput normalizes fields and resolves a concrete model cat
   });
   assert.equal('version' in input, false);
 
+  const syncInput = parseRelayProfileInput({
+    name: '必安',
+    baseUrl: ' https://bian.bbroot.com/v1 ',
+    model: 'gpt-image-2.6-sunburst',
+    protocol: 'openai-images-sync',
+    models: [{ model: 'gpt-image-2.6-sunburst', protocol: 'openai-images-sync' }],
+    visionModel: '',
+    visionBaseUrl: '',
+  });
+  assert.equal(syncInput.baseUrl, 'https://bian.bbroot.com');
+  assert.equal(syncInput.protocol, 'openai-images-sync');
+  assert.deepEqual(syncInput.models, [{ model: 'gpt-image-2.6-sunburst', protocol: 'openai-images-sync' }]);
+
   assert.throws(
     () => parseRelayProfileInput({ name: 'x', model: 'tt-image-3', protocol: 'bad' }),
     RelaySettingsError,

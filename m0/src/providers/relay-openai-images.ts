@@ -5,6 +5,8 @@ import type { ProviderRunResult } from '../types.ts';
 /** 与 relay-media 的图片上限一致：单张 10MB、内联合计 30MB。 */
 export const OPENAI_IMAGES_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export const OPENAI_IMAGES_MAX_TOTAL_BASE64_BYTES = 30 * 1024 * 1024;
+/** 同步协议单次请求超时下限：gpt-image 同步出图通常 20~30 秒到 1~2 分钟。 */
+export const OPENAI_IMAGES_SYNC_TIMEOUT_MS = 180_000;
 
 /** 与 relay-media.sniffImageMime 相同；单独实现，避免两个协议模块互相引用。 */
 function sniffMime(bytes: Buffer): string | undefined {
@@ -90,14 +92,23 @@ function dataUrlExtension(mime: string): string {
  * - 纯文生图（当前功能未用到）：POST {base}/v1/images/generations/async，JSON { model, prompt, size, n }。
  * 响应 { id: "imgtask_...", status: "queued", ... }；轮询 GET {base}/v1/images/tasks/{id}，
  * 终态 { status: "succeeded", images: [{ url, media_type, size }] }（URL 指向 .../api/v1/images/files/...）。
+ * 同步协议（openai-images-sync，必安等标准 OpenAI Images 网关）：同样字段但不带 /async、不传 n，
+ * 直接 POST /v1/images/edits 或 /v1/images/generations 并等待同步响应，响应形如 { data: [{ b64_json | url }] }。
  */
-function buildSubmit(config: AppConfig, input: OpenAiImagesInput): { url: string; init: RequestInit } {
+function buildSubmit(
+  config: AppConfig,
+  input: OpenAiImagesInput,
+  mode: 'async' | 'sync' = 'async',
+): { url: string; init: RequestInit } {
   const baseUrl = config.relay.baseUrl.replace(/\/+$/, '');
   const apiKey = config.relay.apiKey ?? '';
   const size = openAiImagesSize(input.aspectRatio);
+  const sync = mode === 'sync';
   if (input.images.length === 0) {
+    const payload: Record<string, unknown> = { model: input.model, prompt: input.prompt, size };
+    if (!sync) payload.n = 1;
     return {
-      url: `${baseUrl}/v1/images/generations/async`,
+      url: `${baseUrl}/v1/images/${sync ? 'generations' : 'generations/async'}`,
       init: {
         method: 'POST',
         headers: {
@@ -105,7 +116,7 @@ function buildSubmit(config: AppConfig, input: OpenAiImagesInput): { url: string
           'Content-Type': 'application/json',
           Accept: 'application/json',
         },
-        body: JSON.stringify({ model: input.model, prompt: input.prompt, size, n: 1 }),
+        body: JSON.stringify(payload),
       },
     };
   }
@@ -114,13 +125,13 @@ function buildSubmit(config: AppConfig, input: OpenAiImagesInput): { url: string
   form.append('model', input.model);
   form.append('prompt', input.prompt);
   form.append('size', size);
-  form.append('n', '1');
+  if (!sync) form.append('n', '1');
   input.images.forEach((image, index) => {
     const blob = new Blob([image.bytes as unknown as BlobPart], { type: image.mime });
     form.append(field, blob, `image-${index + 1}.${dataUrlExtension(image.mime)}`);
   });
   return {
-    url: `${baseUrl}/v1/images/edits/async`,
+    url: `${baseUrl}/v1/images/${sync ? 'edits' : 'edits/async'}`,
     init: { method: 'POST', headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' }, body: form },
   };
 }
@@ -509,5 +520,73 @@ export async function runOpenAiImages(
     rawFinal,
     usage: lastStatus?.usage,
     error: `轮询超时（${config.pollTimeoutMs}ms），任务可能仍在处理，请按 task_id 人工核对`,
+  };
+}
+
+/**
+ * openai-images-sync 协议：标准同步 OpenAI Images。有参考图 POST /v1/images/edits（multipart），
+ * 纯文生图 POST /v1/images/generations（JSON），Bearer 鉴权；同步等待响应并直接从 data[0] 取图，不轮询、不重试。
+ */
+export async function runOpenAiImagesSync(
+  config: AppConfig,
+  body: Record<string, unknown>,
+  model: string = config.relay.model,
+): Promise<ProviderRunResult> {
+  if (!config.relay.apiKey) throw new Error('缺少 RELAY_API_KEY（未设置时会回退到 SAMPLE_API_KEY）');
+
+  const startedAt = Date.now();
+  const input = readInput(body, model);
+  const target = buildSubmit(config, input, 'sync');
+
+  let submit: JsonResponse;
+  const submitStarted = Date.now();
+  try {
+    const timeoutMs = Math.max(OPENAI_IMAGES_SYNC_TIMEOUT_MS, config.pollTimeoutMs);
+    submit = await requestJson(target.url, target.init, timeoutMs);
+  } catch (error) {
+    return {
+      status: 'failed',
+      submitLatencyMs: Date.now() - submitStarted,
+      totalLatencyMs: Date.now() - startedAt,
+      error: describeError(error),
+    };
+  }
+  const submitLatencyMs = Date.now() - submitStarted;
+  const raw = sanitizedJson(submit);
+
+  if (!submit.ok) {
+    return {
+      status: 'failed',
+      submitLatencyMs,
+      totalLatencyMs: Date.now() - startedAt,
+      rawSubmit: raw,
+      rawFinal: raw,
+      error: `同步生成失败 HTTP ${submit.status}: ${errorSnippet(submit)}`,
+    };
+  }
+
+  const resultUrl = extractOpenAiImagesResult(submit.json);
+  if (resultUrl) {
+    return {
+      status: 'succeeded',
+      resultUrl,
+      submitLatencyMs,
+      totalLatencyMs: Date.now() - startedAt,
+      rawSubmit: raw,
+      rawFinal: raw,
+      usage: collectOpenAiImagesUsage(submit.json),
+    };
+  }
+
+  const providerError = readErrorText(submit.json);
+  const detail = providerError ?? errorSnippet({ status: submit.status, ok: submit.ok, json: raw, text: submit.text.slice(0, 300) });
+  return {
+    status: 'failed',
+    submitLatencyMs,
+    totalLatencyMs: Date.now() - startedAt,
+    rawSubmit: raw,
+    rawFinal: raw,
+    usage: collectOpenAiImagesUsage(submit.json),
+    error: `同步响应中没有图片${detail ? `：${detail}` : ''}`,
   };
 }

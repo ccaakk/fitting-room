@@ -394,3 +394,222 @@ test('runOpenAiImages stops on auth failure and reports failed task and timeout'
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('runOpenAiImagesSync posts edits multipart directly and returns b64 result without polling', async () => {
+  const requests: Array<{ method?: string; url?: string; headers: IncomingHttpHeaders; body: Buffer }> = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    req.on('end', () => {
+      requests.push({ method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks) });
+      res.setHeader('Content-Type', 'application/json');
+      if (req.method === 'POST' && req.url === '/api/v1/images/edits') {
+        if (req.headers.authorization !== `Bearer ${RELAY.apiKey}`) {
+          res.writeHead(401);
+          res.end(JSON.stringify({ error: { message: 'unauthorized' } }));
+          return;
+        }
+        res.writeHead(200);
+        res.end(JSON.stringify({
+          id: 'img_sync_1',
+          created: 1,
+          data: [{ b64_json: JPEG_BYTES.toString('base64') }],
+          cost: 0.66,
+          channel_group: '生图专用',
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end(JSON.stringify({ error: 'not found' }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const config = makeAppConfig({
+      baseUrl: `http://127.0.0.1:${port}/api`,
+      model: 'gpt-image-2.6-sunburst',
+      protocol: 'openai-images-sync',
+    });
+    const body = buildRelayRequest(makeCase(), { ...config.relay }, IMAGES);
+    const result = await runRelayRequest(config, body, config.relay.model);
+
+    assert.equal(result.status, 'succeeded', result.error);
+    // 同步响应即使带顶层 id 也不当作 task 去轮询。
+    assert.equal(result.providerTaskId, undefined);
+    assert.equal(result.resultUrl, `data:image/jpeg;base64,${JPEG_BYTES.toString('base64')}`);
+    assert.deepEqual(result.rawSubmit, result.rawFinal);
+    assert.equal(JSON.stringify(result.rawFinal).includes(JPEG_BYTES.toString('base64')), false);
+    assert.match(JSON.stringify(result.rawFinal), /<base64 \d+ bytes>/);
+    assert.equal(actualRelayCost(result.usage), 0.66);
+
+    assert.equal(requests.length, 1);
+    const submit = requests[0]!;
+    assert.equal(submit.method, 'POST');
+    assert.equal(submit.url, '/api/v1/images/edits');
+    assert.equal(submit.headers.authorization, `Bearer ${RELAY.apiKey}`);
+    assert.match(String(submit.headers['content-type']), /^multipart\/form-data; boundary=/);
+    assert.ok(submit.body.includes(Buffer.from('name="model"')));
+    assert.ok(submit.body.includes(Buffer.from('gpt-image-2.6-sunburst')));
+    assert.ok(submit.body.includes(Buffer.from('name="prompt"')));
+    assert.ok(submit.body.includes(Buffer.from('name="size"')));
+    assert.ok(submit.body.includes(Buffer.from('1024x1536')));
+    assert.equal(submit.body.includes(Buffer.from('name="n"')), false);
+    assert.ok(submit.body.includes(Buffer.from('name="image[]"')));
+    assert.ok(submit.body.includes(Buffer.from('filename="image-1.jpg"')));
+    assert.ok(submit.body.includes(Buffer.from('filename="image-2.jpg"')));
+    assert.ok(submit.body.includes(IMAGES[0]!.bytes));
+    assert.ok(submit.body.includes(IMAGES[1]!.bytes));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('runOpenAiImagesSync uses single image field and url result for one reference image', async () => {
+  const requests: Array<{ method?: string; url?: string; headers: IncomingHttpHeaders; body: Buffer }> = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    req.on('end', () => {
+      requests.push({ method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks) });
+      res.setHeader('Content-Type', 'application/json');
+      if (req.method === 'POST' && req.url === '/api/v1/images/edits') {
+        res.writeHead(200);
+        res.end(JSON.stringify({ data: [{ url: 'https://cdn.example/sync-out.png?sign=secret' }] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const config = makeAppConfig({
+      baseUrl: `http://127.0.0.1:${port}/api`,
+      model: 'gpt-image-2.6-sunburst',
+      protocol: 'openai-images-sync',
+    });
+    const singleBody = {
+      model: 'gpt-image-2.6-sunburst',
+      prompt: 'make it blue',
+      params: {
+        images: [`data:image/png;base64,${Buffer.from([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]).toString('base64')}`],
+        aspect_ratio: '1:1',
+        resolution: '1K',
+        quality: 'auto',
+      },
+    };
+    const result = await runRelayRequest(config, singleBody, 'gpt-image-2.6-sunburst');
+
+    assert.equal(result.status, 'succeeded', result.error);
+    assert.equal(result.resultUrl, 'https://cdn.example/sync-out.png?sign=secret');
+    assert.equal(JSON.stringify(result.rawFinal).includes('sign=secret'), false);
+    assert.equal(requests.length, 1);
+    const submit = requests[0]!;
+    assert.equal(submit.url, '/api/v1/images/edits');
+    assert.ok(submit.body.includes(Buffer.from('name="image"')));
+    assert.equal(submit.body.includes(Buffer.from('name="image[]"')), false);
+    assert.ok(submit.body.includes(Buffer.from('1024x1024')));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('runOpenAiImagesSync sends text-only generations JSON without n and parses direct result', async () => {
+  const requests: Array<{ method?: string; url?: string; headers: IncomingHttpHeaders; body: string }> = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    req.on('end', () => {
+      requests.push({ method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString('utf8') });
+      res.setHeader('Content-Type', 'application/json');
+      if (req.method === 'POST' && req.url === '/api/v1/images/generations') {
+        res.writeHead(200);
+        res.end(JSON.stringify({ created: 1, data: [{ b64_json: JPEG_BYTES.toString('base64') }] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const config = makeAppConfig({
+      baseUrl: `http://127.0.0.1:${port}/api`,
+      model: 'gpt-image-2.6-sunburst',
+      protocol: 'openai-images-sync',
+    });
+    const result = await runRelayRequest(config, {
+      model: 'gpt-image-2.6-sunburst',
+      prompt: '一只在窗边晒太阳的猫',
+      params: { images: [], aspect_ratio: '1:1', resolution: '1K', quality: 'auto' },
+    }, 'gpt-image-2.6-sunburst');
+
+    assert.equal(result.status, 'succeeded', result.error);
+    assert.equal(result.resultUrl, `data:image/jpeg;base64,${JPEG_BYTES.toString('base64')}`);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]!.url, '/api/v1/images/generations');
+    assert.equal(requests[0]!.headers.authorization, `Bearer ${RELAY.apiKey}`);
+    assert.match(String(requests[0]!.headers['content-type']), /^application\/json/);
+    assert.deepEqual(JSON.parse(requests[0]!.body), {
+      model: 'gpt-image-2.6-sunburst',
+      prompt: '一只在窗边晒太阳的猫',
+      size: '1024x1024',
+    });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('runOpenAiImagesSync reports http errors and missing images without retrying', async () => {
+  let posts = 0;
+  let mode: 'auth' | 'no-image' = 'auth';
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    req.on('end', () => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.method === 'POST' && req.url === '/api/v1/images/edits') {
+        posts += 1;
+        if (mode === 'auth') {
+          res.writeHead(401);
+          res.end(JSON.stringify({ error: { message: '客户端认证失败' } }));
+          return;
+        }
+        res.writeHead(200);
+        res.end(JSON.stringify({ data: [], error: { message: 'content policy' } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end('{}');
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const config = makeAppConfig({
+      baseUrl: `http://127.0.0.1:${port}/api`,
+      model: 'gpt-image-2.6-sunburst',
+      protocol: 'openai-images-sync',
+    });
+    const body = buildRelayRequest(makeCase(), { ...config.relay }, IMAGES);
+    const authFailed = await runRelayRequest(config, body, config.relay.model);
+    assert.equal(authFailed.status, 'failed');
+    assert.match(authFailed.error ?? '', /同步生成失败 HTTP 401/);
+    assert.match(authFailed.error ?? '', /客户端认证失败/);
+    assert.equal(posts, 1);
+
+    mode = 'no-image';
+    const noImage = await runRelayRequest(config, body, config.relay.model);
+    assert.equal(noImage.status, 'failed');
+    assert.match(noImage.error ?? '', /同步响应中没有图片/);
+    assert.match(noImage.error ?? '', /content policy/);
+    assert.deepEqual(noImage.rawSubmit, noImage.rawFinal);
+    // 两次各只发一次 POST，不做重试/回退。
+    assert.equal(posts, 2);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

@@ -2906,6 +2906,23 @@ test('preview server persists relay settings and applies them to later tryons wi
     ]);
     assert.equal(config.relay.protocol, 'openai-images');
     assert.equal(JSON.parse(readFileSync(file, 'utf8')).relay.protocol, 'openai-images');
+
+    // 同步协议 openai-images-sync 也能保存为当前协议与模型条目协议。
+    const openAiImagesSync = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      protocol: 'openai-images-sync',
+      models: [
+        { model: 'tt-image-3', protocol: 'media' },
+        { model: 'gpt-image-2.6-sunburst', protocol: 'openai-images-sync' },
+      ],
+    });
+    assert.equal(openAiImagesSync.status, 200, JSON.stringify(openAiImagesSync.json));
+    assert.equal(openAiImagesSync.json.relay.protocol, 'openai-images-sync');
+    assert.deepEqual(openAiImagesSync.json.relay.models, [
+      { model: 'tt-image-3', protocol: 'media' },
+      { model: 'gpt-image-2.6-sunburst', protocol: 'openai-images-sync' },
+    ]);
+    assert.equal(config.relay.protocol, 'openai-images-sync');
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).relay.protocol, 'openai-images-sync');
     // 还原协议与模型列表覆盖，后续用例沿用原状态。
     const restoredProtocol = await jsonRequest(port, 'PUT', '/api/settings/relay', {
       protocol: 'gemini',

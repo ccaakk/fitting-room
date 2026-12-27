@@ -1024,6 +1024,7 @@ test('preferred model persists per account, falls back when removed, resurrects 
           { model: 'tt-image-3', protocol: 'media' },
           { model: 'banana-3', protocol: 'gemini' },
           { model: 'gpt-image-2.6-flare', protocol: 'openai-images' },
+          { model: 'gpt-image-2.6-sunburst', protocol: 'openai-images-sync' },
         ],
       },
     });
@@ -1052,6 +1053,19 @@ test('preferred model persists per account, falls back when removed, resurrects 
     });
     assert.equal(tryonImages.status, 200, JSON.stringify(tryonImages.json));
     assert.deepEqual(seen.at(-1), { model: 'gpt-image-2.6-flare', protocol: 'openai-images', version: 'flare' });
+
+    // 普通用户选择带 openai-images-sync 协议的模型时，同样按条目的协议调用。
+    const pickedSync = await call(ctx.port, 'PUT', '/api/me/model', {
+      cookie: aliceCookie,
+      body: { model: 'gpt-image-2.6-sunburst' },
+    });
+    assert.equal(pickedSync.status, 200, JSON.stringify(pickedSync.json));
+    const tryonSync = await call(ctx.port, 'POST', '/api/tryon', {
+      cookie: aliceCookie,
+      body: { personId: 'modelFemale', garmentIds: ['topTee'] },
+    });
+    assert.equal(tryonSync.status, 200, JSON.stringify(tryonSync.json));
+    assert.deepEqual(seen.at(-1), { model: 'gpt-image-2.6-sunburst', protocol: 'openai-images-sync', version: 'flare' });
     // 切回 banana-3，后续偏好持久化断言沿用原流程。
     const repicked = await call(ctx.port, 'PUT', '/api/me/model', {
       cookie: aliceCookie,

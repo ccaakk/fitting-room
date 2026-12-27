@@ -3491,6 +3491,12 @@ button.ghost:disabled {
   background: var(--ok-soft);
 }
 
+.relay-model-protocol.openai-images-sync {
+  border-color: var(--ink-soft);
+  color: var(--ink-soft);
+  background: var(--paper-deep);
+}
+
 .relay-model-remove {
   border: none;
   background: transparent;

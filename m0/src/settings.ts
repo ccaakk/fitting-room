@@ -48,7 +48,7 @@ export interface RelaySettings {
   model?: string;
   /** 未设置时按模型名自动推断。 */
   version?: RelayVersion;
-  /** 接口协议：media（/v1/media/generate 异步任务）、gemini（generateContent 同步）或 openai-images（/v1/images/edits/async multipart + /v1/images/tasks/{id}）；未设置时跟随 .env，默认 media。 */
+  /** 接口协议：media（/v1/media/generate 异步任务）、gemini（generateContent 同步）、openai-images（/v1/images/edits/async multipart + /v1/images/tasks/{id}）或 openai-images-sync（同步 /v1/images/edits|generations）；未设置时跟随 .env，默认 media。 */
   protocol?: RelayProtocol;
   /** 自定义的可选 AI 模型列表（每条带接口协议）；未设置时用 DEFAULT_RELAY_MODELS。 */
   models?: RelayModelOption[];
@@ -145,7 +145,7 @@ export function normalizeRelayModelOptions(raw: unknown): RelayModelOption[] {
     } else if (isRelayProtocol(rawProtocol)) {
       protocol = rawProtocol;
     } else {
-      throw new RelaySettingsError(`${position}：protocol 只允许 media、gemini 或 openai-images`);
+      throw new RelaySettingsError(`${position}：protocol 只允许 media、gemini、openai-images 或 openai-images-sync`);
     }
     if (!result.some((entry) => entry.model === model)) result.push({ model, protocol });
   });
@@ -248,7 +248,7 @@ function parseOverride(label: string, parsed: unknown): RelaySettings {
   }
   if (raw.protocol !== undefined) {
     if (!isRelayProtocol(raw.protocol)) {
-      throw new RelaySettingsError(`${name} 里的 relay.protocol 只允许 media、gemini 或 openai-images`);
+      throw new RelaySettingsError(`${name} 里的 relay.protocol 只允许 media、gemini、openai-images 或 openai-images-sync`);
     }
     override.protocol = raw.protocol;
   }
