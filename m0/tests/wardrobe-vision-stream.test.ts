@@ -247,3 +247,33 @@ test('abandoning the stream early aborts the run and settles exactly once', asyn
     rmSync(dir, { recursive: true, force: true });
   }
 });
+test('streaming parse carries the costume bare-legs verdict on the costume candidate', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-vision-stream-costume-'));
+  try {
+    const content = JSON.stringify({
+      subject: { type: 'person', bbox: [0, 0, 1000, 1000] },
+      legwearCheck: { legsVisible: true, hosiery: 'none', evidence: 'bare legs' },
+      items: [
+        { subcategory: 'costume', color: '白色', bbox: [70, 30, 930, 980] },
+        { subcategory: 'wig', color: '银色', bbox: [300, 30, 700, 260] },
+      ],
+      action: { label: '正面站立', prompt: 'Stand facing the viewer with feet together.', props: [] },
+    });
+    const { events } = await startRun(async (onContent) => {
+      onContent(content);
+      return success(content);
+    }, { runsDir: dir });
+
+    const candidates: Array<Extract<VisionStreamEvent, { type: 'candidate' }>['candidate']> = [];
+    for await (const event of events) {
+      if (event.type === 'candidate') candidates.push(event.candidate);
+    }
+    assert.equal(candidates.length, 2);
+    assert.equal(candidates[0]!.subcategory, 'costume');
+    assert.equal(candidates[0]!.legsBare, true);
+    assert.equal(candidates[1]!.subcategory, 'wig');
+    assert.equal('legsBare' in candidates[1]!, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

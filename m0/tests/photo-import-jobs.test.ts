@@ -385,3 +385,36 @@ test('jobs and assets are isolated per owner', async () => {
   registry.dismiss('user:1', a.id);
   assert.ok(registry.current('user:2'));
 });
+test('costume candidates keep legsBare in snapshots and pass it to garment generation', async () => {
+  const registry = new PhotoImportRegistry();
+  const inputs: PhotoImportGarmentInput[] = [];
+  const job = registry.start(
+    'local',
+    { image: Buffer.from('source'), fileName: 'cosplay.jpg', scope: 'permanent' },
+    baseRunners({
+      parse: immediateParse([
+        candidate({ subcategory: 'costume', category: 'costume', color: '白色', legsBare: true }),
+        candidate({ subcategory: 'tshirt', category: 'tops', color: '黑色', image: Buffer.from('crop-b') }),
+      ]),
+      generateGarment: async (input) => {
+        inputs.push(input);
+        return Buffer.from('generated');
+      },
+    }),
+  );
+  await flush();
+  const current = registry.current('local')!;
+  assert.equal(current.candidates[0]!.legsBare, true);
+  assert.equal(current.candidates[1]!.legsBare, undefined);
+
+  registry.startGarment('local', job.id, current.candidates[0]!.id);
+  await flush();
+  assert.equal(inputs.length, 1);
+  assert.equal(inputs[0]!.subcategory, 'costume');
+  assert.equal(inputs[0]!.legsBare, true);
+
+  registry.startGarment('local', job.id, current.candidates[1]!.id);
+  await flush();
+  assert.equal(inputs.length, 2);
+  assert.equal('legsBare' in inputs[1]!, false);
+});

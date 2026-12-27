@@ -581,8 +581,9 @@ test('costume replaces the outfit and hair with costume wording and releases the
     single,
     /Image 2: a costume in "红色"\. Replace the person's outfit and hair with this costume — clothing, footwear, socks, headwear, jewelry, scarf, tie and the wig\/hairstyle shown in its reference image\. Keep the person's body natural and unchanged\. Keep every part of the look shown in its reference image — do not drop its lower-body garments, legwear, shoes, headwear or hair\./,
   );
-  // 整套参考图是无人穿着的整套单品图：只取整套，人物头/手臂/手来自 Image 1。
+  // 整套参考图是无人穿着的整套单品图：只取整套，人物头/手臂/手来自 Image 1；参考图若带人物，绝不复制其身体/裸腿。
   assert.match(single, /The costume reference photo is an outfit-only photo with no person, head, hands or body; the person's head, arms and hands come from Image 1\./);
+  assert.match(single, /If the reference photo happens to show a person, take only the costume from it and never copy their head, hands, body, skin or bare legs\./);
   // 手臂和双手来自 Image 1，不能被裙摆/荷叶边/袖子/披风盖住或吞掉；放在锁脸后缀前，靠近末尾提高权重。
   assert.ok(single.includes(TRYON_COSTUME_HANDS_LINE));
   assert.match(single, /Hands and arms come from Image 1 only/);

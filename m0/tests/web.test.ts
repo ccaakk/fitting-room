@@ -7593,7 +7593,7 @@ test('photo import jobs run in background and keep action available while garmen
   const candidateGate = deferred();
   const doneGate = deferred();
   const garmentGate = deferred<Buffer>();
-  const garmentInputs: Array<{ subcategory: string; color?: string }> = [];
+  const garmentInputs: Array<{ subcategory: string; color?: string; legsBare?: boolean }> = [];
   let parseSignal: AbortSignal | undefined;
   let generateCalls = 0;
   const server = createPreviewServer({
@@ -7613,6 +7613,7 @@ test('photo import jobs run in background and keep action available while garmen
           subcategory: 'tshirt',
           category: 'tops',
           color: '白色',
+          legsBare: true,
           cropped: true,
           image: cropBytes,
         },
@@ -7648,6 +7649,7 @@ test('photo import jobs run in background and keep action available while garmen
       garmentInputs.push({
         subcategory: input.subcategory,
         ...(input.color ? { color: input.color } : {}),
+        ...(input.legsBare !== undefined ? { legsBare: input.legsBare } : {}),
       });
       const image = await garmentGate.promise;
       return {
@@ -7718,6 +7720,7 @@ test('photo import jobs run in background and keep action available while garmen
     const candidateId: string = recognized.candidates[0].id;
     assert.equal(recognized.parse.status, 'running');
     assert.equal(recognized.parse.action, null);
+    assert.equal(recognized.candidates[0].legsBare, true);
     const cropRes = await fetch(`http://${WEB_HOST}:${port}${recognized.candidates[0].imageUrl}`);
     assert.deepEqual(Buffer.from(await cropRes.arrayBuffer()), cropBytes);
 
@@ -7749,7 +7752,9 @@ test('photo import jobs run in background and keep action available while garmen
     assert.equal(boot.json.photoImport.id, jobId);
     assert.equal(boot.json.photoImport.parse.action.label, '坐椅叉腰');
     assert.equal(boot.json.photoImport.candidates[0].generation.status, 'running');
+    assert.equal(boot.json.photoImport.candidates[0].legsBare, true);
     assert.equal(generateCalls, 1);
+    assert.deepEqual(garmentInputs[0], { subcategory: 'tshirt', color: '白色', legsBare: true });
 
     garmentGate.resolve(generatedBytes);
     const generated = await waitForJob(

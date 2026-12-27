@@ -281,6 +281,7 @@ export async function* streamWardrobeVisionParse(
           category: plan.category,
           color: plan.color,
           ...(plan.garmentAttributes ? { garmentAttributes: plan.garmentAttributes } : {}),
+          ...(plan.legsBare !== undefined ? { legsBare: plan.legsBare } : {}),
           cropped: rect !== null,
           image,
         };
@@ -299,6 +300,7 @@ export async function* streamWardrobeVisionParse(
       for (const event of parser.push(delta)) {
         if (event.type === 'field') {
           if (event.key === 'subject') ready.push(...planner.setSubject(event.value));
+          else if (event.key === 'legwearCheck') planner.setLegwearCheck(event.value);
         } else if (event.type === 'item') {
           ready.push(...planner.pushItem(event.value));
         } else if (event.type === 'itemsClosed') {
@@ -353,7 +355,7 @@ export async function* streamWardrobeVisionParse(
       if (event) yield event;
     }
 
-    const batchPlan = planVisionCandidates(parsed.items, context.width, context.height, parsed.subject);
+    const batchPlan = planVisionCandidates(parsed.items, context.width, context.height, parsed.subject, parsed.legwearCheck);
     const warnings = [...batchPlan.warnings];
     warnings.push(...legwearAuditWarnings(parsed.legwearCheck, batchPlan.candidates, parsed.subject));
     if (JSON.stringify(plannedItems) !== JSON.stringify(batchPlan.candidates)) {

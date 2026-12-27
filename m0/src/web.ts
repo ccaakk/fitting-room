@@ -1407,6 +1407,7 @@ interface ServerDeps {
     color?: string;
     pattern?: string;
     garmentAttributes?: GarmentAttributes;
+    legsBare?: boolean;
     config: AppConfig;
     runsDir?: string;
     recorder?: RunRecorder;
@@ -2374,6 +2375,7 @@ function serializeVisionStreamEvent(event: VisionStreamEvent): Record<string, un
         category: event.candidate.category,
         color: event.candidate.color,
         garmentAttributes: event.candidate.garmentAttributes,
+        ...(event.candidate.legsBare !== undefined ? { legsBare: event.candidate.legsBare } : {}),
         cropped: event.candidate.cropped,
         image: `data:image/jpeg;base64,${event.candidate.image.toString('base64')}`,
       },
@@ -2522,6 +2524,7 @@ async function handleWardrobePhotoParse(req: IncomingMessage, res: ServerRespons
       category: candidate.category,
       color: candidate.color,
       garmentAttributes: candidate.garmentAttributes,
+      ...(candidate.legsBare !== undefined ? { legsBare: candidate.legsBare } : {}),
       cropped: candidate.cropped,
       image: `data:image/jpeg;base64,${candidate.image.toString('base64')}`,
     })),
@@ -2548,6 +2551,7 @@ async function handleGarmentRegenerate(req: IncomingMessage, res: ServerResponse
   const patternRaw = typeof root.pattern === 'string' ? root.pattern.trim() : '';
   const pattern = patternRaw.slice(0, 60);
   const garmentAttributes = parseGarmentAttributes(root.garmentAttributes);
+  const legsBare = typeof root.legsBare === 'boolean' ? root.legsBare : undefined;
   const rawDetails = root.details === undefined ? [] : root.details;
   if (!Array.isArray(rawDetails)) throw new WebError('细节图必须是数组');
   if (rawDetails.length > WARDROBE_MAX_DETAILS) {
@@ -2562,6 +2566,7 @@ async function handleGarmentRegenerate(req: IncomingMessage, res: ServerResponse
     color: color || undefined,
     ...(pattern ? { pattern } : {}),
     garmentAttributes,
+    ...(legsBare !== undefined ? { legsBare } : {}),
     config: deps.config,
     runsDir: deps.runsDir,
     recorder: deps.recorder,
@@ -2590,6 +2595,7 @@ function photoImportRunnersFor(deps: ServerDeps): PhotoImportRunners {
         subcategory: input.subcategory,
         ...(input.color ? { color: input.color } : {}),
         ...(input.garmentAttributes ? { garmentAttributes: input.garmentAttributes } : {}),
+        ...(input.legsBare !== undefined ? { legsBare: input.legsBare } : {}),
         config: deps.config,
         runsDir: deps.runsDir,
         recorder: deps.recorder,

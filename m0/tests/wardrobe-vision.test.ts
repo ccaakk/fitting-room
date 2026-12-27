@@ -12,6 +12,7 @@ import type { PoseRunRecord, RunRecord, WardrobeRunRecord } from '../src/types.t
 import {
   assertVisionReady,
   buildVisionPrompt,
+  costumeLegsBare,
   cropCandidate,
   legwearAuditWarnings,
   parseLegwearCheck,
@@ -111,8 +112,13 @@ test('vision prompt lists every taxonomy subcategory id and asks for JSON with n
   assert.match(prompt, /the bbox must start above the top of the wig, headpiece or hair — never at the neck or shoulders/);
   assert.match(prompt, /Handheld props such as weapons, wands, staffs, brooms, plush toys or signs are not wearable/);
   assert.match(prompt, /A costume photo without a person \(on a hanger, on a mannequin or laid flat, subject type "garment"\) is also ONE costume item/);
-  assert.match(prompt, /For a costume look do not run the legwear audit: set "legwearCheck"\."hosiery" to "none"/);
-  assert.match(prompt, /treat bare, smooth, shiny, even-toned, hairless, retouched or body-painted legs as bare skin/);
+  // 整套造型也如实报告腿部袜类：裸腿写 none，造型自带袜类写袜子细分 id，两种情况都不单独列袜类单品。
+  assert.match(prompt, /For a costume look still report "legwearCheck" honestly/);
+  assert.match(prompt, /set "hosiery" to "none" when the legs are bare skin/);
+  assert.match(prompt, /when the costume visibly includes worn socks, stockings or tights on the legs/);
+  assert.match(prompt, /never judge them as tights or "光腿神器"/);
+  assert.match(prompt, /bare, smooth, shiny, even-toned, hairless, retouched or body-painted legs/);
+  assert.match(prompt, /Example for a cosplay look that visibly includes stockings/);
   assert.match(prompt, /Never output sockLength, sockSheerness, sockStyle, heelHeight or bootShaftHeight for a costume either/);
   assert.match(prompt, /\(6\) a costume look lists exactly one "costume" item and no separate legwear, shoe, hat, headwear, jewelry, hair accessory, scarf, tie, glove or clothing item/);
   assert.doesNotMatch(prompt, /unless the whole look is listed as one "costume" item/);
@@ -285,6 +291,37 @@ test('legwearAuditWarnings warns only when hosiery is judged present but no legw
   assert.deepEqual(legwearAuditWarnings({ legsVisible: false, hosiery: 'tights' }, candidates), []);
   assert.deepEqual(legwearAuditWarnings({ legsVisible: true, hosiery: 'not-a-subcategory' }, candidates), []);
   assert.deepEqual(legwearAuditWarnings(undefined, candidates), []);
+});
+
+test('costumeLegsBare tells bare legs from worn legwear for costume looks', () => {
+  const subject = { type: 'person' as const };
+  assert.equal(costumeLegsBare({ legsVisible: true, hosiery: 'none' }, subject), true);
+  assert.equal(costumeLegsBare({ legsVisible: true, hosiery: 'tights' }, subject), false);
+  assert.equal(costumeLegsBare({ legsVisible: true, hosiery: 'knee-high-socks' }, subject), false);
+  assert.equal(costumeLegsBare({ legsVisible: false, hosiery: 'none' }, subject), undefined);
+  assert.equal(costumeLegsBare({ hosiery: 'none' }, { type: 'garment' }), undefined);
+  assert.equal(costumeLegsBare({ legsVisible: true, hosiery: 'not-a-subcategory' }, subject), undefined);
+  assert.equal(costumeLegsBare(undefined, subject), undefined);
+});
+
+test('planVisionCandidates carries legsBare onto costume candidates only', () => {
+  const subject = { type: 'person' as const };
+  const items = [
+    { subcategory: 'costume', color: '白色', bbox: [70, 30, 930, 980] },
+    { subcategory: 'wig', color: '银色', bbox: [300, 30, 700, 260] },
+  ];
+  const bare = planVisionCandidates(items, 1000, 1000, subject, { legsVisible: true, hosiery: 'none' });
+  assert.deepEqual(bare.candidates.map((candidate) => candidate.legsBare), [true, undefined]);
+  const hosiery = planVisionCandidates(items, 1000, 1000, subject, { legsVisible: true, hosiery: 'tights' });
+  assert.deepEqual(hosiery.candidates.map((candidate) => candidate.legsBare), [false, undefined]);
+  const unknown = planVisionCandidates(items, 1000, 1000, subject, { legsVisible: false, hosiery: 'none' });
+  assert.deepEqual(unknown.candidates.map((candidate) => candidate.legsBare), [undefined, undefined]);
+  // 普通穿搭候选不带 legsBare，即使腿部核查给了结论。
+  const ordinary = planVisionCandidates(
+    [{ subcategory: 'dress', color: '黑色', bbox: [10, 10, 90, 90] }],
+    1000, 1000, subject, { legsVisible: true, hosiery: 'none' },
+  );
+  assert.equal(ordinary.candidates[0]!.legsBare, undefined);
 });
 
 test('resolveBbox converts normalized coordinates to pixels with padding and bounds', () => {
@@ -512,12 +549,14 @@ test('vision prompt asks for occluded inner layers and real fit attributes', () 
 test('vision prompt requires a legwear audit and shows legwear in the output example', () => {
   const prompt = buildVisionPrompt();
   assert.match(prompt, /LEGWEAR AUDIT — required before you answer/);
-  // 腿部审计和袜类分列规则只适用于普通穿搭；整套造型跳过审计，hosiery 固定为 none。
+  // 腿部审计和袜类分列规则只适用于普通穿搭；整套造型不列袜类单品，但如实报告裸腿或穿着袜类。
   assert.match(prompt, /LEGWEAR AUDIT — required before you answer for an ordinary outfit \(skip it for a costume look — see COSTUME LOOKS above\)/);
   assert.match(prompt, /For an ordinary outfit only \(never for a costume look\): Legwear and hosiery/);
   assert.match(prompt, /For an ordinary outfit only: Layered legwear/);
-  assert.match(prompt, /This audit applies only when "subject"\."type" is "person" and the look is not a costume/);
+  assert.match(prompt, /This audit applies only when "subject"\."type" is "person", and for a costume look the separate legwear item and the hosiery cues do not apply/);
   assert.doesNotMatch(prompt, /unless the whole look is listed as one "costume" item/);
+  assert.match(prompt, /For a costume look still report "legwearCheck" honestly/);
+  assert.doesNotMatch(prompt, /hosiery.{0,40}always\s+"none"|"hosiery"\s*必/);
   assert.match(
     prompt,
     /top-level "legwearCheck" object: \{"legsVisible": true or false, "hosiery": "none" or the subcategory id of the legwear you see, "evidence": the specific observations you relied on, naming the body area when possible\}/,
@@ -1948,6 +1987,32 @@ test('stream planner buffers until subject arrives, filters outside items, skips
   const emitted = many.flatMap((item) => manyPlanner.pushItem(item)).concat(manyPlanner.closeItems());
   assert.equal(emitted.length, 10);
   assert.deepEqual(emitted, planVisionCandidates(many, 1000, 1000, personSubject([0, 0, 1000, 1000])).candidates);
+});
+
+test('stream planner applies legwearCheck to costume candidates once items close', () => {
+  const subject = personSubject([100, 100, 900, 1900]);
+  const items = [
+    { subcategory: 'costume', color: '白色', bbox: [100, 100, 900, 1900] },
+    { subcategory: 'wig', color: '银色', bbox: [300, 100, 700, 400] },
+  ];
+  const planner = new VisionCandidateStreamPlanner(1000, 2000);
+  planner.setSubject(subject);
+  // 提示词里 legwearCheck 在 items 之前到达。
+  planner.setLegwearCheck({ legsVisible: true, hosiery: 'none' });
+  assert.deepEqual(planner.pushItem(items[0]), []);
+  const released = planner.pushItem(items[1]).concat(planner.closeItems());
+  assert.deepEqual(released.map((candidate) => candidate.legsBare), [true, undefined]);
+  assert.deepEqual(
+    released,
+    planVisionCandidates(items, 1000, 2000, subject, { legsVisible: true, hosiery: 'none' }).candidates,
+  );
+
+  const hosieryPlanner = new VisionCandidateStreamPlanner(1000, 2000);
+  hosieryPlanner.setSubject(subject);
+  hosieryPlanner.setLegwearCheck({ legsVisible: true, hosiery: 'tights' });
+  hosieryPlanner.pushItem(items[0]);
+  const hosieryReleased = hosieryPlanner.pushItem(items[1]).concat(hosieryPlanner.closeItems());
+  assert.deepEqual(hosieryReleased.map((candidate) => candidate.legsBare), [false, undefined]);
 });
 
 test('vision prompt records high-low hems, slits, skirt styles and shoe construction', () => {

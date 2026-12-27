@@ -37,6 +37,8 @@ export interface PhotoImportCandidateSnapshot {
   category: string;
   color: string;
   garmentAttributes?: GarmentAttributes;
+  /** 仅整套造型候选：true 表示照片里腿是裸腿，false 表示造型自带袜类。 */
+  legsBare?: boolean;
   cropped: boolean;
   revision: number;
   imageUrl: string;
@@ -75,6 +77,8 @@ export interface PhotoImportGarmentInput {
   subcategory: string;
   color?: string;
   garmentAttributes?: GarmentAttributes;
+  /** 仅整套造型：true 表示照片里腿是裸腿，false 表示造型自带袜类。 */
+  legsBare?: boolean;
 }
 
 export interface PhotoImportWardrobeInput extends PhotoImportGarmentInput {
@@ -127,6 +131,7 @@ interface InternalCandidate {
   category: string;
   color: string;
   garmentAttributes?: GarmentAttributes;
+  legsBare?: boolean;
   cropped: boolean;
   sourceAssetId: string;
   imageAssetId: string;
@@ -385,6 +390,7 @@ export class PhotoImportRegistry {
       subcategory: candidate.subcategory,
       ...(candidate.color ? { color: candidate.color } : {}),
       ...(candidate.garmentAttributes ? { garmentAttributes: { ...candidate.garmentAttributes } } : {}),
+      ...(candidate.legsBare !== undefined ? { legsBare: candidate.legsBare } : {}),
     };
     const token = ++candidate.attempt;
     candidate.generation = { status: 'running' };
@@ -591,6 +597,7 @@ export class PhotoImportRegistry {
       category: typeof item.category === 'string' ? item.category : '',
       color: typeof item.color === 'string' ? item.color : '',
       ...(attributes ? { garmentAttributes: attributes } : {}),
+      ...(typeof item.legsBare === 'boolean' ? { legsBare: item.legsBare } : {}),
       cropped: Boolean(item.cropped),
       sourceAssetId,
       imageAssetId: sourceAssetId,
@@ -646,6 +653,7 @@ export class PhotoImportRegistry {
         category: candidate.category,
         color: candidate.color,
         ...(candidate.garmentAttributes ? { garmentAttributes: { ...candidate.garmentAttributes } } : {}),
+        ...(candidate.legsBare !== undefined ? { legsBare: candidate.legsBare } : {}),
         cropped: candidate.cropped,
         revision: candidate.revision,
         imageUrl: assetUrl(job.id, candidate.imageAssetId),
