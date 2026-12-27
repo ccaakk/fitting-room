@@ -3476,6 +3476,27 @@ button.ghost:disabled {
   flex: none;
 }
 
+#relay-settings-form label.relay-check {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  cursor: pointer;
+}
+
+#relay-settings-form label.relay-check input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  padding: 0;
+  accent-color: var(--accent);
+}
+
+#relay-settings-vision-key-hint {
+  display: block;
+  margin: -6px 0 12px;
+}
+
 .relay-profiles {
   display: flex;
   flex-direction: column;

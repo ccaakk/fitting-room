@@ -440,17 +440,23 @@ test('applyRelaySettings mutates config.relay in place so live consumers see the
     assert.equal(relayRef.baseUrl, 'https://relay.example');
     assert.equal(relayRef.version, 'flare');
 
-    store.update({ visionModel: 'vision-a', visionBaseUrl: 'https://vision.example/v1/' });
+    store.update({
+      visionModel: 'vision-a',
+      visionBaseUrl: 'https://vision.example/v1/',
+      visionApiKey: 'vision-key-123456',
+    });
     applyRelaySettings(config, store);
     assert.equal(config.relay, relayRef);
     assert.equal(relayRef.visionModel, 'vision-a');
     assert.equal(relayRef.visionBaseUrl, 'https://vision.example');
+    assert.equal(relayRef.visionApiKey, 'vision-key-123456');
 
-    // 清除可选覆盖后运行中的旧值也要删掉，视觉请求才能回退到当前中转地址。
-    store.update({ visionModel: '', visionBaseUrl: '' });
+    // 清除可选覆盖后运行中的旧值也要删掉，视觉请求才能回退到当前中转地址/Key。
+    store.update({ visionModel: '', visionBaseUrl: '', visionApiKey: '' });
     applyRelaySettings(config, store);
     assert.equal('visionModel' in config.relay, false);
     assert.equal('visionBaseUrl' in config.relay, false);
+    assert.equal('visionApiKey' in config.relay, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

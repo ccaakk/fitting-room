@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { visionEstimateCostCny, type RelayConfig } from '../src/config.ts';
+import { resolveVisionApiKey, visionEstimateCostCny, type RelayConfig } from '../src/config.ts';
 import { openDb } from '../src/db.ts';
 import {
   DbRelaySettingsStore,
@@ -38,6 +38,33 @@ test('visionModel override merges, clears and resolves over env defaults', () =>
   assert.equal(override.model, DEFAULTS.model);
 
   assert.throws(() => mergeRelaySettings({}, { visionModel: 'bad model' }), /空白/);
+});
+
+test('visionApiKey override stores only the dedicated key and resolves with relay fallback', () => {
+  const saved = mergeRelaySettings({}, { visionApiKey: ' vision-key-123456 ' });
+  assert.deepEqual(saved, { visionApiKey: 'vision-key-123456' });
+
+  const cleared = mergeRelaySettings(saved, { visionApiKey: '' });
+  assert.equal('visionApiKey' in cleared, false);
+
+  assert.equal('visionApiKey' in resolveRelayConfig(DEFAULTS, {}), false);
+  assert.equal(resolveVisionApiKey(resolveRelayConfig(DEFAULTS, {})), 'env-key-123456');
+  assert.equal(
+    resolveVisionApiKey(resolveRelayConfig(DEFAULTS, { visionApiKey: 'vision-key-123456' })),
+    'vision-key-123456',
+  );
+  assert.equal(
+    resolveVisionApiKey(resolveRelayConfig(DEFAULTS, { visionApiKey: '' })),
+    'env-key-123456',
+  );
+  assert.equal(
+    resolveVisionApiKey({ ...DEFAULTS, apiKey: undefined, visionApiKey: 'vision-only-key' }),
+    'vision-only-key',
+  );
+  assert.throws(
+    () => mergeRelaySettings({}, { visionApiKey: 'x'.repeat(513) }),
+    /API Key 不能超过 512 个字符/,
+  );
 });
 
 test('visionBaseUrl override normalizes, clears and resolves without injecting the image fallback', () => {
@@ -80,19 +107,26 @@ test('visionModel persists through file and db stores and rejects non-text value
       store.update({
         visionModel: 'gemini-2.5-flash',
         visionBaseUrl: ' https://vision.example/v1/ ',
+        visionApiKey: ' vision-key-123456 ',
       });
       assert.equal(store.load().visionBaseUrl, 'https://vision.example');
       assert.equal(store.effective().visionBaseUrl, 'https://vision.example');
-      store.update({ visionModel: '', visionBaseUrl: '' });
+      assert.equal(store.load().visionApiKey, 'vision-key-123456');
+      assert.equal(store.effective().visionApiKey, 'vision-key-123456');
+      store.update({ visionModel: '', visionBaseUrl: '', visionApiKey: '' });
       assert.equal('visionModel' in store.load(), false);
       assert.equal('visionBaseUrl' in store.load(), false);
+      assert.equal('visionApiKey' in store.load(), false);
       assert.equal('visionBaseUrl' in store.effective(), false);
+      assert.equal('visionApiKey' in store.effective(), false);
     }
 
     writeFileSync(file, JSON.stringify({ relay: { visionModel: 42 } }), 'utf8');
     assert.throws(() => fileStore.load(), /visionModel 必须是文本/);
     writeFileSync(file, JSON.stringify({ relay: { visionBaseUrl: 42 } }), 'utf8');
     assert.throws(() => fileStore.load(), /visionBaseUrl 必须是文本/);
+    writeFileSync(file, JSON.stringify({ relay: { visionApiKey: 42 } }), 'utf8');
+    assert.throws(() => fileStore.load(), /visionApiKey 必须是文本/);
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });

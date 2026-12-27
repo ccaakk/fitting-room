@@ -41,6 +41,8 @@ export interface RelayProfileRecord extends RelayProfileInput {
   id: string;
   /** 仅保存在服务端 / 本机文件，接口只返回是否已配置与尾号。 */
   apiKey?: string;
+  /** 视觉模型专用 Key；未保存时视觉请求沿用 apiKey。 */
+  visionApiKey?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -57,6 +59,8 @@ export interface RelayProfilePayload {
   visionBaseUrl: string;
   keyConfigured: boolean;
   keyHint?: string;
+  visionKeyConfigured: boolean;
+  visionKeyHint?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -170,6 +174,7 @@ function cloneProfile(record: RelayProfileRecord): RelayProfileRecord {
     models: record.models.map((entry) => ({ ...entry })),
   };
   if (record.apiKey === undefined) delete copy.apiKey;
+  if (record.visionApiKey === undefined) delete copy.visionApiKey;
   return copy;
 }
 
@@ -202,6 +207,7 @@ export function addRelayProfile(
   input: RelayProfileInput,
   apiKey: string | undefined,
   now = new Date().toISOString(),
+  visionApiKey?: string,
 ): { profiles: RelayProfileRecord[]; profile: RelayProfileRecord } {
   if (profiles.length >= RELAY_PROFILES_MAX_COUNT) {
     throw new RelaySettingsError(`最多保存 ${RELAY_PROFILES_MAX_COUNT} 套配置`);
@@ -217,6 +223,8 @@ export function addRelayProfile(
   };
   const key = withNormalizedKey(apiKey);
   if (key) profile.apiKey = key;
+  const visionKey = withNormalizedKey(visionApiKey);
+  if (visionKey) profile.visionApiKey = visionKey;
   return { profiles: [...profiles.map(cloneProfile), profile], profile };
 }
 
@@ -226,6 +234,7 @@ export function updateRelayProfile(
   input: RelayProfileInput,
   apiKey: string | undefined,
   now = new Date().toISOString(),
+  visionApiKey?: string,
 ): { profiles: RelayProfileRecord[]; profile: RelayProfileRecord } {
   const index = profiles.findIndex((item) => item.id === id);
   if (index < 0) throw new RelayProfileNotFoundError();
@@ -241,6 +250,8 @@ export function updateRelayProfile(
   };
   const key = withNormalizedKey(apiKey);
   if (key) profile.apiKey = key;
+  const visionKey = withNormalizedKey(visionApiKey);
+  if (visionKey) profile.visionApiKey = visionKey;
   const next = profiles.map(cloneProfile);
   next[index] = profile;
   return { profiles: next, profile };
@@ -268,11 +279,14 @@ export function relayProfilePayload(record: RelayProfileRecord): RelayProfilePay
     visionModel: record.visionModel,
     visionBaseUrl: record.visionBaseUrl,
     keyConfigured: Boolean(record.apiKey),
+    visionKeyConfigured: Boolean(record.visionApiKey),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
   };
   const key = record.apiKey ?? '';
   if (key.length > 8) payload.keyHint = `尾号 ${key.slice(-4)}`;
+  const visionKey = record.visionApiKey ?? '';
+  if (visionKey.length > 8) payload.visionKeyHint = `尾号 ${visionKey.slice(-4)}`;
   return payload;
 }
 
@@ -303,6 +317,13 @@ function parseStoredProfile(label: string, raw: unknown, index: number): RelayPr
     }
     const key = normalizeProfileApiKey(value.apiKey);
     if (key) record.apiKey = key;
+  }
+  if (value.visionApiKey !== undefined) {
+    if (typeof value.visionApiKey !== 'string') {
+      throw new RelaySettingsError(`${label} 第 ${index + 1} 套配置的 visionApiKey 必须是文本`);
+    }
+    const key = normalizeProfileApiKey(value.visionApiKey);
+    if (key) record.visionApiKey = key;
   }
   return record;
 }

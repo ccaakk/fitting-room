@@ -21,6 +21,7 @@ import {
   ROOT,
   relayEstimateCostCny,
   resolveRelayVersion,
+  resolveVisionApiKey,
   visionEstimateCostCny,
   type AppConfig,
   type RelayConfig,
@@ -1497,6 +1498,7 @@ function requireRelayProfiles(deps: ServerDeps): RelayProfileStoreLike {
 function relayPayload(deps: ServerDeps): Record<string, unknown> {
   const relay = deps.config.relay;
   const key = relay.apiKey ?? '';
+  const visionKey = relay.visionApiKey ?? '';
   const override = deps.settings?.load() ?? {};
   return {
     model: relay.model,
@@ -1511,9 +1513,12 @@ function relayPayload(deps: ServerDeps): Record<string, unknown> {
     overrideActive: Object.keys(override).length > 0,
     versionOverride: Boolean(override.version),
     visionModel: relay.visionModel ?? '',
+    // 只返回已保存的专用 Key 是否存在与尾号，绝不返回明文。
+    visionKeyConfigured: Boolean(relay.visionApiKey),
+    visionKeyHint: visionKey.length > 8 ? `尾号 ${visionKey.slice(-4)}` : undefined,
     // 只返回已保存的覆盖值；留空表示视觉请求沿用 baseUrl，不把回退地址写进来。
     visionBaseUrl: relay.visionBaseUrl ?? '',
-    visionConfigured: Boolean(relay.visionModel && relay.apiKey),
+    visionConfigured: Boolean(relay.visionModel && resolveVisionApiKey(relay)),
     imageSize: imageSizeCatalogPayload(relay),
     imageSizeOverride: Boolean(override.imageSize),
   };
@@ -1523,7 +1528,7 @@ function relayPayload(deps: ServerDeps): Record<string, unknown> {
 function visionPayload(deps: ServerDeps): Record<string, unknown> {
   const model = deps.config.relay.visionModel?.trim() ?? '';
   return {
-    available: Boolean(model && deps.config.relay.apiKey),
+    available: Boolean(model && resolveVisionApiKey(deps.config.relay)),
     model: model || undefined,
   };
 }
@@ -3528,7 +3533,7 @@ async function handleOotdPlan(
     throw new WebError('这个搭配集正在处理，等它完成后再试', 409);
   }
   if (set.shots.length > 0) throw new WebError('已经开始生成图片，方案已锁定', 409);
-  if (!deps.config.relay.visionModel?.trim() || !deps.config.relay.apiKey) {
+  if (!deps.config.relay.visionModel?.trim() || !resolveVisionApiKey(deps.config.relay)) {
     throw new WebError('未配置视觉模型，无法分析穿搭生成拍摄方案');
   }
   assertVisionQuota(deps);
@@ -5053,6 +5058,84 @@ function readRelayApiKeyInput(root: Record<string, unknown>): string | undefined
   return normalizeApiKey(root.apiKey) || undefined;
 }
 
+function readRelayVisionApiKeyInput(root: Record<string, unknown>): string | undefined {
+  if (root.visionApiKey === undefined) return undefined;
+  if (typeof root.visionApiKey !== 'string') throw new WebError('visionApiKey 必须是文本');
+  return normalizeApiKey(root.visionApiKey) || undefined;
+}
+
+function readVisionApiKeyProfileRef(root: Record<string, unknown>): string | undefined {
+  if (root.visionApiKeyFromProfileId === undefined) return undefined;
+  if (typeof root.visionApiKeyFromProfileId !== 'string') {
+    throw new WebError('visionApiKeyFromProfileId 必须是文本');
+  }
+  const id = root.visionApiKeyFromProfileId.trim();
+  return id || undefined;
+}
+
+function readClearVisionApiKey(root: Record<string, unknown>): boolean {
+  if (root.clearVisionApiKey === undefined) return false;
+  if (typeof root.clearVisionApiKey !== 'boolean') {
+    throw new WebError('clearVisionApiKey 必须是布尔值');
+  }
+  return root.clearVisionApiKey;
+}
+
+type VisionKeyCommand =
+  | { kind: 'keep' }
+  | { kind: 'set'; apiKey: string }
+  | { kind: 'clear' }
+  | { kind: 'profile'; profileId: string };
+
+/** 解析保存请求里的视觉 Key 指令；设置、清除、引用配置三者互斥。 */
+function parseVisionKeyCommand(root: Record<string, unknown>): VisionKeyCommand {
+  const entered = readRelayVisionApiKeyInput(root);
+  const clear = readClearVisionApiKey(root);
+  const profileId = readVisionApiKeyProfileRef(root);
+  const count = Number(Boolean(entered)) + Number(clear) + Number(Boolean(profileId));
+  if (count > 1) {
+    throw new WebError('visionApiKey、clearVisionApiKey 和 visionApiKeyFromProfileId 只能提供一个');
+  }
+  if (entered) return { kind: 'set', apiKey: entered };
+  if (clear) return { kind: 'clear' };
+  if (profileId) return { kind: 'profile', profileId };
+  return { kind: 'keep' };
+}
+
+function findVisionKeySource(
+  profiles: readonly RelayProfileRecord[],
+  profileId: string,
+): RelayProfileRecord {
+  const source = profiles.find((item) => item.id === profileId);
+  if (!source) throw new WebError('读取的配置已不存在，请重新读取', 400);
+  return source;
+}
+
+/** 保存当前生效设置时解析视觉 Key：引用配置时精确复制其专用 Key，没有则清除。 */
+function resolveVisionKeyForSettings(
+  command: Extract<VisionKeyCommand, { kind: 'profile' }>,
+  profiles: readonly RelayProfileRecord[],
+): { kind: 'set'; apiKey: string } | { kind: 'clear' } {
+  const source = findVisionKeySource(profiles, command.profileId);
+  return source.visionApiKey
+    ? { kind: 'set', apiKey: source.visionApiKey }
+    : { kind: 'clear' };
+}
+
+/** 保存配置快照时解析视觉 Key：未下指令则复制当前生效的专用 Key。 */
+function resolveVisionKeyForProfile(
+  command: VisionKeyCommand,
+  profiles: readonly RelayProfileRecord[],
+  activeVisionApiKey: string | undefined,
+): string | undefined {
+  if (command.kind === 'set') return command.apiKey;
+  if (command.kind === 'clear') return undefined;
+  if (command.kind === 'profile') {
+    return findVisionKeySource(profiles, command.profileId).visionApiKey;
+  }
+  return activeVisionApiKey || undefined;
+}
+
 function readApiKeyProfileRef(root: Record<string, unknown>): string | undefined {
   if (root.apiKeyFromProfileId === undefined) return undefined;
   if (typeof root.apiKeyFromProfileId !== 'string') {
@@ -5099,8 +5182,10 @@ async function handleRelayProfileCreate(
   const root = asObject(await readBody(req));
   const profiles = store.load();
   const input = parseRelayProfileInput(root);
+  const command = parseVisionKeyCommand(root);
   const apiKey = resolveRelayProfileApiKey(root, profiles, deps.config.relay.apiKey);
-  const result = addRelayProfile(profiles, input, apiKey);
+  const visionApiKey = resolveVisionKeyForProfile(command, profiles, deps.config.relay.visionApiKey);
+  const result = addRelayProfile(profiles, input, apiKey, undefined, visionApiKey);
   store.save(result.profiles);
   sendJson(res, 201, { profile: relayProfilePayload(result.profile) });
 }
@@ -5116,8 +5201,10 @@ async function handleRelayProfileUpdate(
   const profiles = store.load();
   if (!profiles.some((item) => item.id === id)) throw new RelayProfileNotFoundError();
   const input = parseRelayProfileInput(root);
+  const command = parseVisionKeyCommand(root);
   const apiKey = resolveRelayProfileApiKey(root, profiles, deps.config.relay.apiKey);
-  const result = updateRelayProfile(profiles, id, input, apiKey);
+  const visionApiKey = resolveVisionKeyForProfile(command, profiles, deps.config.relay.visionApiKey);
+  const result = updateRelayProfile(profiles, id, input, apiKey, undefined, visionApiKey);
   store.save(result.profiles);
   sendJson(res, 200, { profile: relayProfilePayload(result.profile) });
 }
@@ -5182,6 +5269,7 @@ async function handleRelaySettingsSave(req: IncomingMessage, res: ServerResponse
   const root = asObject(await readBody(req));
   const patch: RelaySettingsPatch = {};
   const apiKeyProfileId = readApiKeyProfileRef(root);
+  const visionKeyCommand = parseVisionKeyCommand(root);
 
   if (root.apiKey !== undefined) {
     if (typeof root.apiKey !== 'string') throw new WebError('apiKey 必须是文本');
@@ -5211,6 +5299,18 @@ async function handleRelaySettingsSave(req: IncomingMessage, res: ServerResponse
   if (root.visionBaseUrl !== undefined) {
     if (typeof root.visionBaseUrl !== 'string') throw new WebError('visionBaseUrl 必须是文本');
     patch.visionBaseUrl = root.visionBaseUrl;
+  }
+  if (visionKeyCommand.kind !== 'keep') {
+    let resolvedVisionKey: { kind: 'set'; apiKey: string } | { kind: 'clear' };
+    if (visionKeyCommand.kind === 'profile') {
+      const profiles = requireRelayProfiles(deps).load();
+      resolvedVisionKey = resolveVisionKeyForSettings(visionKeyCommand, profiles);
+    } else if (visionKeyCommand.kind === 'set') {
+      resolvedVisionKey = visionKeyCommand;
+    } else {
+      resolvedVisionKey = { kind: 'clear' };
+    }
+    patch.visionApiKey = resolvedVisionKey.kind === 'set' ? resolvedVisionKey.apiKey : '';
   }
   if (root.imageSize !== undefined) {
     // 规范化（空列表、未知画幅、默认不在启用列表）在 store.update 里统一做，失败抛 RelaySettingsError。

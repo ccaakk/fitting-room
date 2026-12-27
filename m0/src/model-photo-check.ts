@@ -1,5 +1,5 @@
 import sharp from 'sharp';
-import { visionEstimateCostCny, type AppConfig } from './config.ts';
+import { resolveVisionApiKey, visionEstimateCostCny, type AppConfig } from './config.ts';
 import { describeError, redactUrlsInText } from './http.ts';
 import { normalizeFaceDetailBox, normalizeUploadImage, type NormalizedImageBox } from './image-prep.ts';
 import { appendLedger } from './ledger.ts';
@@ -243,8 +243,8 @@ function assertPhotoCheckVisionReady(config: AppConfig): string {
   if (!visionModel) {
     throw new RunBlockedError('视觉模型未配置，请联系管理员在“模型设置”中填写', 409);
   }
-  if (!config.relay.apiKey) {
-    throw new RunBlockedError('照片校验需要 RELAY_API_KEY 或 SAMPLE_API_KEY');
+  if (!resolveVisionApiKey(config.relay)) {
+    throw new RunBlockedError('照片校验需要视觉模型 API Key 或中转 API Key');
   }
   return visionModel;
 }

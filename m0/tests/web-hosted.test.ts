@@ -646,6 +646,7 @@ test('hosted relay profiles are admin-only, apply their own shared key and persi
     const adminCookie = await login(ctx.port, 'admin', 'admin-password-1');
     const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
     const profileKey = 'hosted-profile-key-123456';
+    const profileVisionKey = 'hosted-vision-key-abcdef';
     const profileBody = {
       name: '托管主配置',
       baseUrl: 'https://hosted-profile.example/v1/',
@@ -659,6 +660,7 @@ test('hosted relay profiles are admin-only, apply their own shared key and persi
       visionModel: 'vision-hosted',
       visionBaseUrl: 'https://vision-hosted-profile.example/v1/',
       apiKey: profileKey,
+      visionApiKey: profileVisionKey,
     };
 
     const noClientHeader = await call(ctx.port, 'POST', '/api/settings/relay/profiles', {
@@ -679,8 +681,12 @@ test('hosted relay profiles are admin-only, apply their own shared key and persi
     assert.equal(profile.visionBaseUrl, 'https://vision-hosted-profile.example');
     assert.equal(profile.keyConfigured, true);
     assert.equal(profile.keyHint, '尾号 3456');
+    assert.equal(profile.visionKeyConfigured, true);
+    assert.equal(profile.visionKeyHint, '尾号 cdef');
     assert.equal('apiKey' in profile, false);
+    assert.equal('visionApiKey' in profile, false);
     assert.equal(JSON.stringify(created.json).includes(profileKey), false);
+    assert.equal(JSON.stringify(created.json).includes(profileVisionKey), false);
 
     assert.equal(
       (await call(ctx.port, 'GET', '/api/settings/relay/profiles', { cookie: aliceCookie })).status,
@@ -690,6 +696,8 @@ test('hosted relay profiles are admin-only, apply their own shared key and persi
     assert.equal(aliceBoot.status, 200);
     const aliceBootJson = JSON.stringify(aliceBoot.json);
     assert.equal(aliceBootJson.includes(profileKey), false);
+    assert.equal(aliceBootJson.includes(profileVisionKey), false);
+    assert.equal('visionKeyConfigured' in aliceBoot.json.relay, false);
     assert.equal(aliceBootJson.includes('托管主配置'), false);
     assert.equal(aliceBootJson.includes('vision-hosted-profile.example'), false);
     assert.equal('profiles' in aliceBoot.json, false);
@@ -705,6 +713,7 @@ test('hosted relay profiles are admin-only, apply their own shared key and persi
         visionModel: profile.visionModel,
         visionBaseUrl: profile.visionBaseUrl,
         apiKeyFromProfileId: profile.id,
+        visionApiKeyFromProfileId: profile.id,
       },
     });
     assert.equal(applied.status, 200, JSON.stringify(applied.json));
@@ -714,7 +723,10 @@ test('hosted relay profiles are admin-only, apply their own shared key and persi
     assert.equal(applied.json.relay.protocol, 'gemini');
     assert.equal(applied.json.relay.version, 'flare');
     assert.equal(applied.json.relay.keyHint, '尾号 3456');
+    assert.equal(applied.json.relay.visionKeyConfigured, true);
+    assert.equal(applied.json.relay.visionKeyHint, '尾号 cdef');
     assert.equal(JSON.stringify(applied.json).includes(profileKey), false);
+    assert.equal(JSON.stringify(applied.json).includes(profileVisionKey), false);
 
     // 普通用户的试衣请求立即使用这套配置里的共享 Key 与地址。
     const tryon = await call(ctx.port, 'POST', '/api/tryon', {
@@ -745,8 +757,11 @@ test('hosted relay profiles are admin-only, apply their own shared key and persi
     assert.equal(persisted.status, 200);
     assert.deepEqual(persisted.json.profiles.map((item: { name: string }) => item.name), ['托管主配置']);
     assert.equal(persisted.json.profiles[0].keyConfigured, true);
+    assert.equal(persisted.json.profiles[0].visionKeyConfigured, true);
+    assert.equal(persisted.json.profiles[0].visionKeyHint, '尾号 cdef');
     assert.equal(persisted.json.profiles[0].visionBaseUrl, 'https://vision-hosted-profile.example');
     assert.equal(JSON.stringify(persisted.json).includes(profileKey), false);
+    assert.equal(JSON.stringify(persisted.json).includes(profileVisionKey), false);
 
     const reapplied = await call(restarted.port, 'PUT', '/api/settings/relay', {
       cookie: adminCookie2,
@@ -759,17 +774,24 @@ test('hosted relay profiles are admin-only, apply their own shared key and persi
         visionModel: persisted.json.profiles[0].visionModel,
         visionBaseUrl: persisted.json.profiles[0].visionBaseUrl,
         apiKeyFromProfileId: persisted.json.profiles[0].id,
+        visionApiKeyFromProfileId: persisted.json.profiles[0].id,
       },
     });
     assert.equal(reapplied.status, 200, JSON.stringify(reapplied.json));
     assert.equal(reapplied.json.relay.keyHint, '尾号 3456');
+    assert.equal(reapplied.json.relay.visionKeyConfigured, true);
+    assert.equal(reapplied.json.relay.visionKeyHint, '尾号 cdef');
+    assert.equal(JSON.stringify(reapplied.json).includes(profileVisionKey), false);
     assert.equal(reapplied.json.relay.visionBaseUrl, 'https://vision-hosted-profile.example');
     const adminBoot = await call(restarted.port, 'GET', '/api/bootstrap', { cookie: adminCookie2 });
     assert.equal(adminBoot.json.relay.keyHint, '尾号 3456');
+    assert.equal(adminBoot.json.relay.visionKeyConfigured, true);
     assert.equal(adminBoot.json.relay.baseUrl, 'https://hosted-profile.example');
     assert.equal(adminBoot.json.relay.visionBaseUrl, 'https://vision-hosted-profile.example');
     const aliceBoot2 = await call(restarted.port, 'GET', '/api/bootstrap', { cookie: aliceCookie2 });
     assert.equal(JSON.stringify(aliceBoot2.json).includes(profileKey), false);
+    assert.equal(JSON.stringify(aliceBoot2.json).includes(profileVisionKey), false);
+    assert.equal('visionKeyConfigured' in aliceBoot2.json.relay, false);
     assert.equal(JSON.stringify(aliceBoot2.json).includes('vision-hosted-profile.example'), false);
     assert.equal(JSON.stringify(aliceBoot2.json).includes('托管主配置'), false);
   } finally {

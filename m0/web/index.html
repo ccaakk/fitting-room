@@ -839,9 +839,17 @@
           <input id="relay-settings-vision-model" autocomplete="off" spellcheck="false" placeholder="例如 gemini-2.5-flash；留空则照片导入与模特/姿势导入不可用" />
           <span class="settings-field-hint">用于衣柜“从照片导入”识别照片里的单品，以及导入模特、导入姿势照片前的主体人物全身入镜校验，走视觉模型地址的 /v1/chat/completions，全站共享、仅管理员可改；留空则这些导入都不可用。</span>
         </label>
+        <label class="relay-check">
+          <input id="relay-settings-vision-use-key" type="checkbox" />
+          <span>视觉请求使用独立 API Key</span>
+        </label>
+        <label id="relay-settings-vision-key-field" hidden>视觉模型 API Key
+          <input id="relay-settings-vision-key" type="password" autocomplete="off" spellcheck="false" placeholder="填写视觉模型专用 API Key" />
+        </label>
+        <span class="settings-field-hint" id="relay-settings-vision-key-hint"></span>
         <label>视觉模型地址（可选）
           <input id="relay-settings-vision-base-url" autocomplete="off" spellcheck="false" placeholder="留空则使用上方中转地址" />
-          <span class="settings-field-hint">留空时视觉请求沿用上方“中转地址”；填写后仅照片识别、照片校验、方案分析等视觉请求改用此地址，出图仍使用中转地址，API Key 共用。填根地址即可，会自动去掉 /v1 及后面的接口路径。</span>
+          <span class="settings-field-hint">留空时视觉请求沿用上方“中转地址”；填写后仅照片识别、照片校验、方案分析等视觉请求改用此地址，出图仍使用中转地址。API Key 未单独填写时沿用上方“API Key”，填写独立视觉 Key 后仅视觉请求使用该 Key。填根地址即可，会自动去掉 /v1 及后面的接口路径。</span>
         </label>
         <label>接口协议
           <select id="relay-settings-protocol">
@@ -877,7 +885,7 @@
           <div id="relay-settings-size-resolutions" class="relay-models-chips" aria-label="启用的分辨率"></div>
           <div id="relay-settings-size-aspects" class="relay-models-chips" aria-label="启用的画幅"></div>
           <div class="relay-models-foot">
-            <span class="settings-field-hint">点击上方标签启用/停用可选分辨率与画幅，用户没手选时用默认尺寸。只影响网页试衣与一套多拍，动作生成和服装重生成不受影响；openai-images 协议忽略分辨率，画幅会映射到 1024/1536 三档。</span>
+            <span class="settings-field-hint">点击上方标签启用/停用可选分辨率与画幅，用户没手选时用默认尺寸。只影响网页试衣与一套多拍，动作生成和服装重生成不受影响；openai-images 异步协议忽略分辨率，画幅会映射到 1024/1536 三档；openai-images-sync 同步协议按分辨率换算具体宽高（4K 需网关密钥开通高分辨率权限）。</span>
             <button type="button" class="ghost small" id="relay-settings-size-reset" hidden>恢复 .env 尺寸</button>
           </div>
         </div>

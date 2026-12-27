@@ -27,6 +27,8 @@ interface OpenAiImagesInput {
   prompt: string;
   images: InlineImage[];
   aspectRatio: string;
+  /** 试衣/姿势/多拍请求里的分辨率（1K/2K/4K）；缺省或非法时为 undefined。 */
+  resolution?: '1K' | '2K' | '4K';
 }
 
 function fail(message: string): never {
@@ -64,7 +66,16 @@ function readInput(body: Record<string, unknown>, fallbackModel: string): OpenAi
     (typeof params.aspect_ratio === 'string' && params.aspect_ratio) ||
     (typeof params.aspectRatio === 'string' && params.aspectRatio) ||
     '1:1';
-  return { model, prompt, images, aspectRatio };
+  const rawResolution =
+    (typeof params.resolution === 'string' && params.resolution) ||
+    (typeof params.imageSize === 'string' && params.imageSize) ||
+    '';
+  const normalizedResolution = rawResolution.trim().toUpperCase();
+  const resolution =
+    normalizedResolution === '1K' || normalizedResolution === '2K' || normalizedResolution === '4K'
+      ? normalizedResolution
+      : undefined;
+  return { model, prompt, images, aspectRatio, ...(resolution ? { resolution } : {}) };
 }
 
 /** 把试衣/姿势用的纵横比映射到 OpenAI Images 的标准尺寸（gpt-image 系列支持 1024x1024、1024x1536、1536x1024）。 */
@@ -76,6 +87,65 @@ export function openAiImagesSize(aspectRatio: string | undefined): string {
   if (!(width > 0 && height > 0)) return 'auto';
   if (Math.abs(width - height) / Math.max(width, height) <= 0.1) return '1024x1024';
   return width > height ? '1536x1024' : '1024x1536';
+}
+
+/** 同步网关（必安等）按具体像素出图：长边随分辨率取 1280 / 2048 / 3840，取整到 16 的倍数。 */
+const CONCRETE_LONG_EDGE = { '1K': 1280, '2K': 2048, '4K': 3840 } as const;
+const CONCRETE_EDGE_STEP = 16;
+const CONCRETE_MAX_EDGE = 3840;
+const CONCRETE_MAX_ASPECT = 3;
+const CONCRETE_MIN_PIXELS = 655_360;
+const CONCRETE_MAX_PIXELS = 8_294_400;
+
+function roundEdge(value: number, mode: 'round' | 'ceil' | 'floor'): number {
+  const scaled = value / CONCRETE_EDGE_STEP;
+  const rounded = mode === 'ceil' ? Math.ceil(scaled) : mode === 'floor' ? Math.floor(scaled) : Math.round(scaled);
+  return Math.max(CONCRETE_EDGE_STEP, rounded * CONCRETE_EDGE_STEP);
+}
+
+/**
+ * 把「分辨率 + 画幅」换算成同步 OpenAI Images 网关（必安）接受的具体宽高，如 4K 16:9 → 3840x2160。
+ * 规则对齐必安网页端：两边取 16 的倍数，画幅比 ≤3:1，单边 ≤3840，总像素在 655360~8294400 之间
+ * （所以 4K 1:1 会落到 2880x2880）。画幅非法时返回 undefined，由调用方回退三档映射。
+ */
+export function openAiImagesConcreteSize(
+  resolution: '1K' | '2K' | '4K' | undefined,
+  aspectRatio: string | undefined,
+): string | undefined {
+  if (!resolution) return undefined;
+  const match = /^\s*(\d+(?:\.\d+)?)\s*[:x/]\s*(\d+(?:\.\d+)?)\s*$/i.exec(aspectRatio ?? '');
+  if (!match) return undefined;
+  const ratioWidth = Number(match[1]);
+  const ratioHeight = Number(match[2]);
+  if (!(ratioWidth > 0 && ratioHeight > 0)) return undefined;
+  const longEdge = CONCRETE_LONG_EDGE[resolution];
+  let width = ratioWidth >= ratioHeight ? longEdge : (longEdge * ratioWidth) / ratioHeight;
+  let height = ratioWidth >= ratioHeight ? (longEdge * ratioHeight) / ratioWidth : longEdge;
+  width = roundEdge(width, 'round');
+  height = roundEdge(height, 'round');
+  for (let pass = 0; pass < 4; pass += 1) {
+    if (Math.max(width, height) > CONCRETE_MAX_EDGE) {
+      const scale = CONCRETE_MAX_EDGE / Math.max(width, height);
+      width = roundEdge(width * scale, 'floor');
+      height = roundEdge(height * scale, 'floor');
+    }
+    if (width / height > CONCRETE_MAX_ASPECT) {
+      width = roundEdge(height * CONCRETE_MAX_ASPECT, 'floor');
+    } else if (height / width > CONCRETE_MAX_ASPECT) {
+      height = roundEdge(width * CONCRETE_MAX_ASPECT, 'floor');
+    }
+    const pixels = width * height;
+    if (pixels > CONCRETE_MAX_PIXELS) {
+      const scale = Math.sqrt(CONCRETE_MAX_PIXELS / pixels);
+      width = roundEdge(width * scale, 'floor');
+      height = roundEdge(height * scale, 'floor');
+    } else if (pixels < CONCRETE_MIN_PIXELS) {
+      const scale = Math.sqrt(CONCRETE_MIN_PIXELS / pixels);
+      width = roundEdge(width * scale, 'ceil');
+      height = roundEdge(height * scale, 'ceil');
+    }
+  }
+  return `${width}x${height}`;
 }
 
 function dataUrlExtension(mime: string): string {
@@ -102,11 +172,16 @@ function buildSubmit(
 ): { url: string; init: RequestInit } {
   const baseUrl = config.relay.baseUrl.replace(/\/+$/, '');
   const apiKey = config.relay.apiKey ?? '';
-  const size = openAiImagesSize(input.aspectRatio);
   const sync = mode === 'sync';
+  // 同步网关（必安）支持任意具体宽高和 4K：按分辨率+画幅换算宽高并附 image_resolution；
+  // 异步网关（SSSAiCode）的实测契约只有三档标准尺寸，保持原来的映射。
+  const concreteSize = sync ? openAiImagesConcreteSize(input.resolution, input.aspectRatio) : undefined;
+  const size = concreteSize ?? openAiImagesSize(input.aspectRatio);
+  const resolutionTag = sync && input.resolution ? input.resolution.toLowerCase() : undefined;
   if (input.images.length === 0) {
     const payload: Record<string, unknown> = { model: input.model, prompt: input.prompt, size };
     if (!sync) payload.n = 1;
+    if (resolutionTag) payload.image_resolution = resolutionTag;
     return {
       url: `${baseUrl}/v1/images/${sync ? 'generations' : 'generations/async'}`,
       init: {
@@ -125,6 +200,7 @@ function buildSubmit(
   form.append('model', input.model);
   form.append('prompt', input.prompt);
   form.append('size', size);
+  if (resolutionTag) form.append('image_resolution', resolutionTag);
   if (!sync) form.append('n', '1');
   input.images.forEach((image, index) => {
     const blob = new Blob([image.bytes as unknown as BlobPart], { type: image.mime });

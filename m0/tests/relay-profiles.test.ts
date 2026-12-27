@@ -115,9 +115,16 @@ test('parseRelayProfileInput normalizes fields and resolves a concrete model cat
 
 test('profile record helpers enforce unique names, limits and preserve timestamps', () => {
   const input = sampleInput();
-  const first = addRelayProfile([], input, 'key-1234567890', '2026-01-01T00:00:00.000Z');
+  const first = addRelayProfile(
+    [],
+    input,
+    'key-1234567890',
+    '2026-01-01T00:00:00.000Z',
+    'vision-key-123456',
+  );
   assert.match(first.profile.id, /^rp_[0-9a-f]{16}$/);
   assert.equal(first.profile.apiKey, 'key-1234567890');
+  assert.equal(first.profile.visionApiKey, 'vision-key-123456');
   assert.equal(first.profile.createdAt, '2026-01-01T00:00:00.000Z');
   assert.equal(first.profiles.length, 1);
 
@@ -132,10 +139,12 @@ test('profile record helpers enforce unique names, limits and preserve timestamp
     sampleInput({ name: '官方中转-新' }),
     'new-key-abcdefgh',
     '2026-02-01T00:00:00.000Z',
+    'vision-key-updated',
   );
   assert.equal(updated.profile.id, first.profile.id);
   assert.equal(updated.profile.name, '官方中转-新');
   assert.equal(updated.profile.apiKey, 'new-key-abcdefgh');
+  assert.equal(updated.profile.visionApiKey, 'vision-key-updated');
   assert.equal(updated.profile.createdAt, '2026-01-01T00:00:00.000Z');
   assert.equal(updated.profile.updatedAt, '2026-02-01T00:00:00.000Z');
 
@@ -147,6 +156,7 @@ test('profile record helpers enforce unique names, limits and preserve timestamp
     '2026-03-01T00:00:00.000Z',
   );
   assert.equal(keyless.profile.apiKey, undefined);
+  assert.equal(keyless.profile.visionApiKey, undefined);
 
   assert.throws(
     () => updateRelayProfile(updated.profiles, 'rp_missing', input, undefined),
@@ -168,22 +178,35 @@ test('profile record helpers enforce unique names, limits and preserve timestamp
   );
 });
 
-test('relayProfilePayload never includes the API key', () => {
-  const { profile } = addRelayProfile([], sampleInput(), 'key-1234567890');
+test('relayProfilePayload never includes the API keys', () => {
+  const { profile } = addRelayProfile(
+    [],
+    sampleInput(),
+    'key-1234567890',
+    undefined,
+    'vision-key-123456',
+  );
   const payload = relayProfilePayload(profile);
   assert.equal('apiKey' in payload, false);
+  assert.equal('visionApiKey' in payload, false);
   assert.equal(payload.keyConfigured, true);
   assert.equal(payload.keyHint, '尾号 7890');
+  assert.equal(payload.visionKeyConfigured, true);
+  assert.equal(payload.visionKeyHint, '尾号 3456');
   assert.equal(payload.visionBaseUrl, 'https://vision.example');
   assert.equal(JSON.stringify(payload).includes('key-1234567890'), false);
+  assert.equal(JSON.stringify(payload).includes('vision-key-123456'), false);
 
   const short = addRelayProfile([], sampleInput({ name: '短 Key' }), 'short').profile;
   const shortPayload = relayProfilePayload(short);
   assert.equal(shortPayload.keyConfigured, true);
   assert.equal('keyHint' in shortPayload, false);
+  assert.equal(shortPayload.visionKeyConfigured, false);
+  assert.equal('visionKeyHint' in shortPayload, false);
 
   const keyless = addRelayProfile([], sampleInput({ name: '无 Key' }), undefined).profile;
   assert.equal(relayProfilePayload(keyless).keyConfigured, false);
+  assert.equal(relayProfilePayload(keyless).visionKeyConfigured, false);
 });
 
 test('FileRelayProfileStore persists independently from active relay settings', () => {
@@ -194,7 +217,13 @@ test('FileRelayProfileStore persists independently from active relay settings', 
     const store = new FileRelayProfileStore(profileFile);
     assert.deepEqual(store.load(), []);
 
-    const { profiles } = addRelayProfile([], sampleInput(), 'profile-key-123456');
+    const { profiles } = addRelayProfile(
+      [],
+      sampleInput(),
+      'profile-key-123456',
+      undefined,
+      'profile-vision-key-123456',
+    );
     store.save(profiles);
     assert.equal(existsSync(profileFile), true);
     assert.deepEqual(new FileRelayProfileStore(profileFile).load(), profiles);
@@ -213,9 +242,11 @@ test('FileRelayProfileStore persists independently from active relay settings', 
       profiles: Array<Record<string, unknown>>;
     };
     delete legacy.profiles[0]!.visionBaseUrl;
+    delete legacy.profiles[0]!.visionApiKey;
     writeFileSync(profileFile, JSON.stringify(legacy), 'utf8');
     const legacyLoaded = store.load();
     assert.equal(legacyLoaded[0]!.visionBaseUrl, '');
+    assert.equal(legacyLoaded[0]!.visionApiKey, undefined);
     assert.equal(legacyLoaded[0]!.apiKey, 'profile-key-123456');
 
     store.save([]);

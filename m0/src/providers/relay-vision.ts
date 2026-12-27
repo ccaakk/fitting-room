@@ -1,4 +1,4 @@
-import type { AppConfig, RelayConfig } from '../config.ts';
+import { resolveVisionApiKey, type AppConfig, type RelayConfig } from '../config.ts';
 import { asRecord, describeError, errorSnippet, requestJson } from '../http.ts';
 import type { ProviderRunResult } from '../types.ts';
 
@@ -136,10 +136,13 @@ export async function runChatCompletion(
   body: Record<string, unknown>,
   options: { timeoutMs?: number } = {},
 ): Promise<ChatCompletionResult> {
-  if (!config.relay.apiKey) throw new Error('缺少 RELAY_API_KEY（未设置时会回退到 SAMPLE_API_KEY）');
+  const apiKey = resolveVisionApiKey(config.relay);
+  if (!apiKey) {
+    throw new Error('缺少视觉模型 API Key 或中转 API Key（未单独设置视觉 Key 时会回退到 RELAY_API_KEY / SAMPLE_API_KEY）');
+  }
   const startedAt = Date.now();
   const headers = {
-    Authorization: `Bearer ${config.relay.apiKey}`,
+    Authorization: `Bearer ${apiKey}`,
     'Content-Type': 'application/json',
     Accept: 'application/json',
   };
@@ -293,9 +296,14 @@ async function runStreamAttempt(
   startedAt: number,
   options: ChatCompletionStreamOptions,
 ): Promise<StreamAttempt> {
-  if (!config.relay.apiKey) {
+  const apiKey = resolveVisionApiKey(config.relay);
+  if (!apiKey) {
     return {
-      result: { status: 'failed', totalLatencyMs: 0, error: '缺少 RELAY_API_KEY（未设置时会回退到 SAMPLE_API_KEY）' },
+      result: {
+        status: 'failed',
+        totalLatencyMs: 0,
+        error: '缺少视觉模型 API Key 或中转 API Key（未单独设置视觉 Key 时会回退到 RELAY_API_KEY / SAMPLE_API_KEY）',
+      },
       contentDelivered: false,
     };
   }
@@ -375,7 +383,7 @@ async function runStreamAttempt(
     response = await fetch(buildChatCompletionsUrl(resolveVisionBaseUrl(config.relay)), {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${config.relay.apiKey}`,
+        Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
         Accept: 'text/event-stream, application/json',
       },

@@ -3281,6 +3281,182 @@ test('preview server saves redacted relay profiles and applies them with their o
   }
 });
 
+test('preview server saves, clears and mirrors a dedicated vision API key with profiles', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-web-vision-key-'));
+  const settingsFile = join(dir, 'settings.local.json');
+  const profilesFile = join(dir, 'relay-profiles.local.json');
+  const config = makeConfig();
+  const visionKey = 'vision-only-key-123456';
+  const profileVisionKey = 'profile-vision-key-abcdef';
+  const server = createPreviewServer({
+    config,
+    assets: ASSETS,
+    settings: new RelaySettingsStore(settingsFile, { ...config.relay }),
+    relayProfiles: new FileRelayProfileStore(profilesFile),
+    listRuns: () => [],
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const saved = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      visionModel: 'vision-a',
+      visionApiKey: ` ${visionKey} `,
+      clearApiKey: true,
+    });
+    assert.equal(saved.status, 200, JSON.stringify(saved.json));
+    assert.equal(saved.json.relay.visionConfigured, true);
+    assert.equal(saved.json.relay.visionKeyConfigured, true);
+    assert.equal(saved.json.relay.visionKeyHint, '尾号 3456');
+    assert.equal(saved.json.relay.keyConfigured, false);
+    assert.equal(JSON.stringify(saved.json).includes(visionKey), false);
+    assert.equal(config.relay.visionApiKey, visionKey);
+    assert.equal(config.relay.apiKey, undefined);
+    assert.equal(JSON.parse(readFileSync(settingsFile, 'utf8')).relay.visionApiKey, visionKey);
+
+    const boot = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.equal(boot.json.relay.visionConfigured, true);
+    assert.equal(boot.json.vision.available, true);
+    assert.equal(JSON.stringify(boot.json).includes(visionKey), false);
+
+    // 只改其他字段且未给视觉 Key 指令时保持现有独立 Key。
+    const untouched = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      baseUrl: 'https://relay2.example',
+    });
+    assert.equal(untouched.status, 200, JSON.stringify(untouched.json));
+    assert.equal(untouched.json.relay.visionKeyConfigured, true);
+    assert.equal(config.relay.visionApiKey, visionKey);
+
+    // 明确改用生图 Key 会删除独立 Key；生图中转 Key 仍为空，所以视觉也不可用。
+    const cleared = await jsonRequest(port, 'PUT', '/api/settings/relay', { clearVisionApiKey: true });
+    assert.equal(cleared.status, 200, JSON.stringify(cleared.json));
+    assert.equal(cleared.json.relay.visionKeyConfigured, false);
+    assert.equal(cleared.json.relay.visionConfigured, false);
+    assert.equal('visionApiKey' in config.relay, false);
+    assert.equal('visionApiKey' in JSON.parse(readFileSync(settingsFile, 'utf8')).relay, false);
+
+    // 独立视觉 Key 可单独工作：清空生图 Key 后试衣仍被拒绝，但视觉可用。
+    const visionOnly = await jsonRequest(port, 'PUT', '/api/settings/relay', { visionApiKey: visionKey });
+    assert.equal(visionOnly.status, 200, JSON.stringify(visionOnly.json));
+    assert.equal(visionOnly.json.relay.visionConfigured, true);
+    const blocked = await jsonRequest(port, 'POST', '/api/tryon', {
+      personId: 'modelFemale',
+      garmentIds: ['dress'],
+    });
+    assert.equal(blocked.status, 400);
+    assert.match(blocked.json.error, /RELAY_API_KEY/);
+
+    const createdWithVision = await jsonRequest(port, 'POST', '/api/settings/relay/profiles', {
+      name: '视觉独立 Key',
+      model: 'tt-image-2.5',
+      protocol: 'media',
+      visionModel: 'vision-a',
+      visionBaseUrl: '',
+      apiKey: 'relay-key-123456',
+      visionApiKey: profileVisionKey,
+    });
+    assert.equal(createdWithVision.status, 201, JSON.stringify(createdWithVision.json));
+    const profileWithVision = createdWithVision.json.profile;
+    assert.equal(profileWithVision.visionKeyConfigured, true);
+    assert.equal(profileWithVision.visionKeyHint, '尾号 cdef');
+    assert.equal(JSON.stringify(createdWithVision.json).includes(profileVisionKey), false);
+
+    const createdFallback = await jsonRequest(port, 'POST', '/api/settings/relay/profiles', {
+      name: '视觉沿用生图 Key',
+      model: 'tt-image-2.5',
+      protocol: 'media',
+      clearVisionApiKey: true,
+    });
+    assert.equal(createdFallback.status, 201, JSON.stringify(createdFallback.json));
+    const profileFallback = createdFallback.json.profile;
+    assert.equal(profileFallback.visionKeyConfigured, false);
+    const storedProfiles = JSON.parse(readFileSync(profilesFile, 'utf8')) as {
+      profiles: Array<{ id: string; apiKey?: string; visionApiKey?: string }>;
+    };
+    assert.equal(
+      storedProfiles.profiles.find((item) => item.id === profileWithVision.id)!.visionApiKey,
+      profileVisionKey,
+    );
+    assert.equal(
+      'visionApiKey' in storedProfiles.profiles.find((item) => item.id === profileFallback.id)!, false,
+    );
+
+    // 应用配置时精确复制该配置的独立视觉 Key。
+    const appliedWithVision = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      visionApiKeyFromProfileId: profileWithVision.id,
+    });
+    assert.equal(appliedWithVision.status, 200, JSON.stringify(appliedWithVision.json));
+    assert.equal(appliedWithVision.json.relay.visionKeyConfigured, true);
+    assert.equal(config.relay.visionApiKey, profileVisionKey);
+
+    // 应用不带独立视觉 Key 的配置会清除当前独立 Key，而不是继续沿用当前值。
+    const appliedFallback = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      apiKey: 'relay-fallback-key-xyz',
+      visionApiKeyFromProfileId: profileFallback.id,
+    });
+    assert.equal(appliedFallback.status, 200, JSON.stringify(appliedFallback.json));
+    assert.equal(appliedFallback.json.relay.visionKeyConfigured, false);
+    assert.equal(appliedFallback.json.relay.visionConfigured, true);
+    assert.equal(appliedFallback.json.relay.keyConfigured, true);
+    assert.equal('visionApiKey' in config.relay, false);
+
+    // 覆盖配置时不传指令则复制当前生效的专用 Key；显式清除则不再保留。
+    const copiedActive = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      visionApiKey: profileVisionKey,
+    });
+    assert.equal(copiedActive.status, 200, JSON.stringify(copiedActive.json));
+    const copiedProfile = await jsonRequest(port, 'PUT', `/api/settings/relay/profiles/${profileFallback.id}`, {
+      name: '视觉沿用生图 Key',
+      model: 'tt-image-2.5',
+      protocol: 'media',
+      visionModel: 'vision-a',
+      visionBaseUrl: '',
+      apiKeyFromProfileId: profileFallback.id,
+    });
+    assert.equal(copiedProfile.status, 200, JSON.stringify(copiedProfile.json));
+    assert.equal(copiedProfile.json.profile.visionKeyConfigured, true);
+    assert.equal(copiedProfile.json.profile.visionKeyHint, '尾号 cdef');
+
+    const clearedProfile = await jsonRequest(port, 'PUT', `/api/settings/relay/profiles/${profileFallback.id}`, {
+      name: '视觉沿用生图 Key',
+      model: 'tt-image-2.5',
+      protocol: 'media',
+      clearVisionApiKey: true,
+      apiKeyFromProfileId: profileFallback.id,
+    });
+    assert.equal(clearedProfile.status, 200, JSON.stringify(clearedProfile.json));
+    assert.equal(clearedProfile.json.profile.visionKeyConfigured, false);
+
+    // 互斥指令、非法类型和失效来源都返回 400 且不改动当前配置。
+    const beforeInvalid = readFileSync(settingsFile, 'utf8');
+    for (const body of [
+      { visionApiKey: 42 },
+      { clearVisionApiKey: 'yes' },
+      { visionApiKeyFromProfileId: 42 },
+      { visionApiKey: 'new-key-123456', clearVisionApiKey: true },
+      { visionApiKey: 'new-key-123456', visionApiKeyFromProfileId: profileWithVision.id },
+      { clearVisionApiKey: true, visionApiKeyFromProfileId: profileWithVision.id },
+      { visionApiKeyFromProfileId: 'rp_missing' },
+    ]) {
+      const bad = await jsonRequest(port, 'PUT', '/api/settings/relay', body);
+      assert.equal(bad.status, 400, JSON.stringify(body));
+    }
+    assert.equal(readFileSync(settingsFile, 'utf8'), beforeInvalid);
+
+    const badProfile = await jsonRequest(port, 'POST', '/api/settings/relay/profiles', {
+      name: '冲突配置',
+      model: 'tt-image-2.5',
+      protocol: 'media',
+      visionApiKey: 'new-key-123456',
+      clearVisionApiKey: true,
+    });
+    assert.equal(badProfile.status, 400);
+    assert.equal(JSON.stringify((await jsonRequest(port, 'GET', '/api/settings/relay/profiles')).json).includes(profileVisionKey), false);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('preview server rejects relay settings changes when no settings store is wired', async () => {
   const server = createPreviewServer({ config: makeConfig(), assets: ASSETS, listRuns: () => [] });
   await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));

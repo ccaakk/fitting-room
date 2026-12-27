@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { visionEstimateCostCny, type AppConfig } from './config.ts';
+import { resolveVisionApiKey, visionEstimateCostCny, type AppConfig } from './config.ts';
 import { extractJsonRecord, wantsJsonModeRetry } from './chat-json.ts';
 import { asRecord, describeError, redactUrlsDeep, redactUrlsInText } from './http.ts';
 import { appendLedger, ensureRunsDir, RUNS_DIR } from './ledger.ts';
@@ -100,7 +100,7 @@ export async function runCandidateRecognition(
 ): Promise<CandidateRecognitionOutcome> {
   const { config } = input;
   const visionModel = config.relay.visionModel?.trim();
-  if (!visionModel || !config.relay.apiKey) {
+  if (!visionModel || !resolveVisionApiKey(config.relay)) {
     return { candidates: [], skipped: true, error: '视觉模型未配置，请手动填写品类和颜色' };
   }
 
@@ -661,7 +661,7 @@ export async function generatePrebuyProposals(
   const fallbackProposals = assertFallbackFeasible(candidate, catalog, { genderFiltered });
 
   const visionModel = config.relay.visionModel?.trim();
-  if (!visionModel || !config.relay.apiKey) {
+  if (!visionModel || !resolveVisionApiKey(config.relay)) {
     return {
       proposals: renumberProposals(fallbackProposals),
       warning: '视觉模型未配置，已使用基础搭配建议',

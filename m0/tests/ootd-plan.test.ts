@@ -146,6 +146,22 @@ test('generateOotdPlan sends the source image to the vision model and records a 
   }
 });
 
+test('generateOotdPlan runs with only a dedicated vision API key', async () => {
+  let called = false;
+  const outcome = await generateOotdPlan({
+    source: { bytes: Buffer.from('x'), mime: 'image/jpeg' },
+    config: makeConfig({ apiKey: '', visionApiKey: 'vision-only-key' }),
+    runsDir: undefined,
+    execute: async () => {
+      called = true;
+      return { status: 'succeeded', content: validJson(), totalLatencyMs: 1 };
+    },
+  });
+  assert.equal(called, true);
+  assert.equal(outcome.error, undefined);
+  assert.equal(outcome.proposals.length, 4);
+});
+
 test('generateOotdPlan does not call the model without a vision model', async () => {
   let called = false;
   const outcome = await generateOotdPlan({

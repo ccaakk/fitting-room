@@ -7,6 +7,7 @@ import {
   collectOpenAiImagesUsage,
   extractOpenAiImagesResult,
   extractOpenAiImagesTaskId,
+  openAiImagesConcreteSize,
   openAiImagesSize,
   parseOpenAiImagesTaskStatus,
   sanitizeOpenAiImagesResponse,
@@ -64,6 +65,20 @@ test('openAiImagesSize maps aspect ratios to standard gpt-image sizes', () => {
   assert.equal(openAiImagesSize('4:3'), '1536x1024');
   assert.equal(openAiImagesSize(''), 'auto');
   assert.equal(openAiImagesSize('wide'), 'auto');
+});
+
+test('openAiImagesConcreteSize maps resolution and aspect ratio to concrete pixel sizes', () => {
+  assert.equal(openAiImagesConcreteSize('4K', '16:9'), '3840x2160');
+  assert.equal(openAiImagesConcreteSize('4K', '9:16'), '2160x3840');
+  // 4K 方形受总像素上限 8294400 约束，落到 2880x2880（与必安网页端一致）。
+  assert.equal(openAiImagesConcreteSize('4K', '1:1'), '2880x2880');
+  assert.equal(openAiImagesConcreteSize('2K', '16:9'), '2048x1152');
+  assert.equal(openAiImagesConcreteSize('2K', '2:3'), '1360x2048');
+  assert.equal(openAiImagesConcreteSize('1K', '9:16'), '720x1280');
+  assert.equal(openAiImagesConcreteSize('1K', '1:1'), '1280x1280');
+  assert.equal(openAiImagesConcreteSize('4K', '21:9'), '3840x1648');
+  assert.equal(openAiImagesConcreteSize(undefined, '16:9'), undefined);
+  assert.equal(openAiImagesConcreteSize('4K', 'wide'), undefined);
 });
 
 test('extractOpenAiImagesTaskId reads task_id / taskId / id from root or data', () => {
@@ -431,7 +446,11 @@ test('runOpenAiImagesSync posts edits multipart directly and returns b64 result 
       model: 'gpt-image-2.6-sunburst',
       protocol: 'openai-images-sync',
     });
-    const body = buildRelayRequest(makeCase(), { ...config.relay }, IMAGES);
+    const body = buildRelayRequest(
+      makeCase({ options: { relayAspectRatio: '2:3', relayResolution: '2K' } }),
+      { ...config.relay },
+      IMAGES,
+    );
     const result = await runRelayRequest(config, body, config.relay.model);
 
     assert.equal(result.status, 'succeeded', result.error);
@@ -453,13 +472,53 @@ test('runOpenAiImagesSync posts edits multipart directly and returns b64 result 
     assert.ok(submit.body.includes(Buffer.from('gpt-image-2.6-sunburst')));
     assert.ok(submit.body.includes(Buffer.from('name="prompt"')));
     assert.ok(submit.body.includes(Buffer.from('name="size"')));
-    assert.ok(submit.body.includes(Buffer.from('1024x1536')));
+    assert.ok(submit.body.includes(Buffer.from('1360x2048')));
+    assert.ok(submit.body.includes(Buffer.from('name="image_resolution"')));
+    assert.ok(submit.body.includes(Buffer.from('2k')));
     assert.equal(submit.body.includes(Buffer.from('name="n"')), false);
     assert.ok(submit.body.includes(Buffer.from('name="image[]"')));
     assert.ok(submit.body.includes(Buffer.from('filename="image-1.jpg"')));
     assert.ok(submit.body.includes(Buffer.from('filename="image-2.jpg"')));
     assert.ok(submit.body.includes(IMAGES[0]!.bytes));
     assert.ok(submit.body.includes(IMAGES[1]!.bytes));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('runOpenAiImagesSync sends concrete 4K size and image_resolution for 16:9 cases', async () => {
+  const requests: Array<{ url?: string; body: Buffer }> = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    req.on('end', () => {
+      requests.push({ url: req.url, body: Buffer.concat(chunks) });
+      res.setHeader('Content-Type', 'application/json');
+      res.writeHead(200);
+      res.end(JSON.stringify({ data: [{ b64_json: JPEG_BYTES.toString('base64') }] }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const config = makeAppConfig({
+      baseUrl: `http://127.0.0.1:${port}/api`,
+      model: 'gpt-image-2.6-sunburst',
+      protocol: 'openai-images-sync',
+    });
+    const body = buildRelayRequest(
+      makeCase({ options: { relayAspectRatio: '16:9', relayResolution: '4K' } }),
+      { ...config.relay },
+      IMAGES,
+    );
+    const result = await runRelayRequest(config, body, config.relay.model);
+    assert.equal(result.status, 'succeeded', result.error);
+    assert.equal(requests.length, 1);
+    const multipart = requests[0]!.body;
+    assert.ok(multipart.includes(Buffer.from('name="size"')));
+    assert.ok(multipart.includes(Buffer.from('3840x2160')));
+    assert.ok(multipart.includes(Buffer.from('name="image_resolution"')));
+    assert.ok(multipart.includes(Buffer.from('4k')));
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
@@ -510,7 +569,9 @@ test('runOpenAiImagesSync uses single image field and url result for one referen
     assert.equal(submit.url, '/api/v1/images/edits');
     assert.ok(submit.body.includes(Buffer.from('name="image"')));
     assert.equal(submit.body.includes(Buffer.from('name="image[]"')), false);
-    assert.ok(submit.body.includes(Buffer.from('1024x1024')));
+    assert.ok(submit.body.includes(Buffer.from('1280x1280')));
+    assert.ok(submit.body.includes(Buffer.from('name="image_resolution"')));
+    assert.ok(submit.body.includes(Buffer.from('1k')));
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
@@ -556,7 +617,8 @@ test('runOpenAiImagesSync sends text-only generations JSON without n and parses 
     assert.deepEqual(JSON.parse(requests[0]!.body), {
       model: 'gpt-image-2.6-sunburst',
       prompt: '一只在窗边晒太阳的猫',
-      size: '1024x1024',
+      size: '1280x1280',
+      image_resolution: '1k',
     });
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

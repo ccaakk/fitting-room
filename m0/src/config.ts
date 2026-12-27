@@ -50,6 +50,8 @@ export interface RelayConfig {
   unitCostCny: number;
   /** 照片解析用的视觉理解模型（OpenAI 兼容 /v1/chat/completions）；空表示功能关闭。 */
   visionModel?: string;
+  /** 视觉模型专用 API Key；未设置时视觉请求沿用 apiKey。 */
+  visionApiKey?: string;
   /** 视觉模型专用地址；未设置时沿用 baseUrl，设置后仅视觉请求使用。 */
   visionBaseUrl?: string;
   /** 视觉解析单次预估费用（元），未设置时用默认值。 */
@@ -58,6 +60,11 @@ export interface RelayConfig {
   shapeCheck?: boolean;
   /** 网页试衣 / 一套多拍的出图尺寸目录与默认值；缺省时使用内置 1K/2K/4K × 常用画幅、默认 2K + 2:3。 */
   imageSize?: ImageSizeCatalog;
+}
+
+/** 视觉请求专用 Key 优先；未设置时沿用中转/生图 Key。 */
+export function resolveVisionApiKey(relay: Pick<RelayConfig, 'apiKey' | 'visionApiKey'>): string | undefined {
+  return relay.visionApiKey || relay.apiKey;
 }
 
 /** 视觉解析单次预估费用默认值。 */

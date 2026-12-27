@@ -59,6 +59,8 @@ export interface RelaySettings {
   models?: RelayModelOption[];
   /** 照片解析用的视觉理解模型（OpenAI 兼容 /v1/chat/completions）；未设置时回退环境变量。 */
   visionModel?: string;
+  /** 视觉模型专用 API Key；未设置时沿用当前 apiKey。 */
+  visionApiKey?: string;
   /** 视觉模型专用地址；未设置时沿用当前 baseUrl。 */
   visionBaseUrl?: string;
   /** 网页试衣 / 一套多拍的出图尺寸目录与默认值；未设置时回退 .env / 内置目录。 */
@@ -81,6 +83,8 @@ export interface RelaySettingsPatch {
   models?: RelayModelOptionInput[];
   /** undefined = 保持；'' = 移除覆盖（回退环境变量）；其他 = 规范化后设置。 */
   visionModel?: string;
+  /** undefined = 保持；'' = 移除独立 Key 覆盖（回退当前 apiKey）；其他 = 规范化后设置。 */
+  visionApiKey?: string;
   /** undefined = 保持；'' = 移除覆盖（视觉请求回退当前 baseUrl）；其他 = 规范化后设置。 */
   visionBaseUrl?: string;
   /** undefined = 保持；null = 移除覆盖（回退 .env / 内置目录）；对象 = 规范化后设置。 */
@@ -198,6 +202,9 @@ export function resolveRelayConfig(defaults: RelayConfig, override: RelaySetting
   const visionModel = override.visionModel || defaults.visionModel;
   if (visionModel) resolved.visionModel = visionModel;
   else delete resolved.visionModel;
+  const visionApiKey = override.visionApiKey ?? defaults.visionApiKey;
+  if (visionApiKey) resolved.visionApiKey = visionApiKey;
+  else delete resolved.visionApiKey;
   const visionBaseUrl = override.visionBaseUrl ?? defaults.visionBaseUrl;
   if (visionBaseUrl) resolved.visionBaseUrl = visionBaseUrl;
   else delete resolved.visionBaseUrl;
@@ -268,6 +275,12 @@ function parseOverride(label: string, parsed: unknown): RelaySettings {
     if (typeof raw.visionModel !== 'string') throw new RelaySettingsError(`${name} 里的 relay.visionModel 必须是文本`);
     if (raw.visionModel.trim()) override.visionModel = normalizeRelayModel(raw.visionModel);
   }
+  if (raw.visionApiKey !== undefined) {
+    if (typeof raw.visionApiKey !== 'string') {
+      throw new RelaySettingsError(`${name} 里的 relay.visionApiKey 必须是文本`);
+    }
+    if (raw.visionApiKey.trim()) override.visionApiKey = normalizeApiKey(raw.visionApiKey);
+  }
   if (raw.visionBaseUrl !== undefined) {
     if (typeof raw.visionBaseUrl !== 'string') {
       throw new RelaySettingsError(`${name} 里的 relay.visionBaseUrl 必须是文本`);
@@ -336,6 +349,12 @@ export function mergeRelaySettings(current: RelaySettings, patch: RelaySettingsP
     const visionModel = patch.visionModel.trim() ? normalizeRelayModel(patch.visionModel) : '';
     if (visionModel) next.visionModel = visionModel;
     else delete next.visionModel;
+  }
+
+  if (patch.visionApiKey !== undefined) {
+    const visionApiKey = patch.visionApiKey.trim() ? normalizeApiKey(patch.visionApiKey) : '';
+    if (visionApiKey) next.visionApiKey = visionApiKey;
+    else delete next.visionApiKey;
   }
 
   if (patch.visionBaseUrl !== undefined) {
@@ -471,7 +490,7 @@ export class DbRelaySettingsStore implements RelaySettingsStoreLike {
 /** 用解析后的配置替换运行中的 relay 配置，并清掉已移除的可选覆盖字段。 */
 export function replaceRelayConfig(target: RelayConfig, next: RelayConfig): void {
   const mutable = target as unknown as Record<string, unknown>;
-  for (const key of ['apiKey', 'visionModel', 'visionBaseUrl', 'imageSize'] as const) {
+  for (const key of ['apiKey', 'visionModel', 'visionApiKey', 'visionBaseUrl', 'imageSize'] as const) {
     if (next[key] === undefined) delete mutable[key];
   }
   Object.assign(target, next);

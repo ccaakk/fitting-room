@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import sharp from 'sharp';
-import { visionEstimateCostCny, type AppConfig } from './config.ts';
+import { resolveVisionApiKey, visionEstimateCostCny, type AppConfig } from './config.ts';
 import {
   GARMENT_BOOT_SHAFT_VALUES,
   GARMENT_CUFF_LANDMARK_VALUES,
@@ -831,8 +831,8 @@ export function assertVisionReady(config: AppConfig): void {
   if (!config.relay.visionModel?.trim()) {
     throw new RunBlockedError('视觉模型未配置，请联系管理员在“模型设置”中填写', 409);
   }
-  if (!config.relay.apiKey) {
-    throw new RunBlockedError('照片解析需要 RELAY_API_KEY 或 SAMPLE_API_KEY');
+  if (!resolveVisionApiKey(config.relay)) {
+    throw new RunBlockedError('照片解析需要视觉模型 API Key 或中转 API Key');
   }
 }
 
@@ -914,8 +914,11 @@ function wantsJsonModeRetry(result: ChatCompletionResult): boolean {
 export async function runVisionRecognition(input: VisionRecognitionInput): Promise<VisionParseOutcome> {
   const { config, image: normalized } = input;
   const visionModel = config.relay.visionModel?.trim();
-  if (!visionModel || !config.relay.apiKey) {
+  if (!visionModel) {
     throw new RunBlockedError('视觉模型未配置，请联系管理员在“模型设置”中填写', 409);
+  }
+  if (!resolveVisionApiKey(config.relay)) {
+    throw new RunBlockedError('照片解析需要视觉模型 API Key 或中转 API Key', 409);
   }
   let width = input.width ?? 0;
   let height = input.height ?? 0;

@@ -10,6 +10,7 @@ import { RunBlockedError } from '../src/run-service.ts';
 import { QuotaExceededError, type RunReservation } from '../src/run-store.ts';
 import type { PoseRunRecord, RunRecord, WardrobeRunRecord } from '../src/types.ts';
 import {
+  assertVisionReady,
   buildVisionPrompt,
   cropCandidate,
   legwearAuditWarnings,
@@ -898,6 +899,17 @@ test('cropCandidate extracts the requested region and caps the long edge at 1024
   assert.ok(Math.max(meta.width ?? 0, meta.height ?? 0) <= 1024);
   // 2:3 的裁剪比例保持。
   assert.ok(Math.abs((meta.width ?? 0) / (meta.height ?? 1) - 400 / 600) < 0.02);
+});
+
+test('assertVisionReady accepts a dedicated vision API key without a relay key', () => {
+  const base = makeConfig();
+  assert.doesNotThrow(() =>
+    assertVisionReady({ ...base, relay: { ...base.relay, apiKey: '', visionApiKey: 'vision-only-key' } }),
+  );
+  assert.throws(
+    () => assertVisionReady({ ...base, relay: { ...base.relay, apiKey: '', visionApiKey: '' } }),
+    /视觉模型 API Key 或中转 API Key|RELAY_API_KEY/,
+  );
 });
 
 test('vision parse refuses to run without a vision model and never reserves quota', async () => {

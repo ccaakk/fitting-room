@@ -387,6 +387,18 @@ test('model photo check fails fast when vision is not configured or the key is m
     (error: unknown) => error instanceof RunBlockedError && error.status === 400 && /照片校验需要/.test(error.message),
   );
   assert.equal(called, false);
+
+  const visionOnly = makeConfig({
+    relay: { ...makeConfig().relay, apiKey: '', visionApiKey: 'vision-only-key' },
+  });
+  const passed = await checkModelPhoto({
+    image: await sampleImage(),
+    config: visionOnly,
+    recordLedger: () => {},
+    execute,
+  });
+  assert.equal(passed.status, 'passed');
+  assert.equal(called, true);
 });
 
 test('model photo check rejects bad images before reserving quota', async () => {

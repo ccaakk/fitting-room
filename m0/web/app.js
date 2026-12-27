@@ -10006,6 +10006,61 @@
       : '未配置；填写后保存，下一次试衣立即生效。';
   }
 
+  function syncRelayVisionKeyFields() {
+    const useIndependent = $('relay-settings-vision-use-key').checked;
+    $('relay-settings-vision-key-field').hidden = !useIndependent;
+  }
+
+  function updateRelayVisionKeyHint() {
+    const hint = $('relay-settings-vision-key-hint');
+    const useIndependent = $('relay-settings-vision-use-key').checked;
+    const entered = $('relay-settings-vision-key').value.trim();
+    if (!useIndependent) {
+      const hasDedicated = relayLoadedProfile
+        ? relayLoadedProfile.visionKeyConfigured
+        : state.relay?.visionKeyConfigured;
+      hint.textContent = hasDedicated
+        ? '将改用上方生图 API Key；保存后清除独立视觉 Key。'
+        : '未单独配置，视觉请求默认沿用上方生图 API Key。';
+      return;
+    }
+    if (entered) {
+      hint.textContent = '将使用输入的新 Key；保存后仅视觉请求使用它。';
+      return;
+    }
+    if (relayLoadedProfile) {
+      const suffix = relayLoadedProfile.visionKeyHint ? `（${relayLoadedProfile.visionKeyHint}）` : '';
+      if (relayLoadedProfile.visionKeyConfigured) {
+        hint.textContent =
+          `配置“${relayLoadedProfile.name}”包含独立视觉 Key${suffix}；留空并保存时使用该 Key，输入新 Key 可替换。`;
+      } else {
+        hint.textContent = `配置“${relayLoadedProfile.name}”未带独立视觉 Key；请填写新 Key，或取消勾选沿用生图 Key。`;
+      }
+      return;
+    }
+    const relay = state.relay;
+    if (relay?.visionKeyConfigured) {
+      const suffix = relay.visionKeyHint ? `（${relay.visionKeyHint}）` : '';
+      hint.textContent =
+        `已配置独立视觉 Key${suffix}；留空保持不变，输入新 Key 可替换，取消勾选则改用生图 Key。`;
+    } else {
+      hint.textContent = '尚未填写独立视觉 Key；请输入 Key，或取消勾选沿用生图 Key。';
+    }
+  }
+
+  /** 表单里的视觉 Key 指令；null 表示勾选了独立 Key 却没有可沿用的已保存值。 */
+  function buildRelayVisionKeyPayload() {
+    const useIndependent = $('relay-settings-vision-use-key').checked;
+    const entered = $('relay-settings-vision-key').value.trim();
+    if (!useIndependent) return { clearVisionApiKey: true };
+    if (entered) return { visionApiKey: entered };
+    if (relayLoadedProfile?.visionKeyConfigured) {
+      return { visionApiKeyFromProfileId: relayLoadedProfile.id };
+    }
+    if (!relayLoadedProfile && state.relay?.visionKeyConfigured) return {};
+    return null;
+  }
+
   function applyRelayProfileToForm(profile) {
     $('relay-settings-base-url').value = profile.baseUrl ?? '';
     const protocol = isRelayProtocolValue(profile.protocol) ? profile.protocol : 'media';
@@ -10031,6 +10086,9 @@
     $('relay-settings-vision-model').value = typeof profile.visionModel === 'string' ? profile.visionModel : '';
     $('relay-settings-vision-base-url').value =
       typeof profile.visionBaseUrl === 'string' ? profile.visionBaseUrl : '';
+    $('relay-settings-vision-use-key').checked = Boolean(profile.visionKeyConfigured);
+    $('relay-settings-vision-key').value = '';
+    syncRelayVisionKeyFields();
   }
 
   async function loadSelectedRelayProfile() {
@@ -10054,6 +10112,7 @@
       $('relay-settings-key').value = '';
       $('relay-profile-name').value = profile.name;
       updateRelayKeyHintForForm();
+      updateRelayVisionKeyHint();
       setRelayProfileStatus(`当前表单来自配置“${profile.name}”（尚未生效，点击“保存”应用）`);
       renderRelayProfiles(profile.id);
     } catch (error) {
@@ -10108,6 +10167,12 @@
     const apiKey = $('relay-settings-key').value.trim();
     if (apiKey) payload.apiKey = apiKey;
     else if (relayLoadedProfile?.keyConfigured) payload.apiKeyFromProfileId = relayLoadedProfile.id;
+    const visionKeyPayload = buildRelayVisionKeyPayload();
+    if (!visionKeyPayload) {
+      showRelaySettingsError('请填写独立视觉 Key，或取消勾选“视觉请求使用独立 API Key”');
+      return;
+    }
+    Object.assign(payload, visionKeyPayload);
 
     relayProfilesBusy = true;
     syncRelayProfileButtons();
@@ -10136,7 +10201,11 @@
       nameInput.value = profile.name;
       $('relay-settings-key').value = '';
       setKeyVisible(false);
+      $('relay-settings-vision-use-key').checked = Boolean(profile.visionKeyConfigured);
+      $('relay-settings-vision-key').value = '';
+      syncRelayVisionKeyFields();
       updateRelayKeyHintForForm();
+      updateRelayVisionKeyHint();
       setRelayProfileStatus(`已保存配置“${profile.name}”；尚未应用，点击“保存”生效。`);
       renderRelayProfiles(profile.id);
     } catch (error) {
@@ -10152,7 +10221,7 @@
     const id = $('relay-profile-select').value;
     const profile = relayProfiles.find((item) => item.id === id);
     if (!profile) return;
-    if (!window.confirm(`删除已保存配置“${profile.name}”？其中的 API Key 也会删除，当前生效配置不受影响。`)) return;
+    if (!window.confirm(`删除已保存配置“${profile.name}”？其中的 API Key（含独立视觉 Key）也会删除，当前生效配置不受影响。`)) return;
     relayProfilesBusy = true;
     syncRelayProfileButtons();
     showRelaySettingsError('');
@@ -10166,7 +10235,11 @@
       const wasLoaded = relayLoadedProfile?.id === profile.id;
       if (wasLoaded) {
         setRelayLoadedProfile(null);
+        $('relay-settings-vision-use-key').checked = Boolean(state.relay?.visionKeyConfigured);
+        $('relay-settings-vision-key').value = '';
+        syncRelayVisionKeyFields();
         updateRelayKeyHintForForm();
+        updateRelayVisionKeyHint();
         setRelayProfileStatus(`已删除配置“${profile.name}”；表单内容保留，留空保存将保持当前生效的 Key。`);
       } else if (relayLoadedProfile) {
         setRelayProfileStatus(
@@ -10323,6 +10396,10 @@
     setKeyVisible(false);
     keyInput.value = '';
     updateRelayKeyHintForForm();
+    $('relay-settings-vision-use-key').checked = Boolean(relay?.visionKeyConfigured);
+    $('relay-settings-vision-key').value = '';
+    syncRelayVisionKeyFields();
+    updateRelayVisionKeyHint();
     $('relay-settings-base-url').value = relay?.baseUrl ?? '';
     const currentProtocol = isRelayProtocolValue(relay?.protocol) ? relay.protocol : 'media';
     $('relay-settings-protocol').value = currentProtocol;
@@ -10411,6 +10488,13 @@
     setKeyVisible($('relay-settings-key').type === 'password');
   });
 
+  $('relay-settings-vision-use-key').addEventListener('change', () => {
+    syncRelayVisionKeyFields();
+    updateRelayVisionKeyHint();
+  });
+
+  $('relay-settings-vision-key').addEventListener('input', updateRelayVisionKeyHint);
+
   $('relay-settings-model-add-btn').addEventListener('click', addRelaySettingsModel);
 
   $('relay-settings-model-add').addEventListener('keydown', (event) => {
@@ -10471,14 +10555,20 @@
     // Key 留空表示保持原值；若表单来自带 Key 的已保存配置，则用该配置的 Key。
     if (apiKey) payload.apiKey = apiKey;
     else if (relayLoadedProfile?.keyConfigured) payload.apiKeyFromProfileId = relayLoadedProfile.id;
+    const visionKeyPayload = buildRelayVisionKeyPayload();
+    if (!visionKeyPayload) {
+      showRelaySettingsError('请填写独立视觉 Key，或取消勾选“视觉请求使用独立 API Key”');
+      return;
+    }
+    Object.assign(payload, visionKeyPayload);
     if (!(await saveRelaySettings('PUT', payload))) return;
     closeModalEl(relaySettingsModal);
   });
 
   $('relay-settings-clear-key').addEventListener('click', async () => {
     const message = state.hosted
-      ? '清除共享中转 API Key 后，服务器 .env 里的 Key 也不会再使用，所有账号的试衣和生成姿势都会被拒绝，直到重新填写。确定清除？'
-      : '清除中转 API Key 后，.env 里的 Key 也不会再使用，试衣和生成姿势会被拒绝，直到重新填写。确定清除？';
+      ? '清除共享中转 API Key 后，服务器 .env 里的 Key 也不会再使用，所有账号的试衣和生成姿势都会被拒绝；未配置独立视觉 Key 时视觉功能也会不可用。确定清除？'
+      : '清除中转 API Key 后，.env 里的 Key 也不会再使用，试衣和生成姿势会被拒绝；未配置独立视觉 Key 时视觉功能也会不可用。确定清除？';
     if (!window.confirm(message)) return;
     if (await saveRelaySettings('PUT', { clearApiKey: true })) openRelaySettings();
   });

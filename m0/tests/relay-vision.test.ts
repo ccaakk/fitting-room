@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import test from 'node:test';
-import type { AppConfig } from '../src/config.ts';
+import { resolveVisionApiKey, type AppConfig } from '../src/config.ts';
 import {
   buildChatCompletionsUrl,
   buildTextChatBody,
@@ -42,6 +42,7 @@ async function withServer(
     index: number,
     res: import('node:http').ServerResponse,
     url: string,
+    headers: import('node:http').IncomingHttpHeaders,
   ) => void,
   run: (baseUrl: string) => Promise<void>,
 ): Promise<void> {
@@ -53,7 +54,7 @@ async function withServer(
     });
     req.on('end', () => {
       count += 1;
-      handler(raw ? JSON.parse(raw) : {}, count, res, req.url ?? '');
+      handler(raw ? JSON.parse(raw) : {}, count, res, req.url ?? '', req.headers);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -115,6 +116,68 @@ test('runChatCompletion uses visionBaseUrl when set and falls back to baseUrl wh
       const cleared = await runChatCompletion(config, body);
       assert.equal(cleared.status, 'succeeded');
       assert.equal(urls.at(-1), '/image/v1/chat/completions');
+    },
+  );
+});
+
+test('vision calls prefer the dedicated API key and fall back to the relay key', async () => {
+  const seenAuth: Array<string | undefined> = [];
+  const body = buildVisionChatBody({
+    model: 'gemini-2.5-flash',
+    prompt: 'p',
+    imageDataUrl: 'data:image/jpeg;base64,AA',
+  });
+
+  await withServer(
+    (requestBody, _index, res, _url, headers) => {
+      seenAuth.push(headers.authorization);
+      if (requestBody.stream) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(
+          sseData({ choices: [{ delta: { content: '{"items":[]}' }, finish_reason: 'stop' }] })
+            + sseData('[DONE]'),
+        );
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: '{"items":[]}' } }] }));
+    },
+    async (baseUrl) => {
+      const fallback = streamConfig(baseUrl);
+      assert.equal(resolveVisionApiKey(fallback.relay), 'fake-key');
+      assert.equal((await runChatCompletion(fallback, body)).status, 'succeeded');
+      assert.equal(seenAuth.at(-1), 'Bearer fake-key');
+
+      const dedicated = streamConfig(baseUrl);
+      dedicated.relay.visionApiKey = 'vision-key-123456';
+      assert.equal((await runChatCompletion(dedicated, body)).status, 'succeeded');
+      assert.equal(seenAuth.at(-1), 'Bearer vision-key-123456');
+
+      dedicated.relay.visionApiKey = undefined;
+      assert.equal((await runChatCompletion(dedicated, body)).status, 'succeeded');
+      assert.equal(seenAuth.at(-1), 'Bearer fake-key');
+
+      const visionOnly = streamConfig(baseUrl);
+      visionOnly.relay.apiKey = undefined;
+      visionOnly.relay.visionApiKey = 'vision-only-key';
+      assert.equal((await runChatCompletion(visionOnly, body)).status, 'succeeded');
+      assert.equal(seenAuth.at(-1), 'Bearer vision-only-key');
+
+      const streamBody = buildVisionChatBody(
+        { model: 'gemini-2.5-flash', prompt: 'p', imageDataUrl: 'data:image/jpeg;base64,AA' },
+        { stream: true },
+      );
+      assert.equal((await runChatCompletionStream(visionOnly, streamBody)).status, 'succeeded');
+      assert.equal(seenAuth.at(-1), 'Bearer vision-only-key');
+
+      const beforeMissing = seenAuth.length;
+      const neither = streamConfig(baseUrl);
+      neither.relay.apiKey = undefined;
+      await assert.rejects(
+        () => runChatCompletion(neither, body),
+        /视觉模型 API Key 或中转 API Key/,
+      );
+      assert.equal(seenAuth.length, beforeMissing);
     },
   );
 });
