@@ -115,10 +115,10 @@ test('vision prompt lists every taxonomy subcategory id and asks for JSON with n
   assert.match(prompt, /A costume photo without a person \(on a hanger, on a mannequin or laid flat, subject type "garment"\) is also ONE costume item/);
   // 整套造型也如实报告腿部袜类：裸腿写 none，造型自带袜类写袜子细分 id，两种情况都不单独列袜类单品。
   assert.match(prompt, /For a costume look still report "legwearCheck" honestly/);
-  assert.match(prompt, /set "hosiery" to "none" when the legs are bare skin/);
-  assert.match(prompt, /when the costume visibly includes worn socks, stockings or tights on the legs/);
-  assert.match(prompt, /never judge them as tights or "光腿神器"/);
-  assert.match(prompt, /bare, smooth, shiny, even-toned, hairless, retouched or body-painted legs/);
+  assert.match(prompt, /Set "hosiery" to "none" when the legs are bare skin;/);
+  assert.match(prompt, /when the costume visibly includes worn socks, stockings or tights on the legs, using the same strong and supporting cues as the LEGWEAR AUDIT below/);
+  assert.match(prompt, /For a costume look only, bare, smooth, shiny, even-toned, hairless, retouched or body-painted legs are bare skin — do not judge them as legwear in a costume look/);
+  assert.match(prompt, /This costume bare-leg rule never applies to an ordinary outfit: ordinary outfits with skin-toned hosiery or 光腿神器 follow the LEGWEAR AUDIT and report and list them as legwear/);
   assert.match(prompt, /Example for a cosplay look that visibly includes stockings/);
   assert.match(prompt, /Never output sockLength, sockSheerness, sockStyle, heelHeight or bootShaftHeight for a costume either/);
   assert.match(prompt, /\(6\) a costume look lists exactly one "costume" item and no separate legwear, shoe, hat, headwear, jewelry, hair accessory, scarf, tie, glove or clothing item/);
@@ -554,7 +554,7 @@ test('vision prompt requires a legwear audit and shows legwear in the output exa
   assert.match(prompt, /LEGWEAR AUDIT — required before you answer for an ordinary outfit \(skip it for a costume look — see COSTUME LOOKS above\)/);
   assert.match(prompt, /For an ordinary outfit only \(never for a costume look\): Legwear and hosiery/);
   assert.match(prompt, /For an ordinary outfit only: Layered legwear/);
-  assert.match(prompt, /This audit applies only when "subject"\."type" is "person", and for a costume look the separate legwear item and the hosiery cues do not apply/);
+  assert.match(prompt, /This audit applies only when "subject"\."type" is "person" and the look is an ordinary outfit \(not a costume\)\. For a costume look do not list legwear items and do not apply these cues to decide bare legs vs legwear; report "legwearCheck" as described under COSTUME LOOKS instead\./);
   assert.doesNotMatch(prompt, /unless the whole look is listed as one "costume" item/);
   assert.match(prompt, /For a costume look still report "legwearCheck" honestly/);
   assert.doesNotMatch(prompt, /hosiery.{0,40}always\s+"none"|"hosiery"\s*必/);
@@ -591,6 +591,37 @@ test('vision prompt requires a legwear audit and shows legwear in the output exa
   assert.match(prompt, /"hosiery":"none","evidence":"shin highlight only; natural knee and ankle shading; leg matches the hands"/);
   assert.match(prompt, /Skin-toned hosiery \/ 光腿神器 contrast example \(list even without a visible edge\)/);
   assert.match(prompt, /"hosiery":"tights","evidence":"uniform grey matte finish vs hands; no knee shading; fabric creases at ankle"\} plus a "tights" item with color 肉色/);
+});
+
+test('vision prompt keeps ordinary-outfit skin-toned hosiery detection separate from the costume bare-leg rule', () => {
+  const prompt = buildVisionPrompt();
+  // 普通穿搭的肉色丝袜/光腿神器：成本套造型的裸腿规则不得套用到普通穿搭，加权线索成立时即使没有可见袜口也要报告并列为单品。
+  assert.match(
+    prompt,
+    /The costume bare-leg rule \(smooth, even-toned or pale legs are bare skin\) never applies to an ordinary outfit: when the weighted cues are present, report the hosiery in "legwearCheck" and list it as a separate 袜子 item even when the leg has no visible edge\./,
+  );
+  const ordinaryLine = prompt
+    .split('\n')
+    .find((line) => line.startsWith('Example for an ordinary outfit with skin-toned hosiery'));
+  assert.ok(ordinaryLine, '应有普通穿搭光腿神器的完整 JSON 示例');
+  assert.match(ordinaryLine, /光腿神器, list the tights item even without a visible edge/);
+  const body = JSON.parse(ordinaryLine.slice(ordinaryLine.indexOf('{')).replace(/\.$/, ''));
+  assert.equal(body.subject.type, 'person');
+  assert.equal(body.legwearCheck.legsVisible, true);
+  assert.equal(body.legwearCheck.hosiery, 'tights');
+  const tights = body.items.find((item: { subcategory: string }) => item.subcategory === 'tights');
+  assert.ok(tights, '示例的 items 里应列出 tights 单品');
+  assert.equal(tights.color, '肉色');
+  assert.deepEqual(tights.garmentAttributes, { sockLength: 'waist', sockSheerness: 'opaque', sockStyle: 'plain' });
+  // 加权线索与「缺袜口不能判无」的旧规则仍在（历史回归修复不被覆盖）。
+  assert.match(prompt, /if the legs show a strong legwear cue, or at least two supporting cues from different areas or types, "legwearCheck"\."hosiery" must not be "none"/);
+  assert.match(prompt, /a missing stocking edge is not a reason to set "hosiery" to "none" when the weighted cues are present/);
+  // 整套造型的袜类示例不再教「必须看到袜口」。
+  const cosplayLine = prompt
+    .split('\n')
+    .find((line) => line.startsWith('Example for a cosplay look that visibly includes stockings'));
+  assert.ok(cosplayLine);
+  assert.match(cosplayLine, /"evidence":"white opaque tights evenly covering the legs with a waistband above the hem and no natural knee shading"/);
 });
 
 test('vision prompt asks for scarf and tie size attributes only within their groups', () => {
