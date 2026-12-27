@@ -1,10 +1,10 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { ShotRunRecord, WardrobeRunRecord } from './types.ts';
+import type { OotdSpriteRunRecord, ShotRunRecord, WardrobeRunRecord } from './types.ts';
 
-/** 一条派生付费调用的明细（一套多拍里的方案分析或某次多拍图尝试）。 */
+/** 一条派生付费调用的明细（一套多拍里的方案分析、某次多拍图尝试或某次精灵动图生成）。 */
 export interface OotdDerivedCostItem {
-  kind: 'plan' | 'shot';
+  kind: 'plan' | 'shot' | 'sprite';
   runId: string;
   label: string;
   status: 'succeeded' | 'failed';
@@ -16,19 +16,23 @@ export interface OotdDerivedCostItem {
  * 金额口径同账本：有实际扣费取实际，没有时回退预估。
  */
 export interface OotdDerivedCost {
-  /** planCny + shotCny。 */
+  /** planCny + shotCny + spriteCny。 */
   totalCny: number;
   /** 方案分析合计（含重跑/失败）。 */
   planCny: number;
   /** 所有多拍尝试合计（含失败/重试）。 */
   shotCny: number;
+  /** 所有精灵动图尝试合计（含失败/重生成）。 */
+  spriteCny: number;
   /** 成功的多拍张数。 */
   shotCount: number;
   /** 所有多拍尝试记录条数。 */
   shotAttempts: number;
   /** 所有方案分析记录条数。 */
   planAttempts: number;
-  /** 先方案后多拍，各自按开始时间升序。 */
+  /** 所有精灵动图尝试记录条数。 */
+  spriteAttempts: number;
+  /** 先方案、再多拍、后精灵动图，各组按开始时间升序。 */
   items: OotdDerivedCostItem[];
 }
 
@@ -45,6 +49,7 @@ export interface LocalDerivedRunsQuery {
 export interface LocalDerivedRuns {
   shots: ShotRunRecord[];
   plans: WardrobeRunRecord[];
+  sprites: OotdSpriteRunRecord[];
 }
 
 const PLAN_LABEL = '方案分析';
@@ -77,13 +82,16 @@ function itemStatus(status: string): 'succeeded' | 'failed' {
 export function summarizeOotdDerivedCost(input: {
   plans: WardrobeRunRecord[];
   shots: ShotRunRecord[];
+  sprites?: OotdSpriteRunRecord[];
 }): OotdDerivedCost | undefined {
   const plans = [...input.plans].sort(byStartedAt);
   const shots = [...input.shots].sort(byStartedAt);
-  if (plans.length === 0 && shots.length === 0) return undefined;
+  const sprites = [...(input.sprites ?? [])].sort(byStartedAt);
+  if (plans.length === 0 && shots.length === 0 && sprites.length === 0) return undefined;
 
   let planRaw = 0;
   let shotRaw = 0;
+  let spriteRaw = 0;
   const items: OotdDerivedCostItem[] = [];
   for (const plan of plans) {
     const cost = derivedRunCostCny(plan);
@@ -107,15 +115,28 @@ export function summarizeOotdDerivedCost(input: {
       costCny: round4(cost),
     });
   }
-  const totalCny = round4(planRaw + shotRaw);
+  for (const sprite of sprites) {
+    const cost = derivedRunCostCny(sprite);
+    spriteRaw += cost;
+    items.push({
+      kind: 'sprite',
+      runId: sprite.runId,
+      label: sprite.label || sprite.slot,
+      status: itemStatus(sprite.status),
+      costCny: round4(cost),
+    });
+  }
+  const totalCny = round4(planRaw + shotRaw + spriteRaw);
   if (totalCny <= 0) return undefined;
   return {
     totalCny,
     planCny: round4(planRaw),
     shotCny: round4(shotRaw),
+    spriteCny: round4(spriteRaw),
     shotCount: shots.filter((shot) => shot.status === 'succeeded').length,
     shotAttempts: shots.length,
     planAttempts: plans.length,
+    spriteAttempts: sprites.length,
     items,
   };
 }
@@ -141,6 +162,7 @@ function readRunSummary(runsRoot: string, runId: string): Record<string, unknown
  */
 export function loadLocalDerivedRuns(runsRoot: string, query: LocalDerivedRunsQuery): LocalDerivedRuns {
   const shots: ShotRunRecord[] = [];
+  const sprites: OotdSpriteRunRecord[] = [];
   const plans: WardrobeRunRecord[] = [];
   const sources = new Set(query.sourceRunIds);
 
@@ -153,14 +175,19 @@ export function loadLocalDerivedRuns(runsRoot: string, query: LocalDerivedRunsQu
     }
     for (const name of names) {
       const record = readRunSummary(runsRoot, name);
-      if (!record || record.kind !== 'shot') continue;
+      if (!record || (record.kind !== 'shot' && record.kind !== 'sprite')) continue;
       if (typeof record.sourceRunId !== 'string' || !sources.has(record.sourceRunId)) continue;
-      shots.push(record as unknown as ShotRunRecord);
+      if (record.kind === 'sprite') sprites.push(record as unknown as OotdSpriteRunRecord);
+      else shots.push(record as unknown as ShotRunRecord);
     }
   }
   for (const runId of new Set(query.planRunIds)) {
     const record = readRunSummary(runsRoot, runId);
     if (record && record.kind === 'vision') plans.push(record as unknown as WardrobeRunRecord);
   }
-  return { shots: shots.sort(byStartedAt), plans: plans.sort(byStartedAt) };
+  return {
+    shots: shots.sort(byStartedAt),
+    plans: plans.sort(byStartedAt),
+    sprites: sprites.sort(byStartedAt),
+  };
 }

@@ -47,7 +47,7 @@ function insertRun(
   db: ReturnType<typeof openDb>,
   runId: string,
   userId: number,
-  kind: 'tryon' | 'pose' | 'vision' | 'garment',
+  kind: 'tryon' | 'pose' | 'vision' | 'garment' | 'shot' | 'sprite',
   startedAt: string,
   status = 'succeeded',
 ): void {
@@ -166,6 +166,35 @@ test('pruneExpiredRuns 删除过期记录、run 目录和上传图，保留近�
       },
       { runsDeleted: 0, dirsDeleted: 0, orphansDeleted: 0, uploadsDeleted: 0, errors: 0 },
     );
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('pruneExpiredRuns 清理过期的精灵图和多拍记录及目录', async () => {
+  const ctx = await setup();
+  try {
+    const paths = userPaths(ctx.dataDir, ctx.userId);
+    insertRun(ctx.db, 'sprite-old', ctx.userId, 'sprite', '2026-08-01T00:00:00.000Z');
+    insertRun(ctx.db, 'shot-old', ctx.userId, 'shot', '2026-08-02T00:00:00.000Z');
+    insertRun(ctx.db, 'sprite-new', ctx.userId, 'sprite', '2026-12-01T00:00:00.000Z');
+    const oldSpriteDir = join(paths.runsDir, 'sprite-old');
+    writeAgedFile(join(oldSpriteDir, 'result.png'), 'png', OLD);
+    age(oldSpriteDir, OLD);
+    const oldShotDir = join(paths.runsDir, 'shot-old');
+    writeAgedFile(join(oldShotDir, 'result.jpg'), 'jpg', OLD);
+    age(oldShotDir, OLD);
+    const newSpriteDir = join(paths.runsDir, 'sprite-new');
+    writeAgedFile(join(newSpriteDir, 'result.png'), 'png', RECENT);
+
+    const result = pruneExpiredRuns(ctx.db, ctx.dataDir, { now: NOW });
+    assert.equal(result.runsDeleted, 2);
+    assert.equal(rowExists(ctx.db, 'sprite-old'), false);
+    assert.equal(rowExists(ctx.db, 'shot-old'), false);
+    assert.equal(rowExists(ctx.db, 'sprite-new'), true);
+    assert.equal(existsSync(oldSpriteDir), false);
+    assert.equal(existsSync(oldShotDir), false);
+    assert.equal(existsSync(newSpriteDir), true);
   } finally {
     ctx.cleanup();
   }

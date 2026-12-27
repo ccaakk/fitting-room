@@ -14,7 +14,7 @@ import type { CasePlan, TryonChainPlan } from '../src/plan.ts';
 import { RunBlockedError } from '../src/run-service.ts';
 import { RelaySettingsStore } from '../src/settings.ts';
 import { FileRelayProfileStore } from '../src/relay-profiles.ts';
-import type { AssetMap, PoseRunRecord, RunRecord, ShotRunRecord, StoredRunRecord, WardrobeRunRecord } from '../src/types.ts';
+import type { AssetMap, OotdSpriteRunRecord, PoseRunRecord, RunRecord, ShotRunRecord, StoredRunRecord, WardrobeRunRecord } from '../src/types.ts';
 import { LookSetStore, type OotdPlanShot } from '../src/looksets.ts';
 import { PrebuyFeasibilityError, type ProposalGenerationInput } from '../src/prebuy.ts';
 import type { VisionStreamEvent } from '../src/wardrobe-vision-stream.ts';
@@ -3040,6 +3040,107 @@ test('preview server persists relay settings and applies them to later tryons wi
   }
 });
 
+test('preview server supports vision protocol, model list, explicit off and env fallback', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-web-vision-list-'));
+  const file = join(dir, 'settings.local.json');
+  const base = makeConfig();
+  const config = {
+    ...base,
+    relay: { ...base.relay, visionModel: 'env-vision', visionProtocol: 'gemini' as const },
+  };
+  const server = createPreviewServer({
+    config,
+    assets: ASSETS,
+    settings: new RelaySettingsStore(file, { ...config.relay }),
+    listRuns: () => [],
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    // 未覆盖时由纯 .env defaults 推导单条候选，带 env 协议。
+    const initial = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.equal(initial.json.relay.visionModel, 'env-vision');
+    assert.equal(initial.json.relay.visionProtocol, 'gemini');
+    assert.deepEqual(initial.json.relay.visionModels, [{ model: 'env-vision', protocol: 'gemini' }]);
+    assert.equal(initial.json.relay.visionModelsOverride, false);
+
+    // 关闭视觉提交 null：显式关闭压过 .env，候选列表与协议保留。
+    const off = await jsonRequest(port, 'PUT', '/api/settings/relay', { visionModel: null });
+    assert.equal(off.status, 200, JSON.stringify(off.json));
+    assert.equal(off.json.relay.visionModel, '');
+    assert.equal(off.json.relay.visionConfigured, false);
+    assert.equal(off.json.relay.visionModelsOverride, false);
+    assert.deepEqual(off.json.relay.visionModels, [{ model: 'env-vision', protocol: 'gemini' }]);
+    assert.equal('visionModel' in config.relay, false);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).relay.visionModel, null);
+
+    // 空串移除关闭覆盖，回到 .env。
+    const fallback = await jsonRequest(port, 'PUT', '/api/settings/relay', { visionModel: '' });
+    assert.equal(fallback.status, 200, JSON.stringify(fallback.json));
+    assert.equal(fallback.json.relay.visionModel, 'env-vision');
+    assert.equal(existsSync(file), false);
+
+    // 新模型不在候选里时补到最前，协议不按模型名推断。
+    const custom = await jsonRequest(port, 'PUT', '/api/settings/relay', {
+      visionModel: 'custom-vision',
+      visionProtocol: 'openai-chat',
+    });
+    assert.equal(custom.status, 200, JSON.stringify(custom.json));
+    assert.equal(custom.json.relay.visionProtocol, 'openai-chat');
+    assert.deepEqual(custom.json.relay.visionModels, [
+      { model: 'custom-vision', protocol: 'openai-chat' },
+      { model: 'env-vision', protocol: 'gemini' },
+    ]);
+    assert.equal(custom.json.relay.visionModelsOverride, false);
+
+    // [] 是显式空列表覆盖；展示时仍补入当前模型。
+    const emptyList = await jsonRequest(port, 'PUT', '/api/settings/relay', { visionModels: [] });
+    assert.equal(emptyList.status, 200, JSON.stringify(emptyList.json));
+    assert.equal(emptyList.json.relay.visionModelsOverride, true);
+    assert.deepEqual(emptyList.json.relay.visionModels, [{ model: 'custom-vision', protocol: 'openai-chat' }]);
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).relay.visionModels, []);
+
+    // 非法视觉协议/列表与补入当前模型后超 20 条均 400 且不落盘。
+    const beforeInvalid = readFileSync(file, 'utf8');
+    for (const body of [
+      { visionProtocol: 'media' },
+      { visionProtocol: 42 },
+      { visionModels: 'custom-vision' },
+      { visionModels: [1] },
+      { visionModels: [{ model: 'custom-vision', protocol: 'media' }] },
+      { visionModels: Array.from({ length: 21 }, (_, index) => `v-${index + 1}`) },
+      {
+        visionModels: Array.from({ length: 20 }, (_, index) => `v-${index + 1}`),
+      },
+    ]) {
+      const bad = await jsonRequest(port, 'PUT', '/api/settings/relay', body);
+      assert.equal(bad.status, 400, JSON.stringify(body));
+    }
+    assert.equal(readFileSync(file, 'utf8'), beforeInvalid);
+
+    // null 移除列表覆盖，回到 .env 推导；当前模型仍保留在展示候选里。
+    const restored = await jsonRequest(port, 'PUT', '/api/settings/relay', { visionModels: null });
+    assert.equal(restored.status, 200, JSON.stringify(restored.json));
+    assert.equal(restored.json.relay.visionModelsOverride, false);
+    assert.deepEqual(restored.json.relay.visionModels, [
+      { model: 'custom-vision', protocol: 'openai-chat' },
+      { model: 'env-vision', protocol: 'gemini' },
+    ]);
+
+    // 恢复 .env 后回到初始状态。
+    const reset = await jsonRequest(port, 'DELETE', '/api/settings/relay');
+    assert.equal(reset.status, 200, JSON.stringify(reset.json));
+    assert.equal(reset.json.relay.visionModel, 'env-vision');
+    assert.equal(reset.json.relay.visionProtocol, 'gemini');
+    assert.deepEqual(reset.json.relay.visionModels, [{ model: 'env-vision', protocol: 'gemini' }]);
+    assert.equal(reset.json.relay.visionModelsOverride, false);
+    assert.equal(existsSync(file), false);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('preview server saves redacted relay profiles and applies them with their own key', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'm0-web-profiles-'));
   const settingsFile = join(dir, 'settings.local.json');
@@ -3072,6 +3173,8 @@ test('preview server saves redacted relay profiles and applies them with their o
         { model: 'custom-a', protocol: 'openai-images' },
       ],
       visionModel: 'vision-a',
+      visionProtocol: 'gemini',
+      visionModels: ['vision-b', 'vision-a'],
       visionBaseUrl: 'https://vision-a.example/v1beta/',
       apiKey: profileAKey,
     });
@@ -3081,6 +3184,11 @@ test('preview server saves redacted relay profiles and applies them with their o
     assert.equal(profileA.name, '主配置');
     assert.equal(profileA.baseUrl, 'https://profile-a.example');
     assert.equal(profileA.visionBaseUrl, 'https://vision-a.example');
+    assert.equal(profileA.visionProtocol, 'gemini');
+    assert.deepEqual(profileA.visionModels, [
+      { model: 'vision-b', protocol: 'openai-chat' },
+      { model: 'vision-a', protocol: 'gemini' },
+    ]);
     assert.equal('apiKey' in profileA, false);
     assert.equal(profileA.keyConfigured, true);
     assert.equal(profileA.keyHint, '尾号 3456');
@@ -3100,6 +3208,8 @@ test('preview server saves redacted relay profiles and applies them with their o
     assert.equal(createdB.status, 201, JSON.stringify(createdB.json));
     const profileB = createdB.json.profile;
     assert.equal(profileB.visionBaseUrl, '');
+    assert.equal(profileB.visionProtocol, 'openai-chat');
+    assert.deepEqual(profileB.visionModels, []);
     assert.equal(profileB.keyConfigured, true);
     assert.equal(profileB.keyHint, undefined);
     const storedProfiles = JSON.parse(readFileSync(profilesFile, 'utf8')) as {
@@ -3134,11 +3244,16 @@ test('preview server saves redacted relay profiles and applies them with their o
     assert.equal(fetched.status, 200);
     assert.equal(fetched.json.profile.name, '主配置');
     assert.equal(fetched.json.profile.visionBaseUrl, 'https://vision-a.example');
+    assert.equal(fetched.json.profile.visionProtocol, 'gemini');
+    assert.deepEqual(fetched.json.profile.visionModels, [
+      { model: 'vision-b', protocol: 'openai-chat' },
+      { model: 'vision-a', protocol: 'gemini' },
+    ]);
     assert.equal(JSON.stringify(fetched.json).includes(profileAKey), false);
     assert.deepEqual(config.relay, activeBeforeRead);
     assert.equal(existsSync(settingsFile), false);
 
-    // 提交回填后的表单并引用配置 Key：完整切换地址、模型、协议、版本、列表、视觉模型/地址和 Key。
+    // 提交回填后的表单并引用配置 Key：完整切换地址、模型、协议、版本、列表、视觉模型/协议/列表/地址和 Key。
     const applied = await jsonRequest(port, 'PUT', '/api/settings/relay', {
       baseUrl: fetched.json.profile.baseUrl,
       model: fetched.json.profile.model,
@@ -3146,6 +3261,8 @@ test('preview server saves redacted relay profiles and applies them with their o
       version: fetched.json.profile.version,
       models: fetched.json.profile.models,
       visionModel: fetched.json.profile.visionModel,
+      visionProtocol: fetched.json.profile.visionProtocol,
+      visionModels: fetched.json.profile.visionModels,
       visionBaseUrl: fetched.json.profile.visionBaseUrl,
       apiKeyFromProfileId: profileA.id,
     });
@@ -3155,6 +3272,12 @@ test('preview server saves redacted relay profiles and applies them with their o
     assert.equal(applied.json.relay.visionBaseUrl, 'https://vision-a.example');
     assert.equal(applied.json.relay.protocol, 'gemini');
     assert.equal(applied.json.relay.version, 'flare');
+    assert.equal(applied.json.relay.visionProtocol, 'gemini');
+    assert.deepEqual(applied.json.relay.visionModels, [
+      { model: 'vision-b', protocol: 'openai-chat' },
+      { model: 'vision-a', protocol: 'gemini' },
+    ]);
+    assert.equal(applied.json.relay.visionModelsOverride, true);
     assert.equal(applied.json.relay.keyConfigured, true);
     assert.equal(applied.json.relay.keyHint, '尾号 3456');
     assert.equal(JSON.stringify(applied.json).includes(profileAKey), false);
@@ -3164,12 +3287,19 @@ test('preview server saves redacted relay profiles and applies them with their o
         baseUrl?: string;
         models?: unknown[];
         visionModel?: string;
+        visionProtocol?: string;
+        visionModels?: unknown[];
         visionBaseUrl?: string;
       };
     };
     assert.equal(activeAfterApply.relay.apiKey, profileAKey);
     assert.equal(activeAfterApply.relay.baseUrl, 'https://profile-a.example');
     assert.equal(activeAfterApply.relay.visionModel, 'vision-a');
+    assert.equal(activeAfterApply.relay.visionProtocol, 'gemini');
+    assert.deepEqual(activeAfterApply.relay.visionModels, [
+      { model: 'vision-b', protocol: 'openai-chat' },
+      { model: 'vision-a', protocol: 'gemini' },
+    ]);
     assert.equal(activeAfterApply.relay.visionBaseUrl, 'https://vision-a.example');
     assert.deepEqual(activeAfterApply.relay.models, [
       { model: 'tt-image-3', protocol: 'gemini' },
@@ -3215,6 +3345,9 @@ test('preview server saves redacted relay profiles and applies them with their o
     assert.equal(updated.json.profile.name, '主配置-更新');
     assert.equal(updated.json.profile.version, 'auto');
     assert.equal(updated.json.profile.visionBaseUrl, 'https://vision-b.example');
+    // 更新请求未带视觉协议/列表：回退 openai-chat，列表由 visionModel 推导完整快照。
+    assert.equal(updated.json.profile.visionProtocol, 'openai-chat');
+    assert.deepEqual(updated.json.profile.visionModels, [{ model: 'vision-b', protocol: 'openai-chat' }]);
     assert.equal(updated.json.profile.keyConfigured, true);
     assert.equal(updated.json.profile.keyHint, '尾号 3456');
     assert.equal(JSON.stringify(updated.json).includes(profileAKey), false);
@@ -3248,6 +3381,8 @@ test('preview server saves redacted relay profiles and applies them with their o
       version: updated.json.profile.version,
       models: updated.json.profile.models,
       visionModel: updated.json.profile.visionModel,
+      visionProtocol: updated.json.profile.visionProtocol,
+      visionModels: updated.json.profile.visionModels,
       visionBaseUrl: updated.json.profile.visionBaseUrl,
       apiKeyFromProfileId: profileA.id,
     });
@@ -3256,6 +3391,8 @@ test('preview server saves redacted relay profiles and applies them with their o
     assert.equal(config.relay.model, 'tt-image-2.5');
     assert.equal(config.relay.protocol, 'media');
     assert.equal(config.relay.visionBaseUrl, 'https://vision-b.example');
+    assert.equal(config.relay.visionProtocol, 'openai-chat');
+    assert.deepEqual(reapplied.json.relay.visionModels, [{ model: 'vision-b', protocol: 'openai-chat' }]);
 
     await new Promise<void>((resolve) => server.close(() => resolve()));
 
@@ -7927,26 +8064,40 @@ test('preview server exposes, saves and resets the image size catalog through re
   }
 });
 
-test('OOTD locks the image size at creation: body override, source-run inheritance, default, and render use', async () => {
+test('OOTD ignores try-on size and the size catalog: new sets fixed at 2K 2:3, old sets keep locked sizes', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'm0-ootd-size-'));
   const runsDir = join(dir, 'runs');
   const sourcePath = join(runsDir, 'result.jpg');
   mkdirSync(runsDir, { recursive: true });
   writeFileSync(sourcePath, await ootdTestJpeg(60, 90, '#cc0000'));
-  const inheritedRunId = 'ootd-size-inherit';
-  const overrideRunId = 'ootd-size-override';
-  const legacyRunId = 'ootd-size-legacy';
+  const withSizeRunId = 'ootd-size-with-size';
+  const bodyRunId = 'ootd-size-body';
+  const oldLockedRunId = 'ootd-size-old-locked';
+  const oldMissingRunId = 'ootd-size-old-missing';
   const sets = new LookSetStore(join(dir, 'sets'));
   const shotSizes: Array<{ resolution: string; aspectRatio: string } | undefined> = [];
+  // 尺寸目录被改成 1K · 16:9 且停用 2K/2:3：新一套多拍仍应固定 2K · 2:3。
+  const baseConfig = ootdConfig();
   const server = createPreviewServer({
-    config: ootdConfig(),
+    config: {
+      ...baseConfig,
+      relay: {
+        ...baseConfig.relay,
+        imageSize: {
+          default: { resolution: '1K', aspectRatio: '16:9' },
+          resolutions: ['1K', '4K'],
+          aspectRatios: ['16:9', '1:1'],
+        },
+      },
+    },
     assets: ASSETS,
     runsDir,
     lookSets: sets,
     listRuns: () => [
-      { ...ootdSourceRecord(inheritedRunId, sourcePath), imageSize: { resolution: '4K', aspectRatio: '9:16' } },
-      ootdSourceRecord(overrideRunId, sourcePath),
-      ootdSourceRecord(legacyRunId, sourcePath),
+      { ...ootdSourceRecord(withSizeRunId, sourcePath), imageSize: { resolution: '4K', aspectRatio: '9:16' } },
+      ootdSourceRecord(bodyRunId, sourcePath),
+      ootdSourceRecord(oldLockedRunId, sourcePath),
+      ootdSourceRecord(oldMissingRunId, sourcePath),
     ],
     refreshReport: () => undefined,
     generateOotdPlan: async () => ({ proposals: ootdPlanList() }),
@@ -7958,79 +8109,331 @@ test('OOTD locks the image size at creation: body override, source-run inheritan
   });
   await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
   const port = (server.address() as { port: number }).port;
+  const planAndRender = async (setId: string): Promise<void> => {
+    const planned = await jsonRequest(port, 'POST', `/api/looksets/${setId}/plan`);
+    assert.equal(planned.status, 200, JSON.stringify(planned.json));
+    assert.equal((await waitLookSet(port, setId)).job.status, 'succeeded');
+    const rendered = await jsonRequest(port, 'POST', `/api/looksets/${setId}/render`, {
+      planIds: ['plan-1', 'plan-2'],
+    });
+    assert.equal(rendered.status, 200, JSON.stringify(rendered.json));
+    await waitLookSet(
+      port,
+      setId,
+      (set) => set.shots.length === 2 && set.shots.every((shot: any) => shot.status === 'succeeded'),
+    );
+  };
   try {
-    const invalid = await jsonRequest(port, 'POST', '/api/looksets/ootd', {
-      sourceRunId: inheritedRunId,
+    // 请求体带合法 imageSize：忽略；源试衣记录带 4K · 9:16：不继承；新集固定 2K · 2:3。
+    const withSize = await jsonRequest(port, 'POST', '/api/looksets/ootd', {
+      sourceRunId: withSizeRunId,
+      imageSize: { resolution: '1K', aspectRatio: '1:1' },
+    });
+    assert.equal(withSize.status, 200, JSON.stringify(withSize.json));
+    assert.deepEqual(withSize.json.set.imageSize, { resolution: '2K', aspectRatio: '2:3' });
+    const withSizeSetId: string = withSize.json.set.id;
+    await planAndRender(withSizeSetId);
+    assert.deepEqual(shotSizes, [
+      { resolution: '2K', aspectRatio: '2:3' },
+      { resolution: '2K', aspectRatio: '2:3' },
+    ]);
+
+    // 同一源 run 再次创建直接返回已有 set，请求体里的非法/不同尺寸都被忽略。
+    shotSizes.length = 0;
+    const again = await jsonRequest(port, 'POST', '/api/looksets/ootd', {
+      sourceRunId: withSizeRunId,
       imageSize: { resolution: '8K', aspectRatio: '2:3' },
     });
-    assert.equal(invalid.status, 400);
-    assert.match(invalid.json.error, /分辨率只允许/);
-
-    const inherited = await jsonRequest(port, 'POST', '/api/looksets/ootd', { sourceRunId: inheritedRunId });
-    assert.equal(inherited.status, 200, JSON.stringify(inherited.json));
-    assert.deepEqual(inherited.json.set.imageSize, { resolution: '4K', aspectRatio: '9:16' });
-    const inheritedSetId: string = inherited.json.set.id;
-    await jsonRequest(port, 'POST', `/api/looksets/${inheritedSetId}/plan`);
-    await waitLookSet(port, inheritedSetId);
-    await jsonRequest(port, 'POST', `/api/looksets/${inheritedSetId}/render`, { planIds: ['plan-1', 'plan-2'] });
-    const inheritedDone = await waitLookSet(
-      port,
-      inheritedSetId,
-      (set) => set.shots.length === 2 && set.shots.every((shot: any) => shot.status === 'succeeded'),
-    );
-    assert.equal(inheritedDone.shots.length, 2);
-    assert.deepEqual(shotSizes, [
-      { resolution: '4K', aspectRatio: '9:16' },
-      { resolution: '4K', aspectRatio: '9:16' },
-    ]);
-
-    // 同一源 run 再次创建直接返回已有 set，尺寸保持首次锁定值。
-    const again = await jsonRequest(port, 'POST', '/api/looksets/ootd', {
-      sourceRunId: inheritedRunId,
-      imageSize: { resolution: '1K', aspectRatio: '1:1' },
-    });
     assert.equal(again.status, 200);
-    assert.equal(again.json.set.id, inheritedSetId);
-    assert.deepEqual(again.json.set.imageSize, { resolution: '4K', aspectRatio: '9:16' });
+    assert.equal(again.json.set.id, withSizeSetId);
+    assert.deepEqual(again.json.set.imageSize, { resolution: '2K', aspectRatio: '2:3' });
 
-    shotSizes.length = 0;
-    const overridden = await jsonRequest(port, 'POST', '/api/looksets/ootd', {
-      sourceRunId: overrideRunId,
-      imageSize: { resolution: '1K', aspectRatio: '1:1' },
+    // 请求体带非法 imageSize 也不报错：新集仍然固定 2K · 2:3。
+    const ignored = await jsonRequest(port, 'POST', '/api/looksets/ootd', {
+      sourceRunId: bodyRunId,
+      imageSize: { resolution: '8K', aspectRatio: '2:3' },
     });
-    assert.equal(overridden.status, 200, JSON.stringify(overridden.json));
-    assert.deepEqual(overridden.json.set.imageSize, { resolution: '1K', aspectRatio: '1:1' });
-    const overrideSetId: string = overridden.json.set.id;
-    await jsonRequest(port, 'POST', `/api/looksets/${overrideSetId}/plan`);
-    await waitLookSet(port, overrideSetId);
-    await jsonRequest(port, 'POST', `/api/looksets/${overrideSetId}/render`, { planIds: ['plan-1', 'plan-2'] });
-    await waitLookSet(
-      port,
-      overrideSetId,
-      (set) => set.shots.length === 2 && set.shots.every((shot: any) => shot.status === 'succeeded'),
-    );
+    assert.equal(ignored.status, 200, JSON.stringify(ignored.json));
+    assert.deepEqual(ignored.json.set.imageSize, { resolution: '2K', aspectRatio: '2:3' });
+    await planAndRender(ignored.json.set.id);
     assert.deepEqual(shotSizes, [
-      { resolution: '1K', aspectRatio: '1:1' },
-      { resolution: '1K', aspectRatio: '1:1' },
+      { resolution: '2K', aspectRatio: '2:3' },
+      { resolution: '2K', aspectRatio: '2:3' },
+    ]);
+
+    // 旧搭配集保留创建时锁定的尺寸（即使当前目录里没有 9:16）；缺尺寸的旧集回退 2K · 2:3。
+    const oldLocked = sets.createOotd({
+      sourceRunId: oldLockedRunId,
+      sourceImage: await ootdTestJpeg(60, 90, '#cc0000'),
+      imageSize: { resolution: '4K', aspectRatio: '9:16' },
+    });
+    const oldMissing = sets.createOotd({
+      sourceRunId: oldMissingRunId,
+      sourceImage: await ootdTestJpeg(60, 90, '#cc0000'),
+    });
+    shotSizes.length = 0;
+    await planAndRender(oldLocked.id);
+    assert.deepEqual(shotSizes, [
+      { resolution: '4K', aspectRatio: '9:16' },
+      { resolution: '4K', aspectRatio: '9:16' },
     ]);
 
     shotSizes.length = 0;
-    const legacy = await jsonRequest(port, 'POST', '/api/looksets/ootd', { sourceRunId: legacyRunId });
-    assert.equal(legacy.status, 200, JSON.stringify(legacy.json));
-    assert.deepEqual(legacy.json.set.imageSize, { resolution: '2K', aspectRatio: '2:3' });
-    const legacySetId: string = legacy.json.set.id;
-    await jsonRequest(port, 'POST', `/api/looksets/${legacySetId}/plan`);
-    await waitLookSet(port, legacySetId);
-    await jsonRequest(port, 'POST', `/api/looksets/${legacySetId}/render`, { planIds: ['plan-1', 'plan-2'] });
-    await waitLookSet(
-      port,
-      legacySetId,
-      (set) => set.shots.length === 2 && set.shots.every((shot: any) => shot.status === 'succeeded'),
-    );
+    await planAndRender(oldMissing.id);
     assert.deepEqual(shotSizes, [
       { resolution: '2K', aspectRatio: '2:3' },
       { resolution: '2K', aspectRatio: '2:3' },
     ]);
+
+    // 历史/结果入口再次点到旧搭配集：直接返回已有 set 及其锁定尺寸。
+    const oldAgain = await jsonRequest(port, 'POST', '/api/looksets/ootd', { sourceRunId: oldLockedRunId });
+    assert.equal(oldAgain.status, 200, JSON.stringify(oldAgain.json));
+    assert.equal(oldAgain.json.set.id, oldLocked.id);
+    assert.deepEqual(oldAgain.json.set.imageSize, { resolution: '4K', aspectRatio: '9:16' });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('OOTD shot sprite is opt-in per shot, validates, serves and downloads, and keeps the old sprite on failure', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'm0-ootd-sprite-web-'));
+  const runsDir = join(dir, 'runs');
+  const sourceRunId = 'ootd-sprite-source';
+  mkdirSync(join(runsDir, sourceRunId), { recursive: true });
+  const sourcePath = join(runsDir, sourceRunId, 'result.jpg');
+  writeFileSync(sourcePath, await ootdTestJpeg(60, 90, '#cc0000'));
+  const sets = new LookSetStore(join(dir, 'sets'));
+  const created = sets.createOotd({ sourceRunId, sourceImage: await ootdTestJpeg(60, 90, '#0000cc') });
+  const streetBytes = await ootdTestJpeg(60, 90, '#00aa00');
+  const studioBytes = await ootdTestJpeg(60, 90, '#cccc00');
+  sets.writeSlot(created.id, 'shot-street', streetBytes);
+  sets.writeSlot(created.id, 'shot-studio', studioBytes);
+  const { mode: _mode, ...legacyBase } = created;
+  sets.save({
+    ...legacyBase,
+    shots: [
+      { sceneId: 'street', slot: 'shot-street', status: 'succeeded', runId: 'old-street' },
+      { sceneId: 'cafe', slot: 'shot-cafe', status: 'failed', error: '旧版失败' },
+      { sceneId: 'studio', slot: 'shot-studio', status: 'succeeded', runId: 'old-studio' },
+    ],
+  } as never);
+  const prebuy = sets.createPrebuy({
+    candidate: { subcategory: 'tshirt', category: 'tops', color: '黑色', pattern: '纯色', source: 'vision' },
+    candidateImage: await ootdTestJpeg(60, 90, '#222222'),
+  });
+
+  interface SpriteCall {
+    sourceRunId: string;
+    setId?: string;
+    slot: string;
+    slotLabel: string;
+    shot: Buffer;
+  }
+  const calls: SpriteCall[] = [];
+  let attempt = 0;
+  let mode: 'ok' | 'defer' | 'fail' = 'ok';
+  let release: (() => void) | undefined;
+  const writeSummary = (record: OotdSpriteRunRecord): void => {
+    const runDir = join(runsDir, record.runId);
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(join(runDir, 'summary.json'), JSON.stringify(record), 'utf8');
+  };
+
+  const server = createPreviewServer({
+    config: ootdConfig(),
+    assets: ASSETS,
+    runsDir,
+    lookSets: sets,
+    listRuns: () => [ootdSourceRecord(sourceRunId, sourcePath)],
+    refreshReport: () => undefined,
+    generateOotdShotSprite: async (input) => {
+      calls.push({
+        sourceRunId: input.sourceRunId,
+        setId: input.setId,
+        slot: input.slot,
+        slotLabel: input.slotLabel,
+        shot: input.shot.bytes,
+      });
+      if (mode === 'defer') await new Promise<void>((resolve) => { release = resolve; });
+      attempt += 1;
+      const n = attempt;
+      const stamp = `2026-12-26T00:0${n}:00.000Z`;
+      const baseRecord: OotdSpriteRunRecord = {
+        kind: 'sprite',
+        runId: `sprite-run-${n}`,
+        sourceRunId: input.sourceRunId,
+        setId: input.setId,
+        slot: input.slot,
+        label: input.slotLabel,
+        provider: 'relay',
+        startedAt: stamp,
+        finishedAt: stamp,
+        durationMs: 1,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        actualCostCny: 0.04,
+        estimatedSummary: `OOTD 精灵动图 ${input.slotLabel} · tt-image-2.5`,
+        cols: 3,
+        rows: 2,
+        width: 60 + n,
+        height: 60 + n,
+      };
+      if (mode === 'fail') {
+        const failed: OotdSpriteRunRecord = {
+          ...baseRecord,
+          status: 'failed',
+          actualCostCny: undefined,
+          width: undefined,
+          height: undefined,
+          error: '精灵图模型挂了',
+        };
+        writeSummary(failed);
+        return { record: failed };
+      }
+      const png = await sharp({ create: { width: 60 + n, height: 60 + n, channels: 3, background: n === 1 ? '#ff0000' : '#0000ff' } })
+        .png()
+        .toBuffer();
+      const record: OotdSpriteRunRecord = { ...baseRecord, width: 60 + n, height: 60 + n };
+      writeSummary(record);
+      return { record, png, width: 60 + n, height: 60 + n };
+    },
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  const base = `http://${WEB_HOST}:${port}`;
+  try {
+    // 预检：不存在/非 ootd/未知槽位 404；未成功或未开始的多拍图 409；不调用生成器。
+    assert.equal((await jsonRequest(port, 'POST', '/api/looksets/lookset-missing/shots/shot-street/sprite')).status, 404);
+    assert.equal((await jsonRequest(port, 'POST', `/api/looksets/${prebuy.id}/shots/shot-street/sprite`)).status, 404);
+    assert.equal((await jsonRequest(port, 'POST', `/api/looksets/${created.id}/shots/shot-nope/sprite`)).status, 404);
+    assert.equal((await jsonRequest(port, 'POST', `/api/looksets/${created.id}/shots/shot-1/sprite`)).status, 404);
+    const unfinished = await jsonRequest(port, 'POST', `/api/looksets/${created.id}/shots/shot-cafe/sprite`);
+    assert.equal(unfinished.status, 409);
+    assert.match(unfinished.json.error, /先完成这张多拍图/);
+    assert.equal(calls.length, 0, '预检失败不调用付费生成');
+    assert.equal((await fetch(`${base}/media/lookset/${created.id}/shot-street-sprite`)).status, 404);
+
+    // 第一次点击：任务运行中，响应带 job.operation='sprite' 与目标 slot；并发生成被 409 挡住。
+    mode = 'defer';
+    const started = await jsonRequest(port, 'POST', `/api/looksets/${created.id}/shots/shot-street/sprite`);
+    assert.equal(started.status, 200, JSON.stringify(started.json));
+    assert.equal(started.json.set.job.operation, 'sprite');
+    assert.equal(started.json.set.job.slot, 'shot-street');
+    assert.equal(started.json.set.job.status, 'running');
+    assert.equal(started.json.set.active, true);
+    assert.equal(started.json.set.costs.spriteCny, 0.05);
+    const streetWhileRunning = started.json.set.shots.find((shot: any) => shot.slot === 'shot-street');
+    assert.equal(streetWhileRunning.status, 'succeeded', '精灵图任务不改写多拍图状态');
+    assert.equal(streetWhileRunning.spriteUrl, undefined);
+    assert.equal(streetWhileRunning.url, `/media/lookset/${created.id}/shot-street`);
+    const concurrent = await jsonRequest(port, 'POST', `/api/looksets/${created.id}/shots/shot-studio/sprite`);
+    assert.equal(concurrent.status, 409);
+    assert.equal(calls.length, 1);
+    release?.();
+    const done = await waitLookSet(port, created.id);
+    assert.equal(done.job.status, 'succeeded');
+    assert.equal(done.job.operation, 'sprite');
+    assert.equal(done.job.slot, 'shot-street');
+    assert.equal(calls[0]!.sourceRunId, sourceRunId);
+    assert.equal(calls[0]!.setId, created.id);
+    assert.equal(calls[0]!.slot, 'shot-street');
+    assert.equal(calls[0]!.slotLabel, '街头漫步');
+    assert.deepEqual(calls[0]!.shot, streetBytes, 'Image 1 是用户点的那张多拍图');
+    const street = done.shots.find((shot: any) => shot.slot === 'shot-street');
+    assert.equal(street.url, `/media/lookset/${created.id}/shot-street`);
+    assert.equal(street.spriteUrl, `/media/lookset/${created.id}/shot-street-sprite`);
+    assert.equal(street.spriteDownloadUrl, `/media/lookset/${created.id}/shot-street-sprite?download=1`);
+    assert.deepEqual(street.sprite, {
+      cols: 3,
+      rows: 2,
+      frameMs: 220,
+      width: 61,
+      height: 61,
+      generatedAt: '2026-12-26T00:01:00.000Z',
+    });
+    const studio = done.shots.find((shot: any) => shot.slot === 'shot-studio');
+    assert.equal(studio.spriteUrl, undefined, '只生成被点击的那一张');
+    assert.equal(done.shots.find((shot: any) => shot.slot === 'shot-cafe').spriteUrl, undefined);
+    const spritePath = join(dir, 'sets', created.id, 'shot-street-sprite.png');
+    assert.ok(existsSync(spritePath));
+    const firstPng = readFileSync(spritePath);
+    const manifest = JSON.parse(readFileSync(join(dir, 'sets', created.id, 'manifest.json'), 'utf8')) as any;
+    assert.equal(manifest.job.operation, 'sprite');
+    assert.equal(manifest.job.slot, 'shot-street');
+    assert.equal(manifest.shotSprites['shot-street'].runId, 'sprite-run-1');
+    assert.equal(manifest.shotSprites['shot-studio'], undefined);
+
+    // 精灵图媒体：原图 200、下载带文件名、no-store；未生成的槽位 404。
+    const spriteRes = await fetch(`${base}/media/lookset/${created.id}/shot-street-sprite`);
+    assert.equal(spriteRes.status, 200);
+    assert.equal(spriteRes.headers.get('content-type'), 'image/png');
+    assert.match(String(spriteRes.headers.get('cache-control')), /no-store/);
+    assert.equal(spriteRes.headers.get('content-disposition'), null);
+    assert.deepEqual(Buffer.from(await spriteRes.arrayBuffer()), firstPng);
+    const spriteDownload = await fetch(`${base}/media/lookset/${created.id}/shot-street-sprite?download=1`);
+    assert.equal(spriteDownload.status, 200);
+    assert.equal(spriteDownload.headers.get('content-disposition'), `attachment; filename="ootd-${created.id}-shot-street-sprite.png"`);
+    assert.deepEqual(Buffer.from(await spriteDownload.arrayBuffer()), firstPng);
+    assert.equal((await fetch(`${base}/media/lookset/${created.id}/shot-studio-sprite`)).status, 404);
+    assert.equal((await fetch(`${base}/media/lookset/${created.id}/shot-cafe-sprite`)).status, 404);
+
+    // 派生费用把精灵图计入源结果的 derivedCost，不改 shot 次数。
+    const history = await jsonRequest(port, 'GET', '/api/history');
+    assert.equal(history.status, 200);
+    const sourceItem = history.json.items.find((item: any) => item.runId === sourceRunId);
+    assert.ok(sourceItem.derivedCost, '精灵图费用应出现在派生费用里');
+    assert.equal(sourceItem.derivedCost.spriteAttempts, 1);
+    assert.equal(sourceItem.derivedCost.spriteCny, 0.04);
+    assert.equal(sourceItem.derivedCost.shotAttempts, 0);
+    assert.equal(sourceItem.derivedCost.totalCny, 0.04);
+    assert.deepEqual(
+      sourceItem.derivedCost.items.map((item: any) => [item.kind, item.label, item.status, item.costCny]),
+      [['sprite', '街头漫步', 'succeeded', 0.04]],
+    );
+
+    // 重新生成：覆盖文件并更新 generatedAt，旧静图不变。
+    mode = 'ok';
+    const again = await jsonRequest(port, 'POST', `/api/looksets/${created.id}/shots/shot-street/sprite`);
+    assert.equal(again.status, 200, JSON.stringify(again.json));
+    const regenerated = await waitLookSet(port, created.id);
+    assert.equal(regenerated.job.status, 'succeeded');
+    const secondPng = readFileSync(spritePath);
+    assert.ok(!secondPng.equals(firstPng));
+    assert.deepEqual(secondPng, await sharp({ create: { width: 62, height: 62, channels: 3, background: '#0000ff' } }).png().toBuffer());
+    const streetAgain = regenerated.shots.find((shot: any) => shot.slot === 'shot-street');
+    assert.equal(streetAgain.spriteUrl, `/media/lookset/${created.id}/shot-street-sprite`);
+    assert.equal(streetAgain.sprite.generatedAt, '2026-12-26T00:02:00.000Z');
+    assert.equal(streetAgain.sprite.width, 62);
+    assert.deepEqual(Buffer.from(await (await fetch(`${base}/media/lookset/${created.id}/shot-street-sprite`)).arrayBuffer()), secondPng);
+    assert.equal(calls.length, 2);
+
+    // 失败：任务标 failed 并带错误，旧精灵图仍保留并可访问；累计尝试计入派生费用。
+    mode = 'fail';
+    const failedPost = await jsonRequest(port, 'POST', `/api/looksets/${created.id}/shots/shot-street/sprite`);
+    assert.equal(failedPost.status, 200, JSON.stringify(failedPost.json));
+    const failedJob = await waitLookSet(port, created.id);
+    assert.equal(failedJob.job.status, 'failed');
+    assert.equal(failedJob.job.operation, 'sprite');
+    assert.equal(failedJob.job.slot, 'shot-street');
+    assert.match(failedJob.job.error, /精灵图模型挂了/);
+    const streetAfterFail = failedJob.shots.find((shot: any) => shot.slot === 'shot-street');
+    assert.equal(streetAfterFail.spriteUrl, `/media/lookset/${created.id}/shot-street-sprite`, '失败保留旧图');
+    assert.equal(streetAfterFail.sprite.generatedAt, '2026-12-26T00:02:00.000Z');
+    assert.deepEqual(readFileSync(spritePath), secondPng);
+    const historyAfterFail = await jsonRequest(port, 'GET', '/api/history');
+    const derivedAfterFail = historyAfterFail.json.items.find((item: any) => item.runId === sourceRunId).derivedCost;
+    assert.equal(derivedAfterFail.spriteAttempts, 3);
+    assert.equal(derivedAfterFail.spriteCny, 0.13);
+    assert.equal(derivedAfterFail.totalCny, 0.13);
+    assert.deepEqual(
+      derivedAfterFail.items.map((item: any) => [item.kind, item.status, item.costCny]),
+      [
+        ['sprite', 'succeeded', 0.04],
+        ['sprite', 'succeeded', 0.04],
+        ['sprite', 'failed', 0.05],
+      ],
+    );
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });

@@ -3,13 +3,17 @@ import { basename, dirname, join } from 'node:path';
 import {
   isBananaModel,
   isRelayProtocol,
+  isVisionProtocol,
   ROOT,
   resolveRelayVersion,
+  visionProtocolOf,
   type AppConfig,
   type RelayConfig,
   type RelayModelOption,
   type RelayProtocol,
   type RelayVersion,
+  type VisionModelOption,
+  type VisionProtocol,
 } from './config.ts';
 import { transaction, type Db } from './db.ts';
 import {
@@ -36,6 +40,9 @@ export const RELAY_MODELS_MAX_COUNT = 20;
 /** 保存模型列表时每项可为模型名（旧格式，按名称推断协议）或 { model, protocol? }。 */
 export type RelayModelOptionInput = string | { model: string; protocol?: string };
 
+/** 保存视觉模型列表时每项可为模型名或 { model, protocol? }；缺省协议一律按 openai-chat。 */
+export type VisionModelOptionInput = string | { model: string; protocol?: string };
+
 export class RelaySettingsError extends Error {
   readonly status = 400;
 
@@ -57,13 +64,17 @@ export interface RelaySettings {
   protocol?: RelayProtocol;
   /** 自定义的可选 AI 模型列表（每条带接口协议）；未设置时用 DEFAULT_RELAY_MODELS。 */
   models?: RelayModelOption[];
-  /** 照片解析用的视觉理解模型（OpenAI 兼容 /v1/chat/completions）；未设置时回退环境变量。 */
-  visionModel?: string;
+  /** 照片解析用的视觉理解模型；未设置时回退环境变量，null 表示显式关闭视觉。 */
+  visionModel?: string | null;
+  /** 视觉模型接口协议；未设置时回退环境变量，再默认 openai-chat。 */
+  visionProtocol?: VisionProtocol;
+  /** 自定义的可选视觉模型列表（每条带视觉协议）；未设置时回退 .env 里的视觉模型单条。 */
+  visionModels?: VisionModelOption[];
   /** 视觉模型专用 API Key；未设置时沿用当前 apiKey。 */
   visionApiKey?: string;
   /** 视觉模型专用地址；未设置时沿用当前 baseUrl。 */
   visionBaseUrl?: string;
-  /** 网页试衣 / 一套多拍的出图尺寸目录与默认值；未设置时回退 .env / 内置目录。 */
+  /** 网页试衣的出图尺寸目录与默认值（一套多拍固定 2K · 2:3，不使用该目录）；未设置时回退 .env / 内置目录。 */
   imageSize?: ImageSizeCatalog;
 }
 
@@ -81,8 +92,12 @@ export interface RelaySettingsPatch {
   protocol?: RelayProtocol | '';
   /** undefined = 保持；[] = 移除覆盖（回退默认列表）；非空 = 规范化后设置。 */
   models?: RelayModelOptionInput[];
-  /** undefined = 保持；'' = 移除覆盖（回退环境变量）；其他 = 规范化后设置。 */
-  visionModel?: string;
+  /** undefined = 保持；null = 显式关闭（压过 .env）；'' = 移除覆盖（回退 .env）；其他 = 规范化后设置。 */
+  visionModel?: string | null;
+  /** undefined = 保持；'' = 移除覆盖（回退 .env，再默认 openai-chat）；其他 = 显式设置。 */
+  visionProtocol?: VisionProtocol | '';
+  /** undefined = 保持；null = 移除覆盖（回退 .env 推导的视觉模型列表）；数组（含 []）= 规范化后设置。 */
+  visionModels?: VisionModelOptionInput[] | null;
   /** undefined = 保持；'' = 移除独立 Key 覆盖（回退当前 apiKey）；其他 = 规范化后设置。 */
   visionApiKey?: string;
   /** undefined = 保持；'' = 移除覆盖（视觉请求回退当前 baseUrl）；其他 = 规范化后设置。 */
@@ -124,15 +139,20 @@ export function normalizeRelayModel(raw: string): string {
   return model;
 }
 
-/**
- * 规范化可选 AI 模型列表：接受旧格式字符串（按模型名推断协议）或 { model, protocol? } 对象；
- * 每项按模型名校验、保序去重（保留先出现项）、限制条数；空数组合法。
- */
-export function normalizeRelayModelOptions(raw: unknown): RelayModelOption[] {
-  if (!Array.isArray(raw)) throw new RelaySettingsError('可选模型列表必须是数组');
-  const result: RelayModelOption[] = [];
+interface ModelOptionsSpec<P extends string> {
+  listLabel: string;
+  parseProtocol: (raw: unknown, position: string) => P;
+  defaultProtocol: (model: string) => P;
+}
+
+function normalizeModelOptions<P extends string>(
+  raw: unknown,
+  spec: ModelOptionsSpec<P>,
+): Array<{ model: string; protocol: P }> {
+  if (!Array.isArray(raw)) throw new RelaySettingsError(`${spec.listLabel}必须是数组`);
+  const result: Array<{ model: string; protocol: P }> = [];
   raw.forEach((item, index) => {
-    const position = `可选模型列表第 ${index + 1} 项`;
+    const position = `${spec.listLabel}第 ${index + 1} 项`;
     let rawModel: string;
     let rawProtocol: unknown;
     if (typeof item === 'string') {
@@ -152,20 +172,46 @@ export function normalizeRelayModelOptions(raw: unknown): RelayModelOption[] {
       const reason = error instanceof Error ? error.message : String(error);
       throw new RelaySettingsError(`${position}：${reason}`);
     }
-    let protocol: RelayProtocol;
-    if (rawProtocol === undefined) {
-      protocol = isBananaModel(model) ? 'gemini' : 'media';
-    } else if (isRelayProtocol(rawProtocol)) {
-      protocol = rawProtocol;
-    } else {
-      throw new RelaySettingsError(`${position}：protocol 只允许 media、gemini、openai-images 或 openai-images-sync`);
-    }
+    const protocol = rawProtocol === undefined
+      ? spec.defaultProtocol(model)
+      : spec.parseProtocol(rawProtocol, position);
     if (!result.some((entry) => entry.model === model)) result.push({ model, protocol });
   });
   if (result.length > RELAY_MODELS_MAX_COUNT) {
-    throw new RelaySettingsError(`可选模型列表最多 ${RELAY_MODELS_MAX_COUNT} 个模型`);
+    throw new RelaySettingsError(`${spec.listLabel}最多 ${RELAY_MODELS_MAX_COUNT} 个模型`);
   }
   return result;
+}
+
+const RELAY_MODEL_OPTIONS_SPEC: ModelOptionsSpec<RelayProtocol> = {
+  listLabel: '可选模型列表',
+  parseProtocol: (raw, position) => {
+    if (isRelayProtocol(raw)) return raw;
+    throw new RelaySettingsError(`${position}：protocol 只允许 media、gemini、openai-images 或 openai-images-sync`);
+  },
+  defaultProtocol: (model) => (isBananaModel(model) ? 'gemini' : 'media'),
+};
+
+const VISION_MODEL_OPTIONS_SPEC: ModelOptionsSpec<VisionProtocol> = {
+  listLabel: '视觉模型列表',
+  parseProtocol: (raw, position) => {
+    if (isVisionProtocol(raw)) return raw;
+    throw new RelaySettingsError(`${position}：protocol 只允许 openai-chat 或 gemini`);
+  },
+  defaultProtocol: () => 'openai-chat',
+};
+
+/**
+ * 规范化可选 AI 模型列表：接受旧格式字符串（按模型名推断协议）或 { model, protocol? } 对象；
+ * 每项按模型名校验、保序去重（保留先出现项）、限制条数；空数组合法。
+ */
+export function normalizeRelayModelOptions(raw: unknown): RelayModelOption[] {
+  return normalizeModelOptions(raw, RELAY_MODEL_OPTIONS_SPEC);
+}
+
+/** 规范化可选视觉模型列表：缺省协议一律 openai-chat（不按模型名推断）；空数组合法。 */
+export function normalizeVisionModelOptions(raw: unknown): VisionModelOption[] {
+  return normalizeModelOptions(raw, VISION_MODEL_OPTIONS_SPEC);
 }
 
 /** 下拉里展示的可选模型条目：自定义列表或默认列表，当前模型不在列表里时按当前协议补到最前。 */
@@ -179,6 +225,30 @@ export function resolveRelayModelChoices(
     : DEFAULT_RELAY_MODELS.map((item) => ({ model: item.model, protocol: item.protocol }));
   if (currentModel && !choices.some((item) => item.model === currentModel)) {
     choices.unshift({ model: currentModel, protocol: currentProtocol });
+  }
+  return choices;
+}
+
+/**
+ * 下拉里展示的可选视觉模型：显式覆盖列表优先（空数组也是覆盖），否则由纯 .env defaults 推导单条；
+ * 当前模型在列表里时把该条协议对齐为生效协议，不在列表里时补到最前；当前关闭（空模型）不补。
+ */
+export function resolveVisionModelChoices(
+  currentModel: string,
+  currentProtocol: VisionProtocol,
+  override: RelaySettings,
+  envDefaults?: RelayConfig,
+): VisionModelOption[] {
+  const choices = override.visionModels !== undefined
+    ? override.visionModels.map((item) => ({ model: item.model, protocol: item.protocol }))
+    : (() => {
+      const envModel = envDefaults?.visionModel?.trim() ?? '';
+      return envModel ? [{ model: envModel, protocol: visionProtocolOf(envDefaults!) }] : [];
+    })();
+  if (currentModel) {
+    const existing = choices.find((item) => item.model === currentModel);
+    if (existing) existing.protocol = currentProtocol;
+    else choices.unshift({ model: currentModel, protocol: currentProtocol });
   }
   return choices;
 }
@@ -199,9 +269,12 @@ export function resolveRelayConfig(defaults: RelayConfig, override: RelaySetting
   const baseUrl = override.baseUrl ?? defaults.baseUrl;
   const apiKey = override.apiKey === '' ? undefined : (override.apiKey ?? defaults.apiKey);
   const resolved: RelayConfig = { ...defaults, apiKey, baseUrl, model, version, protocol };
-  const visionModel = override.visionModel || defaults.visionModel;
+  const visionModel = override.visionModel === null ? undefined : (override.visionModel || defaults.visionModel);
   if (visionModel) resolved.visionModel = visionModel;
   else delete resolved.visionModel;
+  const visionProtocol = override.visionProtocol ?? defaults.visionProtocol;
+  if (visionProtocol) resolved.visionProtocol = visionProtocol;
+  else delete resolved.visionProtocol;
   const visionApiKey = override.visionApiKey ?? defaults.visionApiKey;
   if (visionApiKey) resolved.visionApiKey = visionApiKey;
   else delete resolved.visionApiKey;
@@ -231,6 +304,8 @@ export interface RelaySettingsStoreLike {
   /** 是否存在任一中转覆盖字段。 */
   hasOverride(): boolean;
   effective(): RelayConfig;
+  /** 构造时传入的纯 .env 默认中转配置（用于视觉候选列表回退计算）。 */
+  envDefaults?(): RelayConfig;
   update(patch: RelaySettingsPatch): RelayConfig;
   clear(): RelayConfig;
 }
@@ -272,8 +347,27 @@ function parseOverride(label: string, parsed: unknown): RelaySettings {
     override.protocol = raw.protocol;
   }
   if (raw.visionModel !== undefined) {
-    if (typeof raw.visionModel !== 'string') throw new RelaySettingsError(`${name} 里的 relay.visionModel 必须是文本`);
-    if (raw.visionModel.trim()) override.visionModel = normalizeRelayModel(raw.visionModel);
+    if (raw.visionModel === null) {
+      override.visionModel = null;
+    } else if (typeof raw.visionModel !== 'string') {
+      throw new RelaySettingsError(`${name} 里的 relay.visionModel 必须是文本或 null`);
+    } else if (raw.visionModel.trim()) {
+      override.visionModel = normalizeRelayModel(raw.visionModel);
+    }
+  }
+  if (raw.visionProtocol !== undefined) {
+    if (!isVisionProtocol(raw.visionProtocol)) {
+      throw new RelaySettingsError(`${name} 里的 relay.visionProtocol 只允许 openai-chat 或 gemini`);
+    }
+    override.visionProtocol = raw.visionProtocol;
+  }
+  if (raw.visionModels !== undefined) {
+    // 读取时宽松：坏掉的视觉列表忽略（回退 .env 推导），但合法空数组必须保留为显式覆盖。
+    try {
+      override.visionModels = normalizeVisionModelOptions(raw.visionModels);
+    } catch {
+      // Ignore malformed stored vision model list.
+    }
   }
   if (raw.visionApiKey !== undefined) {
     if (typeof raw.visionApiKey !== 'string') {
@@ -346,9 +440,23 @@ export function mergeRelaySettings(current: RelaySettings, patch: RelaySettingsP
   }
 
   if (patch.visionModel !== undefined) {
-    const visionModel = patch.visionModel.trim() ? normalizeRelayModel(patch.visionModel) : '';
-    if (visionModel) next.visionModel = visionModel;
-    else delete next.visionModel;
+    if (patch.visionModel === null) {
+      next.visionModel = null;
+    } else {
+      const visionModel = patch.visionModel.trim() ? normalizeRelayModel(patch.visionModel) : '';
+      if (visionModel) next.visionModel = visionModel;
+      else delete next.visionModel;
+    }
+  }
+
+  if (patch.visionProtocol !== undefined) {
+    if (patch.visionProtocol === '') delete next.visionProtocol;
+    else next.visionProtocol = patch.visionProtocol;
+  }
+
+  if (patch.visionModels !== undefined) {
+    if (patch.visionModels === null) delete next.visionModels;
+    else next.visionModels = normalizeVisionModelOptions(patch.visionModels);
   }
 
   if (patch.visionApiKey !== undefined) {
@@ -379,6 +487,22 @@ export function mergeRelaySettings(current: RelaySettings, patch: RelaySettingsP
   }
 
   return next;
+}
+
+function assertVisionModelChoicesLimit(
+  resolved: RelayConfig,
+  override: RelaySettings,
+  defaults: RelayConfig,
+): void {
+  const choices = resolveVisionModelChoices(
+    resolved.visionModel ?? '',
+    visionProtocolOf(resolved),
+    override,
+    defaults,
+  );
+  if (choices.length > RELAY_MODELS_MAX_COUNT) {
+    throw new RelaySettingsError(`视觉模型列表最多 ${RELAY_MODELS_MAX_COUNT} 个模型`);
+  }
 }
 
 function hasFields(value: RelaySettings): boolean {
@@ -412,15 +536,21 @@ export class RelaySettingsStore implements RelaySettingsStoreLike {
     return resolveRelayConfig(this.defaults, this.load());
   }
 
+  envDefaults(): RelayConfig {
+    return { ...this.defaults };
+  }
+
   /** 合并并落盘，返回新的生效配置。没有任何覆盖字段时删除文件。 */
   update(patch: RelaySettingsPatch): RelayConfig {
     const next = mergeRelaySettings(this.load(), patch);
+    const resolved = resolveRelayConfig(this.defaults, next);
+    assertVisionModelChoicesLimit(resolved, next, this.defaults);
     if (hasFields(next)) {
       writeJsonAtomic(this.file, { relay: next });
     } else {
       this.removeFile();
     }
-    return resolveRelayConfig(this.defaults, next);
+    return resolved;
   }
 
   clear(): RelayConfig {
@@ -464,9 +594,15 @@ export class DbRelaySettingsStore implements RelaySettingsStoreLike {
     return resolveRelayConfig(this.defaults, this.load());
   }
 
+  envDefaults(): RelayConfig {
+    return { ...this.defaults };
+  }
+
   update(patch: RelaySettingsPatch): RelayConfig {
     return transaction(this.db, () => {
       const next = mergeRelaySettings(this.load(), patch);
+      const resolved = resolveRelayConfig(this.defaults, next);
+      assertVisionModelChoicesLimit(resolved, next, this.defaults);
       if (hasFields(next)) {
         this.db
           .prepare(
@@ -477,7 +613,7 @@ export class DbRelaySettingsStore implements RelaySettingsStoreLike {
       } else {
         this.db.prepare('DELETE FROM app_settings WHERE key = ?').run(RELAY_SETTINGS_KEY);
       }
-      return resolveRelayConfig(this.defaults, next);
+      return resolved;
     });
   }
 
@@ -490,7 +626,7 @@ export class DbRelaySettingsStore implements RelaySettingsStoreLike {
 /** 用解析后的配置替换运行中的 relay 配置，并清掉已移除的可选覆盖字段。 */
 export function replaceRelayConfig(target: RelayConfig, next: RelayConfig): void {
   const mutable = target as unknown as Record<string, unknown>;
-  for (const key of ['apiKey', 'visionModel', 'visionApiKey', 'visionBaseUrl', 'imageSize'] as const) {
+  for (const key of ['apiKey', 'visionModel', 'visionProtocol', 'visionApiKey', 'visionBaseUrl', 'imageSize'] as const) {
     if (next[key] === undefined) delete mutable[key];
   }
   Object.assign(target, next);

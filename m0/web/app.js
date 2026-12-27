@@ -336,14 +336,19 @@
     const hasActual = typeof record.actualCostCny === 'number' && Number.isFinite(record.actualCostCny);
     const base = hasActual ? record.actualCostCny : Number(record.estimatedCostCny) || 0;
     const total = base + Number(derived.totalCny);
+    const hasSprite = Number(derived.spriteAttempts) > 0;
+    const included = hasSprite ? '含多拍/精灵图' : '含多拍';
     const text = hasActual
-      ? `实际 ${moneyFine(total)}（含多拍 ${moneyFine(derived.totalCny)}）`
-      : `${moneyFine(total)}（含多拍 ${moneyFine(derived.totalCny)}）`;
+      ? `实际 ${moneyFine(total)}（${included} ${moneyFine(derived.totalCny)}）`
+      : `${moneyFine(total)}（${included} ${moneyFine(derived.totalCny)}）`;
     const lines = [`本图 ${costLabel(record.estimatedCostCny, record.actualCostCny)}`];
     if (Number(derived.planAttempts) > 0) {
       lines.push(`方案分析 ${derived.planAttempts} 次 · ${moneyFine(derived.planCny)}`);
     }
     lines.push(`多拍 ${derived.shotCount} 张 · ${moneyFine(derived.shotCny)}（共 ${derived.shotAttempts} 次尝试）`);
+    if (hasSprite) {
+      lines.push(`精灵动图 ${derived.spriteAttempts} 次 · ${moneyFine(derived.spriteCny)}（含失败/重生成）`);
+    }
     for (const item of derived.items || []) {
       const name = item.kind === 'plan' ? '方案分析' : item.label;
       lines.push(`· ${name} · ${item.status === 'succeeded' ? '成功' : '失败'} · ${moneyFine(item.costCny)}`);
@@ -7713,7 +7718,171 @@
     else selectStatus.textContent = `已选 ${selectedCount} 张`;
   }
 
+  // ---------- 精灵动图：逐张生成，格内悬停/点播（canvas 切格播放） ----------
+  const ootdSpritePlayers = new Set();
+  const ootdSpriteImages = new Map();
+  let ootdSpriteSyncBound = false;
+
+  function stopOotdSpritePlayers() {
+    for (const player of [...ootdSpritePlayers]) player.destroy();
+  }
+
+  function syncOotdSpritePlayers() {
+    for (const player of [...ootdSpritePlayers]) player.sync();
+  }
+
+  function bindOotdSpriteGlobalSync() {
+    if (ootdSpriteSyncBound) return;
+    ootdSpriteSyncBound = true;
+    document.addEventListener('visibilitychange', syncOotdSpritePlayers);
+    if (typeof MutationObserver === 'function') {
+      new MutationObserver(syncOotdSpritePlayers).observe(ootdModal, { attributes: true, attributeFilter: ['hidden'] });
+    }
+  }
+
+  function loadOotdSpriteImage(url) {
+    let entry = ootdSpriteImages.get(url);
+    if (entry) return entry;
+    const image = new Image();
+    const next = { image, state: 'loading', promise: null };
+    next.promise = new Promise((resolve, reject) => {
+      image.onload = () => {
+        next.state = 'loaded';
+        resolve(image);
+      };
+      image.onerror = () => {
+        next.state = 'error';
+        reject(new Error('load failed'));
+      };
+    });
+    next.promise.catch(() => {});
+    image.src = url;
+    ootdSpriteImages.set(url, next);
+    return next;
+  }
+
+  function createOotdSpritePlayer(cell, canvas, toggleButton, meta, url) {
+    const cols = Math.max(1, Number(meta.cols) || 1);
+    const rows = Math.max(1, Number(meta.rows) || 1);
+    const frames = cols * rows;
+    const frameMs = Math.max(40, Number(meta.frameMs) || 220);
+    const imageEntry = loadOotdSpriteImage(url);
+    const image = imageEntry.image;
+    const ctx = canvas.getContext('2d');
+    let loaded = false;
+    let failed = false;
+    let manualOn = false;
+    let hoverOn = false;
+    let frame = 0;
+    let acc = 0;
+    let raf = 0;
+    let lastTs = 0;
+
+    const draw = () => {
+      if (!loaded || !ctx) return;
+      const col = frame % cols;
+      const row = Math.floor(frame / cols) % rows;
+      const sx = Math.floor((col * image.naturalWidth) / cols);
+      const sw = Math.floor(((col + 1) * image.naturalWidth) / cols) - sx;
+      const sy = Math.floor((row * image.naturalHeight) / rows);
+      const sh = Math.floor(((row + 1) * image.naturalHeight) / rows) - sy;
+      if (sw <= 0 || sh <= 0) return;
+      ctx.drawImage(image, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+    };
+
+    const isActive = () => loaded && !failed
+      && (manualOn || hoverOn) && !document.hidden && !ootdModal.hidden;
+
+    const tick = (ts) => {
+      raf = 0;
+      if (!isActive()) return;
+      if (!lastTs) lastTs = ts;
+      acc += ts - lastTs;
+      lastTs = ts;
+      if (acc >= frameMs) {
+        const steps = Math.floor(acc / frameMs);
+        acc -= steps * frameMs;
+        frame = (frame + steps) % frames;
+        draw();
+      }
+      raf = requestAnimationFrame(tick);
+    };
+
+    const sync = () => {
+      const active = isActive();
+      if (active) {
+        if (!raf) {
+          lastTs = 0;
+          draw();
+          raf = requestAnimationFrame(tick);
+        }
+        canvas.hidden = false;
+        cell.classList.add('is-sprite-playing');
+      } else {
+        if (raf) {
+          cancelAnimationFrame(raf);
+          raf = 0;
+        }
+        canvas.hidden = true;
+        cell.classList.remove('is-sprite-playing');
+      }
+      if (toggleButton) {
+        toggleButton.textContent = manualOn ? '看静图' : '播放动图';
+        toggleButton.setAttribute('aria-pressed', manualOn ? 'true' : 'false');
+      }
+    };
+
+    const failLoad = () => {
+      failed = true;
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+      canvas.hidden = true;
+      cell.classList.add('is-sprite-error');
+      if (toggleButton) toggleButton.disabled = true;
+      const note = el('div', 'ootd-sprite-load-error', '灵动图加载失败，可重新生成');
+      const media = cell.querySelector('.ootd-cell-media');
+      (media || cell).append(note);
+    };
+
+    imageEntry.promise.then(() => {
+      loaded = true;
+      canvas.width = Math.max(1, Math.floor(image.naturalWidth / cols));
+      canvas.height = Math.max(1, Math.floor(image.naturalHeight / rows));
+      frame = 0;
+      draw();
+      sync();
+    }, failLoad);
+
+    const player = {
+      sync,
+      destroy() {
+        if (raf) cancelAnimationFrame(raf);
+        raf = 0;
+        ootdSpritePlayers.delete(player);
+      },
+      toggleManual() {
+        if (failed) return;
+        manualOn = !manualOn;
+        if (manualOn) frame = 0;
+        sync();
+      },
+      setHover(next) {
+        const value = Boolean(next);
+        if (value === hoverOn) return;
+        hoverOn = value;
+        if (hoverOn) frame = 0;
+        sync();
+      },
+    };
+    bindOotdSpriteGlobalSync();
+    ootdSpritePlayers.add(player);
+    return player;
+  }
+
   function renderOotd() {
+    stopOotdSpritePlayers();
     const grid = $('ootd-grid');
     const note = $('ootd-note');
     const retryBtn = $('ootd-retry');
@@ -7807,26 +7976,108 @@
     if (!hasShots) return;
 
     grid.hidden = false;
+    const spriteJob = set.job?.operation === 'sprite' ? set.job : null;
+    const spriteActive = Boolean(spriteJob && (set.active || spriteJob.status === 'running'));
+    const spriteCost = Number(set.costs?.spriteCny);
+    const spriteCostText = Number.isFinite(spriteCost) && spriteCost > 0 ? `（${moneyFine(spriteCost)}）` : '';
     const panels = [
       { key: 'source', label: '原图', url: set.sourceUrl, status: 'succeeded' },
       ...set.shots.map((shot) => ({
         key: shot.planId || shot.sceneId,
+        slot: shot.slot,
         label: shot.title || shot.labelEn || '多拍',
         url: shot.url,
         status: shot.status,
         error: shot.error,
+        sprite: shot.sprite,
+        spriteUrl: shot.spriteUrl,
+        spriteDownloadUrl: shot.spriteDownloadUrl,
       })),
     ];
     for (const panel of panels) {
       const cell = el('div', `ootd-cell is-${panel.status}`);
       cell.append(el('div', 'ootd-cell-label', panel.label));
+      const shotSlot = panel.slot;
+      const spriteJobForSlot = shotSlot && spriteJob && spriteJob.slot === shotSlot ? spriteJob : null;
+      const slotSpriteRunning = Boolean(spriteJobForSlot && spriteActive);
+      const slotSpriteFailed = Boolean(spriteJobForSlot && !spriteActive && spriteJobForSlot.status === 'failed');
       if (panel.url) {
         const img = el('img');
         img.src = thumbUrl(panel.url);
         img.alt = panel.label;
         img.addEventListener('click', () => openLightbox(panel.url));
-        cell.append(img);
-        cell.append(el('div', 'ootd-cell-status', '已完成'));
+        if (shotSlot) {
+          const media = el('div', 'ootd-cell-media');
+          media.append(img);
+          if (slotSpriteRunning) {
+            const overlay = el('div', 'ootd-sprite-overlay');
+            overlay.append(el('div', 'spinner'));
+            overlay.append(el('span', null, 'AI 正在生成 6 格灵动图…'));
+            media.append(overlay);
+          }
+          if (panel.sprite && panel.spriteUrl) {
+            cell.classList.add('has-sprite');
+            media.append(el('div', 'ootd-sprite-badge', '灵动图'));
+            const canvas = el('canvas', 'ootd-sprite-canvas');
+            canvas.hidden = true;
+            canvas.setAttribute('role', 'img');
+            canvas.setAttribute('aria-label', `${panel.label}灵动图（6 帧换姿势循环）`);
+            media.append(canvas);
+            const actions = el('div', 'ootd-cell-actions');
+            const toggleButton = el('button', 'ootd-sprite-toggle', '播放动图');
+            toggleButton.type = 'button';
+            toggleButton.disabled = slotSpriteRunning;
+            toggleButton.addEventListener('click', () => {
+              if (cell._spritePlayer) cell._spritePlayer.toggleManual();
+            });
+            const regen = el('button', 'ootd-sprite-regen', '重新生成');
+            regen.type = 'button';
+            regen.disabled = spriteActive || ootdBusy;
+            regen.title = `重新调用 1 次图像模型生成灵动图${spriteCostText ? `（约 ${moneyFine(spriteCost)}）` : ''}`;
+            regen.addEventListener('click', () => void requestOotdShotSprite(shotSlot));
+            const download = el('a', 'ootd-sprite-download', '下载');
+            download.href = panel.spriteDownloadUrl || panel.spriteUrl;
+            download.download = '';
+            download.title = '下载精灵图';
+            actions.append(toggleButton, regen, download);
+            cell.append(media, actions);
+            if (slotSpriteFailed && spriteJobForSlot?.error) {
+              cell.append(el('div', 'ootd-cell-error', `生成失败：${spriteJobForSlot.error}`));
+            }
+            const spriteUrl = `${panel.spriteUrl}?v=${encodeURIComponent(panel.sprite.generatedAt || '')}`;
+            cell._spritePlayer = createOotdSpritePlayer(cell, canvas, toggleButton, panel.sprite, spriteUrl);
+            const canHoverPlay = !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+              && window.matchMedia?.('(hover: hover)').matches;
+            if (canHoverPlay) {
+              cell.addEventListener('pointerenter', () => {
+                if (!slotSpriteRunning) cell._spritePlayer?.setHover(true);
+              });
+              cell.addEventListener('pointerleave', () => cell._spritePlayer?.setHover(false));
+            }
+          } else {
+            cell.append(media);
+            const actions = el('div', 'ootd-cell-actions');
+            const generate = el(
+              'button',
+              'ootd-sprite-generate',
+              slotSpriteRunning ? '生成中…' : slotSpriteFailed ? '重试生成' : `生成动图${spriteCostText}`,
+            );
+            generate.type = 'button';
+            generate.disabled = spriteActive || ootdBusy;
+            generate.title = spriteActive && !slotSpriteRunning
+              ? '这个搭配集正在处理，等它完成后再试'
+              : `只对这张场景图调用 1 次图像模型，生成 6 格精灵图${spriteCostText ? `（约 ${moneyFine(spriteCost)}）` : ''}`;
+            generate.addEventListener('click', () => void requestOotdShotSprite(shotSlot));
+            actions.append(generate);
+            cell.append(actions);
+            if (slotSpriteFailed && spriteJobForSlot?.error) {
+              cell.append(el('div', 'ootd-cell-error', `生成失败：${spriteJobForSlot.error}`));
+            }
+          }
+        } else {
+          cell.append(img);
+          cell.append(el('div', 'ootd-cell-status', '已完成'));
+        }
       } else {
         const placeholder = el('div', 'ootd-placeholder');
         if (panel.status === 'waiting' || panel.status === 'running') placeholder.append(el('div', 'spinner'));
@@ -7838,15 +8089,15 @@
       }
       grid.append(cell);
     }
-    const active = Boolean(set.active || set.job?.status === 'running');
+    const shotsActive = Boolean(set.active && !spriteActive);
     const shots = set.shots || [];
     const doneCount = shots.filter((shot) => shot.status === 'succeeded').length;
     const failedCount = shots.filter((shot) => shot.status === 'failed' || shot.status === 'cancelled').length;
-    if (active) statusEl.textContent = `正在生成 ${doneCount}/${shots.length} 张…`;
+    if (shotsActive) statusEl.textContent = `正在生成 ${doneCount}/${shots.length} 张…`;
     else if (set.job?.status === 'succeeded') statusEl.textContent = `已生成 ${shots.length} 张，画册已完成`;
     else if (failedCount > 0) statusEl.textContent = `已完成 ${doneCount}/${shots.length} 张，${failedCount} 张失败`;
     else statusEl.textContent = '';
-    retryBtn.hidden = active || failedCount === 0;
+    retryBtn.hidden = shotsActive || failedCount === 0;
     if (set.cardUrl) {
       preview.hidden = false;
       previewImg.src = withImageWidth(
@@ -7910,7 +8161,7 @@
     ensureOotdPolling();
   }
 
-  async function openOotdForRun(runId, imageSize) {
+  async function openOotdForRun(runId) {
     if (!runId) return;
     stopOotdPolling();
     state.ootdSet = undefined;
@@ -7927,8 +8178,8 @@
       const response = await apiFetch('/api/looksets/ootd', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        // 当前结果入口带上刚选的尺寸；历史入口不带，由服务端继承该试衣记录的尺寸。
-        body: JSON.stringify({ sourceRunId: runId, ...(imageSize ? { imageSize } : {}) }),
+        // 一套多拍暂时固定 2K · 2:3，不再把试衣所选的尺寸带进多拍。
+        body: JSON.stringify({ sourceRunId: runId }),
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
@@ -7955,6 +8206,34 @@
     renderOotd();
     try {
       const response = await apiFetch(`/api/looksets/${encodeURIComponent(set.id)}/plan`, { method: 'POST' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      if (data.budget) {
+        state.budget = data.budget;
+        renderHeader();
+      }
+      state.ootdSet = data.set;
+      ensureOotdPolling();
+    } catch (error) {
+      setFormError('ootd-error', error instanceof Error ? error.message : String(error));
+    } finally {
+      ootdBusy = false;
+      renderOotd();
+    }
+  }
+
+  /** 只对某一张场景图生成精灵动图：1 次付费生图，默认不调用。 */
+  async function requestOotdShotSprite(slot) {
+    const set = state.ootdSet;
+    if (!set || !slot || ootdBusy) return;
+    ootdBusy = true;
+    setFormError('ootd-error', '');
+    renderOotd();
+    try {
+      const response = await apiFetch(
+        `/api/looksets/${encodeURIComponent(set.id)}/shots/${encodeURIComponent(slot)}/sprite`,
+        { method: 'POST' },
+      );
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
       if (data.budget) {
@@ -8001,7 +8280,7 @@
 
   if (resultOotd) {
     resultOotd.addEventListener('click', () => {
-      void openOotdForRun(state.resultRunId, effectiveImageSize());
+      void openOotdForRun(state.resultRunId);
     });
   }
 
@@ -9678,9 +9957,7 @@
   const relaySettingsForm = $('relay-settings-form');
   const relaySettingsError = $('relay-settings-error');
   const relaySettingsHintLocal = $('relay-settings-hint').innerHTML;
-  /** AI 模型列表草稿与打开弹窗时的服务端快照（用于判断是否要提交 models）；条目为 { model, protocol }。 */
-  let relaySettingsModels = [];
-  let relaySettingsModelsOriginal = [];
+  /** 生图 / 视觉模型列表编辑器（见 relayModelEditors）：各自的 entries 为草稿，original 为打开/读取配置时的快照。 */
   /** 出图尺寸目录草稿与打开弹窗时的快照（用于只提交改动过的 imageSize）。 */
   let relaySettingsImageSize = undefined;
   let relaySettingsImageSizeOriginal = undefined;
@@ -9691,6 +9968,8 @@
   let relayProfilesLoading = false;
   let relayProfilesBusy = false;
   let relayProfilesRequestSeq = 0;
+  /** 视觉 AK 草稿：点“改用生图 AK”后置 true，保存时发送 clearVisionApiKey，避免留空误清独立 Key。 */
+  let relayVisionUseImageKey = false;
   /** 与服务端 settings.ts 保持一致（客户端先校验，服务端仍是最终权威）。 */
   const RELAY_MODEL_MAX_LENGTH = 100;
   const RELAY_MODELS_MAX_COUNT = 20;
@@ -9698,10 +9977,43 @@
   const RELAY_PROFILE_NAME_MAX_LENGTH = 40;
   const RELAY_PROFILES_MAX_COUNT = 20;
 
+  /** 弹窗内的模型 tab；单独查询，避免被主页面 .tab 逻辑（global selector）接管。 */
+  const relayModelTabs = [...document.querySelectorAll('.relay-model-tab')];
+
+  function relayModelTabName(tab) {
+    return tab && tab.id === 'relay-model-tab-vision' ? 'vision' : 'image';
+  }
+
+  function activateRelayModelTab(name, options = {}) {
+    const target = name === 'vision' ? 'vision' : 'image';
+    for (const tab of relayModelTabs) {
+      const active = relayModelTabName(tab) === target;
+      tab.classList.toggle('active', active);
+      tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+      const panel = $(tab.getAttribute('aria-controls'));
+      if (panel) panel.hidden = !active;
+    }
+    if (options.focus) {
+      const activeTab = relayModelTabs.find((tab) => relayModelTabName(tab) === target);
+      if (activeTab) activeTab.focus();
+    }
+  }
+
+  function focusRelayImageModel() {
+    activateRelayModelTab('image');
+    $('relay-settings-model').focus();
+  }
+
   const RELAY_PROTOCOLS = ['media', 'gemini', 'openai-images', 'openai-images-sync'];
+  const RELAY_VISION_PROTOCOLS = ['openai-chat', 'gemini'];
 
   function isRelayProtocolValue(value) {
     return value === 'media' || value === 'gemini' || value === 'openai-images' || value === 'openai-images-sync';
+  }
+
+  function isVisionProtocolValue(value) {
+    return value === 'openai-chat' || value === 'gemini';
   }
 
   function relayProtocolLabel(protocol) {
@@ -9718,9 +10030,12 @@
     return '中转媒体接口';
   }
 
-  function nextRelayProtocol(protocol) {
-    const index = RELAY_PROTOCOLS.indexOf(protocol);
-    return RELAY_PROTOCOLS[(index + 1) % RELAY_PROTOCOLS.length];
+  function visionProtocolLabel(protocol) {
+    return protocol === 'gemini' ? 'Gemini' : 'OpenAI Chat';
+  }
+
+  function visionProtocolName(protocol) {
+    return protocol === 'gemini' ? 'Gemini 接口' : 'OpenAI Chat 接口';
   }
 
   /** 兼容旧服务端/旧缓存返回的字符串条目：按模型名推断协议。 */
@@ -9737,95 +10052,198 @@
     return null;
   }
 
-  /** 读取接口协议下拉的当前值（只接受已知协议，其他回退 media）。 */
+  /** 视觉条目缺省协议一律 openai-chat，不按模型名推断；旧服务端字符串条目也如此。 */
+  function normalizeVisionModelEntry(item) {
+    if (typeof item === 'string') {
+      return item ? { model: item, protocol: 'openai-chat' } : null;
+    }
+    if (item && typeof item === 'object' && typeof item.model === 'string' && item.model) {
+      const protocol = isVisionProtocolValue(item.protocol) ? item.protocol : 'openai-chat';
+      return { model: item.model, protocol };
+    }
+    return null;
+  }
+
+  /** 读取生图接口协议下拉的当前值（只接受已知协议，其他回退 media）。 */
   function readProtocolSelect(id) {
     const raw = $(id).value;
     return isRelayProtocolValue(raw) ? raw : 'media';
+  }
+
+  /** 读取视觉接口协议下拉的当前值（只接受已知协议，其他回退 openai-chat）。 */
+  function readVisionProtocolSelect() {
+    const raw = $('relay-settings-vision-protocol').value;
+    return isVisionProtocolValue(raw) ? raw : 'openai-chat';
   }
 
   function cloneRelayModelEntries(entries) {
     return entries.map((entry) => ({ model: entry.model, protocol: entry.protocol }));
   }
 
-  function relayModelsChanged() {
-    if (relaySettingsModels.length !== relaySettingsModelsOriginal.length) return true;
-    return relaySettingsModels.some((entry, index) => {
-      const original = relaySettingsModelsOriginal[index];
+  function normalizeEditorProtocol(spec, value) {
+    return spec.protocols.includes(value) ? value : spec.defaultProtocol;
+  }
+
+  function nextEditorProtocol(spec, protocol) {
+    const index = spec.protocols.indexOf(protocol);
+    return spec.protocols[(index + 1) % spec.protocols.length];
+  }
+
+  const relayImageModelEditor = {
+    protocols: RELAY_PROTOCOLS,
+    defaultProtocol: 'media',
+    allowEmpty: false,
+    allowOffOption: false,
+    listTitle: 'AI 模型列表',
+    overrideKey: 'modelsOverride',
+    modelSelectId: 'relay-settings-model',
+    protocolSelectId: 'relay-settings-protocol',
+    protocolHintId: 'relay-settings-protocol-hint',
+    chipsId: 'relay-settings-models',
+    addInputId: 'relay-settings-model-add',
+    addProtocolId: 'relay-settings-model-add-protocol',
+    addButtonId: 'relay-settings-model-add-btn',
+    resetButtonId: 'relay-settings-models-reset',
+    protocolLabel: relayProtocolLabel,
+    protocolName: relayProtocolName,
+    updateHint: updateRelayProtocolHint,
+    entries: [],
+    original: [],
+  };
+
+  const relayVisionModelEditor = {
+    protocols: RELAY_VISION_PROTOCOLS,
+    defaultProtocol: 'openai-chat',
+    allowEmpty: true,
+    allowOffOption: true,
+    offLabel: '关闭视觉（不使用）',
+    emptyListMessage: '视觉模型列表为空：可选择上方的“关闭视觉（不使用）”，或在下方添加模型。',
+    listTitle: '视觉模型列表',
+    overrideKey: 'visionModelsOverride',
+    modelSelectId: 'relay-settings-vision-model',
+    protocolSelectId: 'relay-settings-vision-protocol',
+    protocolHintId: 'relay-settings-vision-protocol-hint',
+    chipsId: 'relay-settings-vision-models',
+    addInputId: 'relay-settings-vision-model-add',
+    addProtocolId: 'relay-settings-vision-model-add-protocol',
+    addButtonId: 'relay-settings-vision-model-add-btn',
+    resetButtonId: 'relay-settings-vision-models-reset',
+    protocolLabel: visionProtocolLabel,
+    protocolName: visionProtocolName,
+    updateHint: updateVisionProtocolHint,
+    entries: [],
+    original: [],
+  };
+
+  const relayModelEditors = {
+    image: relayImageModelEditor,
+    vision: relayVisionModelEditor,
+  };
+
+  function editorModelsChanged(spec) {
+    if (spec.entries.length !== spec.original.length) return true;
+    return spec.entries.some((entry, index) => {
+      const original = spec.original[index];
       return !original || entry.model !== original.model || entry.protocol !== original.protocol;
     });
   }
 
-  function selectedRelayModelEntry() {
-    const chosen = $('relay-settings-model').value;
-    return relaySettingsModels.find((entry) => entry.model === chosen);
+  function relayModelsChanged() {
+    return editorModelsChanged(relayImageModelEditor);
   }
 
-  function syncProtocolSelectToSelectedModel() {
-    const entry = selectedRelayModelEntry();
-    if (entry) $('relay-settings-protocol').value = entry.protocol;
+  function visionModelsChanged() {
+    return editorModelsChanged(relayVisionModelEditor);
   }
 
-  /** 重建模型下拉与 AI 模型 chip 列表；options.syncProtocol 为 true 时把接口协议下拉同步为所选条目的协议。 */
-  function renderRelayModelEditor(selected, options = {}) {
-    const select = $('relay-settings-model');
+  function selectedEditorEntry(spec) {
+    const chosen = $(spec.modelSelectId).value;
+    return spec.entries.find((entry) => entry.model === chosen);
+  }
+
+  function syncProtocolSelectToSelectedModel(spec) {
+    const entry = selectedEditorEntry(spec);
+    if (entry) $(spec.protocolSelectId).value = entry.protocol;
+  }
+
+  /**
+   * 重建模型下拉与 chip 列表；options.syncProtocol 为 true 时把接口协议下拉同步为所选条目的协议。
+   * 生图下拉不允许空值（自动选第一项）；视觉下拉首项固定为“关闭视觉”，选中值为空时保持关闭。
+   */
+  function renderRelayModelEditor(spec, selected, options = {}) {
+    const select = $(spec.modelSelectId);
     const chosen = selected ?? select.value;
     select.textContent = '';
-    for (const entry of relaySettingsModels) {
+    if (spec.allowOffOption) {
+      const off = document.createElement('option');
+      off.value = '';
+      off.textContent = spec.offLabel;
+      select.append(off);
+    }
+    for (const entry of spec.entries) {
       const option = document.createElement('option');
       option.value = entry.model;
-      option.textContent = `${entry.model} · ${relayProtocolLabel(entry.protocol)}`;
+      option.textContent = `${entry.model} · ${spec.protocolLabel(entry.protocol)}`;
       select.append(option);
     }
-    if (chosen && relaySettingsModels.some((entry) => entry.model === chosen)) select.value = chosen;
-    else if (relaySettingsModels.length > 0) select.value = relaySettingsModels[0].model;
-    if (options.syncProtocol) syncProtocolSelectToSelectedModel();
+    if (spec.allowOffOption) {
+      if (chosen && spec.entries.some((entry) => entry.model === chosen)) select.value = chosen;
+      else select.value = '';
+    } else if (chosen && spec.entries.some((entry) => entry.model === chosen)) {
+      select.value = chosen;
+    } else if (spec.entries.length > 0) {
+      select.value = spec.entries[0].model;
+    }
+    if (options.syncProtocol) syncProtocolSelectToSelectedModel(spec);
 
-    const chips = $('relay-settings-models');
+    const chips = $(spec.chipsId);
     chips.textContent = '';
-    for (const entry of relaySettingsModels) {
+    if (spec.entries.length === 0 && spec.emptyListMessage) {
+      chips.append(el('span', 'settings-field-hint', spec.emptyListMessage));
+    }
+    for (const entry of spec.entries) {
       const chip = el('span', 'relay-model-chip');
       chip.append(el('span', 'relay-model-name', entry.model));
-      const protocolBtn = el('button', 'relay-model-protocol', relayProtocolLabel(entry.protocol));
+      const protocolBtn = el('button', 'relay-model-protocol', spec.protocolLabel(entry.protocol));
       protocolBtn.type = 'button';
-      protocolBtn.classList.toggle('gemini', entry.protocol === 'gemini');
-      protocolBtn.classList.toggle('openai-images', entry.protocol === 'openai-images');
-      protocolBtn.classList.toggle('openai-images-sync', entry.protocol === 'openai-images-sync');
-      protocolBtn.title = '点击切换接口协议（中转媒体接口 → Gemini 接口 → OpenAI Images 异步接口 → OpenAI Images 同步接口）';
-      protocolBtn.setAttribute('aria-label', `切换模型 ${entry.model} 的接口协议，当前${relayProtocolLabel(entry.protocol)}`);
+      for (const protocol of spec.protocols) {
+        protocolBtn.classList.toggle(protocol, entry.protocol === protocol);
+      }
+      protocolBtn.title = `点击切换接口协议（${spec.protocols.map(spec.protocolName).join(' → ')}）`;
+      protocolBtn.setAttribute('aria-label', `切换模型 ${entry.model} 的接口协议，当前${spec.protocolLabel(entry.protocol)}`);
       protocolBtn.addEventListener('click', () => {
-        const nextProtocol = nextRelayProtocol(entry.protocol);
-        const model = entry.model;
-        relaySettingsModels = relaySettingsModels.map((item) =>
-          item.model === model ? { ...item, protocol: nextProtocol } : item);
+        const nextProtocol = nextEditorProtocol(spec, entry.protocol);
+        const wasSelected = select.value === entry.model;
+        spec.entries = spec.entries.map((item) =>
+          item.model === entry.model ? { ...item, protocol: nextProtocol } : item);
         showRelaySettingsError('');
-        const wasSelected = select.value === model;
-        renderRelayModelEditor(select.value);
-        if (wasSelected) {
-          $('relay-settings-protocol').value = nextProtocol;
-          updateRelayProtocolHint();
-        }
+        renderRelayModelEditor(spec, select.value, { syncProtocol: wasSelected });
       });
       chip.append(protocolBtn);
       const remove = el('button', 'relay-model-remove', '×');
       remove.type = 'button';
       remove.setAttribute('aria-label', `移除模型 ${entry.model}`);
       remove.addEventListener('click', () => {
-        if (relaySettingsModels.length <= 1) {
+        if (!spec.allowEmpty && spec.entries.length <= 1) {
           showRelaySettingsError('至少保留一个可选模型');
           return;
         }
         const wasSelected = select.value === entry.model;
-        relaySettingsModels = relaySettingsModels.filter((item) => item.model !== entry.model);
+        spec.entries = spec.entries.filter((item) => item.model !== entry.model);
         showRelaySettingsError('');
-        renderRelayModelEditor(wasSelected ? relaySettingsModels[0].model : select.value, {
-          syncProtocol: wasSelected,
-        });
+        if (!wasSelected) {
+          renderRelayModelEditor(spec, select.value);
+        } else if (spec.entries.length > 0) {
+          renderRelayModelEditor(spec, spec.entries[0].model, { syncProtocol: true });
+        } else {
+          renderRelayModelEditor(spec, '', { syncProtocol: false });
+        }
       });
       chip.append(remove);
       chips.append(chip);
     }
-    $('relay-settings-models-reset').hidden = !state.relay?.modelsOverride;
-    updateRelayProtocolHint();
+    $(spec.resetButtonId).hidden = !state.relay?.[spec.overrideKey];
+    spec.updateHint();
   }
 
   /** 当前模型与接口协议不匹配（banana 系列 + 中转媒体接口、或与列表标注不一致）时给出醒目提醒。 */
@@ -9834,7 +10252,7 @@
     if (!hint) return;
     const protocol = $('relay-settings-protocol').value;
     const model = $('relay-settings-model').value;
-    const entry = relaySettingsModels.find((item) => item.model === model);
+    const entry = relayImageModelEditor.entries.find((item) => item.model === model);
     const isBanana = /banana/i.test(model);
     const mismatch = Boolean(entry && entry.protocol !== protocol);
     hint.classList.toggle('warning', mismatch || (isBanana && protocol === 'media'));
@@ -9855,9 +10273,31 @@
     }
   }
 
-  function addRelaySettingsModel() {
-    const input = $('relay-settings-model-add');
-    const protocolSelect = $('relay-settings-model-add-protocol');
+  /** 视觉协议提示：关闭状态、协议与列表标注不一致、OpenAI Chat / Gemini 端点说明。 */
+  function updateVisionProtocolHint() {
+    const hint = $('relay-settings-vision-protocol-hint');
+    if (!hint) return;
+    const protocol = readVisionProtocolSelect();
+    const model = $('relay-settings-vision-model').value;
+    const entry = relayVisionModelEditor.entries.find((item) => item.model === model);
+    const mismatch = Boolean(entry && entry.protocol !== protocol);
+    hint.classList.toggle('warning', mismatch);
+    if (mismatch) {
+      const entryLabel = visionProtocolName(entry.protocol);
+      const selectLabel = visionProtocolName(protocol);
+      hint.textContent = `列表里 ${model} 标注为${entryLabel}，当前协议下拉为${selectLabel}；可点该模型的协议标签或重新选择模型同步。`;
+    } else if (!model) {
+      hint.textContent = '视觉模型已关闭（当前不会发起视觉请求）；下方列表与协议会保留，重新选择模型后生效。';
+    } else if (protocol === 'gemini') {
+      hint.textContent = `当前视觉模型 ${model} 将调用 /v1beta/models/${model}:generateContent（x-goog-api-key 鉴权），流式请求使用 :streamGenerateContent?alt=sse；协议按列表条目自己的设置调用。`;
+    } else {
+      hint.textContent = `当前视觉模型 ${model} 将调用 /v1/chat/completions（Bearer 鉴权）；协议按列表条目自己的设置调用，旧的 gemini 模型默认仍走此协议。`;
+    }
+  }
+
+  function addRelayModelEntry(spec) {
+    const input = $(spec.addInputId);
+    const protocolSelect = $(spec.addProtocolId);
     const raw = input.value.trim();
     if (!raw) {
       showRelaySettingsError('请输入要添加的模型名');
@@ -9871,20 +10311,37 @@
       showRelaySettingsError(`模型名不能超过 ${RELAY_MODEL_MAX_LENGTH} 个字符`);
       return;
     }
-    if (relaySettingsModels.some((entry) => entry.model === raw)) {
-      showRelaySettingsError(`AI 模型列表里已有 ${raw}`);
+    if (spec.entries.some((entry) => entry.model === raw)) {
+      showRelaySettingsError(`${spec.listTitle}里已有 ${raw}`);
       return;
     }
-    if (relaySettingsModels.length >= RELAY_MODELS_MAX_COUNT) {
-      showRelaySettingsError(`AI 模型列表最多 ${RELAY_MODELS_MAX_COUNT} 个模型`);
+    if (spec.entries.length >= RELAY_MODELS_MAX_COUNT) {
+      showRelaySettingsError(`${spec.listTitle}最多 ${RELAY_MODELS_MAX_COUNT} 个模型`);
       return;
     }
-    const protocol = readProtocolSelect('relay-settings-model-add-protocol');
-    relaySettingsModels = [...relaySettingsModels, { model: raw, protocol }];
+    const protocol = normalizeEditorProtocol(spec, protocolSelect.value);
+    spec.entries = [...spec.entries, { model: raw, protocol }];
     input.value = '';
-    protocolSelect.value = 'media';
+    protocolSelect.value = spec.defaultProtocol;
     showRelaySettingsError('');
-    renderRelayModelEditor($('relay-settings-model').value);
+    renderRelayModelEditor(spec, $(spec.modelSelectId).value);
+  }
+
+  function handleEditorProtocolSelectChange(spec) {
+    const protocol = normalizeEditorProtocol(spec, $(spec.protocolSelectId).value);
+    const model = $(spec.modelSelectId).value;
+    if (model) {
+      spec.entries = spec.entries.map((entry) =>
+        entry.model === model ? { ...entry, protocol } : entry);
+      renderRelayModelEditor(spec, model);
+    } else {
+      spec.updateHint();
+    }
+  }
+
+  function handleEditorModelSelectChange(spec) {
+    syncProtocolSelectToSelectedModel(spec);
+    spec.updateHint();
   }
 
   function showRelaySettingsError(message) {
@@ -9913,6 +10370,8 @@
         name: profile.name,
         keyConfigured: Boolean(profile.keyConfigured),
         keyHint: profile.keyHint,
+        visionKeyConfigured: Boolean(profile.visionKeyConfigured),
+        visionKeyHint: profile.visionKeyHint,
       }
       : null;
   }
@@ -9964,6 +10423,7 @@
       relayProfilesLoading = false;
       if (relayLoadedProfile && !relayProfiles.some((profile) => profile.id === relayLoadedProfile.id)) {
         setRelayLoadedProfile(null);
+        resetRelayVisionKeyDraft();
         updateRelayKeyHintForForm();
         setRelayProfileStatus('当前读取的配置已被删除，表单内容保留；留空保存将保持当前生效的 Key。', true);
       }
@@ -10006,59 +10466,102 @@
       : '未配置；填写后保存，下一次试衣立即生效。';
   }
 
-  function syncRelayVisionKeyFields() {
-    const useIndependent = $('relay-settings-vision-use-key').checked;
-    $('relay-settings-vision-key-field').hidden = !useIndependent;
-  }
-
   function updateRelayVisionKeyHint() {
     const hint = $('relay-settings-vision-key-hint');
-    const useIndependent = $('relay-settings-vision-use-key').checked;
-    const entered = $('relay-settings-vision-key').value.trim();
-    if (!useIndependent) {
-      const hasDedicated = relayLoadedProfile
-        ? relayLoadedProfile.visionKeyConfigured
-        : state.relay?.visionKeyConfigured;
-      hint.textContent = hasDedicated
-        ? '将改用上方生图 API Key；保存后清除独立视觉 Key。'
-        : '未单独配置，视觉请求默认沿用上方生图 API Key。';
+    const input = $('relay-settings-vision-key');
+    const useImageKeyButton = $('relay-settings-vision-use-image-key');
+    const entered = input.value.trim();
+    const profileHasDedicated = Boolean(relayLoadedProfile?.visionKeyConfigured);
+    const activeHasDedicated = Boolean(state.relay?.visionKeyConfigured);
+    const hasDedicated = profileHasDedicated || activeHasDedicated;
+
+    if (!hasDedicated) relayVisionUseImageKey = false;
+    if (entered) relayVisionUseImageKey = false;
+    useImageKeyButton.hidden = !hasDedicated;
+    useImageKeyButton.setAttribute('aria-pressed', relayVisionUseImageKey ? 'true' : 'false');
+    useImageKeyButton.title = relayVisionUseImageKey
+      ? '再次点击取消改用生图 AK（保存后生效）'
+      : '保存后视觉请求改用生图 AK';
+    hint.classList.toggle('warning', relayVisionUseImageKey);
+
+    if (relayVisionUseImageKey) {
+      input.placeholder = '输入新 Key 可撤销改用生图 AK';
+      hint.textContent =
+        '已标记改用生图 AK：保存后将清除独立视觉 Key，视觉请求改用生图模型的 API Key。再次点击可取消；直接输入新 Key 也会取消。';
       return;
     }
     if (entered) {
-      hint.textContent = '将使用输入的新 Key；保存后仅视觉请求使用它。';
+      input.placeholder = '输入新的视觉模型 API Key';
+      hint.textContent = '将使用输入的新 Key；保存后仅视觉请求使用它。留空保存则保持当前设置。';
       return;
     }
+    const profileName = relayLoadedProfile?.name ?? '';
+    const profileHint = relayLoadedProfile?.visionKeyHint ? `（${relayLoadedProfile.visionKeyHint}）` : '';
+    const activeHint = state.relay?.visionKeyHint ? `（${state.relay.visionKeyHint}）` : '';
     if (relayLoadedProfile) {
-      const suffix = relayLoadedProfile.visionKeyHint ? `（${relayLoadedProfile.visionKeyHint}）` : '';
-      if (relayLoadedProfile.visionKeyConfigured) {
+      if (profileHasDedicated) {
+        input.placeholder = '留空沿用该配置的视觉 Key';
         hint.textContent =
-          `配置“${relayLoadedProfile.name}”包含独立视觉 Key${suffix}；留空并保存时使用该 Key，输入新 Key 可替换。`;
+          `配置“${profileName}”包含独立视觉 Key${profileHint}；留空并保存时沿用该 Key，输入新 Key 可替换，或点“改用生图 AK”。`;
+      } else if (activeHasDedicated) {
+        input.placeholder = '留空保持当前视觉 Key';
+        hint.textContent =
+          `配置“${profileName}”未带独立视觉 Key；留空保存时保持当前生效的独立视觉 Key${activeHint}，输入新 Key 可替换，或点“改用生图 AK”。`;
       } else {
-        hint.textContent = `配置“${relayLoadedProfile.name}”未带独立视觉 Key；请填写新 Key，或取消勾选沿用生图 Key。`;
+        input.placeholder = '留空沿用生图 AK';
+        hint.textContent =
+          `配置“${profileName}”未带独立视觉 Key，当前也没有独立视觉 Key；留空保存时视觉请求沿用生图 AK，输入新 Key 后仅视觉请求使用它。`;
       }
       return;
     }
-    const relay = state.relay;
-    if (relay?.visionKeyConfigured) {
-      const suffix = relay.visionKeyHint ? `（${relay.visionKeyHint}）` : '';
+    if (activeHasDedicated) {
+      input.placeholder = '已配置，留空保持不变';
       hint.textContent =
-        `已配置独立视觉 Key${suffix}；留空保持不变，输入新 Key 可替换，取消勾选则改用生图 Key。`;
+        `已配置独立视觉 Key${activeHint}；留空保持不变，输入新 Key 可替换，或点“改用生图 AK”。`;
     } else {
-      hint.textContent = '尚未填写独立视觉 Key；请输入 Key，或取消勾选沿用生图 Key。';
+      input.placeholder = '留空沿用生图 AK';
+      hint.textContent = '尚未单独配置独立视觉 Key；留空保存时视觉请求沿用生图模型的 API Key，输入新 Key 后仅视觉请求使用它。';
     }
   }
 
-  /** 表单里的视觉 Key 指令；null 表示勾选了独立 Key 却没有可沿用的已保存值。 */
+  /** 表单里的视觉 Key 指令：输入新 Key 优先，其次是“改用生图 AK”标记，再其次是沿用已读取配置的独立 Key。 */
   function buildRelayVisionKeyPayload() {
-    const useIndependent = $('relay-settings-vision-use-key').checked;
     const entered = $('relay-settings-vision-key').value.trim();
-    if (!useIndependent) return { clearVisionApiKey: true };
     if (entered) return { visionApiKey: entered };
+    if (relayVisionUseImageKey) return { clearVisionApiKey: true };
     if (relayLoadedProfile?.visionKeyConfigured) {
       return { visionApiKeyFromProfileId: relayLoadedProfile.id };
     }
-    if (!relayLoadedProfile && state.relay?.visionKeyConfigured) return {};
-    return null;
+    return {};
+  }
+
+  /** 清空视觉 AK 草稿（输入与“改用生图 AK”标记），并刷新提示；调用前应已更新 relayLoadedProfile / state.relay。 */
+  function resetRelayVisionKeyDraft() {
+    relayVisionUseImageKey = false;
+    $('relay-settings-vision-key').value = '';
+    setVisionKeyVisible(false);
+    updateRelayVisionKeyHint();
+  }
+
+  /**
+   * 初始化视觉模型编辑器：当前模型非空时保证在列表里且协议对齐；关闭时保留候选列表。
+   * options.resetOriginal 为 true 时同时把打开时的服务端快照写入 original（读取配置回填时不写，保持“相对当前生效配置是否有改动”的判断）。
+   */
+  function applyVisionModelEditorState(rawChoices, currentModel, protocol, options = {}) {
+    const choices = (Array.isArray(rawChoices) ? rawChoices : [])
+      .map(normalizeVisionModelEntry)
+      .filter(Boolean);
+    if (currentModel) {
+      const existing = choices.find((entry) => entry.model === currentModel);
+      if (existing) existing.protocol = protocol;
+      else choices.unshift({ model: currentModel, protocol });
+    }
+    relayVisionModelEditor.entries = cloneRelayModelEntries(choices);
+    if (options.resetOriginal) relayVisionModelEditor.original = cloneRelayModelEntries(choices);
+    $('relay-settings-vision-model-add').value = '';
+    $('relay-settings-vision-model-add-protocol').value = 'openai-chat';
+    $('relay-settings-vision-protocol').value = protocol;
+    renderRelayModelEditor(relayVisionModelEditor, currentModel);
   }
 
   function applyRelayProfileToForm(profile) {
@@ -10072,10 +10575,10 @@
       : undefined;
     if (profile.model && selected) selected.protocol = protocol;
     else if (profile.model) modelChoices.unshift({ model: profile.model, protocol });
-    relaySettingsModels = cloneRelayModelEntries(modelChoices);
+    relayImageModelEditor.entries = cloneRelayModelEntries(modelChoices);
     $('relay-settings-model-add').value = '';
     $('relay-settings-model-add-protocol').value = 'media';
-    renderRelayModelEditor(profile.model, { syncProtocol: true });
+    renderRelayModelEditor(relayImageModelEditor, profile.model, { syncProtocol: true });
     const version = profile.version === 'flare' ||
       profile.version === 'sunburst' ||
       profile.version === 'standard' ||
@@ -10083,12 +10586,18 @@
       ? profile.version
       : 'auto';
     $('relay-settings-version').value = version;
-    $('relay-settings-vision-model').value = typeof profile.visionModel === 'string' ? profile.visionModel : '';
+    const visionModel = typeof profile.visionModel === 'string' ? profile.visionModel.trim() : '';
+    const profileVisionChoices = (Array.isArray(profile.visionModels) ? profile.visionModels : [])
+      .map(normalizeVisionModelEntry)
+      .filter(Boolean);
+    let visionProtocol = isVisionProtocolValue(profile.visionProtocol) ? profile.visionProtocol : undefined;
+    if (!visionProtocol && visionModel) {
+      const modelEntry = profileVisionChoices.find((entry) => entry.model === visionModel);
+      if (modelEntry) visionProtocol = modelEntry.protocol;
+    }
+    applyVisionModelEditorState(profile.visionModels, visionModel, visionProtocol ?? 'openai-chat');
     $('relay-settings-vision-base-url').value =
       typeof profile.visionBaseUrl === 'string' ? profile.visionBaseUrl : '';
-    $('relay-settings-vision-use-key').checked = Boolean(profile.visionKeyConfigured);
-    $('relay-settings-vision-key').value = '';
-    syncRelayVisionKeyFields();
   }
 
   async function loadSelectedRelayProfile() {
@@ -10110,9 +10619,10 @@
       setRelayLoadedProfile(profile);
       setKeyVisible(false);
       $('relay-settings-key').value = '';
+      resetRelayVisionKeyDraft();
+      activateRelayModelTab('image');
       $('relay-profile-name').value = profile.name;
       updateRelayKeyHintForForm();
-      updateRelayVisionKeyHint();
       setRelayProfileStatus(`当前表单来自配置“${profile.name}”（尚未生效，点击“保存”应用）`);
       renderRelayProfiles(profile.id);
     } catch (error) {
@@ -10143,6 +10653,7 @@
     const model = $('relay-settings-model').value;
     if (!model) {
       showRelaySettingsError('请先添加并选择一个模型');
+      focusRelayImageModel();
       return;
     }
     const existing = relayProfiles.find(
@@ -10160,19 +10671,16 @@
       model,
       protocol: readProtocolSelect('relay-settings-protocol'),
       version: $('relay-settings-version').value,
-      models: cloneRelayModelEntries(relaySettingsModels),
+      models: cloneRelayModelEntries(relayImageModelEditor.entries),
       visionModel: $('relay-settings-vision-model').value.trim(),
+      visionProtocol: readVisionProtocolSelect(),
+      visionModels: cloneRelayModelEntries(relayVisionModelEditor.entries),
       visionBaseUrl: $('relay-settings-vision-base-url').value.trim(),
     };
     const apiKey = $('relay-settings-key').value.trim();
     if (apiKey) payload.apiKey = apiKey;
     else if (relayLoadedProfile?.keyConfigured) payload.apiKeyFromProfileId = relayLoadedProfile.id;
-    const visionKeyPayload = buildRelayVisionKeyPayload();
-    if (!visionKeyPayload) {
-      showRelaySettingsError('请填写独立视觉 Key，或取消勾选“视觉请求使用独立 API Key”');
-      return;
-    }
-    Object.assign(payload, visionKeyPayload);
+    Object.assign(payload, buildRelayVisionKeyPayload());
 
     relayProfilesBusy = true;
     syncRelayProfileButtons();
@@ -10201,11 +10709,8 @@
       nameInput.value = profile.name;
       $('relay-settings-key').value = '';
       setKeyVisible(false);
-      $('relay-settings-vision-use-key').checked = Boolean(profile.visionKeyConfigured);
-      $('relay-settings-vision-key').value = '';
-      syncRelayVisionKeyFields();
+      resetRelayVisionKeyDraft();
       updateRelayKeyHintForForm();
-      updateRelayVisionKeyHint();
       setRelayProfileStatus(`已保存配置“${profile.name}”；尚未应用，点击“保存”生效。`);
       renderRelayProfiles(profile.id);
     } catch (error) {
@@ -10235,11 +10740,8 @@
       const wasLoaded = relayLoadedProfile?.id === profile.id;
       if (wasLoaded) {
         setRelayLoadedProfile(null);
-        $('relay-settings-vision-use-key').checked = Boolean(state.relay?.visionKeyConfigured);
-        $('relay-settings-vision-key').value = '';
-        syncRelayVisionKeyFields();
+        resetRelayVisionKeyDraft();
         updateRelayKeyHintForForm();
-        updateRelayVisionKeyHint();
         setRelayProfileStatus(`已删除配置“${profile.name}”；表单内容保留，留空保存将保持当前生效的 Key。`);
       } else if (relayLoadedProfile) {
         setRelayProfileStatus(
@@ -10278,13 +10780,22 @@
   }
 
   /** 切换 Key 输入框的明文 / 掩码；只影响正在输入的内容，已保存的 Key 仍只显示尾号。 */
-  function setKeyVisible(visible) {
-    const keyInput = $('relay-settings-key');
-    const toggle = $('relay-settings-key-toggle');
+  function setKeyFieldVisible(inputId, toggleId, visible, label) {
+    const keyInput = $(inputId);
+    const toggle = $(toggleId);
+    if (!keyInput || !toggle) return;
     keyInput.type = visible ? 'text' : 'password';
     toggle.textContent = visible ? '隐藏' : '显示';
     toggle.setAttribute('aria-pressed', visible ? 'true' : 'false');
-    toggle.setAttribute('aria-label', visible ? '隐藏 API Key' : '显示 API Key');
+    toggle.setAttribute('aria-label', `${visible ? '隐藏' : '显示'}${label}`);
+  }
+
+  function setKeyVisible(visible) {
+    setKeyFieldVisible('relay-settings-key', 'relay-settings-key-toggle', visible, ' API Key');
+  }
+
+  function setVisionKeyVisible(visible) {
+    setKeyFieldVisible('relay-settings-vision-key', 'relay-settings-vision-key-toggle', visible, '视觉模型 API Key');
   }
 
   function cloneSizeCatalog(value) {
@@ -10391,15 +10902,13 @@
     relayProfilesLoading = true;
     relayProfilesBusy = false;
     relayProfilesRequestSeq += 1;
+    activateRelayModelTab('image');
     $('relay-profile-name').value = '';
     setRelayProfileStatus('');
     setKeyVisible(false);
     keyInput.value = '';
     updateRelayKeyHintForForm();
-    $('relay-settings-vision-use-key').checked = Boolean(relay?.visionKeyConfigured);
-    $('relay-settings-vision-key').value = '';
-    syncRelayVisionKeyFields();
-    updateRelayVisionKeyHint();
+    resetRelayVisionKeyDraft();
     $('relay-settings-base-url').value = relay?.baseUrl ?? '';
     const currentProtocol = isRelayProtocolValue(relay?.protocol) ? relay.protocol : 'media';
     $('relay-settings-protocol').value = currentProtocol;
@@ -10408,13 +10917,15 @@
     if (relay?.model && !modelChoices.some((entry) => entry.model === relay.model)) {
       modelChoices.unshift({ model: relay.model, protocol: currentProtocol });
     }
-    relaySettingsModels = cloneRelayModelEntries(modelChoices);
-    relaySettingsModelsOriginal = cloneRelayModelEntries(modelChoices);
+    relayImageModelEditor.entries = cloneRelayModelEntries(modelChoices);
+    relayImageModelEditor.original = cloneRelayModelEntries(modelChoices);
     $('relay-settings-model-add').value = '';
     $('relay-settings-model-add-protocol').value = 'media';
-    renderRelayModelEditor(relay?.model);
+    renderRelayModelEditor(relayImageModelEditor, relay?.model);
     $('relay-settings-version').value = relay?.versionOverride ? relay.version : 'auto';
-    $('relay-settings-vision-model').value = relay?.visionModel ?? '';
+    const visionProtocol = isVisionProtocolValue(relay?.visionProtocol) ? relay.visionProtocol : 'openai-chat';
+    const visionModel = typeof relay?.visionModel === 'string' ? relay.visionModel : '';
+    applyVisionModelEditorState(relay?.visionModels, visionModel, visionProtocol, { resetOriginal: true });
     $('relay-settings-vision-base-url').value = relay?.visionBaseUrl ?? '';
     initRelaySizeEditor(relay);
     renderRelayProfiles('');
@@ -10466,46 +10977,67 @@
     event.preventDefault();
     void saveCurrentFormAsProfile();
   });
+  for (const tab of relayModelTabs) {
+    tab.tabIndex = tab.classList.contains('active') ? 0 : -1;
+    tab.addEventListener('click', () => activateRelayModelTab(relayModelTabName(tab)));
+    tab.addEventListener('keydown', (event) => {
+      const index = relayModelTabs.indexOf(tab);
+      if (index < 0) return;
+      let nextIndex;
+      if (event.key === 'ArrowRight') nextIndex = (index + 1) % relayModelTabs.length;
+      else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + relayModelTabs.length) % relayModelTabs.length;
+      else if (event.key === 'Home') nextIndex = 0;
+      else if (event.key === 'End') nextIndex = relayModelTabs.length - 1;
+      else return;
+      event.preventDefault();
+      const next = relayModelTabs[nextIndex];
+      activateRelayModelTab(relayModelTabName(next), { focus: true });
+    });
+  }
   $('relay-model-select').addEventListener('change', () => {
     void saveUserModel();
   });
-  $('relay-settings-model').addEventListener('change', () => {
-    syncProtocolSelectToSelectedModel();
-    updateRelayProtocolHint();
-  });
-  $('relay-settings-protocol').addEventListener('change', () => {
-    const protocol = readProtocolSelect('relay-settings-protocol');
-    const model = $('relay-settings-model').value;
-    if (model) {
-      relaySettingsModels = relaySettingsModels.map((entry) =>
-        entry.model === model ? { ...entry, protocol } : entry);
-      renderRelayModelEditor(model);
-    }
-    updateRelayProtocolHint();
-  });
+  for (const spec of Object.values(relayModelEditors)) {
+    $(spec.modelSelectId).addEventListener('change', () => handleEditorModelSelectChange(spec));
+    $(spec.protocolSelectId).addEventListener('change', () => handleEditorProtocolSelectChange(spec));
+    $(spec.addButtonId).addEventListener('click', () => addRelayModelEntry(spec));
+    $(spec.addInputId).addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' || event.isComposing) return;
+      event.preventDefault();
+      addRelayModelEntry(spec);
+    });
+  }
 
   $('relay-settings-key-toggle').addEventListener('click', () => {
     setKeyVisible($('relay-settings-key').type === 'password');
   });
 
-  $('relay-settings-vision-use-key').addEventListener('change', () => {
-    syncRelayVisionKeyFields();
+  $('relay-settings-vision-key-toggle').addEventListener('click', () => {
+    setVisionKeyVisible($('relay-settings-vision-key').type === 'password');
+  });
+
+  $('relay-settings-vision-use-image-key').addEventListener('click', () => {
+    relayVisionUseImageKey = !relayVisionUseImageKey;
+    if (relayVisionUseImageKey) {
+      $('relay-settings-vision-key').value = '';
+      setVisionKeyVisible(false);
+    }
     updateRelayVisionKeyHint();
   });
 
-  $('relay-settings-vision-key').addEventListener('input', updateRelayVisionKeyHint);
-
-  $('relay-settings-model-add-btn').addEventListener('click', addRelaySettingsModel);
-
-  $('relay-settings-model-add').addEventListener('keydown', (event) => {
-    if (event.key !== 'Enter' || event.isComposing) return;
-    event.preventDefault();
-    addRelaySettingsModel();
+  $('relay-settings-vision-key').addEventListener('input', () => {
+    if ($('relay-settings-vision-key').value.trim()) relayVisionUseImageKey = false;
+    updateRelayVisionKeyHint();
   });
 
   $('relay-settings-models-reset').addEventListener('click', async () => {
     if (!window.confirm('把 AI 模型列表恢复为默认列表？其他中转设置保持不变。')) return;
     if (await saveRelaySettings('PUT', { models: [] })) openRelaySettings();
+  });
+
+  $('relay-settings-vision-models-reset').addEventListener('click', async () => {
+    if (!window.confirm('把视觉模型列表恢复为 .env 默认列表？当前视觉模型与其他中转设置保持不变。')) return;
+    if (await saveRelaySettings('PUT', { visionModels: null })) openRelaySettings();
   });
 
   $('relay-settings-size-default-resolution').addEventListener('change', (event) => {
@@ -10529,6 +11061,7 @@
     const model = $('relay-settings-model').value;
     if (!model) {
       showRelaySettingsError('请先添加并选择一个模型');
+      focusRelayImageModel();
       return;
     }
     const protocol = readProtocolSelect('relay-settings-protocol');
@@ -10537,13 +11070,16 @@
       model,
       protocol,
       version: $('relay-settings-version').value,
-      // 留空表示移除视觉模型覆盖（回退 .env）；全站共享，仅管理员可改。
-      visionModel: $('relay-settings-vision-model').value.trim(),
+      // 选择“关闭视觉”时提交 null 显式关闭（压过 .env）；全站共享，仅管理员可改。
+      visionModel: $('relay-settings-vision-model').value.trim() || null,
+      visionProtocol: readVisionProtocolSelect(),
       // 留空表示视觉请求沿用当前中转地址。
       visionBaseUrl: $('relay-settings-vision-base-url').value.trim(),
     };
     // 只有改动过 AI 模型列表才提交 models，避免仅改其他字段时写入多余的覆盖。
-    if (relayModelsChanged()) payload.models = relaySettingsModels;
+    if (relayModelsChanged()) payload.models = cloneRelayModelEntries(relayImageModelEditor.entries);
+    // 视觉列表同理；删空时提交 []，恢复默认列表走单独的 visionModels: null。
+    if (visionModelsChanged()) payload.visionModels = cloneRelayModelEntries(relayVisionModelEditor.entries);
     // 同理：只有改动过尺寸目录才提交 imageSize，读取配置后直接保存不会覆盖全局尺寸。
     if (relaySizeChanged()) {
       payload.imageSize = {
@@ -10555,12 +11091,7 @@
     // Key 留空表示保持原值；若表单来自带 Key 的已保存配置，则用该配置的 Key。
     if (apiKey) payload.apiKey = apiKey;
     else if (relayLoadedProfile?.keyConfigured) payload.apiKeyFromProfileId = relayLoadedProfile.id;
-    const visionKeyPayload = buildRelayVisionKeyPayload();
-    if (!visionKeyPayload) {
-      showRelaySettingsError('请填写独立视觉 Key，或取消勾选“视觉请求使用独立 API Key”');
-      return;
-    }
-    Object.assign(payload, visionKeyPayload);
+    Object.assign(payload, buildRelayVisionKeyPayload());
     if (!(await saveRelaySettings('PUT', payload))) return;
     closeModalEl(relaySettingsModal);
   });
@@ -10757,6 +11288,7 @@
     if (kind === 'vision') return '视觉识别';
     if (kind === 'garment') return '单品图';
     if (kind === 'shot') return '多拍';
+    if (kind === 'sprite') return '精灵图';
     return '试衣';
   }
 

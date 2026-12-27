@@ -128,8 +128,8 @@ export type StoredRunRecord = Omit<RunRecord, 'kind' | 'status'> & {
   status: StoredRunStatus;
 };
 
-/** 一次付费调用的类型：试衣、姿势生成、照片视觉解析、单品图重生成、OOTD 多拍。 */
-export type RunKind = 'tryon' | 'pose' | 'vision' | 'garment' | 'shot';
+/** 一次付费调用的类型：试衣、姿势生成、照片视觉解析、单品图重生成、OOTD 多拍、OOTD 精灵动图。 */
+export type RunKind = 'tryon' | 'pose' | 'vision' | 'garment' | 'shot' | 'sprite';
 
 export interface ProviderRunResult {
   status: RunStatus;
@@ -251,6 +251,34 @@ export interface ShotRunRecord {
   resultFile?: string;
   error?: string;
   estimatedSummary: string;
+}
+
+/** OOTD 某张多拍图的精灵动图一次生成尝试；和试衣记录共用账本。 */
+export interface OotdSpriteRunRecord {
+  kind: 'sprite';
+  runId: string;
+  sourceRunId: string;
+  /** 所属搭配集；旧数据或外部调用可能没有。 */
+  setId?: string;
+  /** 目标多拍图槽位（如 shot-1 / shot-street）。 */
+  slot: string;
+  label: string;
+  provider: 'relay';
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  status: RunStatus;
+  estimatedCostCny: number;
+  /** 中转返回的实际扣费（元）；没有时由 estimatedCostCny 兜底。 */
+  actualCostCny?: number;
+  providerTaskId?: string;
+  resultFile?: string;
+  error?: string;
+  estimatedSummary: string;
+  cols: number;
+  rows: number;
+  width?: number;
+  height?: number;
 }
 
 /** 照片解析 / 单品图重生成一次尝试的记录；和试衣记录共用账本。 */

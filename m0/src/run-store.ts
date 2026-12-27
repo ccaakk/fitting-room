@@ -1,6 +1,13 @@
 import type { Db } from './db.ts';
 import { transaction } from './db.ts';
-import type { PoseRunRecord, RunKind, RunRecord, ShotRunRecord, StoredRunRecord, StoredRunStatus, WardrobeRunRecord } from './types.ts';
+import type { OotdSpriteRunRecord, PoseRunRecord, RunKind, RunRecord, ShotRunRecord, StoredRunRecord, StoredRunStatus, WardrobeRunRecord } from './types.ts';
+
+type SettledRunRecord =
+  | RunRecord
+  | PoseRunRecord
+  | WardrobeRunRecord
+  | ShotRunRecord
+  | OotdSpriteRunRecord;
 
 /** 超过月度额度时抛出；status 映射为 HTTP 403。 */
 export class QuotaExceededError extends Error {
@@ -35,7 +42,7 @@ export interface ReserveRunInput extends RunReservation {
  */
 export interface RunRecorder {
   reserve(input: RunReservation): void;
-  settle(record: RunRecord | PoseRunRecord | WardrobeRunRecord | ShotRunRecord): void;
+  settle(record: SettledRunRecord): void;
 }
 
 /** 当前 UTC 自然月的 ISO 起止；started_at 都是 ISO 字符串，可直接按字典序比较。 */
@@ -109,7 +116,7 @@ export function reserveRun(db: Db, input: ReserveRunInput): void {
 }
 
 /** 结算一次调用：把完整记录写进 summary_json，并把状态/结果文件等列更新到位。 */
-export function settleRun(db: Db, record: RunRecord | PoseRunRecord | WardrobeRunRecord | ShotRunRecord): void {
+export function settleRun(db: Db, record: SettledRunRecord): void {
   db.prepare(
     `UPDATE runs SET status = ?, finished_at = ?, duration_ms = ?, result_file = ?, error = ?,
        estimated_cost_cny = ?, actual_cost_cny = ?, summary_json = ?
@@ -178,7 +185,7 @@ export interface KeysetCursor {
 
 /** runs 表的 kind 列 → 已知调用类型；未知值按试衣处理（兼容旧记录）。 */
 function rowKind(kind: string): RunKind {
-  if (kind === 'pose' || kind === 'vision' || kind === 'garment' || kind === 'shot') return kind;
+  if (kind === 'pose' || kind === 'vision' || kind === 'garment' || kind === 'shot' || kind === 'sprite') return kind;
   return 'tryon';
 }
 
@@ -389,23 +396,39 @@ const SHOT_SOURCE_BATCH_SIZE = 50;
  * 只认 summary_json 里带 sourceRunId 的已结算行；进行中的 reserved 行没有 summary_json，不返回。
  */
 export function listShotRunsBySourceRunIds(db: Db, userId: number, sourceRunIds: string[]): ShotRunRecord[] {
+  return listRunsBySourceRunIds<ShotRunRecord>(db, userId, sourceRunIds, 'shot');
+}
+
+/**
+ * 按源试衣 runId 查某用户的精灵动图（sprite）尝试：含失败与历次重生成，按开始时间升序。
+ * 与多拍查询一样只认已结算行（带 sourceRunId 的 summary_json）。
+ */
+export function listSpriteRunsBySourceRunIds(db: Db, userId: number, sourceRunIds: string[]): OotdSpriteRunRecord[] {
+  return listRunsBySourceRunIds<OotdSpriteRunRecord>(db, userId, sourceRunIds, 'sprite');
+}
+
+function listRunsBySourceRunIds<T>(db: Db, userId: number, sourceRunIds: string[], kind: 'shot' | 'sprite'): T[] {
   const ids = [...new Set(sourceRunIds)];
   if (ids.length === 0) return [];
-  const records: ShotRunRecord[] = [];
+  const records: T[] = [];
   for (let offset = 0; offset < ids.length; offset += SHOT_SOURCE_BATCH_SIZE) {
     const batch = ids.slice(offset, offset + SHOT_SOURCE_BATCH_SIZE);
     const rows = db
       .prepare(
         `SELECT ${RUN_COLUMNS} FROM runs
-         WHERE user_id = ? AND kind = 'shot'
+         WHERE user_id = ? AND kind = ?
            AND summary_json IS NOT NULL AND json_valid(summary_json)
            AND json_extract(summary_json, '$.sourceRunId') IN (${batch.map(() => '?').join(', ')})
          ORDER BY started_at ASC, run_id ASC`,
       )
-      .all(userId, ...batch) as unknown as RunRow[];
-    for (const row of rows) records.push(mapRunRow(row) as unknown as ShotRunRecord);
+      .all(userId, kind, ...batch) as unknown as RunRow[];
+    for (const row of rows) records.push(mapRunRow(row) as unknown as T);
   }
-  return records.sort((a, b) => a.startedAt.localeCompare(b.startedAt) || a.runId.localeCompare(b.runId));
+  return records.sort(
+    (a, b) =>
+      (a as { startedAt: string }).startedAt.localeCompare((b as { startedAt: string }).startedAt) ||
+      (a as { runId: string }).runId.localeCompare((b as { runId: string }).runId),
+  );
 }
 
 /** 绑定到某个用户的记账器：写入 runs 表并在预留时检查月度额度。 */
@@ -414,7 +437,7 @@ export function dbRunRecorder(db: Db, userId: number, monthlyCapCny: number | nu
     reserve(input: RunReservation): void {
       reserveRun(db, { ...input, userId, monthlyCapCny });
     },
-    settle(record: RunRecord | PoseRunRecord | WardrobeRunRecord | ShotRunRecord): void {
+    settle(record: SettledRunRecord): void {
       settleRun(db, record);
     },
   };

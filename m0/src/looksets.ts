@@ -139,13 +139,28 @@ export interface LegacyOotdShot {
   error?: string;
 }
 
+/** 某张多拍图的精灵动图元数据；文件在固定槽位 `<shot slot>-sprite`。 */
+export interface OotdSpriteMeta {
+  /** 生成时的参考图签名（场景图 + 脸部特写）；参考图变化后旧图可据此识别过期。 */
+  inputKey: string;
+  cols: number;
+  rows: number;
+  frameMs: number;
+  width: number;
+  height: number;
+  generatedAt: string;
+  runId: string;
+}
+
 export interface LookSetJob {
   id: string;
-  operation: 'plan' | 'render' | 'shots';
+  operation: 'plan' | 'render' | 'shots' | 'sprite';
   status: LookSetJobStatus;
   startedAt: string;
   finishedAt?: string;
   error?: string;
+  /** 精灵图任务的目标多拍槽位（如 shot-1）；其它任务没有。 */
+  slot?: string;
 }
 
 interface LookSetBase {
@@ -192,6 +207,8 @@ export interface OotdPlanSet extends LookSetBase {
   proposals: OotdPlanShot[];
   analysis?: string;
   shots: OotdShot[];
+  /** 每张多拍图各自生成的精灵动图元数据，按 shot slot 索引；与 shots 对象分开，避免任务更新重建 shot 时丢失。 */
+  shotSprites?: Record<string, OotdSpriteMeta>;
   cardKey?: string;
   /** 多拍出图尺寸；创建时锁定，重试/渲染沿用。旧搭配集没有该字段。 */
   imageSize?: ImageSize;
@@ -205,6 +222,8 @@ export interface LegacyOotdSet extends LookSetBase {
   /** 旧搭配集通常没有；有则用于找回模特的面部细节参考。 */
   personId?: string;
   shots: LegacyOotdShot[];
+  /** 每张多拍图各自生成的精灵动图元数据，按 shot slot 索引。 */
+  shotSprites?: Record<string, OotdSpriteMeta>;
   imageSize?: ImageSize;
 }
 
@@ -230,6 +249,13 @@ const BASE_SLOT_FILES: Readonly<Record<string, string>> = {
   'shot-street': 'shot-street.jpg',
   'shot-cafe': 'shot-cafe.jpg',
   'shot-studio': 'shot-studio.jpg',
+  'shot-1-sprite': 'shot-1-sprite.png',
+  'shot-2-sprite': 'shot-2-sprite.png',
+  'shot-3-sprite': 'shot-3-sprite.png',
+  'shot-4-sprite': 'shot-4-sprite.png',
+  'shot-street-sprite': 'shot-street-sprite.png',
+  'shot-cafe-sprite': 'shot-cafe-sprite.png',
+  'shot-studio-sprite': 'shot-studio-sprite.png',
   card: 'card-v2.png',
   'card-plan': 'card-v3.png',
   'card-anim': 'card-anim.webp',
@@ -280,6 +306,30 @@ export function shotSlotForPlan(index: number): PlanShotSlot {
     throw new Error(`无效的多拍方案序号：${index}`);
   }
   return `shot-${index + 1}` as PlanShotSlot;
+}
+
+export function isShotSlot(slot: string): slot is ShotSlot {
+  return (
+    slot === 'shot-1' ||
+    slot === 'shot-2' ||
+    slot === 'shot-3' ||
+    slot === 'shot-4' ||
+    slot === 'shot-street' ||
+    slot === 'shot-cafe' ||
+    slot === 'shot-studio'
+  );
+}
+
+/** 某张多拍图的精灵图槽位名（如 shot-1 → shot-1-sprite）。 */
+export function shotSpriteSlot(slot: ShotSlot): string {
+  return `${slot}-sprite`;
+}
+
+/** 判断槽位是否是精灵图槽位，并返回它对应的多拍图槽位；不是则返回 undefined。 */
+export function shotSlotOfSpriteSlot(slot: string): ShotSlot | undefined {
+  if (!slot.endsWith('-sprite')) return undefined;
+  const base = slot.slice(0, -'-sprite'.length);
+  return isShotSlot(base) ? base : undefined;
 }
 
 function newLookSetId(): string {
@@ -487,7 +537,7 @@ export class LookSetStore {
             ? { ...look, status: 'failed', error: message }
             : look,
         );
-      } else if (set.job.operation !== 'plan') {
+      } else if (set.job.operation === 'shots') {
         if (isOotdPlanSet(set)) {
           (next as OotdPlanSet).shots = set.shots.map((shot) =>
             shot.status === 'waiting' || shot.status === 'running'

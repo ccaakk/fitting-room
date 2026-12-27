@@ -17,12 +17,14 @@ import {
 } from './auth.ts';
 import {
   isRelayProtocol,
+  isVisionProtocol,
   loadConfig,
   ROOT,
   relayEstimateCostCny,
   resolveRelayVersion,
   resolveVisionApiKey,
   visionEstimateCostCny,
+  visionProtocolOf,
   type AppConfig,
   type RelayConfig,
   type RelayModelOption,
@@ -30,6 +32,7 @@ import {
 import { ensureThumb, parseThumbWidth, THUMB_CACHE_CONTROL } from './thumbs.ts';
 import {
   DEFAULT_IMAGE_SIZE,
+  DEFAULT_IMAGE_SIZE_CATALOG,
   IMAGE_ASPECT_RATIOS,
   IMAGE_RESOLUTIONS,
   imageSizeCatalogOf,
@@ -132,6 +135,7 @@ import {
   listAdminRuns,
   listRuns as listRunsFromDb,
   listShotRunsBySourceRunIds,
+  listSpriteRunsBySourceRunIds,
   monthlySpendCny,
   QuotaExceededError,
   type AdminRunFilter,
@@ -155,6 +159,7 @@ import {
   RelaySettingsError,
   RelaySettingsStore,
   resolveRelayModelChoices,
+  resolveVisionModelChoices,
   SETTINGS_FILE,
   type RelaySettings,
   type RelaySettingsPatch,
@@ -174,13 +179,20 @@ import {
 } from './relay-profiles.ts';
 import { RUNS_DIR } from './ledger.ts';
 import { describeError } from './http.ts';
-import { LookSetJobConflictError, LookSetJobRegistry, markLookSetJobFatal, type LookSetJobRun } from './lookset-jobs.ts';
+import {
+  LookSetJobConflictError,
+  LookSetJobRegistry,
+  markLookSetJobFatal,
+  type LookSetJobRun,
+  type LookSetJobRunItem,
+} from './lookset-jobs.ts';
 import {
   CANDIDATE_LOOK_SLOT,
   CANDIDATE_ONLY_PROPOSAL_ID,
   isLookSetId,
   isOotdPlanSet,
   isPrebuyCandidateId,
+  isShotSlot,
   LookSetStore,
   lookSetSlotFile,
   lookSlotForIndex,
@@ -191,6 +203,8 @@ import {
   OOTD_SCENE_IDS,
   shotSlotForPlan,
   shotSlotForScene,
+  shotSlotOfSpriteSlot,
+  shotSpriteSlot,
   type CandidateGarment,
   type LookSet,
   type LookSetJob,
@@ -201,6 +215,8 @@ import {
   type OotdSceneId,
   type OotdSet,
   type OotdShot,
+  type OotdSpriteMeta,
+  type ShotSlot,
   type PrebuyCandidateInput,
   type PrebuyLook,
   type PrebuyProposal,
@@ -223,8 +239,17 @@ import { composeOotdCard, composeOotdPlanCard } from './ootd-card.ts';
 import { composeOotdAnimation } from './ootd-anim.ts';
 import { generateOotdPlan, type OotdPlanInput, type OotdPlanOutcome } from './ootd-plan.ts';
 import {
+  assertOotdSpriteReady,
+  OOTD_SPRITE_FRAME_MS,
+  ootdSpriteInputKey,
+  runOotdShotSprite,
+  type OotdShotSpriteInput,
+  type OotdShotSpriteOutcome,
+} from './ootd-sprite.ts';
+import {
   assertOotdReady,
   findOotdScene,
+  OOTD_IMAGE_SIZE,
   OOTD_SCENES,
   runOotdShot,
   type OotdIdentityReference,
@@ -287,6 +312,7 @@ import {
 import type {
   AssetMap,
   Category,
+  OotdSpriteRunRecord,
   PoseRunRecord,
   RunRecord,
   ShotRunRecord,
@@ -1341,10 +1367,11 @@ interface ServerDeps {
   countRuns?: (query?: CountRunsOptions) => { total: number; succeeded: number; failed: number };
   /** 按 runId 直查一条记录（取结果图用，不受列表分页限制）；托管模式按用户隔离。 */
   getRun?: (runId: string) => StoredRunRecord | undefined;
-  /** 一套多拍的派生付费记录（方案分析 + 所有多拍尝试）；本地缺省读 runs/<runId>/summary.json，托管按用户查数据库。 */
+  /** 一套多拍的派生付费记录（方案分析 + 所有多拍尝试 + 精灵动图尝试）；本地缺省读 runs/<runId>/summary.json，托管按用户查数据库。 */
   listDerivedRuns?: (query: { sourceRunIds: string[]; planRunIds: string[] }) => {
     shots: ShotRunRecord[];
     plans: WardrobeRunRecord[];
+    sprites?: OotdSpriteRunRecord[];
   };
   /** 删除历史结果（托管按用户+数据库；本地缺省由 handler 删 runs/<runId> 目录）。返回实际删掉的 runId。 */
   deleteRuns?: (scope: HistoryDeleteScope) => string[];
@@ -1395,6 +1422,8 @@ interface ServerDeps {
   looksetJobs?: LookSetJobRegistry;
   /** 测试时注入假多拍生成函数，默认走真实中转调用。 */
   generateOotdShot?: (input: OotdShotInput) => Promise<OotdShotOutcome>;
+  /** 测试时注入假精灵动图生成函数，默认走真实中转调用。 */
+  generateOotdShotSprite?: (input: OotdShotSpriteInput) => Promise<OotdShotSpriteOutcome>;
   /** 测试时注入假 OOTD 拍摄方案生成函数，默认走真实视觉模型调用。 */
   generateOotdPlan?: (input: OotdPlanInput) => Promise<OotdPlanOutcome>;
   /** 测试时注入假候选识别函数，默认走真实视觉模型调用。 */
@@ -1500,6 +1529,8 @@ function relayPayload(deps: ServerDeps): Record<string, unknown> {
   const key = relay.apiKey ?? '';
   const visionKey = relay.visionApiKey ?? '';
   const override = deps.settings?.load() ?? {};
+  const visionProtocol = visionProtocolOf(relay);
+  const envDefaults = deps.settings?.envDefaults?.();
   return {
     model: relay.model,
     version: relay.version,
@@ -1513,6 +1544,9 @@ function relayPayload(deps: ServerDeps): Record<string, unknown> {
     overrideActive: Object.keys(override).length > 0,
     versionOverride: Boolean(override.version),
     visionModel: relay.visionModel ?? '',
+    visionProtocol,
+    visionModels: resolveVisionModelChoices(relay.visionModel ?? '', visionProtocol, override, envDefaults),
+    visionModelsOverride: override.visionModels !== undefined,
     // 只返回已保存的专用 Key 是否存在与尾号，绝不返回明文。
     visionKeyConfigured: Boolean(relay.visionApiKey),
     visionKeyHint: visionKey.length > 8 ? `尾号 ${visionKey.slice(-4)}` : undefined,
@@ -1834,7 +1868,8 @@ function derivedCostsForRuns(deps: ServerDeps, runIds: string[]): Map<string, Oo
     for (const sourceRunId of sourceRunIds) {
       const plans = records.plans.filter((plan) => planOwner.get(plan.runId) === sourceRunId);
       const shots = records.shots.filter((shot) => shot.sourceRunId === sourceRunId);
-      const summary = summarizeOotdDerivedCost({ plans, shots });
+      const sprites = (records.sprites ?? []).filter((sprite) => sprite.sourceRunId === sourceRunId);
+      const summary = summarizeOotdDerivedCost({ plans, shots, sprites });
       if (summary) result.set(sourceRunId, summary);
     }
   } catch {
@@ -3133,13 +3168,30 @@ function lookSetPayload(set: LookSet, store: LookSetStore, deps: ServerDeps): Re
     ...(set.job ? { job: set.job } : {}),
   };
   if (set.kind === 'ootd') {
-    const shots = set.shots.map((shot) => ({
-      ...shot,
-      ...ootdShotLabel(set, shot),
-      ...(shot.status === 'succeeded' && store.hasSlot(set.id, shot.slot)
+    const shots = set.shots.map((shot) => {
+      const imageUrl = shot.status === 'succeeded' && store.hasSlot(set.id, shot.slot)
         ? { url: `/media/lookset/${set.id}/${shot.slot}` }
-        : {}),
-    }));
+        : {};
+      const spriteMeta = shot.status === 'succeeded' && store.hasSlot(set.id, shot.slot)
+        ? set.shotSprites?.[shot.slot]
+        : undefined;
+      const spriteSlot = shotSpriteSlot(shot.slot);
+      const spriteUrl = spriteMeta && store.hasSlot(set.id, spriteSlot)
+        ? {
+            spriteUrl: `/media/lookset/${set.id}/${spriteSlot}`,
+            spriteDownloadUrl: `/media/lookset/${set.id}/${spriteSlot}?download=1`,
+            sprite: {
+              cols: spriteMeta.cols,
+              rows: spriteMeta.rows,
+              frameMs: spriteMeta.frameMs,
+              width: spriteMeta.width,
+              height: spriteMeta.height,
+              generatedAt: spriteMeta.generatedAt,
+            },
+          }
+        : {};
+      return { ...shot, ...ootdShotLabel(set, shot), ...imageUrl, ...spriteUrl };
+    });
     const complete =
       shots.length > 0 &&
       shots.every((shot) => shot.status === 'succeeded' && store.hasSlot(set.id, shot.slot));
@@ -3162,6 +3214,7 @@ function lookSetPayload(set: LookSet, store: LookSetStore, deps: ServerDeps): Re
       costs: {
         shotCny: relayEstimateCostCny(deps.config.relay),
         planCny: deps.config.relay.visionModel ? visionEstimateCostCny(deps.config.relay) : 0,
+        spriteCny: relayEstimateCostCny(deps.config.relay),
       },
       ...(complete
         ? {
@@ -3265,10 +3318,18 @@ function persistOotdJob(store: LookSetStore, setId: string, job: LookSetJobRun):
     if (current.kind !== 'ootd') return current;
     const byKey = new Map(job.items.map((item) => [item.key, item]));
     const jobRecord = jobRecordOf(job);
+    // 多拍图换了新的 runId（重新生成）时，旧的精灵动图不能再对应这张图，删掉其元数据。
+    const nextSprites = { ...(current.shotSprites ?? {}) };
+    const dropStaleSprite = (slot: string, previousRunId: string | undefined, item: LookSetJobRunItem): void => {
+      if (!nextSprites[slot]) return;
+      if (item.runId !== previousRunId) delete nextSprites[slot];
+    };
+    const spritesField = Object.keys(nextSprites).length > 0 ? { shotSprites: nextSprites } : { shotSprites: undefined };
     if (isOotdPlanSet(current)) {
       const shots: OotdShot[] = current.shots.map((shot) => {
         const item = byKey.get(shot.planId);
         if (!item) return shot;
+        dropStaleSprite(shot.slot, shot.runId, item);
         return {
           planId: shot.planId,
           slot: shot.slot,
@@ -3277,11 +3338,12 @@ function persistOotdJob(store: LookSetStore, setId: string, job: LookSetJobRun):
           ...(item.error ? { error: item.error } : {}),
         };
       });
-      return { ...current, shots, job: jobRecord };
+      return { ...current, shots, ...spritesField, job: jobRecord };
     }
     const shots = current.shots.map((shot) => {
       const item = byKey.get(shot.sceneId);
       if (!item) return shot;
+      dropStaleSprite(shot.slot, shot.runId, item);
       return {
         sceneId: shot.sceneId,
         slot: shot.slot,
@@ -3290,7 +3352,19 @@ function persistOotdJob(store: LookSetStore, setId: string, job: LookSetJobRun):
         ...(item.error ? { error: item.error } : {}),
       };
     });
-    return { ...current, shots, job: jobRecord };
+    return { ...current, shots, ...spritesField, job: jobRecord };
+  });
+}
+
+/** 只更新 sprite 任务的 job（含目标 shot slot），绝不改动 shots 或已有精灵图。 */
+function persistOotdSpriteJob(store: LookSetStore, setId: string, job: LookSetJobRun): void {
+  store.update(setId, (current) => {
+    if (current.kind !== 'ootd') return current;
+    const targetSlot = job.items[0]?.key;
+    return {
+      ...current,
+      job: { ...jobRecordOf(job), ...(targetSlot ? { slot: targetSlot } : {}) },
+    };
   });
 }
 
@@ -3355,6 +3429,17 @@ async function resolveOotdIdentityReference(
   }
 }
 
+/**
+ * 一套多拍的实际出图尺寸：旧搭配集保留创建时锁定的合法尺寸（即使管理员后来停用了该尺寸）；
+ * 新建搭配集固定 2K · 2:3，缺尺寸的旧搭配集也回退到该固定值，均不受尺寸目录影响。
+ */
+function ootdSetImageSize(set: OotdSet): ImageSize {
+  if (set.imageSize && isImageSizeInCatalog(set.imageSize, DEFAULT_IMAGE_SIZE_CATALOG)) {
+    return set.imageSize;
+  }
+  return OOTD_IMAGE_SIZE;
+}
+
 function startOotdJob(
   deps: ServerDeps,
   store: LookSetStore,
@@ -3362,8 +3447,7 @@ function startOotdJob(
   targets: OotdJobTarget[],
   identity?: OotdIdentityReference,
 ): LookSetJobRun {
-  // 优先用 set 创建时锁定的尺寸；管理员后来把该尺寸从可选目录移除时回退当前默认。
-  const imageSize = resolveImageSize(set.imageSize, imageSizeCatalogOf(deps.config.relay));
+  const imageSize = ootdSetImageSize(set);
   try {
     return looksetJobsOf(deps).start(
       ownerKeyOf(deps),
@@ -3402,6 +3486,67 @@ function startOotdJob(
       },
       // 选中的几张同时请求生图，总耗时接近最慢的一张。
       { onUpdate: (job) => persistOotdJob(store, set.id, job), concurrency: targets.length },
+    );
+  } catch (error) {
+    if (error instanceof LookSetJobConflictError) throw new WebError(error.message, 409);
+    throw error;
+  }
+}
+
+/** 为某一张多拍图启动精灵动图任务：1 次付费生图，成功后原子替换该槽位文件并写元数据。 */
+function startOotdShotSpriteJob(
+  deps: ServerDeps,
+  store: LookSetStore,
+  set: OotdSet,
+  slot: ShotSlot,
+  slotLabel: string,
+  shotBytes: Buffer,
+  identity?: OotdIdentityReference,
+): LookSetJobRun {
+  try {
+    return looksetJobsOf(deps).start(
+      ownerKeyOf(deps),
+      set.id,
+      'sprite',
+      [slot],
+      async () => {
+        const generate = deps.generateOotdShotSprite ?? runOotdShotSprite;
+        const outcome = await generate({
+          sourceRunId: set.sourceRunId,
+          setId: set.id,
+          slot,
+          slotLabel,
+          shot: { bytes: shotBytes, mime: 'image/jpeg' },
+          ...(identity ? { identity } : {}),
+          config: deps.config,
+          ...(deps.runsDir ? { runsDir: deps.runsDir } : {}),
+          ...(deps.recorder ? { recorder: deps.recorder } : {}),
+        });
+        if (outcome.record.status !== 'succeeded' || !outcome.png) {
+          throw new Error(outcome.record.error || '精灵动图生成失败');
+        }
+        const spriteSlot = shotSpriteSlot(slot);
+        const spritePath = store.slotPath(set.id, spriteSlot);
+        const tempPath = `${spritePath}.tmp-${Math.random().toString(36).slice(2, 8)}`;
+        writeFileSync(tempPath, outcome.png);
+        renameSync(tempPath, spritePath);
+        const meta: OotdSpriteMeta = {
+          inputKey: ootdSpriteInputKey(shotBytes, identity),
+          cols: outcome.record.cols,
+          rows: outcome.record.rows,
+          frameMs: OOTD_SPRITE_FRAME_MS,
+          width: outcome.width ?? outcome.record.width ?? 0,
+          height: outcome.height ?? outcome.record.height ?? 0,
+          generatedAt: outcome.record.finishedAt,
+          runId: outcome.record.runId,
+        };
+        store.update(set.id, (current) => {
+          if (current.kind !== 'ootd') return current;
+          return { ...current, shotSprites: { ...(current.shotSprites ?? {}), [slot]: meta } };
+        });
+        return { runId: outcome.record.runId };
+      },
+      { onUpdate: (job) => persistOotdSpriteJob(store, set.id, job), concurrency: 1 },
     );
   } catch (error) {
     if (error instanceof LookSetJobConflictError) throw new WebError(error.message, 409);
@@ -3488,31 +3633,13 @@ async function handleOotdCreate(req: IncomingMessage, res: ServerResponse, deps:
     return;
   }
 
-  // 当前结果入口会带用户刚选的尺寸；历史入口不带，则继承源试衣记录的尺寸，再否则用配置默认。
-  const sizeCatalog = imageSizeCatalogOf(deps.config.relay);
-  let requestedSize: ImageSize | undefined;
-  if (body.imageSize !== undefined && body.imageSize !== null) {
-    try {
-      requestedSize = parseImageSize(body.imageSize);
-    } catch (error) {
-      if (error instanceof ImageSizeError) throw new WebError(error.message, 400);
-      throw error;
-    }
-    if (!isImageSizeInCatalog(requestedSize, sizeCatalog)) {
-      throw new WebError('所选出图尺寸已不在可选范围内，请重新选择', 400);
-    }
-  }
-  const inheritedSize = record.imageSize && isImageSizeInCatalog(record.imageSize, sizeCatalog)
-    ? record.imageSize
-    : undefined;
-  const imageSize = requestedSize ?? inheritedSize ?? sizeCatalog.default;
-
+  // 一套多拍暂时固定 2K · 2:3：忽略请求里的 imageSize、不继承源试衣尺寸、也不读取尺寸目录。
   const set = store.createOotd({
     sourceRunId,
     sourceImage: readFileSync(resultFile),
     ...(record.personName ? { personName: record.personName } : {}),
     ...(record.personId ? { personId: record.personId } : {}),
-    imageSize,
+    imageSize: OOTD_IMAGE_SIZE,
   });
   sendJson(res, 200, {
     set: lookSetPayload(store.get(set.id) ?? set, store, deps),
@@ -3638,6 +3765,42 @@ async function handleLookSetRender(
     });
     throw error;
   }
+  sendJson(res, 200, {
+    set: lookSetPayload(store.get(set.id) ?? set, store, deps),
+    budget: budgetOf(deps),
+  });
+}
+
+/** 某张已成功的多拍图按需生成精灵动图：1 次付费生图；同 set 同时只能有一个任务。 */
+async function handleOotdShotSprite(
+  res: ServerResponse,
+  setId: string,
+  slotRaw: string,
+  deps: ServerDeps,
+): Promise<void> {
+  const store = lookSetsOf(deps);
+  const set = isLookSetId(setId) ? store.get(setId) : undefined;
+  if (!set || set.kind !== 'ootd') throw new WebError('搭配集不存在', 404);
+  if (!isShotSlot(slotRaw)) throw new WebError('多拍图不存在', 404);
+  const slot = slotRaw;
+  const shot = set.shots.find((item) => item.slot === slot);
+  if (!shot) throw new WebError('多拍图不存在', 404);
+  if (shot.status !== 'succeeded' || !store.hasSlot(set.id, shot.slot)) {
+    throw new WebError('请先完成这张多拍图', 409);
+  }
+  if (looksetJobsOf(deps).isActive(ownerKeyOf(deps), set.id)) {
+    throw new WebError('这个搭配集正在处理，等它完成后再试', 409);
+  }
+  assertOotdSpriteReady(deps.config);
+  assertLookSetQuota(deps, 1);
+  const shotBytes = readFileSync(store.slotPath(set.id, shot.slot));
+  const shotLabel = ootdShotLabel(set, shot).title;
+  const identity = await resolveOotdIdentityReference(deps, set);
+  // 解析面部细节是异步的：启动前再确认一次没有别的请求抢先启动任务。
+  if (looksetJobsOf(deps).isActive(ownerKeyOf(deps), set.id)) {
+    throw new WebError('这个搭配集正在处理，等它完成后再试', 409);
+  }
+  startOotdShotSpriteJob(deps, store, set, slot, shotLabel, shotBytes, identity);
   sendJson(res, 200, {
     set: lookSetPayload(store.get(set.id) ?? set, store, deps),
     budget: budgetOf(deps),
@@ -3822,6 +3985,32 @@ async function serveOotdAnimation(
   sendFile(res, animPath, {
     noStore: true,
     ...(download ? { downloadFilename: `ootd-${set.id}.webp` } : {}),
+  });
+}
+
+/** 某张多拍图的精灵动图：已生成并登记元数据才提供；原图分辨率直出，不做缩略。 */
+async function serveOotdShotSprite(
+  res: ServerResponse,
+  store: LookSetStore,
+  set: LookSet,
+  baseSlot: ShotSlot,
+  url: URL,
+): Promise<void> {
+  if (set.kind !== 'ootd') {
+    sendText(res, 404, '没有这个图片');
+    return;
+  }
+  const spriteSlot = shotSpriteSlot(baseSlot);
+  const meta = set.shotSprites?.[baseSlot];
+  const spritePath = store.slotPath(set.id, spriteSlot);
+  if (!meta || !existsSync(spritePath)) {
+    sendText(res, 404, '没有这个图片');
+    return;
+  }
+  const download = url.searchParams.get('download') === '1';
+  sendFile(res, spritePath, {
+    noStore: true,
+    ...(download ? { downloadFilename: `ootd-${set.id}-${spriteSlot}.png` } : {}),
   });
 }
 
@@ -4602,6 +4791,11 @@ async function serveLookSetMedia(
     sendText(res, 404, '没有这个图片');
     return;
   }
+  const spriteBase = shotSlotOfSpriteSlot(slot);
+  if (spriteBase) {
+    await serveOotdShotSprite(res, store, set, spriteBase, url);
+    return;
+  }
   if (slot === 'card') {
     await serveOotdCard(res, store, set, url);
     return;
@@ -5050,6 +5244,34 @@ function parseProtocolPatch(raw: unknown): RelaySettingsPatch['protocol'] {
   throw new WebError('protocol 只允许 media、gemini、openai-images、openai-images-sync 或 auto');
 }
 
+function parseVisionProtocolPatch(raw: unknown): RelaySettingsPatch['visionProtocol'] {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') throw new WebError('visionProtocol 必须是 openai-chat、gemini 或 auto');
+  const value = raw.trim();
+  if (value === '' || value === 'auto') return '';
+  if (isVisionProtocol(value)) return value;
+  throw new WebError('visionProtocol 只允许 openai-chat、gemini 或 auto');
+}
+
+function parseVisionModelsPatch(raw: unknown): RelaySettingsPatch['visionModels'] {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (!Array.isArray(raw)) throw new WebError('visionModels 必须是数组或 null');
+  for (const item of raw) {
+    if (typeof item === 'string') continue;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new WebError('visionModels 每项必须是模型名或 { model, protocol } 对象');
+    }
+    const entry = item as Record<string, unknown>;
+    if (typeof entry.model !== 'string') throw new WebError('visionModels 每项的 model 必须是文本');
+    if (entry.protocol !== undefined && typeof entry.protocol !== 'string') {
+      throw new WebError('visionModels 每项的 protocol 必须是 openai-chat 或 gemini');
+    }
+  }
+  // 规范化（空项、空白、超长、超条数、协议值）在 store.update 里统一做，失败抛 RelaySettingsError。
+  return raw as NonNullable<RelaySettingsPatch['visionModels']>;
+}
+
 const RELAY_PROFILES_PATH = '/api/settings/relay/profiles';
 
 function readRelayApiKeyInput(root: Record<string, unknown>): string | undefined {
@@ -5293,9 +5515,14 @@ async function handleRelaySettingsSave(req: IncomingMessage, res: ServerResponse
   const protocol = parseProtocolPatch(root.protocol);
   if (protocol !== undefined) patch.protocol = protocol;
   if (root.visionModel !== undefined) {
-    if (typeof root.visionModel !== 'string') throw new WebError('visionModel 必须是文本');
-    patch.visionModel = root.visionModel;
+    if (root.visionModel === null) patch.visionModel = null;
+    else if (typeof root.visionModel !== 'string') throw new WebError('visionModel 必须是文本或 null');
+    else patch.visionModel = root.visionModel;
   }
+  const visionProtocol = parseVisionProtocolPatch(root.visionProtocol);
+  if (visionProtocol !== undefined) patch.visionProtocol = visionProtocol;
+  const visionModels = parseVisionModelsPatch(root.visionModels);
+  if (visionModels !== undefined) patch.visionModels = visionModels;
   if (root.visionBaseUrl !== undefined) {
     if (typeof root.visionBaseUrl !== 'string') throw new WebError('visionBaseUrl 必须是文本');
     patch.visionBaseUrl = root.visionBaseUrl;
@@ -5524,6 +5751,7 @@ function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
     getRun: (runId) => getRunById(hosted.db, user.id, runId),
     listDerivedRuns: (query) => ({
       shots: listShotRunsBySourceRunIds(hosted.db, user.id, query.sourceRunIds),
+      sprites: listSpriteRunsBySourceRunIds(hosted.db, user.id, query.sourceRunIds),
       // vision 行的 summary 就是 WardrobeRunRecord，mapRunRow 已展开；类型上补一次断言。
       plans: query.planRunIds
         .map((runId) => getRunById(hosted.db, user.id, runId))
@@ -5751,8 +5979,16 @@ function parseAdminRunsFilter(url: URL): AdminRunFilter {
     throw new WebError(`搜索关键词不能超过 ${ADMIN_RUNS_QUERY_MAX_LENGTH} 个字符`);
   }
   const kindRaw = (params.get('kind') ?? '').trim();
-  if (kindRaw && kindRaw !== 'tryon' && kindRaw !== 'pose' && kindRaw !== 'vision' && kindRaw !== 'garment' && kindRaw !== 'shot') {
-    throw new WebError('kind 只允许 tryon、pose、vision、garment 或 shot');
+  if (
+    kindRaw &&
+    kindRaw !== 'tryon' &&
+    kindRaw !== 'pose' &&
+    kindRaw !== 'vision' &&
+    kindRaw !== 'garment' &&
+    kindRaw !== 'shot' &&
+    kindRaw !== 'sprite'
+  ) {
+    throw new WebError('kind 只允许 tryon、pose、vision、garment、shot 或 sprite');
   }
   const statusRaw = (params.get('status') ?? '').trim();
   if (statusRaw && statusRaw !== 'succeeded' && statusRaw !== 'failed' && statusRaw !== 'reserved') {
@@ -6198,6 +6434,16 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
     const renderMatch = /^\/api\/looksets\/([^/]+)\/render$/.exec(path);
     if (renderMatch && req.method === 'POST') {
       await handleLookSetRender(req, res, decodeURIComponent(renderMatch[1]!), deps);
+      return;
+    }
+    const shotSpriteMatch = /^\/api\/looksets\/([^/]+)\/shots\/([^/]+)\/sprite$/.exec(path);
+    if (shotSpriteMatch && req.method === 'POST') {
+      await handleOotdShotSprite(
+        res,
+        decodeURIComponent(shotSpriteMatch[1]!),
+        decodeURIComponent(shotSpriteMatch[2]!),
+        deps,
+      );
       return;
     }
     const getMatch = /^\/api\/looksets\/([^/]+)$/.exec(path);

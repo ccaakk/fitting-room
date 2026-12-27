@@ -3,10 +3,13 @@ import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import {
   isRelayProtocol,
+  isVisionProtocol,
   ROOT,
   type RelayModelOption,
   type RelayProtocol,
   type RelayVersion,
+  type VisionModelOption,
+  type VisionProtocol,
 } from './config.ts';
 import { transaction, type Db } from './db.ts';
 import {
@@ -14,6 +17,8 @@ import {
   normalizeRelayBaseUrl,
   normalizeRelayModel,
   normalizeRelayModelOptions,
+  normalizeVisionModelOptions,
+  RELAY_MODELS_MAX_COUNT,
   resolveRelayModelChoices,
   RelaySettingsError,
   writeJsonAtomic,
@@ -25,7 +30,7 @@ export const RELAY_PROFILES_KEY = 'relay_profiles';
 export const RELAY_PROFILE_NAME_MAX_LENGTH = 40;
 export const RELAY_PROFILES_MAX_COUNT = 20;
 
-/** 表单级快照：空 baseUrl / visionBaseUrl / visionModel 表示保存后回退，缺省 version 表示自动。 */
+/** 表单级快照：空 baseUrl / visionBaseUrl 表示保存后回退，缺省 version 表示自动；visionModel 空串表示该配置关闭视觉。 */
 export interface RelayProfileInput {
   name: string;
   baseUrl: string;
@@ -34,6 +39,8 @@ export interface RelayProfileInput {
   version?: RelayVersion;
   models: RelayModelOption[];
   visionModel: string;
+  visionProtocol: VisionProtocol;
+  visionModels: VisionModelOption[];
   visionBaseUrl: string;
 }
 
@@ -56,6 +63,8 @@ export interface RelayProfilePayload {
   version: RelayVersion | 'auto';
   models: RelayModelOption[];
   visionModel: string;
+  visionProtocol: VisionProtocol;
+  visionModels: VisionModelOption[];
   visionBaseUrl: string;
   keyConfigured: boolean;
   keyHint?: string;
@@ -145,6 +154,30 @@ export function parseRelayProfileInput(root: unknown): RelayProfileInput {
     if (raw.visionModel.trim()) visionModel = normalizeRelayModel(raw.visionModel);
   }
 
+  let visionProtocol: VisionProtocol = 'openai-chat';
+  if (raw.visionProtocol !== undefined && raw.visionProtocol !== '') {
+    if (!isVisionProtocol(raw.visionProtocol)) {
+      throw new RelaySettingsError('visionProtocol 只允许 openai-chat 或 gemini');
+    }
+    visionProtocol = raw.visionProtocol;
+  }
+
+  let visionModels: VisionModelOption[];
+  if (raw.visionModels !== undefined) {
+    visionModels = normalizeVisionModelOptions(raw.visionModels);
+  } else {
+    visionModels = visionModel ? [{ model: visionModel, protocol: visionProtocol }] : [];
+  }
+  // 配置里保存完整的视觉候选列表：当前模型必须出现且协议与下拉一致；关闭视觉时保留候选列表。
+  if (visionModel) {
+    const existing = visionModels.find((entry) => entry.model === visionModel);
+    if (existing) existing.protocol = visionProtocol;
+    else visionModels.unshift({ model: visionModel, protocol: visionProtocol });
+    if (visionModels.length > RELAY_MODELS_MAX_COUNT) {
+      throw new RelaySettingsError(`视觉模型列表最多 ${RELAY_MODELS_MAX_COUNT} 个模型`);
+    }
+  }
+
   let visionBaseUrl = '';
   if (raw.visionBaseUrl !== undefined) {
     if (typeof raw.visionBaseUrl !== 'string') throw new RelaySettingsError('视觉模型地址必须是文本');
@@ -158,6 +191,8 @@ export function parseRelayProfileInput(root: unknown): RelayProfileInput {
     protocol,
     models: normalizedModels.map((entry) => ({ ...entry })),
     visionModel,
+    visionProtocol,
+    visionModels: visionModels.map((entry) => ({ ...entry })),
     visionBaseUrl,
   };
   if (version) input.version = version;
@@ -172,6 +207,7 @@ function cloneProfile(record: RelayProfileRecord): RelayProfileRecord {
   const copy: RelayProfileRecord = {
     ...record,
     models: record.models.map((entry) => ({ ...entry })),
+    visionModels: record.visionModels.map((entry) => ({ ...entry })),
   };
   if (record.apiKey === undefined) delete copy.apiKey;
   if (record.visionApiKey === undefined) delete copy.visionApiKey;
@@ -186,6 +222,8 @@ function cloneProfileInput(input: RelayProfileInput): RelayProfileInput {
     protocol: input.protocol,
     models: input.models.map((entry) => ({ ...entry })),
     visionModel: input.visionModel,
+    visionProtocol: input.visionProtocol,
+    visionModels: input.visionModels.map((entry) => ({ ...entry })),
     visionBaseUrl: input.visionBaseUrl,
   };
   if (input.version) copy.version = input.version;
@@ -277,6 +315,8 @@ export function relayProfilePayload(record: RelayProfileRecord): RelayProfilePay
     version: record.version ?? 'auto',
     models: record.models.map((entry) => ({ ...entry })),
     visionModel: record.visionModel,
+    visionProtocol: record.visionProtocol,
+    visionModels: record.visionModels.map((entry) => ({ ...entry })),
     visionBaseUrl: record.visionBaseUrl,
     keyConfigured: Boolean(record.apiKey),
     visionKeyConfigured: Boolean(record.visionApiKey),

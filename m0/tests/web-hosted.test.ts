@@ -9,12 +9,13 @@ import sharp from 'sharp';
 import { LoginLimiter } from '../src/auth.ts';
 import { ROOT, type AppConfig } from '../src/config.ts';
 import { openDb } from '../src/db.ts';
-import { getRunById, monthlySpendCny, reserveRun, settleRun } from '../src/run-store.ts';
+import { getRunById, listSpriteRunsBySourceRunIds, monthlySpendCny, reserveRun, settleRun } from '../src/run-store.ts';
 import { readHostedEnv } from '../src/server.ts';
-import type { AssetMap, PoseRunRecord, RunRecord, ShotRunRecord, WardrobeRunRecord } from '../src/types.ts';
+import type { AssetMap, OotdSpriteRunRecord, PoseRunRecord, RunRecord, ShotRunRecord, WardrobeRunRecord } from '../src/types.ts';
 import type { VisionStreamEvent } from '../src/wardrobe-vision-stream.ts';
 import type { OotdShotInput } from '../src/ootd.ts';
 import type { OotdPlanInput } from '../src/ootd-plan.ts';
+import type { OotdShotSpriteInput } from '../src/ootd-sprite.ts';
 import type { OotdPlanShot } from '../src/looksets.ts';
 import { createUserWithPassword, getUserByUsername } from '../src/users.ts';
 import { createUserWardrobeStore } from '../src/user-data.ts';
@@ -439,6 +440,31 @@ test('admin relay settings are shared with all users, persisted across restarts 
     assert.equal(aliceProtocol.json.relay.model, 'gpt-image-1');
     assert.equal('protocol' in aliceProtocol.json.relay, false);
 
+    // 管理员配置视觉模型协议与候选列表（当前模型协议对齐）；普通用户仍看不到视觉协议与列表。
+    assert.equal(adminBoot.json.relay.visionProtocol, 'openai-chat');
+    assert.deepEqual(adminBoot.json.relay.visionModels, []);
+    assert.equal(adminBoot.json.relay.visionModelsOverride, false);
+    const visionSwitched = await call(ctx.port, 'PUT', '/api/settings/relay', {
+      cookie: adminCookie,
+      body: {
+        visionProtocol: 'gemini',
+        visionModels: [{ model: 'vision-a', protocol: 'openai-chat' }, { model: 'vision-shared', protocol: 'gemini' }],
+      },
+    });
+    assert.equal(visionSwitched.status, 200, JSON.stringify(visionSwitched.json));
+    assert.equal(visionSwitched.json.relay.visionProtocol, 'gemini');
+    assert.deepEqual(visionSwitched.json.relay.visionModels, [
+      { model: 'vision-a', protocol: 'openai-chat' },
+      { model: 'vision-shared', protocol: 'gemini' },
+    ]);
+    assert.equal(visionSwitched.json.relay.visionModelsOverride, true);
+    assert.equal(visionSwitched.json.relay.visionModel, 'vision-shared');
+    const aliceVision = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
+    assert.equal('visionProtocol' in aliceVision.json.relay, false);
+    assert.equal('visionModels' in aliceVision.json.relay, false);
+    assert.equal('visionModelsOverride' in aliceVision.json.relay, false);
+    assert.equal(JSON.stringify(aliceVision.json).includes('vision-a'), false);
+
     // 非法模型列表/协议返回 400，且不改变已有设置。
     const beforeInvalid = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: adminCookie });
     const tooMany = Array.from({ length: 21 }, (_, index) => `model-${index + 1}`);
@@ -457,6 +483,17 @@ test('admin relay settings are shared with all users, persisted across restarts 
       { visionBaseUrl: 'ftp://vision.example' },
       { visionBaseUrl: 42 },
       { visionModel: 42 },
+      { visionProtocol: 'media' },
+      { visionProtocol: 42 },
+      { visionModels: 'vision-a' },
+      { visionModels: [42] },
+      { visionModels: [{ model: 'vision-a', protocol: 'turbo' }] },
+      { visionModels: Array.from({ length: 21 }, (_, index) => `vision-${index + 1}`) },
+      // 20 条候选 + 当前视觉模型不在列表 → 补入后 21 条，保存应 400。
+      {
+        visionModel: 'vision-extra',
+        visionModels: Array.from({ length: 20 }, (_, index) => `vision-list-${index + 1}`),
+      },
     ]) {
       const bad = await call(ctx.port, 'PUT', '/api/settings/relay', { cookie: adminCookie, body });
       assert.equal(bad.status, 400, JSON.stringify(body));
@@ -466,6 +503,11 @@ test('admin relay settings are shared with all users, persisted across restarts 
     assert.equal(afterInvalid.json.relay.model, 'gpt-image-1');
     assert.equal(afterInvalid.json.relay.protocol, 'gemini');
     assert.equal(afterInvalid.json.relay.visionBaseUrl, 'https://vision-shared.example');
+    assert.equal(afterInvalid.json.relay.visionProtocol, 'gemini');
+    assert.deepEqual(afterInvalid.json.relay.visionModels, [
+      { model: 'vision-a', protocol: 'openai-chat' },
+      { model: 'vision-shared', protocol: 'gemini' },
+    ]);
 
     // 重启后设置与自定义模型列表仍在（持久化在 SQLite）。
     await ctx.stop();
@@ -481,6 +523,12 @@ test('admin relay settings are shared with all users, persisted across restarts 
     assert.equal(adminBoot2.json.relay.keyHint, '尾号 7654');
     assert.equal(adminBoot2.json.relay.overrideActive, true);
     assert.equal(adminBoot2.json.relay.protocol, 'gemini');
+    assert.equal(adminBoot2.json.relay.visionProtocol, 'gemini');
+    assert.deepEqual(adminBoot2.json.relay.visionModels, [
+      { model: 'vision-a', protocol: 'openai-chat' },
+      { model: 'vision-shared', protocol: 'gemini' },
+    ]);
+    assert.equal(adminBoot2.json.relay.visionModelsOverride, true);
     assert.deepEqual(adminBoot2.json.relay.models, [
       { model: 'tt-image-3', protocol: 'media' },
       { model: 'gpt-image-1', protocol: 'gemini' },
@@ -521,6 +569,34 @@ test('admin relay settings are shared with all users, persisted across restarts 
     assert.equal(clearedVision.status, 200, JSON.stringify(clearedVision.json));
     assert.equal(clearedVision.json.relay.visionModel, '');
     assert.equal(clearedVision.json.relay.visionBaseUrl, '');
+    assert.equal(clearedVision.json.relay.visionProtocol, 'gemini');
+    assert.deepEqual(clearedVision.json.relay.visionModels, [
+      { model: 'vision-a', protocol: 'openai-chat' },
+      { model: 'vision-shared', protocol: 'gemini' },
+    ]);
+
+    // 关闭视觉提交 null：接口返回空模型且保留候选/协议，运行配置里不再有 visionModel。
+    const visionOff = await call(restarted.port, 'PUT', '/api/settings/relay', {
+      cookie: adminCookie2,
+      body: { visionModel: null },
+    });
+    assert.equal(visionOff.status, 200, JSON.stringify(visionOff.json));
+    assert.equal(visionOff.json.relay.visionModel, '');
+    assert.equal(visionOff.json.relay.visionConfigured, false);
+    assert.equal(visionOff.json.relay.visionProtocol, 'gemini');
+    assert.deepEqual(visionOff.json.relay.visionModels, [
+      { model: 'vision-a', protocol: 'openai-chat' },
+      { model: 'vision-shared', protocol: 'gemini' },
+    ]);
+    // 关闭视觉后候选列表不补当前模型，20 条以内照常保存；null 恢复默认列表。
+    const visionListReset = await call(restarted.port, 'PUT', '/api/settings/relay', {
+      cookie: adminCookie2,
+      body: { visionModels: null },
+    });
+    assert.equal(visionListReset.status, 200, JSON.stringify(visionListReset.json));
+    assert.equal(visionListReset.json.relay.visionModelsOverride, false);
+    assert.deepEqual(visionListReset.json.relay.visionModels, []);
+    assert.equal(visionListReset.json.relay.visionModel, '');
 
     // 恢复 .env 默认值。
     const reset = await call(restarted.port, 'DELETE', '/api/settings/relay', { cookie: adminCookie2 });
@@ -531,6 +607,9 @@ test('admin relay settings are shared with all users, persisted across restarts 
     assert.equal(reset.json.relay.keyConfigured, true);
     assert.equal(reset.json.relay.overrideActive, false);
     assert.equal(reset.json.relay.protocol, 'media');
+    assert.equal(reset.json.relay.visionProtocol, 'openai-chat');
+    assert.deepEqual(reset.json.relay.visionModels, []);
+    assert.equal(reset.json.relay.visionModelsOverride, false);
     assert.deepEqual(reset.json.relay.models, [
       { model: 'tt-image-2.5', protocol: 'media' },
       { model: 'tt-image-3', protocol: 'media' },
@@ -3773,6 +3852,216 @@ test('admin image size settings propagate to regular users through bootstrap', a
     const switched = await call(ctx.port, 'PUT', '/api/me/model', { cookie: aliceCookie, body: { model: 'banana-3' } });
     assert.equal(switched.status, 200, JSON.stringify(switched.json));
     assert.deepEqual(switched.json.relay.imageSize.default, custom.default);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('hosted OOTD shot sprites are isolated per user, recorded as sprite runs and quota-preflighted', async () => {
+  const planList: OotdPlanShot[] = [1, 2, 3, 4].map((index) => ({
+    id: `plan-${index}`,
+    slot: `shot-${index}` as OotdPlanShot['slot'],
+    title: `拍摄方案 ${index}`,
+    labelEn: `LOOK ${index}`,
+    scene: `场景 ${index}`,
+    pose: `姿势 ${index}`,
+    composition: {
+      framing: `景别 ${index}`,
+      subjectScale: `人物占比 ${index}`,
+      cameraAngle: `机位 ${index}`,
+      lensLook: `构图 ${index}`,
+    },
+    lighting: `光线 ${index}`,
+    prompt: `A natural photograph for look ${index} with a clear composition, soft daylight and an eighty-five millimeter lens look.`,
+  }));
+  const spriteCalls: Array<{ userId?: string; slot: string; label: string }> = [];
+  let spriteCounter = 0;
+  const extraDeps = {
+    generateOotdPlan: async () => ({ proposals: planList }),
+    generateOotdShot: async (input: OotdShotInput) => {
+      const id = input.plan?.id ?? 'unknown';
+      const now = new Date().toISOString();
+      const record: ShotRunRecord = {
+        kind: 'shot',
+        runId: `hosted-shot-${id}`,
+        sourceRunId: input.sourceRunId,
+        sceneId: id,
+        label: input.plan?.title,
+        provider: 'relay',
+        startedAt: now,
+        finishedAt: now,
+        durationMs: 1,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        actualCostCny: 0.04,
+        estimatedSummary: 'hosted ootd shot',
+      };
+      input.recorder?.reserve({
+        runId: record.runId,
+        kind: 'shot',
+        provider: 'relay',
+        model: 'tt-image-2.5',
+        unitCostCny: 0.05,
+        estimatedCostCny: 0.05,
+        startedAt: now,
+      });
+      input.recorder?.settle(record);
+      const image = await sharp({ create: { width: 60, height: 90, channels: 3, background: '#336699' } })
+        .jpeg()
+        .toBuffer();
+      return { record, image };
+    },
+    generateOotdShotSprite: async (input: OotdShotSpriteInput) => {
+      spriteCalls.push({ userId: undefined, slot: input.slot, label: input.slotLabel });
+      spriteCounter += 1;
+      const n = spriteCounter;
+      const now = `2026-12-26T02:0${n}:00.000Z`;
+      const runId = `hosted-sprite-${n}`;
+      const png = await sharp({ create: { width: 120, height: 120, channels: 3, background: n === 1 ? '#aa0000' : '#0000aa' } })
+        .png()
+        .toBuffer();
+      const record: OotdSpriteRunRecord = {
+        kind: 'sprite',
+        runId,
+        sourceRunId: input.sourceRunId,
+        setId: input.setId,
+        slot: input.slot,
+        label: input.slotLabel,
+        provider: 'relay',
+        startedAt: now,
+        finishedAt: now,
+        durationMs: 1,
+        status: 'succeeded',
+        estimatedCostCny: 0.05,
+        actualCostCny: 0.04,
+        estimatedSummary: `OOTD 精灵动图 ${input.slotLabel} · tt-image-2.5`,
+        cols: 3,
+        rows: 2,
+        width: 120,
+        height: 120,
+      };
+      input.recorder?.reserve({
+        runId,
+        kind: 'sprite',
+        provider: 'relay',
+        model: 'tt-image-2.5',
+        unitCostCny: 0.05,
+        estimatedCostCny: 0.05,
+        startedAt: now,
+      });
+      input.recorder?.settle(record);
+      return { record, png, width: 120, height: 120 };
+    },
+  };
+  const ctx = await startHosted({ extraDeps, config: ootdConfig() });
+  const waitSet = async (setId: string, cookie: string): Promise<any> => {
+    const startedAt = Date.now();
+    for (;;) {
+      const set = (await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie })).json.set;
+      if (set?.job && set.job.status !== 'running') return set;
+      if (Date.now() - startedAt > 3000) throw new Error('等待托管多拍任务结束超时');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  try {
+    const adminCookie = await login(ctx.port, 'admin', 'admin-password-1');
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
+    await seedHostedTryonResult(ctx, ctx.aliceId, 'run-alice-sprite');
+    await seedHostedTryonResult(ctx, ctx.bobId, 'run-bob-sprite');
+
+    const created = await call(ctx.port, 'POST', '/api/looksets/ootd', {
+      cookie: aliceCookie,
+      body: { sourceRunId: 'run-alice-sprite' },
+    });
+    assert.equal(created.status, 200, JSON.stringify(created.json));
+    const setId: string = created.json.set.id;
+    await call(ctx.port, 'POST', `/api/looksets/${setId}/plan`, { cookie: aliceCookie });
+    assert.equal((await waitSet(setId, aliceCookie)).job.status, 'succeeded');
+    const render = await call(ctx.port, 'POST', `/api/looksets/${setId}/render`, {
+      cookie: aliceCookie,
+      body: { planIds: ['plan-1', 'plan-2'] },
+    });
+    assert.equal(render.status, 200, JSON.stringify(render.json));
+    assert.equal((await waitSet(setId, aliceCookie)).job.status, 'succeeded');
+
+    // 只对 alice 点的那一张生成；bob 看不到也不能触发。
+    assert.equal((await call(ctx.port, 'POST', `/api/looksets/${setId}/shots/shot-1/sprite`, { cookie: bobCookie })).status, 404);
+    const started = await call(ctx.port, 'POST', `/api/looksets/${setId}/shots/shot-1/sprite`, { cookie: aliceCookie });
+    assert.equal(started.status, 200, JSON.stringify(started.json));
+    assert.equal(started.json.set.job.operation, 'sprite');
+    assert.equal(started.json.set.job.slot, 'shot-1');
+    const spriteDone = await waitSet(setId, aliceCookie);
+    assert.equal(spriteDone.job.status, 'succeeded');
+    const shotOne = spriteDone.shots.find((shot: any) => shot.slot === 'shot-1');
+    assert.equal(shotOne.spriteUrl, `/media/lookset/${setId}/shot-1-sprite`);
+    assert.equal(shotOne.sprite.generatedAt, '2026-12-26T02:01:00.000Z');
+    assert.equal(spriteDone.shots.find((shot: any) => shot.slot === 'shot-2').spriteUrl, undefined);
+    assert.equal(spriteCalls.length, 1);
+
+    const spritePath = join(ctx.dir, 'users', String(ctx.aliceId), 'sets', setId, 'shot-1-sprite.png');
+    assert.ok(existsSync(spritePath));
+    const bobSetsDir = join(ctx.dir, 'users', String(ctx.bobId), 'sets', setId, 'shot-1-sprite.png');
+    assert.equal(existsSync(bobSetsDir), false);
+
+    const ownSprite = await call(ctx.port, 'GET', `/media/lookset/${setId}/shot-1-sprite?download=1`, { cookie: aliceCookie });
+    assert.equal(ownSprite.status, 200);
+    assert.equal(ownSprite.headers['content-type'], 'image/png');
+    assert.equal(ownSprite.headers['content-disposition'], `attachment; filename="ootd-${setId}-shot-1-sprite.png"`);
+    assert.match(String(ownSprite.headers['cache-control']), /no-store/);
+    const spriteBytes = Buffer.from(
+      await (await fetch(`http://${WEB_HOST}:${ctx.port}/media/lookset/${setId}/shot-1-sprite`, { headers: { Cookie: aliceCookie } })).arrayBuffer(),
+    );
+    assert.deepEqual(spriteBytes, readFileSync(spritePath));
+    assert.equal((await call(ctx.port, 'GET', `/media/lookset/${setId}/shot-1-sprite`, { cookie: bobCookie })).status, 404);
+    assert.equal((await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie: bobCookie })).status, 404);
+
+    // 入库为 sprite 记录，按用户隔离，并计入月度花费与派生费用。
+    const spriteRows = listSpriteRunsBySourceRunIds(ctx.db, ctx.aliceId, ['run-alice-sprite']);
+    assert.deepEqual(spriteRows.map((row) => [row.runId, row.kind, row.slot, row.label, row.status, row.actualCostCny]), [
+      ['hosted-sprite-1', 'sprite', 'shot-1', '拍摄方案 1', 'succeeded', 0.04],
+    ]);
+    assert.deepEqual(listSpriteRunsBySourceRunIds(ctx.db, ctx.bobId, ['run-alice-sprite']), []);
+    assert.equal(getRunById(ctx.db, ctx.aliceId, 'hosted-sprite-1')?.kind, 'sprite');
+    // 0.05 源 + 0.04 × 2 多拍 + 0.04 精灵图 = 0.17。
+    assert.ok(Math.abs(monthlySpendCny(ctx.db, ctx.aliceId) - 0.17) < 1e-6, String(monthlySpendCny(ctx.db, ctx.aliceId)));
+
+    const history = await call(ctx.port, 'GET', '/api/history', { cookie: aliceCookie });
+    const item = history.json.items.find((entry: any) => entry.runId === 'run-alice-sprite');
+    assert.equal(item.derivedCost.shotAttempts, 2);
+    assert.equal(item.derivedCost.shotCny, 0.08);
+    assert.equal(item.derivedCost.spriteAttempts, 1);
+    assert.equal(item.derivedCost.spriteCny, 0.04);
+    assert.equal(item.derivedCost.totalCny, 0.12);
+    assert.deepEqual(
+      item.derivedCost.items.map((entry: any) => [entry.kind, entry.label, entry.costCny]),
+      [
+        ['shot', '拍摄方案 1', 0.04],
+        ['shot', '拍摄方案 2', 0.04],
+        ['sprite', '拍摄方案 1', 0.04],
+      ],
+    );
+    const bobHistory = await call(ctx.port, 'GET', '/api/history', { cookie: bobCookie });
+    const bobItem = bobHistory.json.items.find((entry: any) => entry.runId === 'run-bob-sprite');
+    assert.equal(Object.hasOwn(bobItem, 'derivedCost'), false);
+
+    // 额度不足：403 预检拒绝，不调用生成器、不新增 run 行，旧精灵图仍可访问。
+    const cap = await call(ctx.port, 'PATCH', `/api/admin/users/${ctx.aliceId}`, {
+      cookie: adminCookie,
+      body: { monthlyCapCny: 0.001 },
+    });
+    assert.equal(cap.status, 200);
+    const overCap = await call(ctx.port, 'POST', `/api/looksets/${setId}/shots/shot-2/sprite`, { cookie: aliceCookie });
+    assert.equal(overCap.status, 403, JSON.stringify(overCap.json));
+    assert.match(overCap.json.error, /本月额度不足/);
+    assert.equal(spriteCalls.length, 1);
+    assert.equal(listSpriteRunsBySourceRunIds(ctx.db, ctx.aliceId, ['run-alice-sprite']).length, 1);
+    assert.ok(Math.abs(monthlySpendCny(ctx.db, ctx.aliceId) - 0.17) < 1e-6);
+    const stillServed = await call(ctx.port, 'GET', `/media/lookset/${setId}/shot-1-sprite`, { cookie: aliceCookie });
+    assert.equal(stillServed.status, 200);
+    const stillSet = (await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie: aliceCookie })).json.set;
+    assert.equal(stillSet.shots.find((shot: any) => shot.slot === 'shot-1').spriteUrl, `/media/lookset/${setId}/shot-1-sprite`);
+    assert.equal(stillSet.shots.find((shot: any) => shot.slot === 'shot-2').spriteUrl, undefined);
   } finally {
     await ctx.close();
   }

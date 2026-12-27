@@ -16,6 +16,7 @@ import {
   listAdminRuns,
   listRuns,
   listShotRunsBySourceRunIds,
+  listSpriteRunsBySourceRunIds,
   markInterruptedRuns,
   monthlySpendCny,
   QuotaExceededError,
@@ -23,7 +24,7 @@ import {
   settleRun,
 } from '../src/run-store.ts';
 import type { AppConfig } from '../src/config.ts';
-import type { AssetMap, PoseRunRecord, ProviderRunResult, RunRecord, ShotRunRecord, WardrobeRunRecord } from '../src/types.ts';
+import type { AssetMap, OotdSpriteRunRecord, PoseRunRecord, ProviderRunResult, RunRecord, ShotRunRecord, WardrobeRunRecord } from '../src/types.ts';
 import { createUserWithPassword } from '../src/users.ts';
 
 function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
@@ -948,6 +949,80 @@ test('listShotRunsBySourceRunIds returns only this user shot attempts for the gi
       listShotRunsBySourceRunIds(ctx.db, ctx.alice, ids).map((row) => row.runId),
       ['many-first', 'many-last'],
     );
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('listSpriteRunsBySourceRunIds returns only this user sprite attempts for the given source runs', async () => {
+  const ctx = await setup();
+  try {
+    const settle = (userId: number, record: OotdSpriteRunRecord, actualCostCny?: number): void => {
+      reserveRun(ctx.db, {
+        runId: record.runId,
+        userId,
+        kind: record.kind,
+        provider: 'relay',
+        unitCostCny: record.estimatedCostCny,
+        estimatedCostCny: record.estimatedCostCny,
+        startedAt: record.startedAt,
+        monthlyCapCny: null,
+      });
+      settleRun(ctx.db, actualCostCny === undefined ? record : { ...record, actualCostCny });
+    };
+    const sprite = (runId: string, sourceRunId: string, startedAt: string, overrides: Partial<OotdSpriteRunRecord> = {}) =>
+      ({
+        kind: 'sprite',
+        runId,
+        sourceRunId,
+        slot: 'shot-1',
+        label: '街拍',
+        provider: 'relay',
+        startedAt,
+        finishedAt: startedAt,
+        durationMs: 100,
+        status: 'succeeded',
+        estimatedCostCny: 0.3,
+        estimatedSummary: 'spirit',
+        cols: 3,
+        rows: 2,
+        ...overrides,
+      }) satisfies OotdSpriteRunRecord;
+
+    settle(ctx.alice, sprite('p1', 'run-a', '2026-12-02T00:00:02.000Z', { width: 2048, height: 2048 }), 0.28);
+    settle(ctx.alice, sprite('p2', 'run-a', '2026-12-02T00:00:01.000Z', { status: 'failed', slot: 'shot-2' }), 0);
+    settle(ctx.alice, sprite('p3', 'run-b', '2026-12-02T00:00:03.000Z'));
+    // 同源 run 的 shot 记录不混入 sprite 查询。
+    settleRun(ctx.db, {
+      kind: 'shot',
+      runId: 's-same-source',
+      sourceRunId: 'run-a',
+      sceneId: 'plan-1',
+      label: '街拍',
+      provider: 'relay',
+      startedAt: '2026-12-02T00:00:04.000Z',
+      finishedAt: '2026-12-02T00:00:04.000Z',
+      durationMs: 10,
+      status: 'succeeded',
+      estimatedCostCny: 0.2,
+      estimatedSummary: 'shot',
+    } satisfies ShotRunRecord);
+    // bob 的同源 sprite 对 alice 不可见。
+    settle(ctx.bob, sprite('b1', 'run-a', '2026-12-02T00:00:00.000Z'));
+
+    const rows = listSpriteRunsBySourceRunIds(ctx.db, ctx.alice, ['run-a']);
+    assert.deepEqual(rows.map((row) => row.runId), ['p2', 'p1']);
+    assert.equal(rows[0]!.status, 'failed');
+    assert.equal(rows[0]!.slot, 'shot-2');
+    assert.equal(rows[1]!.actualCostCny, 0.28);
+    assert.equal(rows[1]!.cols, 3);
+    assert.equal(rows[1]!.rows, 2);
+    assert.equal(rows[1]!.width, 2048);
+    assert.deepEqual(listRuns(ctx.db, ctx.alice, { kind: 'sprite' }).map((row) => row.runId).sort(), ['p1', 'p2', 'p3']);
+    assert.deepEqual(listAdminRuns(ctx.db, { kind: 'sprite' }).rows.map((row) => row.runId).sort(), ['b1', 'p1', 'p2', 'p3']);
+
+    assert.deepEqual(listSpriteRunsBySourceRunIds(ctx.db, ctx.alice, []), []);
+    assert.deepEqual(listSpriteRunsBySourceRunIds(ctx.db, ctx.alice, ['run-missing']), []);
   } finally {
     ctx.cleanup();
   }

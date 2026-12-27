@@ -722,7 +722,7 @@
         <h2 id="ootd-title">一套多拍 · OOTD 画册</h2>
         <button type="button" class="ghost" data-close="ootd-modal">关闭</button>
       </div>
-      <p class="hint">先让 AI 看这套穿搭生成 4 个拍摄方案，由 AI 决定每张的场景、景别、人物占比、构图和光线；你从中选 2–4 张后再生成图片，最后和原图拼成画册。人物和整套穿搭保持不变。画册完成后还会在本地合成循环播放的动态图（不消耗出图费用）。关闭弹窗不会中断后台任务。</p>
+      <p class="hint">先让 AI 看这套穿搭生成 4 个拍摄方案，由 AI 决定每张的场景、景别、人物占比、构图和光线；你从中选 2–4 张后再生成图片，最后和原图拼成画册。人物和整套穿搭保持不变。画册完成后还会在本地合成循环播放的动态图（不消耗出图费用）。每张场景图还可单独点“生成动图”，按该图生成 6 格换姿势灵动图（每次消耗 1 次出图费用，默认不生成），在该格内悬停或点播查看。新建的一套多拍固定 2K · 2:3 出图，旧搭配集保留创建时的尺寸。关闭弹窗不会中断后台任务。</p>
       <p class="hint" id="ootd-note" role="status" hidden></p>
       <p class="hint" id="ootd-size" hidden></p>
       <div id="ootd-error" class="error" role="alert" hidden></div>
@@ -802,64 +802,107 @@
           <span class="settings-field-hint" id="relay-profile-status" hidden></span>
           <span class="settings-field-hint">读取只回填表单，点“保存”才生效；保存为配置会把当前表单连同 Key 存成一套配置，同名会覆盖。</span>
         </div>
-        <label>API Key
-          <span class="key-field">
-            <input id="relay-settings-key" type="password" autocomplete="off" spellcheck="false" placeholder="未配置" />
-            <button type="button" id="relay-settings-key-toggle" class="ghost small" aria-pressed="false" aria-label="显示 API Key">显示</button>
-          </span>
-          <span class="settings-field-hint" id="relay-settings-key-hint"></span>
-        </label>
-        <label>中转地址
-          <input id="relay-settings-base-url" autocomplete="off" spellcheck="false" placeholder="https://api.lk888.ai" />
-          <span class="settings-field-hint">填中转根地址，自动补接口路径（/v1/media/generate、/v1beta/models/{model}:generateContent、/v1/images/edits/async 或 /v1/images/edits）；留空则用 .env 的值。</span>
-        </label>
-        <label>模型
-          <select id="relay-settings-model"></select>
-          <span class="settings-field-hint">从下方 AI 模型列表选择管理员当前的全局默认模型；管理员自己的试衣/姿势使用此模型与接口协议，普通用户可在页面顶部自行选择。</span>
-        </label>
-        <div class="relay-models-editor">
-          <span class="relay-models-label">AI 模型列表（全站可选）</span>
-          <div id="relay-settings-models" class="relay-models-chips"></div>
-          <div class="relay-models-add">
-            <input id="relay-settings-model-add" autocomplete="off" spellcheck="false" placeholder="添加模型名，例如 gpt-image-1" />
-            <select id="relay-settings-model-add-protocol" aria-label="新模型的接口协议">
-              <option value="media">中转媒体接口</option>
-              <option value="gemini">Gemini 接口</option>
-              <option value="openai-images">OpenAI Images 异步接口</option>
-              <option value="openai-images-sync">OpenAI Images 同步接口</option>
-            </select>
-            <button type="button" class="ghost small" id="relay-settings-model-add-btn">添加</button>
+        <div class="relay-model-config">
+          <div class="relay-model-tabs" role="tablist" aria-label="模型配置">
+            <button type="button" class="relay-model-tab active" id="relay-model-tab-image" role="tab" aria-selected="true" aria-controls="relay-model-panel-image">生图模型</button>
+            <button type="button" class="relay-model-tab" id="relay-model-tab-vision" role="tab" aria-selected="false" aria-controls="relay-model-panel-vision" tabindex="-1">视觉模型</button>
           </div>
-          <div class="relay-models-foot">
-            <span class="settings-field-hint">非管理员可在页面顶部从此列表下拉选择自己使用的模型（按账号记住）；每个模型的协议可点击标签循环切换（媒体 → Gemini → Images 异步 → Images 同步）。默认列表：tt-image-2.5（媒体）、tt-image-3（媒体）、banana-3（Gemini）；增删改后点“保存”生效。</span>
-            <button type="button" class="ghost small" id="relay-settings-models-reset" hidden>恢复默认列表</button>
+          <div class="relay-model-panel" id="relay-model-panel-image" role="tabpanel" aria-labelledby="relay-model-tab-image">
+            <div class="relay-field">
+              <label for="relay-settings-key">API Key</label>
+              <div class="key-field">
+                <input id="relay-settings-key" type="password" autocomplete="off" spellcheck="false" placeholder="未配置" aria-describedby="relay-settings-key-hint" />
+                <button type="button" id="relay-settings-key-toggle" class="ghost small" aria-pressed="false" aria-controls="relay-settings-key" aria-label="显示 API Key">显示</button>
+              </div>
+              <span class="settings-field-hint" id="relay-settings-key-hint"></span>
+            </div>
+            <div class="relay-field">
+              <label for="relay-settings-base-url">生图模型地址</label>
+              <input id="relay-settings-base-url" autocomplete="off" spellcheck="false" placeholder="https://api.lk888.ai" aria-describedby="relay-settings-base-url-hint" />
+              <span class="settings-field-hint" id="relay-settings-base-url-hint">填根地址，自动补接口路径（/v1/media/generate、/v1beta/models/{model}:generateContent、/v1/images/edits/async 或 /v1/images/edits）；留空则用 .env 的值。</span>
+            </div>
+            <div class="relay-field">
+              <label for="relay-settings-model">模型</label>
+              <select id="relay-settings-model" aria-describedby="relay-settings-model-hint"></select>
+              <span class="settings-field-hint" id="relay-settings-model-hint">从下方 AI 模型列表选择管理员当前的全局默认模型；管理员自己的试衣/姿势使用此模型与接口协议，普通用户可在页面顶部自行选择。</span>
+            </div>
+            <div class="relay-field">
+              <label for="relay-settings-protocol">接口协议</label>
+              <select id="relay-settings-protocol" aria-describedby="relay-settings-protocol-hint">
+                <option value="media">中转媒体接口（/v1/media/generate，异步轮询）</option>
+                <option value="gemini">Gemini generateContent 接口（/v1beta/models/{model}:generateContent，同步）</option>
+                <option value="openai-images">OpenAI Images 异步接口（/v1/images/edits/async + /v1/images/tasks/{id}）</option>
+                <option value="openai-images-sync">OpenAI Images 同步接口（/v1/images/generations|edits，直接返回）</option>
+              </select>
+              <span class="settings-field-hint" id="relay-settings-protocol-hint">当前模型的接口协议；普通用户选择其他模型时按各模型条目自己的协议调用。banana 系列（如 banana-3）选 Gemini 接口，tt-image 等选默认的中转媒体接口，SSSAiCode 等网关的 gpt-image 系列选异步接口，必安等标准同步网关选同步接口。</span>
+            </div>
+            <div class="relay-models-editor">
+              <span class="relay-models-label">AI 模型列表（全站可选）</span>
+              <div id="relay-settings-models" class="relay-models-chips"></div>
+              <div class="relay-models-add">
+                <input id="relay-settings-model-add" autocomplete="off" spellcheck="false" placeholder="添加模型名，例如 gpt-image-1" />
+                <select id="relay-settings-model-add-protocol" aria-label="新模型的接口协议">
+                  <option value="media">中转媒体接口</option>
+                  <option value="gemini">Gemini 接口</option>
+                  <option value="openai-images">OpenAI Images 异步接口</option>
+                  <option value="openai-images-sync">OpenAI Images 同步接口</option>
+                </select>
+                <button type="button" class="ghost small" id="relay-settings-model-add-btn">添加</button>
+              </div>
+              <div class="relay-models-foot">
+                <span class="settings-field-hint">非管理员可在页面顶部从此列表下拉选择自己使用的模型（按账号记住）；每个模型的协议可点击标签循环切换（媒体 → Gemini → Images 异步 → Images 同步）。默认列表：tt-image-2.5（媒体）、tt-image-3（媒体）、banana-3（Gemini）；增删改后点“保存”生效。</span>
+                <button type="button" class="ghost small" id="relay-settings-models-reset" hidden>恢复默认列表</button>
+              </div>
+            </div>
+          </div>
+          <div class="relay-model-panel" id="relay-model-panel-vision" role="tabpanel" aria-labelledby="relay-model-tab-vision" hidden>
+            <div class="relay-field" id="relay-settings-vision-key-field">
+              <label for="relay-settings-vision-key">视觉模型 API Key</label>
+              <div class="key-field relay-vision-key-row">
+                <input id="relay-settings-vision-key" type="password" autocomplete="off" spellcheck="false" aria-describedby="relay-settings-vision-key-hint" />
+                <button type="button" id="relay-settings-vision-key-toggle" class="ghost small" aria-pressed="false" aria-controls="relay-settings-vision-key" aria-label="显示视觉模型 API Key">显示</button>
+                <button type="button" id="relay-settings-vision-use-image-key" class="ghost small relay-vision-use-image-key" aria-pressed="false" aria-describedby="relay-settings-vision-key-hint" hidden>改用生图 AK</button>
+              </div>
+              <span class="settings-field-hint" id="relay-settings-vision-key-hint" aria-live="polite"></span>
+            </div>
+            <div class="relay-field">
+              <label for="relay-settings-vision-base-url">视觉模型地址（可选）</label>
+              <input id="relay-settings-vision-base-url" autocomplete="off" spellcheck="false" placeholder="留空沿用生图模型的地址" aria-describedby="relay-settings-vision-base-url-hint" />
+              <span class="settings-field-hint" id="relay-settings-vision-base-url-hint">留空时视觉请求沿用生图模型的地址；填写后仅照片识别、照片校验、方案分析等视觉请求改用此地址，出图仍使用生图模型地址。API Key 未单独填写时沿用生图模型的 API Key，填写独立视觉 Key 后仅视觉请求使用该 Key。填根地址即可，会自动去掉 /v1、/v1beta 及后面的接口路径。</span>
+            </div>
+            <div class="relay-field">
+              <label for="relay-settings-vision-model">视觉模型</label>
+              <select id="relay-settings-vision-model" aria-describedby="relay-settings-vision-model-hint">
+                <option value="">关闭视觉（不使用）</option>
+              </select>
+              <span class="settings-field-hint" id="relay-settings-vision-model-hint">用于衣柜“从照片导入”识别照片里的单品，以及导入模特、导入姿势照片前的主体人物全身入镜校验；全站共享、仅管理员可改。选择“关闭视觉（不使用）”后这些功能都不可用。</span>
+            </div>
+            <div class="relay-field">
+              <label for="relay-settings-vision-protocol">视觉接口协议</label>
+              <select id="relay-settings-vision-protocol" aria-describedby="relay-settings-vision-protocol-hint">
+                <option value="openai-chat">OpenAI Chat 接口（/v1/chat/completions，Bearer 鉴权）</option>
+                <option value="gemini">Gemini 接口（/v1beta/models/{model}:generateContent，x-goog-api-key 鉴权）</option>
+              </select>
+              <span class="settings-field-hint" id="relay-settings-vision-protocol-hint">当前视觉模型使用的接口协议；OpenAI Chat 兼容旧配置，Gemini 走原生 generateContent（流式请求使用 :streamGenerateContent?alt=sse）。协议不按模型名推断，旧的 gemini 模型默认仍走 OpenAI Chat，需要时请手动切换。</span>
+            </div>
+            <div class="relay-models-editor">
+              <span class="relay-models-label">视觉模型列表（仅管理员可选）</span>
+              <div id="relay-settings-vision-models" class="relay-models-chips"></div>
+              <div class="relay-models-add">
+                <input id="relay-settings-vision-model-add" autocomplete="off" spellcheck="false" placeholder="添加视觉模型名，例如 gemini-2.5-flash" />
+                <select id="relay-settings-vision-model-add-protocol" aria-label="新视觉模型的接口协议">
+                  <option value="openai-chat">OpenAI Chat 接口</option>
+                  <option value="gemini">Gemini 接口</option>
+                </select>
+                <button type="button" class="ghost small" id="relay-settings-vision-model-add-btn">添加</button>
+              </div>
+              <div class="relay-models-foot">
+                <span class="settings-field-hint">视觉模型全站共享、仅管理员可改；可从上方下拉选择当前视觉模型或关闭视觉。每个模型的协议可点击标签循环切换（OpenAI Chat → Gemini）；列表可全部删除。增删改后点“保存”生效；“恢复默认列表”会清空自定义列表覆盖，回退 .env 里 RELAY_VISION_MODEL 的默认项。</span>
+                <button type="button" class="ghost small" id="relay-settings-vision-models-reset" hidden>恢复默认列表</button>
+              </div>
+            </div>
           </div>
         </div>
-        <label>视觉识别模型
-          <input id="relay-settings-vision-model" autocomplete="off" spellcheck="false" placeholder="例如 gemini-2.5-flash；留空则照片导入与模特/姿势导入不可用" />
-          <span class="settings-field-hint">用于衣柜“从照片导入”识别照片里的单品，以及导入模特、导入姿势照片前的主体人物全身入镜校验，走视觉模型地址的 /v1/chat/completions，全站共享、仅管理员可改；留空则这些导入都不可用。</span>
-        </label>
-        <label class="relay-check">
-          <input id="relay-settings-vision-use-key" type="checkbox" />
-          <span>视觉请求使用独立 API Key</span>
-        </label>
-        <label id="relay-settings-vision-key-field" hidden>视觉模型 API Key
-          <input id="relay-settings-vision-key" type="password" autocomplete="off" spellcheck="false" placeholder="填写视觉模型专用 API Key" />
-        </label>
-        <span class="settings-field-hint" id="relay-settings-vision-key-hint"></span>
-        <label>视觉模型地址（可选）
-          <input id="relay-settings-vision-base-url" autocomplete="off" spellcheck="false" placeholder="留空则使用上方中转地址" />
-          <span class="settings-field-hint">留空时视觉请求沿用上方“中转地址”；填写后仅照片识别、照片校验、方案分析等视觉请求改用此地址，出图仍使用中转地址。API Key 未单独填写时沿用上方“API Key”，填写独立视觉 Key 后仅视觉请求使用该 Key。填根地址即可，会自动去掉 /v1 及后面的接口路径。</span>
-        </label>
-        <label>接口协议
-          <select id="relay-settings-protocol">
-            <option value="media">中转媒体接口（/v1/media/generate，异步轮询）</option>
-            <option value="gemini">Gemini generateContent 接口（/v1beta/models/{model}:generateContent，同步）</option>
-            <option value="openai-images">OpenAI Images 异步接口（/v1/images/edits/async + /v1/images/tasks/{id}）</option>
-            <option value="openai-images-sync">OpenAI Images 同步接口（/v1/images/generations|edits，直接返回）</option>
-          </select>
-          <span class="settings-field-hint" id="relay-settings-protocol-hint">当前模型的接口协议；普通用户选择其他模型时按各模型条目自己的协议调用。banana 系列（如 banana-3）选 Gemini 接口，tt-image 等选默认的中转媒体接口，SSSAiCode 等网关的 gpt-image 系列选异步接口，必安等标准同步网关选同步接口。</span>
-        </label>
         <label>版本
           <select id="relay-settings-version">
             <option value="auto">自动（按模型名推断）</option>
@@ -871,7 +914,7 @@
           <span class="settings-field-hint">tt-image 系列用 flare / sunburst；minimax 系列用 standard / highspeed（自动时默认 standard）；banana 系列和未知模型不传 version。</span>
         </label>
         <div class="relay-models-editor" id="relay-settings-size-editor" hidden>
-          <span class="relay-models-label">出图尺寸（试衣 / 一套多拍）</span>
+          <span class="relay-models-label">出图尺寸（试衣）</span>
           <div class="relay-size-defaults">
             <span class="relay-size-field">
               <span class="muted">默认分辨率</span>
@@ -885,11 +928,11 @@
           <div id="relay-settings-size-resolutions" class="relay-models-chips" aria-label="启用的分辨率"></div>
           <div id="relay-settings-size-aspects" class="relay-models-chips" aria-label="启用的画幅"></div>
           <div class="relay-models-foot">
-            <span class="settings-field-hint">点击上方标签启用/停用可选分辨率与画幅，用户没手选时用默认尺寸。只影响网页试衣与一套多拍，动作生成和服装重生成不受影响；openai-images 异步协议忽略分辨率，画幅会映射到 1024/1536 三档；openai-images-sync 同步协议按分辨率换算具体宽高（4K 需网关密钥开通高分辨率权限）。</span>
+            <span class="settings-field-hint">点击上方标签启用/停用可选分辨率与画幅，用户没手选时用默认尺寸。只影响网页试衣（一套多拍暂时固定 2K · 2:3，不受这里影响），动作生成和服装重生成不受影响；openai-images 异步协议忽略分辨率，画幅会映射到 1024/1536 三档；openai-images-sync 同步协议按分辨率换算具体宽高（4K 需网关密钥开通高分辨率权限）。</span>
             <button type="button" class="ghost small" id="relay-settings-size-reset" hidden>恢复 .env 尺寸</button>
           </div>
         </div>
-        <div id="relay-settings-error" class="error" hidden></div>
+        <div id="relay-settings-error" class="error" role="alert" hidden></div>
         <div class="relay-settings-foot">
           <button type="button" class="ghost" id="relay-settings-clear-key">清除 Key</button>
           <button type="button" class="ghost" id="relay-settings-reset">恢复 .env 配置</button>
@@ -954,6 +997,7 @@
           <option value="tryon">试衣</option>
           <option value="pose">姿势</option>
           <option value="shot">多拍</option>
+          <option value="sprite">精灵图</option>
           <option value="vision">视觉识别</option>
           <option value="garment">单品图</option>
         </select>

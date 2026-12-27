@@ -12,6 +12,7 @@ import {
   FileRelayProfileStore,
   normalizeRelayProfileName,
   parseRelayProfileInput,
+  parseRelayProfilesDocument,
   relayProfilePayload,
   RelayProfileNotFoundError,
   RELAY_PROFILES_KEY,
@@ -40,6 +41,8 @@ function sampleInput(overrides: Partial<RelayProfileInput> = {}): RelayProfileIn
     version: 'sunburst',
     models: [{ model: 'tt-image-3', protocol: 'gemini' }],
     visionModel: 'gemini-2.5-flash',
+    visionProtocol: 'openai-chat',
+    visionModels: [{ model: 'gemini-2.5-flash', protocol: 'openai-chat' }],
     visionBaseUrl: 'https://vision.example',
     ...overrides,
   };
@@ -73,6 +76,8 @@ test('parseRelayProfileInput normalizes fields and resolves a concrete model cat
       { model: 'banana-3', protocol: 'gemini' },
     ],
     visionModel: 'gemini-2.5-flash',
+    visionProtocol: 'openai-chat',
+    visionModels: [{ model: 'gemini-2.5-flash', protocol: 'openai-chat' }],
     visionBaseUrl: 'https://vision.example',
   });
   assert.equal('version' in input, false);
@@ -89,6 +94,9 @@ test('parseRelayProfileInput normalizes fields and resolves a concrete model cat
   assert.equal(syncInput.baseUrl, 'https://bian.bbroot.com');
   assert.equal(syncInput.protocol, 'openai-images-sync');
   assert.deepEqual(syncInput.models, [{ model: 'gpt-image-2.6-sunburst', protocol: 'openai-images-sync' }]);
+  assert.equal(syncInput.visionModel, '');
+  assert.equal(syncInput.visionProtocol, 'openai-chat');
+  assert.deepEqual(syncInput.visionModels, []);
 
   assert.throws(
     () => parseRelayProfileInput({ name: 'x', model: 'tt-image-3', protocol: 'bad' }),
@@ -111,6 +119,123 @@ test('parseRelayProfileInput normalizes fields and resolves a concrete model cat
     }),
     /视觉模型地址/,
   );
+});
+
+test('parseRelayProfileInput keeps vision candidates while off and aligns the current vision protocol', () => {
+  const off = parseRelayProfileInput({
+    name: '关闭视觉',
+    model: 'tt-image-3',
+    protocol: 'media',
+    visionModel: '',
+    visionProtocol: 'gemini',
+    visionModels: ['gemini-2.5-flash', { model: 'gpt-4o-mini', protocol: 'openai-chat' }],
+  });
+  // visionModel 为空表示该配置关闭视觉，但列表与协议仍原样保留。
+  assert.equal(off.visionModel, '');
+  assert.equal(off.visionProtocol, 'gemini');
+  assert.deepEqual(off.visionModels, [
+    { model: 'gemini-2.5-flash', protocol: 'openai-chat' },
+    { model: 'gpt-4o-mini', protocol: 'openai-chat' },
+  ]);
+
+  const aligned = parseRelayProfileInput({
+    name: '对齐协议',
+    model: 'tt-image-3',
+    protocol: 'media',
+    visionModel: 'gemini-2.5-flash',
+    visionProtocol: 'gemini',
+    visionModels: ['gpt-4o-mini', { model: 'gemini-2.5-flash', protocol: 'openai-chat' }],
+  });
+  assert.equal(aligned.visionProtocol, 'gemini');
+  assert.deepEqual(aligned.visionModels, [
+    { model: 'gpt-4o-mini', protocol: 'openai-chat' },
+    { model: 'gemini-2.5-flash', protocol: 'gemini' },
+  ]);
+
+  const prepended = parseRelayProfileInput({
+    name: '补入当前模型',
+    model: 'tt-image-3',
+    protocol: 'media',
+    visionModel: 'vision-current',
+    visionProtocol: 'gemini',
+    visionModels: [],
+  });
+  assert.deepEqual(prepended.visionModels, [{ model: 'vision-current', protocol: 'gemini' }]);
+
+  // 旧配置没有 visionProtocol / visionModels：协议默认 openai-chat，列表由旧 visionModel 推导。
+  const legacy = parseRelayProfileInput({
+    name: '旧配置',
+    model: 'tt-image-3',
+    protocol: 'media',
+    visionModel: 'gemini-2.5-flash',
+  });
+  assert.equal(legacy.visionProtocol, 'openai-chat');
+  assert.deepEqual(legacy.visionModels, [{ model: 'gemini-2.5-flash', protocol: 'openai-chat' }]);
+
+  assert.throws(
+    () => parseRelayProfileInput({
+      name: '非法协议',
+      model: 'tt-image-3',
+      protocol: 'media',
+      visionProtocol: 'media',
+    }),
+    /visionProtocol/,
+  );
+
+  const tooMany = Array.from({ length: 20 }, (_, index) => `vision-${index}`);
+  assert.throws(
+    () => parseRelayProfileInput({
+      name: '超限',
+      model: 'tt-image-3',
+      protocol: 'media',
+      visionModel: 'vision-current',
+      visionModels: tooMany,
+    }),
+    /视觉模型列表最多 20 个模型/,
+  );
+  // 当前模型已在 20 条列表内时不算超限。
+  const atLimit = parseRelayProfileInput({
+    name: '刚好 20 条',
+    model: 'tt-image-3',
+    protocol: 'media',
+    visionModel: 'vision-0',
+    visionProtocol: 'gemini',
+    visionModels: tooMany,
+  });
+  assert.equal(atLimit.visionModels.length, 20);
+  assert.equal(atLimit.visionModels[0]!.protocol, 'gemini');
+});
+
+test('stored profiles migrate legacy records and deep-copy vision lists', () => {
+  const loaded = parseRelayProfilesDocument('relay-profiles.local.json', {
+    profiles: [{
+      id: 'rp_legacy',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      name: '旧配置',
+      model: 'tt-image-3',
+      protocol: 'media',
+      models: ['tt-image-3'],
+      visionModel: 'gemini-2.5-flash',
+    }],
+  });
+  assert.equal(loaded.length, 1);
+  assert.equal(loaded[0]!.visionProtocol, 'openai-chat');
+  assert.deepEqual(loaded[0]!.visionModels, [{ model: 'gemini-2.5-flash', protocol: 'openai-chat' }]);
+
+  const input = sampleInput({
+    visionProtocol: 'gemini',
+    visionModels: [{ model: 'gemini-2.5-flash', protocol: 'gemini' }],
+  });
+  const { profile, profiles } = addRelayProfile([], input, 'key-1234567890');
+  input.visionModels.push({ model: 'later', protocol: 'gemini' });
+  input.visionModels[0]!.protocol = 'openai-chat';
+  assert.deepEqual(profile.visionModels, [{ model: 'gemini-2.5-flash', protocol: 'gemini' }]);
+  assert.deepEqual(profiles[0]!.visionModels, [{ model: 'gemini-2.5-flash', protocol: 'gemini' }]);
+
+  const payload = relayProfilePayload(profile);
+  payload.visionModels.push({ model: 'mutated', protocol: 'gemini' });
+  assert.deepEqual(profile.visionModels, [{ model: 'gemini-2.5-flash', protocol: 'gemini' }]);
 });
 
 test('profile record helpers enforce unique names, limits and preserve timestamps', () => {

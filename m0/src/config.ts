@@ -41,6 +41,22 @@ export interface RelayModelOption {
   protocol: RelayProtocol;
 }
 
+/** 视觉模型的接口协议：openai-chat 走 /v1/chat/completions，gemini 走原生 generateContent。 */
+export type VisionProtocol = 'openai-chat' | 'gemini';
+
+export const VISION_PROTOCOLS: readonly VisionProtocol[] = ['openai-chat', 'gemini'];
+
+/** 所有可选的视觉接口协议（配置、设置文件与网页接口共用同一份校验）。 */
+export function isVisionProtocol(raw: unknown): raw is VisionProtocol {
+  return raw === 'openai-chat' || raw === 'gemini';
+}
+
+/** 管理员配置的可选视觉模型条目：每个模型自带视觉接口协议。 */
+export interface VisionModelOption {
+  model: string;
+  protocol: VisionProtocol;
+}
+
 export interface RelayConfig {
   apiKey?: string;
   baseUrl: string;
@@ -48,8 +64,10 @@ export interface RelayConfig {
   version: RelayVersion;
   protocol: RelayProtocol;
   unitCostCny: number;
-  /** 照片解析用的视觉理解模型（OpenAI 兼容 /v1/chat/completions）；空表示功能关闭。 */
+  /** 照片解析用的视觉理解模型；空表示功能关闭。 */
   visionModel?: string;
+  /** 视觉模型接口协议；缺失时按 openai-chat 兼容旧配置。 */
+  visionProtocol?: VisionProtocol;
   /** 视觉模型专用 API Key；未设置时视觉请求沿用 apiKey。 */
   visionApiKey?: string;
   /** 视觉模型专用地址；未设置时沿用 baseUrl，设置后仅视觉请求使用。 */
@@ -58,8 +76,13 @@ export interface RelayConfig {
   visionUnitCostCny?: number;
   /** 生成后用视觉模型核对版型、必要时修补一次；默认开启，设为 false 关闭。 */
   shapeCheck?: boolean;
-  /** 网页试衣 / 一套多拍的出图尺寸目录与默认值；缺省时使用内置 1K/2K/4K × 常用画幅、默认 2K + 2:3。 */
+  /** 网页试衣的出图尺寸目录与默认值（一套多拍固定 2K · 2:3，不使用该目录）；缺省时使用内置 1K/2K/4K × 常用画幅、默认 2K + 2:3。 */
   imageSize?: ImageSizeCatalog;
+}
+
+/** 生效的视觉协议：旧配置或缺失时一律按 OpenAI Chat 兼容接口处理，不按模型名推断。 */
+export function visionProtocolOf(relay: Pick<RelayConfig, 'visionProtocol'>): VisionProtocol {
+  return isVisionProtocol(relay.visionProtocol) ? relay.visionProtocol : 'openai-chat';
 }
 
 /** 视觉请求专用 Key 优先；未设置时沿用中转/生图 Key。 */
@@ -144,6 +167,12 @@ export function resolveRelayProtocol(raw: string | undefined): RelayProtocol {
   if (!raw) return 'media';
   if (isRelayProtocol(raw)) return raw;
   throw new Error('RELAY_PROTOCOL 只允许 media、gemini、openai-images 或 openai-images-sync');
+}
+
+export function resolveVisionProtocol(raw: string | undefined): VisionProtocol {
+  if (!raw) return 'openai-chat';
+  if (isVisionProtocol(raw)) return raw;
+  throw new Error('RELAY_VISION_PROTOCOL 只允许 openai-chat 或 gemini');
 }
 
 export function isBananaModel(model: string): boolean {
@@ -240,6 +269,8 @@ export function loadConfig(): AppConfig {
     }
   }
   const visionModel = optionalEnv('RELAY_VISION_MODEL');
+  const visionProtocolRaw = optionalEnv('RELAY_VISION_PROTOCOL');
+  const visionProtocol = visionProtocolRaw === undefined ? undefined : resolveVisionProtocol(visionProtocolRaw);
   const shapeCheckRaw = optionalEnv('RELAY_SHAPE_CHECK');
   // 默认关闭：试衣固定只调用一次出图；需要生成后逐件核对/自动修补时显式设 true。
   const shapeCheck = shapeCheckRaw === undefined ? false : !/^(0|false|off|no)$/i.test(shapeCheckRaw.trim());
@@ -265,6 +296,7 @@ export function loadConfig(): AppConfig {
       protocol: relayProtocol,
       unitCostCny: relayUnitCostCny,
       visionModel,
+      ...(visionProtocol ? { visionProtocol } : {}),
       visionUnitCostCny,
       shapeCheck,
       imageSize,

@@ -8,11 +8,15 @@ import {
   MAX_PREBUY_CANDIDATES,
   isLookSetId,
   isOotdPlanSet,
+  isShotSlot,
   lookSetSlotFile,
   PREBUY_CANDIDATE_IDS,
+  shotSlotOfSpriteSlot,
+  shotSpriteSlot,
   type CandidateGarment,
   type OotdPlanSet,
   type OotdSet,
+  type OotdSpriteMeta,
   type PrebuySet,
 } from '../src/looksets.ts';
 
@@ -371,6 +375,68 @@ test('lookset store keeps the OOTD image size locked at creation', () => {
 
     const legacy = store.createOotd({ sourceRunId: 'run-2', sourceImage: Buffer.from('source') });
     assert.equal('imageSize' in legacy, false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('lookset store maps per-shot sprite slots and only allows sprite slots for shot slots', () => {
+  assert.equal(shotSpriteSlot('shot-1'), 'shot-1-sprite');
+  assert.equal(shotSpriteSlot('shot-street'), 'shot-street-sprite');
+  assert.equal(shotSlotOfSpriteSlot('shot-1-sprite'), 'shot-1');
+  assert.equal(shotSlotOfSpriteSlot('shot-cafe-sprite'), 'shot-cafe');
+  assert.equal(shotSlotOfSpriteSlot('shot-5-sprite'), undefined);
+  assert.equal(shotSlotOfSpriteSlot('shot-1'), undefined);
+  assert.equal(shotSlotOfSpriteSlot('card-anim'), undefined);
+  for (const slot of ['shot-1', 'shot-4', 'shot-street', 'shot-cafe', 'shot-studio'] as const) {
+    assert.equal(isShotSlot(slot), true);
+    assert.equal(isShotSlot(shotSpriteSlot(slot)), false);
+    assert.equal(lookSetSlotFile(shotSpriteSlot(slot)), `${slot}-sprite.png`);
+  }
+});
+
+test('lookset store marks a stale sprite job failed without touching shots or keeping sprite meta', () => {
+  const root = tempRoot();
+  try {
+    const store = new LookSetStore(root, { now: fixedClock('2026-12-26T11:00:00.000Z') });
+    const set = store.createOotd({ sourceRunId: 'run-sprite', sourceImage: Buffer.from('x') });
+    const sprites: Record<string, OotdSpriteMeta> = {
+      'shot-1': {
+        inputKey: 'k1',
+        cols: 3,
+        rows: 2,
+        frameMs: 220,
+        width: 2048,
+        height: 2048,
+        generatedAt: '2026-12-26T09:00:00.000Z',
+        runId: 'sprite-run-1',
+      },
+    };
+    store.save({
+      ...set,
+      shots: [
+        { sceneId: 'street', slot: 'shot-street', status: 'succeeded', runId: 'shot-run-1' },
+        { sceneId: 'cafe', slot: 'shot-cafe', status: 'running' },
+      ],
+      shotSprites: sprites,
+      job: {
+        id: 'job-sprite',
+        operation: 'sprite',
+        status: 'running',
+        startedAt: '2026-12-26T10:00:00.000Z',
+        slot: 'shot-1',
+      },
+    } as never);
+
+    assert.equal(store.markStaleJobs(), 1);
+    const reloaded = store.get(set.id) as OotdSet;
+    assert.equal(reloaded.job?.status, 'failed');
+    assert.equal(reloaded.job?.slot, 'shot-1');
+    assert.match(reloaded.job?.error ?? '', /重启/);
+    assert.deepEqual(reloaded.shotSprites, sprites);
+    assert.equal(reloaded.shots[0]!.status, 'succeeded');
+    assert.equal(reloaded.shots[1]!.status, 'running', '精灵图任务中断不应改写多拍图状态');
+    assert.equal(store.markStaleJobs(), 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

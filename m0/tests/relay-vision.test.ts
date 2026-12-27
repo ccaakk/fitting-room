@@ -4,6 +4,8 @@ import test from 'node:test';
 import { resolveVisionApiKey, type AppConfig } from '../src/config.ts';
 import {
   buildChatCompletionsUrl,
+  buildGeminiChatBody,
+  buildGeminiVisionUrl,
   buildTextChatBody,
   buildVisionChatBody,
   extractChatContent,
@@ -470,6 +472,534 @@ test('runChatCompletionStream does not retry after content was already delivered
       );
       assert.equal(result.status, 'failed');
       assert.equal(requests, 1);
+    },
+  );
+});
+
+function geminiConfig(baseUrl: string, visionBaseUrl?: string): AppConfig {
+  const config = streamConfig(baseUrl, visionBaseUrl);
+  config.relay.visionProtocol = 'gemini';
+  return config;
+}
+
+function geminiResult(text: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }],
+    ...extra,
+  };
+}
+
+function geminiChunk(text: string, candidateExtra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    candidates: [{ content: { parts: [{ text }] }, ...candidateExtra }],
+  };
+}
+
+test('buildGeminiVisionUrl strips models/ from the URL segment and encodes it', () => {
+  assert.equal(
+    buildGeminiVisionUrl('https://vision.example/', 'gemini-2.5-flash'),
+    'https://vision.example/v1beta/models/gemini-2.5-flash:generateContent',
+  );
+  assert.equal(
+    buildGeminiVisionUrl('https://vision.example', 'models/gemini-2.5-flash', true),
+    'https://vision.example/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse',
+  );
+  assert.equal(
+    buildGeminiVisionUrl('https://vision.example', 'publishers/acme/models/gemini'),
+    'https://vision.example/v1beta/models/publishers%2Facme%2Fmodels%2Fgemini:generateContent',
+  );
+  assert.throws(() => buildGeminiVisionUrl('https://vision.example', '   '), /不能为空/);
+});
+
+test('buildGeminiChatBody maps OpenAI-style vision bodies to generateContent requests', () => {
+  const body = buildVisionChatBody({
+    model: 'models/gemini-2.5-flash',
+    prompt: 'list garments',
+    imageDataUrl: 'data:image/jpeg;base64, AAAA\nBBBB',
+  });
+  body.messages = [
+    { role: 'system', content: 'system rules' },
+    { role: 'developer', content: [{ type: 'text', text: 'developer note' }] },
+    ...(body.messages as Array<Record<string, unknown>>),
+    { role: 'assistant', content: [{ type: 'text', text: 'previous answer' }] },
+  ];
+  body.top_p = 0.9;
+  body.stop = ['END'];
+  body.stream = true;
+  body.stream_options = { include_usage: true };
+
+  const built = buildGeminiChatBody(body);
+  assert.equal(built.jsonMode, true);
+  const request = built.request as {
+    contents: Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+    systemInstruction: { parts: Array<{ text: string }> };
+    generationConfig: Record<string, unknown>;
+  };
+  assert.deepEqual(request.systemInstruction, {
+    parts: [{ text: 'system rules\n\ndeveloper note' }],
+  });
+  assert.deepEqual(request.contents, [
+    {
+      role: 'user',
+      parts: [
+        { text: 'list garments' },
+        { inlineData: { mimeType: 'image/jpeg', data: 'AAAABBBB' } },
+      ],
+    },
+    { role: 'model', parts: [{ text: 'previous answer' }] },
+  ]);
+  assert.deepEqual(request.generationConfig, {
+    temperature: 0,
+    topP: 0.9,
+    maxOutputTokens: 3000,
+    stopSequences: ['END'],
+    responseMimeType: 'application/json',
+  });
+  assert.equal('stream' in request, false);
+  assert.equal('stream_options' in request, false);
+  assert.equal('response_format' in request, false);
+  assert.equal('model' in request, false);
+
+  const withoutJson = buildGeminiChatBody(body, { jsonMode: false });
+  assert.equal(withoutJson.jsonMode, false);
+  assert.equal('responseMimeType' in (withoutJson.request.generationConfig as Record<string, unknown>), false);
+
+  // max_completion_tokens 兼容、stop 字符串、无参数时不创建 generationConfig。
+  const singleStop = buildGeminiChatBody({
+    messages: [{ role: 'user', content: 'hi' }],
+    max_completion_tokens: 128,
+    stop: 'END',
+  });
+  assert.deepEqual(singleStop.request, {
+    contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    generationConfig: { maxOutputTokens: 128, stopSequences: ['END'] },
+  });
+  assert.equal('systemInstruction' in singleStop.request, false);
+  const bare = buildGeminiChatBody({ messages: [{ role: 'user', content: 'hi' }] });
+  assert.equal('generationConfig' in bare.request, false);
+
+  // 非 base64 的 data URL 按字节还原后转 base64。
+  const percent = buildGeminiChatBody({
+    messages: [{
+      role: 'user',
+      content: [{ type: 'image_url', image_url: { url: 'data:image/png,%89PNG' } }],
+    }],
+  });
+  const parts = (percent.request.contents as Array<{ parts: Array<Record<string, unknown>> }>)[0]!.parts;
+  assert.deepEqual(parts[0], {
+    inlineData: {
+      mimeType: 'image/png',
+      data: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64'),
+    },
+  });
+});
+
+test('buildGeminiChatBody rejects invalid image data URLs', () => {
+  const send = (url: string) => () => buildGeminiChatBody({
+    messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url } }] }],
+  });
+  assert.throws(send('https://example.com/a.jpg'), /data URL/);
+  assert.throws(send('data:image/jpeg;base64'), /缺少逗号/);
+  assert.throws(send('data:text/plain;base64,AAAA'), /不是图片/);
+  assert.throws(send('data:image/jpeg;base64,'), /内容为空/);
+  assert.throws(send('data:image/jpeg;base64,   '), /内容为空/);
+  assert.throws(
+    () => buildGeminiChatBody({ messages: [{ role: 'user', content: [{ type: 'image_url' }] }] }),
+    /image_url\.url/,
+  );
+});
+
+test('runChatCompletion dispatches to Gemini generateContent with x-goog-api-key and JSON-mode retry', async () => {
+  const seen: Array<{ url: string; key?: string; auth?: string; body: any }> = [];
+  await withServer(
+    (body, index, res, url, headers) => {
+      seen.push({ url, key: headers['x-goog-api-key'] as string | undefined, auth: headers.authorization, body });
+      if (index === 1) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 400, message: 'responseMimeType not supported', status: 'INVALID_ARGUMENT' } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        candidates: [{
+          content: {
+            parts: [
+              { text: 'thinking...', thought: true },
+              { text: '{"items":[' },
+              { inlineData: { mimeType: 'image/jpeg', data: 'AA' } },
+              { text: ']}' },
+            ],
+          },
+          finishReason: 'STOP',
+        }],
+        responseId: 'resp-123',
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+      }));
+    },
+    async (baseUrl) => {
+      const body = buildVisionChatBody({
+        model: 'models/gemini-2.5-flash',
+        prompt: 'p',
+        imageDataUrl: 'data:image/jpeg;base64,AA',
+      });
+      (body.messages as Array<Record<string, unknown>>).unshift({ role: 'system', content: 'sys' });
+      const config = geminiConfig(`${baseUrl}/image-relay`, `${baseUrl}/vision-relay`);
+      config.relay.visionApiKey = 'vision-key-123456';
+
+      const result = await runChatCompletion(config, body);
+      assert.equal(result.status, 'succeeded', result.error);
+      assert.equal(result.content, '{"items":[]}');
+      assert.equal(result.providerTaskId, 'resp-123');
+      assert.deepEqual(result.usage, { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 });
+      assert.equal(seen.length, 2);
+      assert.equal(seen[0]!.url, '/vision-relay/v1beta/models/gemini-2.5-flash:generateContent');
+      assert.equal(seen[0]!.key, 'vision-key-123456');
+      assert.equal(seen[0]!.auth, undefined);
+      assert.equal(seen[0]!.body.generationConfig.responseMimeType, 'application/json');
+      assert.deepEqual(seen[1]!.body.generationConfig, { temperature: 0, maxOutputTokens: 3000 });
+      assert.equal(seen[1]!.body.systemInstruction.parts[0].text, 'sys');
+      assert.equal(JSON.stringify(seen[1]!.body).includes('response_format'), false);
+      assert.equal(JSON.stringify(seen[1]!.body).includes('stream'), false);
+
+      // 缺少 Key 时按既有失败形态抛错，不发请求。
+      const beforeMissing = seen.length;
+      const keyless = geminiConfig(baseUrl);
+      keyless.relay.apiKey = undefined;
+      keyless.relay.visionApiKey = undefined;
+      await assert.rejects(() => runChatCompletion(keyless, body), /视觉模型 API Key 或中转 API Key/);
+      assert.equal(seen.length, beforeMissing);
+    },
+  );
+});
+
+test('runChatCompletion reports Gemini finish/block/error/HTTP failures', async () => {
+  await withServer(
+    (body, _index, res) => {
+      if (body.contents?.[0]?.parts?.[0]?.text === 'http-500') {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { code: 500, message: 'upstream exploded' } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (body.contents?.[0]?.parts?.[0]?.text === 'safety') {
+        res.end(JSON.stringify({
+          candidates: [{ content: { parts: [{ text: 'partial' }] }, finishReason: 'SAFETY' }],
+        }));
+        return;
+      }
+      if (body.contents?.[0]?.parts?.[0]?.text === 'blocked') {
+        res.end(JSON.stringify({ promptFeedback: { blockReason: 'OTHER' } }));
+        return;
+      }
+      if (body.contents?.[0]?.parts?.[0]?.text === 'root-error') {
+        res.end(JSON.stringify({ error: { status: 'INVALID_ARGUMENT', code: 400, message: 'bad input' } }));
+        return;
+      }
+      res.end('not json');
+    },
+    async (baseUrl) => {
+      const make = (text: string) => ({
+        model: 'gemini-2.5-flash',
+        messages: [{ role: 'user', content: text }],
+        response_format: { type: 'json_object' },
+      });
+      const config = geminiConfig(baseUrl);
+
+      const httpError = await runChatCompletion(config, make('http-500'));
+      assert.equal(httpError.status, 'failed');
+      assert.match(httpError.error ?? '', /HTTP 500/);
+
+      const safety = await runChatCompletion(config, make('safety'));
+      assert.equal(safety.status, 'failed');
+      assert.match(safety.error ?? '', /未正常完成（finishReason=SAFETY）/);
+
+      const blocked = await runChatCompletion(config, make('blocked'));
+      assert.equal(blocked.status, 'failed');
+      assert.match(blocked.error ?? '', /没有返回文本内容（blockReason=OTHER）/);
+
+      const rootError = await runChatCompletion(config, make('root-error'));
+      assert.equal(rootError.status, 'failed');
+      assert.match(rootError.error ?? '', /INVALID_ARGUMENT \(400\): bad input/);
+
+      const invalid = await runChatCompletion(config, make('invalid-json'));
+      assert.equal(invalid.status, 'failed');
+      assert.match(invalid.error ?? '', /不是合法 JSON/);
+    },
+  );
+});
+
+test('runChatCompletion dispatches invalid Gemini image data URL as a failed result', async () => {
+  let requests = 0;
+  await withServer(
+    (_body, _index, res) => {
+      requests += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(geminiResult('[]')));
+    },
+    async (baseUrl) => {
+      const body = buildVisionChatBody({
+        model: 'gemini-2.5-flash',
+        prompt: 'p',
+        imageDataUrl: 'https://example.com/remote.jpg',
+      });
+      const result = await runChatCompletion(geminiConfig(baseUrl), body);
+      assert.equal(result.status, 'failed');
+      assert.match(result.error ?? '', /视觉模型请求无效.*data URL/);
+      assert.equal(requests, 0);
+    },
+  );
+});
+
+test('runChatCompletionStream parses Gemini SSE split across UTF-8 chunks, skips thought and needs no [DONE]', async () => {
+  const sse = [
+    sseData({ responseId: 'resp-stream', candidates: [{ content: { parts: [{ text: 'reasoning', thought: true }] } }] }),
+    sseData(geminiChunk('{"items":[')),
+    sseData({
+      ...geminiChunk('{"color":"白色"}]}'),
+      usageMetadata: { promptTokenCount: 8, candidatesTokenCount: 4 },
+    }),
+    sseData({ candidates: [{ content: { parts: [] }, finishReason: 'STOP' }] }),
+  ].join('');
+  const bytes = Buffer.from(sse, 'utf8');
+  const seen: Array<{ url: string; body: any; key?: string }> = [];
+  await withServer(
+    (body, _index, res, url, headers) => {
+      seen.push({ url, body, key: headers['x-goog-api-key'] as string | undefined });
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+      for (let offset = 0; offset < bytes.length; offset += 5) {
+        res.write(bytes.subarray(offset, offset + 5));
+      }
+      res.end();
+    },
+    async (baseUrl) => {
+      const deltas: string[] = [];
+      const body = buildVisionChatBody(
+        { model: 'gemini-2.5-flash', prompt: 'p', imageDataUrl: 'data:image/jpeg;base64,AA' },
+        { stream: true, includeUsage: true },
+      );
+      const result = await runChatCompletionStream(
+        geminiConfig(baseUrl),
+        body,
+        { onContent: (delta) => deltas.push(delta) },
+      );
+      assert.equal(result.status, 'succeeded', result.error);
+      assert.equal(result.content, '{"items":[{"color":"白色"}]}');
+      assert.equal(result.providerTaskId, 'resp-stream');
+      assert.deepEqual(result.usage, { promptTokenCount: 8, candidatesTokenCount: 4 });
+      assert.equal(deltas.join(''), result.content);
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0]!.url, '/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse');
+      assert.equal(seen[0]!.key, 'fake-key');
+      assert.equal(seen[0]!.body.generationConfig.responseMimeType, 'application/json');
+      assert.equal('stream' in seen[0]!.body, false);
+      assert.equal('stream_options' in seen[0]!.body, false);
+    },
+  );
+});
+
+test('runChatCompletionStream accepts Gemini non-SSE JSON responses as a fallback', async () => {
+  let mode: 'object' | 'array' = 'object';
+  await withServer(
+    (_body, _index, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (mode === 'object') {
+        res.end(JSON.stringify(geminiResult('{"items":[]}')));
+        return;
+      }
+      res.end(JSON.stringify([
+        geminiChunk('{"items":'),
+        geminiChunk('[]}', { finishReason: 'STOP' }),
+      ]));
+    },
+    async (baseUrl) => {
+      const body = buildVisionChatBody(
+        { model: 'gemini-2.5-flash', prompt: 'p', imageDataUrl: 'data:image/jpeg;base64,AA' },
+        { stream: true },
+      );
+      const deltas: string[] = [];
+      const objectResult = await runChatCompletionStream(geminiConfig(baseUrl), body, {
+        onContent: (delta) => deltas.push(delta),
+      });
+      assert.equal(objectResult.status, 'succeeded');
+      assert.equal(objectResult.content, '{"items":[]}');
+      assert.deepEqual(deltas, ['{"items":[]}']);
+
+      mode = 'array';
+      deltas.length = 0;
+      const arrayResult = await runChatCompletionStream(geminiConfig(baseUrl), body, {
+        onContent: (delta) => deltas.push(delta),
+      });
+      assert.equal(arrayResult.status, 'succeeded');
+      assert.equal(arrayResult.content, '{"items":[]}');
+      assert.deepEqual(deltas, ['{"items":', '[]}']);
+    },
+  );
+});
+
+test('runChatCompletionStream retries Gemini without responseMimeType only before content arrives', async () => {
+  const bodies: any[] = [];
+  const urls: string[] = [];
+  await withServer(
+    (body, index, res, url) => {
+      bodies.push(body);
+      urls.push(url);
+      if (index === 1) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'responseMimeType is not supported' } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(sseData(geminiResult('{"items":[]}')));
+    },
+    async (baseUrl) => {
+      const result = await runChatCompletionStream(
+        geminiConfig(baseUrl),
+        buildVisionChatBody(
+          { model: 'gemini-2.5-flash', prompt: 'p', imageDataUrl: 'data:image/jpeg;base64,AA' },
+          { stream: true },
+        ),
+      );
+      assert.equal(result.status, 'succeeded', result.error);
+      assert.equal(bodies.length, 2);
+      assert.equal(bodies[0].generationConfig.responseMimeType, 'application/json');
+      assert.equal('responseMimeType' in bodies[1].generationConfig, false);
+      assert.equal(bodies[1].generationConfig.temperature, 0);
+      assert.deepEqual(urls, [
+        '/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse',
+        '/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse',
+      ]);
+    },
+  );
+});
+
+test('runChatCompletionStream falls back to Gemini non-streaming for 400/404/405/501 before content', async () => {
+  for (const status of [400, 404, 405, 501]) {
+    const urls: string[] = [];
+    let requests = 0;
+    await withServer(
+      (_body, _index, res, url) => {
+        requests += 1;
+        urls.push(url);
+        if (url.includes('streamGenerateContent')) {
+          res.writeHead(status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'streaming unavailable' } }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(geminiResult('{"items":[]}', { responseId: 'resp-fallback' })));
+      },
+      async (baseUrl) => {
+        const deltas: string[] = [];
+        const body = buildVisionChatBody(
+          { model: 'gemini-2.5-flash', prompt: 'p', imageDataUrl: 'data:image/jpeg;base64,AA', jsonMode: false },
+          { stream: true },
+        );
+        const result = await runChatCompletionStream(geminiConfig(baseUrl), body, {
+          onContent: (delta) => deltas.push(delta),
+        });
+        assert.equal(result.status, 'succeeded', `${status}: ${result.error}`);
+        assert.equal(result.content, '{"items":[]}');
+        assert.equal(result.providerTaskId, 'resp-fallback');
+        assert.deepEqual(deltas, ['{"items":[]}']);
+        assert.equal(requests, 2);
+        assert.equal(urls[0], '/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse');
+        assert.equal(urls[1], '/v1beta/models/gemini-2.5-flash:generateContent');
+        assert.equal(deltas.filter((delta) => delta).length, 1);
+      },
+    );
+  }
+});
+
+test('runChatCompletionStream never retries Gemini 401/403/429/5xx, event errors or delivered content', async () => {
+  let requests = 0;
+  await withServer(
+    (body, _index, res) => {
+      requests += 1;
+      const prompt = body.contents?.[0]?.parts?.[0]?.text;
+      if (prompt === 'unauthorized') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'bad key' } }));
+        return;
+      }
+      if (prompt === 'overloaded') {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'server error' } }));
+        return;
+      }
+      if (prompt === 'event-error') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(sseData({ error: { status: 'PERMISSION_DENIED', message: 'blocked by policy' } }));
+        return;
+      }
+      if (prompt === 'abnormal-finish') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(
+          sseData({ candidates: [{ content: { parts: [{ text: 'partial' }] }, finishReason: 'MAX_TOKENS' }] }),
+        );
+        return;
+      }
+      if (prompt === 'empty') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(sseData({ candidates: [{ content: { parts: [{ text: 'hidden', thought: true }] } }] }));
+        return;
+      }
+      // interrupted
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(sseData({ candidates: [{ content: { parts: [{ text: '{"items":' }] } }] }));
+      setTimeout(() => res.destroy(), 5);
+    },
+    async (baseUrl) => {
+      const config = geminiConfig(baseUrl);
+      const stream = (prompt: string, options: { signal?: AbortSignal } = {}) =>
+        runChatCompletionStream(config, {
+          model: 'gemini-2.5-flash',
+          messages: [{ role: 'user', content: prompt }],
+          stream: true,
+        }, options);
+
+      const unauthorized = await stream('unauthorized');
+      assert.equal(unauthorized.status, 'failed');
+      assert.match(unauthorized.error ?? '', /HTTP 401/);
+      assert.equal(requests, 1);
+
+      requests = 0;
+      const overloaded = await stream('overloaded');
+      assert.equal(overloaded.status, 'failed');
+      assert.match(overloaded.error ?? '', /HTTP 500/);
+      assert.equal(requests, 1);
+
+      requests = 0;
+      const eventError = await stream('event-error');
+      assert.equal(eventError.status, 'failed');
+      assert.match(eventError.error ?? '', /PERMISSION_DENIED: blocked by policy/);
+      assert.equal(requests, 1);
+
+      requests = 0;
+      const abnormal = await stream('abnormal-finish');
+      assert.equal(abnormal.status, 'failed');
+      assert.match(abnormal.error ?? '', /未正常完成（finishReason=MAX_TOKENS）/);
+      assert.equal(abnormal.content, undefined);
+      assert.equal(requests, 1);
+
+      requests = 0;
+      const empty = await stream('empty');
+      assert.equal(empty.status, 'failed');
+      assert.match(empty.error ?? '', /没有返回文本内容/);
+      assert.equal(requests, 1);
+
+      requests = 0;
+      const interrupted = await stream('interrupted');
+      assert.equal(interrupted.status, 'failed');
+      assert.equal(requests, 1);
+
+      // 已取消的 signal 直接失败，不发请求。
+      requests = 0;
+      const controller = new AbortController();
+      controller.abort();
+      const aborted = await stream('anything', { signal: controller.signal });
+      assert.equal(aborted.status, 'failed');
+      assert.match(aborted.error ?? '', /视觉模型请求已取消/);
+      assert.equal(requests, 0);
     },
   );
 });

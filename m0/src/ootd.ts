@@ -155,6 +155,9 @@ export function buildOotdPlanPrompt(
   return composePrompt(lines, '', FACE_IDENTITY_SUFFIX, OOTD_SUBJECT_LINES);
 }
 
+/** 一套多拍暂时固定出图尺寸：不受试衣所选尺寸与后端尺寸目录影响。 */
+export const OOTD_IMAGE_SIZE: ImageSize = { resolution: '2K', aspectRatio: '2:3' };
+
 export interface OotdSource {
   bytes: Buffer;
   mime: string;

@@ -8,7 +8,7 @@ import {
   loadLocalDerivedRuns,
   summarizeOotdDerivedCost,
 } from '../src/ootd-cost.ts';
-import type { ShotRunRecord, WardrobeRunRecord } from '../src/types.ts';
+import type { OotdSpriteRunRecord, ShotRunRecord, WardrobeRunRecord } from '../src/types.ts';
 
 function planRecord(overrides: Partial<WardrobeRunRecord> = {}): WardrobeRunRecord {
   return {
@@ -40,6 +40,27 @@ function shotRecord(overrides: Partial<ShotRunRecord> = {}): ShotRunRecord {
     status: 'succeeded',
     estimatedCostCny: 0.2,
     estimatedSummary: 'OOTD 多拍 街拍 · model',
+    ...overrides,
+  };
+}
+
+function spriteRecord(overrides: Partial<OotdSpriteRunRecord> = {}): OotdSpriteRunRecord {
+  return {
+    kind: 'sprite',
+    runId: 'sprite-shot-1-1',
+    sourceRunId: 'run-source',
+    setId: 'lookset-abc123',
+    slot: 'shot-1',
+    label: '街拍',
+    provider: 'relay',
+    startedAt: '2026-12-01T00:00:06.000Z',
+    finishedAt: '2026-12-01T00:00:07.000Z',
+    durationMs: 1000,
+    status: 'succeeded',
+    estimatedCostCny: 0.3,
+    estimatedSummary: 'OOTD 精灵动图 街拍 · model',
+    cols: 3,
+    rows: 2,
     ...overrides,
   };
 }
@@ -83,6 +104,49 @@ test('summarizeOotdDerivedCost adds plan attempts and all shot attempts with rou
   );
 });
 
+test('summarizeOotdDerivedCost includes sprite attempts without changing shot counts', () => {
+  const derived = summarizeOotdDerivedCost({
+    plans: [],
+    shots: [shotRecord({ runId: 'shot-1', actualCostCny: 0.2 })],
+    sprites: [
+      spriteRecord({ runId: 'sprite-1', startedAt: '2026-12-01T00:00:06.000Z', actualCostCny: 0.25 }),
+      spriteRecord({
+        runId: 'sprite-2',
+        slot: 'shot-2',
+        label: '咖啡馆',
+        startedAt: '2026-12-01T00:00:09.000Z',
+        status: 'failed',
+        estimatedCostCny: 0.3,
+      }),
+    ],
+  });
+  assert.ok(derived);
+  assert.equal(derived.shotCny, 0.2);
+  assert.equal(derived.spriteCny, 0.55);
+  assert.equal(derived.totalCny, 0.75);
+  assert.equal(derived.shotCount, 1);
+  assert.equal(derived.shotAttempts, 1);
+  assert.equal(derived.spriteAttempts, 2);
+  assert.deepEqual(
+    derived.items.filter((item) => item.kind === 'sprite').map((item) => [item.runId, item.label, item.status, item.costCny]),
+    [
+      ['sprite-1', '街拍', 'succeeded', 0.25],
+      ['sprite-2', '咖啡馆', 'failed', 0.3],
+    ],
+  );
+
+  // 只有精灵图费用时也要汇总出来，失败尝试同样计费。
+  const spriteOnly = summarizeOotdDerivedCost({
+    plans: [],
+    shots: [],
+    sprites: [spriteRecord({ status: 'failed', actualCostCny: 0.3 })],
+  });
+  assert.ok(spriteOnly);
+  assert.equal(spriteOnly.totalCny, 0.3);
+  assert.equal(spriteOnly.spriteAttempts, 1);
+  assert.equal(spriteOnly.shotAttempts, 0);
+});
+
 test('summarizeOotdDerivedCost rounds floating totals and hides empty or zero cost', () => {
   const derived = summarizeOotdDerivedCost({
     plans: [],
@@ -116,6 +180,8 @@ test('loadLocalDerivedRuns selects shots by sourceRunId and plans by explicit ru
     write('shot-a', shotRecord({ runId: 'shot-a', sourceRunId: 'run-s1', startedAt: '2026-12-01T00:00:02.000Z' }));
     write('shot-b', shotRecord({ runId: 'shot-b', sourceRunId: 'run-s1', startedAt: '2026-12-01T00:00:01.000Z' }));
     write('shot-c', shotRecord({ runId: 'shot-c', sourceRunId: 'run-s2' }));
+    write('sprite-a', spriteRecord({ runId: 'sprite-a', sourceRunId: 'run-s1', startedAt: '2026-12-01T00:00:05.000Z' }));
+    write('sprite-b', spriteRecord({ runId: 'sprite-b', sourceRunId: 'run-s2' }));
     write('vision-ok', planRecord({ runId: 'vision-ok', startedAt: '2026-12-01T00:00:03.000Z' }));
     write('vision-other', planRecord({ runId: 'vision-other' }));
     mkdirSync(join(root, 'bad-json'), { recursive: true });
@@ -128,10 +194,12 @@ test('loadLocalDerivedRuns selects shots by sourceRunId and plans by explicit ru
     });
     assert.deepEqual(result.shots.map((record) => record.runId), ['shot-b', 'shot-a']);
     assert.deepEqual(result.plans.map((record) => record.runId), ['vision-ok']);
+    assert.deepEqual(result.sprites.map((record) => record.runId), ['sprite-a']);
 
     assert.deepEqual(loadLocalDerivedRuns(join(root, 'missing-root'), { sourceRunIds: ['run-s1'], planRunIds: [] }), {
       shots: [],
       plans: [],
+      sprites: [],
     });
   } finally {
     rmSync(root, { recursive: true, force: true });
