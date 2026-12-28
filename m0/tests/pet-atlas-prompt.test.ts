@@ -79,7 +79,7 @@ test('动作行提示词要求 4×2 共 8 格、身份/服装/比例锁定底图
 test('动作行提示词按动作收敛语义：挥手只用手臂，跳跃只用身体位置，跑步有方向', () => {
   assert.match(buildAtlasRowPrompt('waving'), /show the wave through the arm and hand pose only/i);
   assert.match(buildAtlasRowPrompt('jumping'), /show vertical motion through body position only/i);
-  assert.match(buildAtlasRowPrompt('running-right'), /side-on running profile facing and moving toward the viewer's right/i);
+  assert.match(buildAtlasRowPrompt('running-right'), /three-quarter running view angled toward the viewer's right/i);
   assert.match(buildAtlasRowPrompt('running'), /not literal running, show active task work/i);
   assert.match(buildAtlasRowPrompt('running'), /legs mostly straight and close together/i);
   assert.match(buildAtlasRowPrompt('running'), /expected and acceptable/i);
@@ -90,20 +90,21 @@ test('动作行提示词按动作收敛语义：挥手只用手臂，跳跃只�
 test('跑步行单张八格要求侧身朝向、统一镜头比例、紧凑步幅并交替领先腿与对侧摆臂', () => {
   const right = buildAtlasRowPrompt('running-right');
   assert.match(right, /exactly eight photographs arranged in 4 equal-width columns and 2 equal-height rows/i);
-  assert.match(right, /side-on running profile facing and moving toward the viewer's right/i);
-  assert.match(right, /never toward the camera/i);
+  assert.match(right, /three-quarter running view angled toward the viewer's right/i);
+  assert.match(right, /both arms and both legs are clearly visible/i);
+  assert.match(right, /body is turned away from the camera, never facing it/i);
   assert.match(right, /same viewing angle, camera distance, figure size and foot line from cell 1 to cell 8/i);
   assert.match(right, /do not zoom, reframe or change angle/i);
   assert.match(right, /short compact bent-knee steps/i);
   assert.match(right, /no extended lunges/i);
   assert.match(right, /draw the eight cells strictly A, B, A, B, A, B, A, B/i);
   assert.match(right, /Pose A has the right leg bent forward with the left arm forward and the right arm back/i);
-  assert.match(right, /pose B is the exact opposite, with the left leg bent forward and the right arm forward and the left arm back/i);
-  assert.match(right, /never toward the camera/i);
-  assert.match(right, /same viewing angle, camera distance, figure size and foot line from cell 1 to cell 8/i);
+  assert.match(right, /pose B is the exact opposite, with the left leg bent forward, the right arm swinging clearly forward across the front of the torso, and the left arm back/i);
   assert.match(right, /short and compact with bent knees and both feet under the hips — no extended lunges/i);
   assert.match(right, /Never draw two consecutive cells with the same pose/i);
-  assert.match(right, /on every pose B cell the near arm \(right arm\) must clearly swing forward/i);
+  assert.match(right, /on every pose B cell the near arm \(right arm\) must visibly cross the front of the torso and swing forward/i);
+  assert.match(right, /Both arms must stay visible in every cell/i);
+  assert.match(right, /On every B cell the near arm must visibly cross the front of the torso and swing forward/i);
   assert.match(right, /Cell 1 and cell 2 must show opposite legs and opposite arms/i);
   assert.match(right, /no green rim light, glow, reflection, spill or bright green fringe/i);
   assert.match(right, /shoe soles, heels, hair, hands and clothing edges clean and free of green pixels/i);
@@ -120,10 +121,11 @@ test('跑步行单张八格要求侧身朝向、统一镜头比例、紧凑步�
   for (let index = 1; index < frames.length; index += 2) {
     assert.match(frames[index]!, /Pose B/i);
     assert.match(frames[index]!, /left leg bent/i);
-    assert.match(frames[index]!, /right arm forward, left arm back/i);
+    assert.match(frames[index]!, /right arm.*forward.*left arm back/i);
   }
-  assert.match(frames[0]!, /side-on profile facing the viewer's right/i);
-  assert.match(frames[1]!, /same profile/i);
+  assert.match(frames[0]!, /three-quarter running view angled toward the viewer's right/i);
+  assert.match(frames[1]!, /same three-quarter view/i);
+  assert.match(frames[1]!, /both arms visible/i);
   assert.match(frames[7]!, /ready to loop/i);
 
   const leftFrames = atlasAction('running-left').frames;
@@ -135,13 +137,13 @@ test('跑步行单张八格要求侧身朝向、统一镜头比例、紧凑步�
   for (let index = 1; index < leftFrames.length; index += 2) {
     assert.match(leftFrames[index]!, /Pose B/i);
     assert.match(leftFrames[index]!, /right leg bent/i);
-    assert.match(leftFrames[index]!, /left arm forward, right arm back/i);
+    assert.match(leftFrames[index]!, /left arm.*forward.*right arm back/i);
   }
 
   const busy = buildAtlasRowPrompt('running');
   assert.doesNotMatch(busy, /Running profile rule/i);
   assert.doesNotMatch(busy, /Final check before finishing/i);
-  assert.doesNotMatch(busy, /side-on running profile/i);
+  assert.doesNotMatch(busy, /three-quarter running view/i);
   assert.match(busy, /not literal running/i);
 });
 

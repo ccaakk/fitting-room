@@ -119,6 +119,40 @@ test('色键抠图：去背透明、透明像素 RGB 清零、边缘去绿溢出
   assert.ok(data[fringePx * 4 + 1]! <= Math.max(data[fringePx * 4]!, data[fringePx * 4 + 2]!) + 8, '绿色溢出被压回');
 });
 
+test('色键抠图压回完全不透明但靠近轮廓的亮绿边缘像素，不碰人物内部像素', async () => {
+  const raw = Buffer.alloc(16 * 16 * 4);
+  for (let i = 0; i < 16 * 16; i += 1) {
+    raw[i * 4] = 0;
+    raw[i * 4 + 1] = 177;
+    raw[i * 4 + 2] = 64;
+    raw[i * 4 + 3] = 255;
+  }
+  for (let y = 5; y < 11; y += 1) {
+    for (let x = 5; x < 11; x += 1) {
+      const i = (y * 16 + x) * 4;
+      raw[i] = 240;
+      raw[i + 1] = 240;
+      raw[i + 2] = 240;
+    }
+  }
+  const edge = (5 * 16 + 5) * 4;
+  const inner = (7 * 16 + 7) * 4;
+  for (const p of [edge, inner]) {
+    raw[p] = 120;
+    raw[p + 1] = 200;
+    raw[p + 2] = 100;
+  }
+  const cell = await sharp(raw, { raw: { width: 16, height: 16, channels: 4 } }).png().toBuffer();
+  const cut = await cutoutAtlasCell(cell);
+  assert.equal(cut.method, 'key');
+  const { data } = await sharp(cut.png).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  const edgePx = (5 * 16 + 5) * 4;
+  const innerPx = (7 * 16 + 7) * 4;
+  assert.equal(data[edgePx + 3], 255);
+  assert.ok(data[edgePx + 1]! <= Math.max(data[edgePx]!, data[edgePx + 2]!) + 8, '轮廓边缘亮绿应被压回');
+  assert.equal(data[innerPx + 1], 200, '人物内部绿色像素不应被改动');
+});
+
 test('色键失败时回退 matte 服务；无 matte 时报错', async () => {
   const white = await makeCell({ bg: '#ffffff' });
   let matteCalls = 0;
