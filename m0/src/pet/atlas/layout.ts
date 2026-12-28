@@ -191,6 +191,30 @@ export function atlasAction(name: string): PetAtlasAction {
   return action;
 }
 
+/** 动作语义的唯一来源：生图提示词与视觉质检提示词共用，避免两边口径漂移。 */
+export function atlasActionSemantics(name: string): string {
+  switch (name) {
+    case 'waving':
+      return 'show the wave through the arm and hand pose only, keeping the raised hand no wider than the head and well away from cell borders, with no wave lines or motion marks';
+    case 'jumping':
+      return 'show vertical motion through body position only, with no shadow, dust or ground effects';
+    case 'running-right':
+      return "the character must face and travel toward the viewer's right, with a clearly alternating running stride, opposite arm swing and bent knees while keeping the stride compact inside the cell";
+    case 'running-left':
+      return "the character must face and travel toward the viewer's left, with a clearly alternating running stride, opposite arm swing and bent knees while keeping the stride compact inside the cell";
+    case 'running':
+      return 'this is not literal running, show active task work, processing, thinking, scanning or busy focused effort, with quick small steps in place and busy hands at chest height; legs mostly straight and close together, with no large running stride or arm swing, are expected and acceptable';
+    case 'review':
+      return 'show a curious and watchful look through gentle head turns, gaze and one compact hand held close to the brow with the elbow tucked near the body, keeping the whole pose well inside the cell; scanning and watching are enough and no props are required';
+    case 'failed':
+      return 'show a disappointed, sad and tired expression through posture, lowered head and shoulders; do not add floating symbols';
+    case 'waiting':
+      return 'show a patient, expectant look through small shifts of weight, gaze and a gentle head tilt';
+    default:
+      return 'show quiet idle breathing and subtle weight shifts with a calm neutral expression';
+  }
+}
+
 /** momoyu 兼容包的帧键：run_right_0 … idle_7。 */
 export function atlasFrameKey(actionName: string, frame: number): string {
   const action = atlasAction(actionName);

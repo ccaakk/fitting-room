@@ -10,7 +10,13 @@ import { ATLAS_DRAFT_BASE } from './draft.ts';
 import { ATLAS_GENERATED_ACTIONS, PET_ATLAS_COLS, PET_ATLAS_H, PET_ATLAS_ROWS, PET_ATLAS_W } from './layout.ts';
 import { writeComposedAtlas } from './output.ts';
 import { buildPetAtlasPlan } from './plan.ts';
-import { evaluateAtlasQa, repairActions, type PetAtlasVisionFn, type QaReport } from './qa.ts';
+import {
+  evaluateAtlasQa,
+  problemsForAtlasAction,
+  repairActions,
+  type PetAtlasVisionFn,
+  type QaReport,
+} from './qa.ts';
 import type { AtlasRowResult } from './rows.ts';
 import { invalidateAtlasRows, loadAtlasBase, loadAtlasRow, removeAtlasWork } from './work.ts';
 import type { ComposeAtlasResult } from './compose.ts';
@@ -127,7 +133,14 @@ export async function finalizeAtlas(input: FinalizeAtlasInput): Promise<Finalize
     const verdict = report.verdict;
     if (verdict && !verdict.ok) {
       const targets = repairActions(verdict);
-      if (targets.length > 0) invalidateAtlasRows(workDir, targets, verdict.problems);
+      for (const target of targets) {
+        const rowProblems = problemsForAtlasAction(verdict, target);
+        invalidateAtlasRows(
+          workDir,
+          [target],
+          rowProblems.length > 0 ? rowProblems : ['图集视觉复核要求重新生成该动作行'],
+        );
+      }
       status = 'qa-failed';
       failedItems = targets;
       problems = verdict.problems;
