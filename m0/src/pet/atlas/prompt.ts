@@ -1,7 +1,12 @@
 import type { RelayConfig } from '../../config.ts';
 import type { OotdIdentityReference } from '../../ootd.ts';
 import { buildPoseStyleRequest, REAL_PHOTO_LINES } from '../../pose-gen.ts';
-import { type PetAtlasAction, atlasAction, PET_ATLAS_FRAMES } from './layout.ts';
+import {
+  type PetAtlasAction,
+  atlasAction,
+  atlasActionSemantics,
+  PET_ATLAS_FRAMES,
+} from './layout.ts';
 
 /** 生图使用的纯色键背景（绿幕），抠图时按这个颜色距离去背。 */
 export const PET_ATLAS_KEY_COLOR = '#00B140';
@@ -45,32 +50,11 @@ const ROW_FRAMING_LINES = [
   'Effects are strictly limited: no shadows, no glow, no motion lines, no afterimages, no speed lines, no blur, no dust, no sparks, no floating icons or symbols, no speech bubbles, no props that are not part of the character.',
 ];
 
-function actionSemantics(name: string): string {
-  switch (name) {
-    case 'waving':
-      return 'show the wave through the arm and hand pose only, keeping the raised hand no wider than the head and well away from cell borders, with no wave lines or motion marks';
-    case 'jumping':
-      return 'show vertical motion through body position only, with no shadow, dust or ground effects';
-    case 'running-right':
-      return "the character must face and travel toward the viewer's right, with a clearly alternating running stride and opposite arm swing while keeping the stride compact inside the cell";
-    case 'running':
-      return 'this is not literal running, show active task work, processing, thinking, scanning or busy focused effort';
-    case 'review':
-      return 'show a curious and watchful look through gentle head turns, gaze and one compact hand held close to the brow with the elbow tucked near the body, keeping the whole pose well inside the cell; do not add props';
-    case 'failed':
-      return 'show a disappointed, sad and tired expression through posture, lowered head and shoulders; do not add floating symbols';
-    case 'waiting':
-      return 'show a patient, expectant look through small shifts of weight, gaze and a gentle head tilt';
-    default:
-      return 'show quiet idle breathing and subtle weight shifts with a calm neutral expression';
-  }
-}
-
 function actionSummary(action: PetAtlasAction): string {
   const tail = action.loop
     ? 'The eight poses must progress smoothly and the last pose should lead naturally back to the first for a clean loop.'
     : 'The eight poses must progress smoothly from the neutral pose and finish settled in a natural end pose.';
-  return `${action.name.toUpperCase()}: ${actionSemantics(action.name)}. ${tail}`;
+  return `${action.name.toUpperCase()}: ${atlasActionSemantics(action.name)}. ${tail}`;
 }
 
 function cellLines(action: PetAtlasAction): string[] {
@@ -87,6 +71,31 @@ export interface AtlasRowPromptOptions {
   problems?: readonly string[];
 }
 
+const LITERAL_RUNNING_DEMAND_PATTERNS: readonly RegExp[] = [
+  /\b(?:no|without|lack(?:s|ing)?|unclear|absent)\b[^.;]*\b(?:running|run|stride|strides|arm\s+swings?)\b/i,
+  /\b(?:arm\s+swings?|running|run|stride|strides)\b[^.;]*\b(?:absent|missing|unclear|not\s+(?:visible|clear|shown|present))\b/i,
+  /\bnot\b[^.;]*\b(?:running|run|running\s+pose|running\s+stance)\b/i,
+  /\binstead\s+of\b[^.;]*\b(?:running|run)\b/i,
+  /\balternat(?:e|es|ing|ed)\b[^.;]*\b(?:running|run|stride|strides)\b/i,
+  /\b(?:running|run)\s+(?:stride|strides|pose|motion|action)\b/i,
+  /\bmore\b[^.;]*\b(?:running|run)\b/i,
+  /\blegs?\b[^.;]*\b(?:straight|close\s+together|together|stiff|rigid)\b/i,
+];
+
+const ACTUAL_DEFECT_SIGNALS = /\b(?:identity|face|facial|hairstyle|hair|outfit|clothing|clothes|uniform|shoes?|accessor(?:y|ies)|duplicat(?:e|ed|ion|ions)|extra\s+(?:limb|arm|leg|hand|finger|head|foot|feet)|missing\s+(?:limb|arm|leg|hand|finger|head|foot|feet)|(?:limb|arm|leg|hand|finger|head|foot|feet)\b[^.;]*\b(?:missing|duplicated|extra|detached|deformed|distorted)|torn|deform(?:ed|ity)?|distort(?:ed|ion)?|anatom(?:y|ical)|proportion|cut\s+off|cropp(?:ed|ing)|border|edge|spill(?:ing|s)?|neighbou?r(?:ing)?|other\s+cell|green|chroma|fringe|background|blur(?:ry|red)?|smear(?:ed|ing)?|artifact|wrong\s+direction|detach(?:ed|ing)?|disconnect(?:ed)?|floating)\b/i;
+
+/**
+ * 旧版质检会按字面跑步要求拒绝“忙碌”行；重试时不要把这种与动作定义直接矛盾的句子
+ * 送回生图提示词。只处理 running，含真实缺陷的句子原样保留。
+ */
+export function retryProblemsForAction(actionName: string, problems: readonly string[]): string[] {
+  if (actionName !== 'running') return [...problems];
+  return problems.filter((problem) => {
+    const demandsLiteralRunning = LITERAL_RUNNING_DEMAND_PATTERNS.some((pattern) => pattern.test(problem));
+    return !demandsLiteralRunning || ACTUAL_DEFECT_SIGNALS.test(problem);
+  });
+}
+
 /** 单个动作行：4×2 共 8 格，Image 1 为标准底图。 */
 export function buildAtlasRowPrompt(actionName: string, options: AtlasRowPromptOptions = {}): string {
   const action = atlasAction(actionName);
@@ -101,10 +110,13 @@ export function buildAtlasRowPrompt(actionName: string, options: AtlasRowPromptO
     'Within one action only the pose, hands, head angle and a slight natural change of expression may change between cells; the identity, outfit, scale and background must stay identical.',
     ...REAL_PHOTO_LINES,
   ];
-  if (options.retry && options.retry > 0 && options.problems && options.problems.length > 0) {
+  const retryProblems = options.retry && options.retry > 0 && options.problems && options.problems.length > 0
+    ? retryProblemsForAction(action.name, options.problems)
+    : [];
+  if (retryProblems.length > 0) {
     lines.push(
       'Leave a wider empty green margin around every figure; redraw any cell where hair, hands, feet, clothing or other body parts touched or came close to a cell border, keeping the full figure smaller and centred inside its cell with clear green space on all four sides.',
-      `The previous attempt was rejected: ${options.problems.join('; ')}. Fix these problems in this attempt.`,
+      `The previous attempt was rejected: ${retryProblems.join('; ')}. Fix these problems in this attempt.`,
     );
   }
   return lines.join('\n');

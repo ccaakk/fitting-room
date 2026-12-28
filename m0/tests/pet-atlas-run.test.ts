@@ -7,7 +7,7 @@ import sharp from 'sharp';
 import type { AppConfig } from '../src/config.ts';
 import { ATLAS_GENERATED_ACTIONS } from '../src/pet/atlas/layout.ts';
 import { buildPetAtlasPlan, petAtlasPlanInfo } from '../src/pet/atlas/plan.ts';
-import { parseAtlasQaVerdict, ATLAS_QA_PROMPT } from '../src/pet/atlas/qa.ts';
+import { parseAtlasQaVerdict, problemsForAtlasAction, ATLAS_QA_PROMPT } from '../src/pet/atlas/qa.ts';
 import {
   hasAtlasWork,
   loadAtlasBase,
@@ -122,6 +122,15 @@ test('视觉 QA 提示词与响应解析', () => {
   }
   assert.match(ATLAS_QA_PROMPT, /identity/);
   assert.match(ATLAS_QA_PROMPT, /repairRows/);
+  assert.match(ATLAS_QA_PROMPT, /row 8 running is NOT literal running/i);
+  assert.match(ATLAS_QA_PROMPT, /legs remaining mostly straight and close together/i);
+  assert.match(ATLAS_QA_PROMPT, /expected and NOT a problem/i);
+  assert.match(ATLAS_QA_PROMPT, /only rows 2 running-right and 3 running-left require a literal running stride/i);
+  assert.match(ATLAS_QA_PROMPT, /row 9 review is watchful observation/i);
+  assert.match(ATLAS_QA_PROMPT, /does not need props or documents/i);
+  assert.match(ATLAS_QA_PROMPT, /problemsByRow/);
+  assert.match(ATLAS_QA_PROMPT, /regenerated: idle, running-right, running-left,/);
+  assert.match(ATLAS_QA_PROMPT, /Use an empty array when the sheet is fine/);
   assert.deepEqual(parseAtlasQaVerdict('```json\n{"ok":true,"problems":[],"repairRows":[]}\n```'), {
     ok: true,
     problems: [],
@@ -130,7 +139,56 @@ test('视觉 QA 提示词与响应解析', () => {
   const bad = parseAtlasQaVerdict('{"ok":false,"problems":["waving arm drifts"],"repairRows":["waving","nope"]}');
   assert.equal(bad.ok, false);
   assert.deepEqual(bad.repairRows, ['waving']);
+  assert.equal('problemsByRow' in bad, false);
   assert.throws(() => parseAtlasQaVerdict('not json'), /无法解析/);
+});
+
+test('视觉 QA 逐行问题解析与归属：新格式优先、镜像合并、空映射不回退整表', () => {
+  const parsed = parseAtlasQaVerdict(JSON.stringify({
+    ok: false,
+    problems: ['waving arm drifts', 'running-left faces wrong way'],
+    problemsByRow: {
+      waving: ['waving arm drifts', 'waving arm drifts'],
+      'running-left': ['running-left faces wrong way'],
+      nope: ['ignored'],
+      running: ['   '],
+    },
+    repairRows: ['waving', 'running-left', 'nope'],
+  }));
+  assert.deepEqual(parsed.repairRows, ['waving', 'running-left']);
+  assert.deepEqual(parsed.problemsByRow, {
+    waving: ['waving arm drifts'],
+    'running-left': ['running-left faces wrong way'],
+  });
+  assert.deepEqual(problemsForAtlasAction(parsed, 'waving'), ['waving arm drifts']);
+  assert.deepEqual(problemsForAtlasAction(parsed, 'running-right'), ['running-left faces wrong way']);
+  assert.deepEqual(problemsForAtlasAction(parsed, 'idle'), []);
+
+  const emptyMap = parseAtlasQaVerdict(JSON.stringify({
+    ok: false,
+    problems: ['whole sheet looks off'],
+    problemsByRow: {},
+    repairRows: ['running'],
+  }));
+  assert.deepEqual(emptyMap.problemsByRow, {});
+  assert.deepEqual(problemsForAtlasAction(emptyMap, 'running'), []);
+
+  const legacy = {
+    ok: false,
+    problems: [
+      'waving arm torn',
+      'running-left faces wrong way',
+      'running-right faces wrong way',
+      'row 8 looks busy',
+    ],
+    repairRows: ['waving', 'running-right', 'running'],
+  };
+  assert.deepEqual(problemsForAtlasAction(legacy, 'waving'), ['waving arm torn']);
+  assert.deepEqual(problemsForAtlasAction(legacy, 'running-right'), [
+    'running-left faces wrong way',
+    'running-right faces wrong way',
+  ]);
+  assert.deepEqual(problemsForAtlasAction(legacy, 'running'), [], '旧格式下 running 不能误匹配 running-right/left');
 });
 
 test('atlas work: 保存与校验底图、动作行帧与失败原因', async () => {

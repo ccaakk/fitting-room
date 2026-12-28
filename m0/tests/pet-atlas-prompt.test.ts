@@ -8,6 +8,7 @@ import {
   buildAtlasRowPrompt,
   buildAtlasRowRequest,
   PET_ATLAS_KEY_COLOR,
+  retryProblemsForAction,
 } from '../src/pet/atlas/prompt.ts';
 
 function makeRelay(overrides: Partial<AppConfig['relay']> = {}): AppConfig['relay'] {
@@ -79,6 +80,8 @@ test('动作行提示词按动作收敛语义：挥手只用手臂，跳跃只�
   assert.match(buildAtlasRowPrompt('jumping'), /show vertical motion through body position only/i);
   assert.match(buildAtlasRowPrompt('running-right'), /face and travel toward the viewer's right/i);
   assert.match(buildAtlasRowPrompt('running'), /not literal running, show active task work/i);
+  assert.match(buildAtlasRowPrompt('running'), /legs mostly straight and close together/i);
+  assert.match(buildAtlasRowPrompt('running'), /expected and acceptable/i);
   assert.match(buildAtlasRowPrompt('review'), /curious and watchful/i);
   assert.match(buildAtlasRowPrompt('failed'), /disappointed, sad and tired/i);
 });
@@ -93,6 +96,30 @@ test('动作行重试提示词带上上一轮失败原因并要求加大格内�
   assert.match(prompt, /cell 6 crosses the cell border/);
   assert.match(prompt, /wider empty green margin around every figure/i);
   assert.match(prompt, /touched or came close to a cell border/i);
+});
+
+test('忙碌行重试过滤字面跑步误判，真实缺陷与向右跑要求仍保留', () => {
+  const falseRejection = 'The legs remain mostly straight and close together, with no clear alternating running strides or arm swings.';
+  assert.deepEqual(retryProblemsForAction('running', [falseRejection]), []);
+  const retried = buildAtlasRowPrompt('running', { retry: 1, problems: [falseRejection] });
+  assert.doesNotMatch(retried, /no clear alternating running strides or arm swings/i);
+  assert.doesNotMatch(retried, /previous attempt was rejected/i);
+  assert.match(retried, /not literal running/i);
+
+  const realProblems = buildAtlasRowPrompt('running', {
+    retry: 1,
+    problems: [falseRejection, 'identity drift in cell 3', 'cell 6 has a duplicated arm'],
+  });
+  assert.doesNotMatch(realProblems, /no clear alternating running strides or arm swings/i);
+  assert.match(realProblems, /identity drift in cell 3/);
+  assert.match(realProblems, /cell 6 has a duplicated arm/);
+
+  assert.deepEqual(
+    retryProblemsForAction('running', ['the legs are straight and cell 4 has an extra arm']),
+    ['the legs are straight and cell 4 has an extra arm'],
+  );
+  const runRight = buildAtlasRowPrompt('running-right', { retry: 1, problems: [falseRejection] });
+  assert.match(runRight, /no clear alternating running strides or arm swings/i);
 });
 
 test('请求尺寸：底图 2K 2:3，动作行 2K 3:2 且只带底图一张参考', () => {

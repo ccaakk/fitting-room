@@ -214,6 +214,64 @@ test('finalize：视觉复核点名失败只作废对应行、不自动重生成
   }
 });
 
+test('finalize：视觉复核问题按行写入 failed.json，空逐行映射不泄露整表问题', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'fitting-pet-finalize-qa-rows-'));
+  try {
+    const id = 'pet-qc-c3d4e5';
+    const { petsDir, workDir } = await prepareWork(root, id);
+    markPetSkinRunning(petsDir, id);
+    const outcome = await finalizeAtlas({
+      skinId: id,
+      workDir,
+      petsDir,
+      config: makeConfig(),
+      ...BASE_INPUT,
+      runsDir: join(root, 'runs-rows'),
+      vision: async () => ({
+        ok: false,
+        problems: ['waving arm torn', 'running-left faces wrong way', 'whole sheet is dim'],
+        problemsByRow: {
+          waving: ['waving arm torn'],
+          'running-left': ['running-left faces wrong way'],
+        },
+        repairRows: ['waving', 'running-left'],
+      }),
+      recorder: makeRecorder().recorder,
+    });
+    assert.equal(outcome.status, 'qa-failed');
+    assert.deepEqual(outcome.failedItems, ['waving', 'running-right']);
+    assert.deepEqual(loadAtlasRowProblems(workDir, 'waving'), ['waving arm torn']);
+    assert.deepEqual(loadAtlasRowProblems(workDir, 'running-right'), ['running-left faces wrong way']);
+    assert.equal(loadAtlasRowProblems(workDir, 'running'), undefined);
+    assert.equal((await loadAtlasRow(workDir, 'idle'))?.length, 8);
+
+    const id2 = 'pet-qd-d4e5f6';
+    const second = await prepareWork(root, id2);
+    markPetSkinRunning(second.petsDir, id2);
+    const emptyMap = await finalizeAtlas({
+      skinId: id2,
+      workDir: second.workDir,
+      petsDir: second.petsDir,
+      config: makeConfig(),
+      ...BASE_INPUT,
+      runsDir: join(root, 'runs-empty-map'),
+      vision: async () => ({
+        ok: false,
+        problems: ['whole sheet looks off'],
+        problemsByRow: {},
+        repairRows: ['running'],
+      }),
+      recorder: makeRecorder().recorder,
+    });
+    assert.equal(emptyMap.status, 'qa-failed');
+    assert.deepEqual(emptyMap.failedItems, ['running']);
+    assert.deepEqual(loadAtlasRowProblems(second.workDir, 'running'), ['图集视觉复核要求重新生成该动作行']);
+    assert.equal(await loadAtlasRow(second.workDir, 'running'), undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('finalize：视觉复核失败但没有点名行时不污蔑动作行，视觉服务报错按跳过处理', async () => {
   const root = mkdtempSync(join(tmpdir(), 'fitting-pet-finalize-qa2-'));
   try {
