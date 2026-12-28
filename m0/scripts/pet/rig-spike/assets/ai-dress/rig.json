@@ -1,0 +1,105 @@
+{
+  "id": "ai-dress",
+  "display_name": "AI 藏青连衣裙",
+  "template": "./pet-rig-template/template.json",
+  "textures": {
+    "body": "body.png",
+    "skirt": "skirt.png",
+    "skirt_hem": "skirt_hem.png",
+    "arm_l_upper": "arm_l_upper.png",
+    "arm_l_lower": "arm_l_lower.png",
+    "arm_r_upper": "arm_r_upper.png",
+    "arm_r_lower": "arm_r_lower.png",
+    "head": "head.png",
+    "eye_l": "eye_l.png",
+    "eye_r": "eye_r.png"
+  },
+  "pivots": {
+    "root": [
+      241.7,
+      590.8
+    ],
+    "torso": [
+      241.7,
+      228.5
+    ],
+    "head": [
+      242.3,
+      141.6
+    ],
+    "arm_l_upper": [
+      192.0,
+      160.5
+    ],
+    "arm_l_lower": [
+      183.0,
+      243.6
+    ],
+    "arm_r_upper": [
+      291.5,
+      160.5
+    ],
+    "arm_r_lower": [
+      296.2,
+      243.6
+    ],
+    "skirt": [
+      240.7,
+      254.8
+    ],
+    "skirt_hem": [
+      240.7,
+      376.3
+    ]
+  },
+  "face": {
+    "eye_left": {
+      "center": [
+        0.4783,
+        0.1398
+      ],
+      "gaze_max": [
+        2.2,
+        1.2
+      ],
+      "blink_scale": 0.1
+    },
+    "eye_right": {
+      "center": [
+        0.5265,
+        0.1398
+      ],
+      "gaze_max": [
+        2.2,
+        1.2
+      ],
+      "blink_scale": 0.1
+    }
+  },
+  "source": {
+    "file": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/selected/rig-plate.png",
+    "kind": "ai-generated-auto-parts",
+    "ai_generations": 5,
+    "candidates": 3,
+    "selectedCandidate": 1,
+    "selectedScore": 49,
+    "phase1Run": "scripts/pet/rig-spike/phase1/run-20261228T093901-549",
+    "notes": "Phase 1：多次生图选片 + 视觉锚点自动拆层（无按图手工多边形）+ 表情对齐变体。"
+  },
+  "expressions": {
+    "smile": {
+      "textures": {
+        "head": "expr/head_smile.png",
+        "eye_l": "expr/eye_l_smile.png",
+        "eye_r": "expr/eye_r_smile.png"
+      }
+    },
+    "surprised": {
+      "textures": {
+        "head": "expr/head_surprised.png",
+        "eye_l": "expr/eye_l_surprised.png",
+        "eye_r": "expr/eye_r_surprised.png"
+      }
+    }
+  }
+}

@@ -14,6 +14,10 @@ runs/
 # 托管网页端的数据目录（SQLite + 每用户图片）和本地调试目录
 /data/
 /data-dev/
+# 桌宠 2.5D 原型的调试产物只留本机；原型源码、素材和模板可追踪
+/scripts/pet/rig-spike/debug/
+/scripts/pet/rig-spike/__pycache__/
+
 # Docker 部署的密钥文件和备份
 /deploy/fitting.env
 /backups/

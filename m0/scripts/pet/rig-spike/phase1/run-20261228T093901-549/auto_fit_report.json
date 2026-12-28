@@ -1,0 +1,186 @@
+{
+  "skin": "ai-dress",
+  "name": "AI 藏青连衣裙",
+  "runDir": "scripts/pet/rig-spike/phase1/run-20261228T093901-549",
+  "sourceImage": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/selected/rig-plate.png",
+  "imageSize": [
+    1024,
+    1536
+  ],
+  "garmentType": "dress",
+  "autoBBox": [
+    294,
+    44,
+    722,
+    1503
+  ],
+  "transform": {
+    "scale": 0.38382,
+    "offsetX": 45.02,
+    "offsetY": 33.11
+  },
+  "geometryFallbacks": [],
+  "parts": {
+    "head": 42192,
+    "arm_l": 27837,
+    "arm_r": 26780,
+    "skirt": 175935
+  },
+  "armHalfWidthPx": 73.5,
+  "armWidthMeasuredPx": 27.5,
+  "armGapPixelsCleared": 15089,
+  "eyes": {
+    "left": {
+      "guess": [
+        486.4,
+        152.1
+      ],
+      "r": 11.776000000000005,
+      "refined": true,
+      "delta": [
+        -5.8,
+        -5.1
+      ],
+      "darkPixels": 699,
+      "center": [
+        480.6,
+        147.0
+      ],
+      "canvasCenter": [
+        229.6,
+        89.5
+      ]
+    },
+    "right": {
+      "guess": [
+        540.7,
+        152.1
+      ],
+      "r": 11.776000000000005,
+      "refined": true,
+      "delta": [
+        0.6,
+        -4.6
+      ],
+      "darkPixels": 669,
+      "center": [
+        541.3,
+        147.4
+      ],
+      "canvasCenter": [
+        252.7,
+        89.5
+      ]
+    }
+  },
+  "skirt": {
+    "detected": true,
+    "fabricColorRgb": [
+      28,
+      35,
+      61
+    ],
+    "seamCanvas": [
+      240.7,
+      376.3
+    ]
+  },
+  "pivots": {
+    "root": [
+      241.7,
+      590.8
+    ],
+    "torso": [
+      241.7,
+      228.5
+    ],
+    "head": [
+      242.3,
+      141.6
+    ],
+    "arm_l_upper": [
+      192.0,
+      160.5
+    ],
+    "arm_l_lower": [
+      183.0,
+      243.6
+    ],
+    "arm_r_upper": [
+      291.5,
+      160.5
+    ],
+    "arm_r_lower": [
+      296.2,
+      243.6
+    ],
+    "skirt": [
+      240.7,
+      254.8
+    ],
+    "skirt_hem": [
+      240.7,
+      376.3
+    ]
+  },
+  "face": {
+    "eye_left": {
+      "center": [
+        0.4783,
+        0.1398
+      ],
+      "gaze_max": [
+        2.2,
+        1.2
+      ],
+      "blink_scale": 0.1
+    },
+    "eye_right": {
+      "center": [
+        0.5265,
+        0.1398
+      ],
+      "gaze_max": [
+        2.2,
+        1.2
+      ],
+      "blink_scale": 0.1
+    }
+  },
+  "expressions": {
+    "smile": {
+      "file": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/expressions/smile/result.png",
+      "size": [
+        1664,
+        2496
+      ],
+      "shift": [
+        0,
+        0
+      ],
+      "outsideMeanDiff": 3.878,
+      "outsideChangedFraction": 0.0209,
+      "insideMeanDiff": 16.455,
+      "accepted": true,
+      "reasons": []
+    },
+    "surprised": {
+      "file": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/expressions/surprised/result.png",
+      "size": [
+        1664,
+        2496
+      ],
+      "shift": [
+        0,
+        0
+      ],
+      "outsideMeanDiff": 3.635,
+      "outsideChangedFraction": 0.0205,
+      "insideMeanDiff": 15.604,
+      "accepted": true,
+      "reasons": []
+    }
+  },
+  "manual_touchups": [],
+  "generatedAt": "2026-12-28T18:10:10"
+}

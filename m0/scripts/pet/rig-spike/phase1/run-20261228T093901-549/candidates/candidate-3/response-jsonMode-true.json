@@ -1,0 +1,10 @@
+{
+  "providerTaskId": "resp_00c9cbae3992928b016b322ed6f4f087d0969a5a50f869444b",
+  "status": "succeeded",
+  "usage": {
+    "prompt_tokens": 1125,
+    "completion_tokens": 61,
+    "total_tokens": 1186
+  },
+  "content": "{\"identityOutfit\":10,\"fullBody\":10,\"rigPose\":9,\"cleanBackground\":10,\"anatomy\":9,\"problems\":[\"Fingertips on the image-right hand nearly touch the skirt.\",\"Slightly awkward finger curvature.\"]}"
+}

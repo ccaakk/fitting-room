@@ -1,0 +1,39 @@
+{
+  "providerTaskId": "296424315",
+  "status": "succeeded",
+  "usage": {
+    "cost": 0.0237
+  },
+  "rawSubmit": {
+    "code": 200,
+    "data": {
+      "task_id": 296424315,
+      "task_ids": [
+        296424315
+      ],
+      "任务ids": [
+        296424315
+      ],
+      "对话组ID": "group_9667805_1798450852224532004_4c075605",
+      "成功数量": 1
+    },
+    "msg": "Task created successfully"
+  },
+  "rawFinal": {
+    "cost": 0.0237,
+    "error": "",
+    "input_tokens": 0,
+    "is_final": true,
+    "output_tokens": 0,
+    "progress": "100",
+    "result_type": "image",
+    "result_url": "https://oss-hk.lingkeai.vip/uploads/2026.12/28/20261228174110_8046f3b0a8b94b813c6e.png",
+    "result_urls": [
+      "https://oss-hk.lingkeai.vip/uploads/2026.12/28/20261228174110_8046f3b0a8b94b813c6e.png"
+    ],
+    "state": "success",
+    "status": "已完成",
+    "status_group": "已完成",
+    "task_id": 296424315
+  }
+}

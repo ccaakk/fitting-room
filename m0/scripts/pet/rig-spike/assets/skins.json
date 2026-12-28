@@ -1,0 +1,20 @@
+{
+  "default": "tee-jeans",
+  "skins": [
+    {
+      "id": "tee-jeans",
+      "name": "白 T 牛仔裤",
+      "rig": "tee-jeans/rig.json"
+    },
+    {
+      "id": "navy-dress",
+      "name": "藏青连衣裙",
+      "rig": "navy-dress/rig.json"
+    },
+    {
+      "id": "ai-dress",
+      "name": "AI 藏青连衣裙",
+      "rig": "ai-dress/rig.json"
+    }
+  ]
+}

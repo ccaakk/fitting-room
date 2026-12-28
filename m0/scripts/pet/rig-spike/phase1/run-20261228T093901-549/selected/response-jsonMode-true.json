@@ -1,0 +1,10 @@
+{
+  "providerTaskId": "resp_085c898f45cd7216016b322edc4f0c87d084f44b1cb9fd0172",
+  "status": "succeeded",
+  "usage": {
+    "prompt_tokens": 1428,
+    "completion_tokens": 409,
+    "total_tokens": 1837
+  },
+  "content": "{\n  \"garmentType\": \"dress\",\n  \"bodyBox\": {\"left\": 0.287, \"top\": 0.029, \"right\": 0.705, \"bottom\": 0.978},\n  \"headBox\": {\"left\": 0.382, \"top\": 0.029, \"right\": 0.605, \"bottom\": 0.247},\n  \"faceBox\": {\"left\": 0.446, \"top\": 0.057, \"right\": 0.561, \"bottom\": 0.159},\n  \"legsBox\": {\"left\": 0.377, \"top\": 0.719, \"right\": 0.613, \"bottom\": 0.919},\n  \"eyeLeft\": {\"x\": 0.475, \"y\": 0.099, \"r\": 0.006},\n  \"eyeRight\": {\"x\": 0.528, \"y\": 0.099, \"r\": 0.006},\n  \"neck\": [0.502, 0.184],\n  \"shoulderL\": [0.374, 0.216],\n  \"shoulderR\": [0.627, 0.216],\n  \"elbowL\": [0.351, 0.357],\n  \"elbowR\": [0.639, 0.357],\n  \"wristL\": [0.317, 0.478],\n  \"wristR\": [0.678, 0.478],\n  \"hipL\": [0.39, 0.447],\n  \"hipR\": [0.606, 0.447],\n  \"waist\": [0.498, 0.366],\n  \"hemL\": [0.3, 0.708],\n  \"hemR\": [0.696, 0.707]\n}"
+}

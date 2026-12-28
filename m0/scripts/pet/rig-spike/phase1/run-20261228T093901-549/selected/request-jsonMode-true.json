@@ -1,0 +1,25 @@
+{
+  "model": "TT-6.3-astra",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Analyze this full-body front-facing photo for automatic 2D rig layer extraction. All coordinates are normalized 0..1 relative to image width and height (x from left edge, y from top edge). L means the image-left side (viewer's left), R means image-right side (viewer's right).\nReturn strict JSON only with exactly this shape:\n{\n \"garmentType\": \"dress\" | \"skirt\" | \"pants\" | \"shorts\",\n \"bodyBox\": {\"left\":0,\"top\":0,\"right\":0,\"bottom\":0},\n \"headBox\": {\"left\":0,\"top\":0,\"right\":0,\"bottom\":0},\n \"faceBox\": {\"left\":0,\"top\":0,\"right\":0,\"bottom\":0},\n \"legsBox\": {\"left\":0,\"top\":0,\"right\":0,\"bottom\":0},\n \"eyeLeft\": {\"x\":0,\"y\":0,\"r\":0},\n \"eyeRight\": {\"x\":0,\"y\":0,\"r\":0},\n \"neck\": [0,0],\n \"shoulderL\": [0,0], \"shoulderR\": [0,0],\n \"elbowL\": [0,0], \"elbowR\": [0,0],\n \"wristL\": [0,0], \"wristR\": [0,0],\n \"hipL\": [0,0], \"hipR\": [0,0],\n \"waist\": [0,0],\n \"hemL\": [0,0], \"hemR\": [0,0]\n}\nDefinitions:\n- bodyBox: tight box around the whole visible person including hair and shoes.\n- headBox: box around the whole head including hair (hair may reach the shoulders).\n- faceBox: box around the skin face only, from forehead/hairline to chin, excluding most hair.\n- legsBox: box around both visible lower legs/calves below the hem (or below the knees for pants).\n- eyeLeft/eyeRight: center of the visible left/right eye (iris/pupil region) and its approximate radius, in normalized coordinates.\n- neck: center point where the neck meets the shoulders/head base.\n- shoulderL/R: shoulder joint centers at the top of each upper arm.\n- elbowL/R, wristL/R: elbow and wrist joint centers along each arm.\n- hipL/R: outer hip joints at the widest part of the hips (roughly where the skirt/waist begins).\n- waist: center point at the waist seam (top of skirt/dress).\n- hemL/R: left and right ends of the garment hem (bottom edge) for dress/skirt; for pants use the bottom of the shirt/hip line.\nEstimate coordinates as accurately as you can from pixels; do not return explanation text."
+        },
+        {
+          "type": "image_url",
+          "image_url": {
+            "url": "data:image/jpeg;base64,<42851 bytes>"
+          }
+        }
+      ]
+    }
+  ],
+  "temperature": 0,
+  "max_tokens": 3000,
+  "response_format": {
+    "type": "json_object"
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "id": "tee-jeans",
+  "display_name": "白 T 牛仔裤",
+  "template": "./pet-rig-template/template.json",
+  "textures": {
+    "body": "body.png",
+    "arm_l_upper": "arm_l_upper.png",
+    "arm_l_lower": "arm_l_lower.png",
+    "arm_r_upper": "arm_r_upper.png",
+    "arm_r_lower": "arm_r_lower.png",
+    "head": "head.png",
+    "eye_l": "eye_l.png",
+    "eye_r": "eye_r.png"
+  },
+  "pivots": {
+    "root": [
+      240.0,
+      589.7
+    ],
+    "torso": [
+      240.4,
+      294.3
+    ],
+    "head": [
+      240.4,
+      137.1
+    ],
+    "arm_l_upper": [
+      185.9,
+      217.6
+    ],
+    "arm_l_lower": [
+      178.2,
+      273.2
+    ],
+    "arm_r_upper": [
+      301.0,
+      217.6
+    ],
+    "arm_r_lower": [
+      302.9,
+      273.2
+    ]
+  },
+  "source": {
+    "file": "runs/web-j73g5w-20261226T184051-559/result.png",
+    "kind": "existing-ootd-manual-parts",
+    "ai_generations": 0,
+    "notes": "Phase 0 用已有 OOTD 成片 + 手工多边形拆层；正式自动拆层/多次生图在 Phase 1。"
+  }
+}

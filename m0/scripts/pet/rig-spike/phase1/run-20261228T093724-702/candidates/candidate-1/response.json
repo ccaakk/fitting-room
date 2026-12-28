@@ -1,0 +1,12 @@
+{
+  "status": "failed",
+  "error": "提交失败 HTTP 404: type=invalid_request_error, message=Invalid URL (POST /v1/images/edits/async). 本平台 /v1/images/* 下提供 POST /v1/images/generations 与 POST /v1/images/edits（仅部分图片模型支持，同步返回；edits 支持 multipart 图片文件或 JSON 传公网图片URL）。variations 等其它子路径不提供，请改用异步接口 POST /v1/media/generate（model 传图片模型名，如 doubao-seedream-4-5-251128，参考图 URL 放 params.images），提交后用 GET /v1/skills/task-status?task_id=xxx 轮询结果。详见 GET /v1/skills。",
+  "rawSubmit": {
+    "error": {
+      "code": null,
+      "message": "Invalid URL (POST /v1/images/edits/async). 本平台 /v1/images/* 下提供 POST /v1/images/generations 与 POST /v1/images/edits（仅部分图片模型支持，同步返回；edits 支持 multipart 图片文件或 JSON 传公网图片URL）。variations 等其它子路径不提供，请改用异步接口 POST /v1/media/generate（model 传图片模型名，如 doubao-seedream-4-5-251128，参考图 URL 放 params.images），提交后用 GET /v1/skills/task-status?task_id=xxx 轮询结果。详见 GET /v1/skills。",
+      "param": null,
+      "type": "invalid_request_error"
+    }
+  }
+}

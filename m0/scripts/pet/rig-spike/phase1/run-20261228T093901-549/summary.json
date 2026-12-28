@@ -1,0 +1,255 @@
+{
+  "startedAt": "2026-12-28T09:39:01.542Z",
+  "finishedAt": "2026-12-28T09:43:14.569Z",
+  "durationMs": 253027,
+  "runDir": "scripts/pet/rig-spike/phase1/run-20261228T093901-549",
+  "config": {
+    "imageModel": "tt-image-2.6",
+    "imageProtocol": "media",
+    "visionModel": "TT-6.3-astra",
+    "visionProtocol": "openai-chat",
+    "keyPresent": true,
+    "imageEstimateCny": 0.05,
+    "visionEstimateCny": 0.05,
+    "budgetCny": 5
+  },
+  "source": {
+    "file": "runs/web-kp0ewj-20261226T183928-152/result.png",
+    "bytes": 1709752,
+    "sha256": "5cbca2721761084cdc9ffda8c4331427e5a00df04a1f2a4019f0a413e0ba5a04"
+  },
+  "plans": {
+    "candidates": 3,
+    "expressions": [
+      "smile",
+      "surprised"
+    ]
+  },
+  "stats": {
+    "imageCalls": 5,
+    "visionCalls": 4,
+    "imageEstimatedCostCny": 0.25,
+    "imageActualCostCny": 0.1217,
+    "visionEstimatedCostCny": 0.2,
+    "visionActualCostCny": 0
+  },
+  "candidateCount": 3,
+  "candidates": [
+    {
+      "index": 1,
+      "file": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/candidates/candidate-1/result.png",
+      "scores": {
+        "identityOutfit": 10,
+        "fullBody": 10,
+        "rigPose": 10,
+        "cleanBackground": 10,
+        "anatomy": 9
+      },
+      "total": 49,
+      "problems": [
+        "Slightly indistinct finger details on both hands"
+      ],
+      "status": "ok"
+    },
+    {
+      "index": 2,
+      "file": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/candidates/candidate-2/result.png",
+      "scores": {
+        "identityOutfit": 10,
+        "fullBody": 10,
+        "rigPose": 10,
+        "cleanBackground": 10,
+        "anatomy": 9
+      },
+      "total": 49,
+      "problems": [
+        "Minor unnatural finger curvature on both hands"
+      ],
+      "status": "ok"
+    },
+    {
+      "index": 3,
+      "file": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/candidates/candidate-3/result.png",
+      "scores": {
+        "identityOutfit": 10,
+        "fullBody": 10,
+        "rigPose": 9,
+        "cleanBackground": 10,
+        "anatomy": 9
+      },
+      "total": 48,
+      "problems": [
+        "Fingertips on the image-right hand nearly touch the skirt.",
+        "Slightly awkward finger curvature."
+      ],
+      "status": "ok"
+    }
+  ],
+  "selected": {
+    "candidate": 1,
+    "file": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/selected/rig-plate.png",
+    "originalFile": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/candidates/candidate-1/result.png",
+    "total": 49,
+    "scores": {
+      "identityOutfit": 10,
+      "fullBody": 10,
+      "rigPose": 10,
+      "cleanBackground": 10,
+      "anatomy": 9
+    },
+    "problems": [
+      "Slightly indistinct finger details on both hands"
+    ]
+  },
+  "geometry": {
+    "file": "selected/geometry.json",
+    "fallbacks": [],
+    "garmentType": "dress"
+  },
+  "expressions": [
+    {
+      "name": "smile",
+      "file": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/expressions/smile/result.png",
+      "status": "succeeded"
+    },
+    {
+      "name": "surprised",
+      "file": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/expressions/surprised/result.png",
+      "status": "succeeded"
+    }
+  ],
+  "generationCalls": [
+    {
+      "tag": "candidate-1",
+      "kind": "image",
+      "model": "tt-image-2.6",
+      "protocol": "media",
+      "status": "succeeded",
+      "providerTaskId": "296420372",
+      "durationMs": 56872,
+      "estimatedCostCny": 0.05,
+      "actualCostCny": 0.0228,
+      "resultFile": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/candidates/candidate-1/result.png",
+      "width": 1664,
+      "height": 2496,
+      "finalStatus": "succeeded"
+    },
+    {
+      "tag": "candidate-2",
+      "kind": "image",
+      "model": "tt-image-2.6",
+      "protocol": "media",
+      "status": "succeeded",
+      "providerTaskId": "296422676",
+      "durationMs": 33159,
+      "estimatedCostCny": 0.05,
+      "actualCostCny": 0.0228,
+      "resultFile": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/candidates/candidate-2/result.png",
+      "width": 1664,
+      "height": 2496,
+      "finalStatus": "succeeded"
+    },
+    {
+      "tag": "candidate-3",
+      "kind": "image",
+      "model": "tt-image-2.6",
+      "protocol": "media",
+      "status": "succeeded",
+      "providerTaskId": "296424315",
+      "durationMs": 24198,
+      "estimatedCostCny": 0.05,
+      "actualCostCny": 0.0237,
+      "resultFile": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/candidates/candidate-3/result.png",
+      "width": 1664,
+      "height": 2496,
+      "finalStatus": "succeeded"
+    },
+    {
+      "tag": "expr-smile",
+      "kind": "image",
+      "model": "tt-image-2.6",
+      "protocol": "media",
+      "status": "succeeded",
+      "providerTaskId": "296426857",
+      "durationMs": 29913,
+      "estimatedCostCny": 0.05,
+      "actualCostCny": 0.0228,
+      "resultFile": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/expressions/smile/result.png",
+      "width": 1664,
+      "height": 2496,
+      "finalStatus": "succeeded"
+    },
+    {
+      "tag": "expr-surprised",
+      "kind": "image",
+      "model": "tt-image-2.6",
+      "protocol": "media",
+      "status": "succeeded",
+      "providerTaskId": "296428208",
+      "durationMs": 30371,
+      "estimatedCostCny": 0.05,
+      "actualCostCny": 0.0296,
+      "resultFile": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/expressions/surprised/result.png",
+      "width": 1664,
+      "height": 2496,
+      "finalStatus": "succeeded"
+    }
+  ],
+  "protocolFallbacks": [
+    {
+      "tag": "candidate-1",
+      "from": "openai-images",
+      "to": "media",
+      "durationMs": 2681,
+      "status": "failed",
+      "error": "提交失败 HTTP 404: type=invalid_request_error, message=Invalid URL (POST /v1/images/edits/async). 本平台 /v1/images/* 下提供 POST /v1/images/generations 与 POST /v1/images/edits（仅部分图片模型支持，同步返回；edits 支持 multipart 图片文件或 JSON 传公网图片URL）。variations 等其它子路径不提供，请改用异步接口 POST /v1/media/generate（model 传图片模型名，如 doubao-seedream-4-5-251128，参考图 URL 放 params.images），提交后用 GET /v1/skills/task-status?task_id=xxx 轮询结果。详见 GET /v1/skills。",
+      "at": "2026-12-28T09:39:04.250Z"
+    }
+  ],
+  "visionCalls": [
+    {
+      "tag": "score-1",
+      "status": "succeeded",
+      "model": "TT-6.3-astra",
+      "durationMs": 7292,
+      "estimatedCostCny": 0.05,
+      "providerTaskId": "resp_06701c507e45780b016b322ec28dd887d0aa1ed7bc054a28d3"
+    },
+    {
+      "tag": "score-2",
+      "status": "succeeded",
+      "model": "TT-6.3-astra",
+      "durationMs": 9677,
+      "estimatedCostCny": 0.05,
+      "providerTaskId": "resp_0d1966334daeeddc016b322ecb30d887d195f7f77705196640"
+    },
+    {
+      "tag": "score-3",
+      "status": "succeeded",
+      "model": "TT-6.3-astra",
+      "durationMs": 10403,
+      "estimatedCostCny": 0.05,
+      "providerTaskId": "resp_00c9cbae3992928b016b322ed6f4f087d0969a5a50f869444b"
+    },
+    {
+      "tag": "geometry",
+      "status": "succeeded",
+      "model": "TT-6.3-astra",
+      "durationMs": 9777,
+      "estimatedCostCny": 0.05,
+      "providerTaskId": "resp_085c898f45cd7216016b322edc4f0c87d084f44b1cb9fd0172"
+    }
+  ],
+  "manualTouchups": [],
+  "autoFit": {
+    "skin": "ai-dress",
+    "report": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/auto_fit_report.json",
+    "overlay": "scripts/pet/rig-spike/debug/auto_fit_overlay_ai-dress.png",
+    "expressionsAccepted": [
+      "smile",
+      "surprised"
+    ],
+    "expressionsRejected": [],
+    "manualTouchups": 0
+  }
+}
