@@ -5,7 +5,7 @@ import type { Db } from '../db.ts';
 import { describeError } from '../http.ts';
 import { RUNS_DIR } from '../ledger.ts';
 import { LookSetJobConflictError, type LookSetJobRegistry } from '../lookset-jobs.ts';
-import { isLookSetId, isShotSlot, type LookSetStore, type OotdSet } from '../looksets.ts';
+import { type LookSetStore, type OotdSet } from '../looksets.ts';
 import type { OotdIdentityReference } from '../ootd.ts';
 import type { ListRunsOptions, RunRecorder } from '../run-store.ts';
 import type { StoredRunRecord } from '../types.ts';
@@ -18,6 +18,9 @@ import {
 import { PetHttpError } from './http-error.ts';
 import { isPetSkinId, newPetSkinId } from './ids.ts';
 import { petSkinPayload } from './presenter.ts';
+import { createPetRigSkinFromSource } from './rig/start.ts';
+import type { PetRigRunInput, PetRigRunOutcome } from './rig/run.ts';
+import { petRigPlanInfo } from './rig/worker-client.ts';
 import {
   completePetSkin,
   createPetSkin,
@@ -29,15 +32,8 @@ import {
   petSkinBundlePath,
   petSkinMediaPath,
 } from './skins.ts';
-import {
-  parsePetSourcesQuery,
-  petHistoryLabel,
-  petHistoryResultFile,
-  petResultMime,
-  petSourcesPage,
-  type PetLooksetShotSource,
-  type PetSourcesPort,
-} from './sources.ts';
+import { parsePetSourcesQuery, petSourcesPage } from './sources.ts';
+import { petSourcesPortOf, resolvePetSkinSource } from './start-source.ts';
 import { createPetToken, listPetTokens, revokePetToken } from './tokens.ts';
 
 /** 桌宠路由的传输端口：由 web.ts 绑定真实的请求/响应 helper。 */
@@ -73,6 +69,8 @@ export interface PetServicePort {
   resolveOotdIdentity: (set: OotdSet) => Promise<OotdIdentityReference | undefined>;
   /** 测试时注入假生成函数；缺省走真实 runPetActionSheet。 */
   generatePetActionSheet?: (input: PetActionSheetInput) => Promise<PetActionSheetOutcome>;
+  /** 测试时注入假 2.5D 生成函数；缺省走真实 runPetRig。 */
+  generatePetRig?: (input: PetRigRunInput) => Promise<PetRigRunOutcome>;
 }
 
 export interface PetTokenPort {
@@ -84,36 +82,6 @@ export interface PetTokenPort {
 /** 桌宠皮肤的本地默认目录（托管模式用 DATA_DIR/users/<id>/pets）。 */
 function petSkinsDirOf(port: Pick<PetServicePort, 'petsDir'>): string {
   return port.petsDir ?? join(RUNS_DIR, 'pets');
-}
-
-/** 把服务端口接成来源模块需要的惰性回调；lookSets 只在真正列出来源时触发。 */
-function sourcesPortOf(port: PetServicePort): PetSourcesPort {
-  return {
-    ...(port.runsDir ? { runsDir: port.runsDir } : {}),
-    ...(port.listRuns ? { listRuns: port.listRuns } : {}),
-    loadLocalRecords: port.loadLocalRecords,
-    safeRunFile: port.safeRunFile,
-    listLooksetShots: () => {
-      const store = port.lookSets();
-      const shots: PetLooksetShotSource[] = [];
-      for (const set of store.list('ootd')) {
-        if (set.kind !== 'ootd') continue;
-        for (const shot of set.shots) {
-          if (shot.status !== 'succeeded' || !store.hasSlot(set.id, shot.slot)) continue;
-          shots.push({
-            setId: set.id,
-            slot: shot.slot,
-            slotLabel: port.shotTitle(set, shot),
-            sourceRunId: set.sourceRunId,
-            createdAt: set.createdAt,
-            ...(set.personName !== undefined ? { personName: set.personName } : {}),
-            ...(set.personId !== undefined ? { personId: set.personId } : {}),
-          });
-        }
-      }
-      return shots;
-    },
-  };
 }
 
 /** 托管网页端的个人令牌管理：仅在登录 Cookie 分支调用，依赖数据库。 */
@@ -156,65 +124,22 @@ export async function routePetTokens(ctx: PetHttpContext, port: PetTokenPort): P
   ctx.sendJson(405, { error: '不支持的请求方法' });
 }
 
-/** 从一张历史结果或已完成的多拍造型图启动桌宠动作表任务：1 次生图，后台抠图并打包。 */
+/** 从一张历史结果或已完成的多拍造型图启动桌宠任务：默认动作表（1 次生图），传 render:"rig" 走 2.5D 骨骼。 */
 async function createPetSkinFromSource(
   ctx: PetHttpContext,
   port: PetServicePort,
   petsDir: string,
 ): Promise<void> {
   const body = await ctx.readJsonObject();
-  const runIdRaw = typeof body.runId === 'string' ? body.runId.trim() : '';
-  const setId = typeof body.setId === 'string' ? body.setId.trim() : '';
-  const slotRaw = typeof body.slot === 'string' ? body.slot.trim() : '';
-  if (runIdRaw && (setId || slotRaw)) throw new PetHttpError('只能选择一张来源图片', 400);
-
-  let sourceKind: 'history' | 'lookset-shot';
-  let sourceRunId: string;
-  let sourceLabel: string;
-  let setIdForRecord: string | undefined;
-  let slot: string;
-  let shotBytes: Buffer;
-  let shotMime: string;
-  let identity: OotdIdentityReference | undefined;
-
-  if (runIdRaw) {
-    const resultRecord = port.getRunRecord(runIdRaw);
-    if (!resultRecord || resultRecord.kind !== 'tryon') throw new PetHttpError('结果图不存在', 404);
-    if (resultRecord.status !== 'succeeded') throw new PetHttpError('这张历史结果还没生成成功', 409);
-    const filePath = petHistoryResultFile(sourcesPortOf(port), resultRecord);
-    if (!filePath) throw new PetHttpError('结果图文件不存在', 409);
-    try {
-      shotBytes = readFileSync(filePath);
-    } catch {
-      throw new PetHttpError('结果图文件不存在', 409);
-    }
-    sourceKind = 'history';
-    sourceRunId = resultRecord.runId;
-    sourceLabel = petHistoryLabel(resultRecord);
-    slot = 'history';
-    shotMime = petResultMime(filePath);
-    identity = await port.resolvePersonIdentity(resultRecord.personId);
-  } else {
-    if (!setId || !isLookSetId(setId)) throw new PetHttpError('请选择一套搭配造型');
-    if (!slotRaw || !isShotSlot(slotRaw)) throw new PetHttpError('造型图不存在', 404);
-    const store = port.lookSets();
-    const set = store.get(setId);
-    if (!set || set.kind !== 'ootd') throw new PetHttpError('搭配集不存在', 404);
-    const shot = set.shots.find((item) => item.slot === slotRaw);
-    if (!shot) throw new PetHttpError('造型图不存在', 404);
-    if (shot.status !== 'succeeded' || !store.hasSlot(set.id, shot.slot)) {
-      throw new PetHttpError('请先完成这张造型图', 409);
-    }
-    shotBytes = readFileSync(store.slotPath(set.id, shot.slot));
-    sourceKind = 'lookset-shot';
-    sourceRunId = set.sourceRunId;
-    sourceLabel = port.shotTitle(set, shot);
-    setIdForRecord = set.id;
-    slot = shot.slot;
-    shotMime = 'image/jpeg';
-    identity = await port.resolveOotdIdentity(set);
+  if (body.render !== undefined && body.render !== 'rig' && body.render !== 'action-sheet') {
+    throw new PetHttpError('不支持的渲染类型', 400);
   }
-
+  const source = await resolvePetSkinSource(port, body);
+  if (body.render === 'rig') {
+    await createPetRigSkinFromSource(ctx, port, petsDir, body, source);
+    return;
+  }
+  const { sourceKind, sourceRunId, sourceLabel, setIdForRecord, slot, shotBytes, shotMime, identity } = source;
   const needsMatte = !port.generatePetActionSheet;
   assertPetActionSheetReady(port.config, { matte: needsMatte });
   port.assertQuota(1);
@@ -277,6 +202,7 @@ async function createPetSkinFromSource(
   ctx.sendJson(200, {
     skin: petSkinPayload(getPetSkin(petsDir, id) ?? record),
     budget: port.budget(),
+    rigPlan: petRigPlanInfo(port.config.relay),
   });
 }
 
@@ -297,6 +223,7 @@ export async function routePetSkins(
       ctx.sendJson(200, {
         skins: listPetSkins(petsDir).map(petSkinPayload),
         budget: port.budget(),
+        rigPlan: petRigPlanInfo(port.config.relay),
       });
       return;
     }
@@ -336,7 +263,7 @@ export async function routePetSkins(
   if (method === 'GET' || method === 'HEAD') {
     const record = getPetSkin(petsDir, id);
     if (!record) throw new PetHttpError('桌宠皮肤不存在', 404);
-    ctx.sendJson(200, { skin: petSkinPayload(record), budget: port.budget() });
+    ctx.sendJson(200, { skin: petSkinPayload(record), budget: port.budget(), rigPlan: petRigPlanInfo(port.config.relay) });
     return;
   }
   if (method === 'DELETE' && options.allowMutations) {
@@ -369,7 +296,7 @@ export async function routePetSources(ctx: PetHttpContext, port: PetServicePort)
     ctx.sendJson(405, { error: '不支持的请求方法' });
     return;
   }
-  ctx.sendJson(200, petSourcesPage(sourcesPortOf(port), parsePetSourcesQuery(ctx.url)));
+  ctx.sendJson(200, petSourcesPage(petSourcesPortOf(port), parsePetSourcesQuery(ctx.url)));
 }
 
 /** 桌宠皮肤的帧/预览图媒体。 */
@@ -392,6 +319,14 @@ export async function routePetMedia(ctx: PetHttpContext, port: PetServicePort): 
   const mediaPath = petSkinMediaPath(petSkinsDirOf(port), petId, petKey);
   if (!mediaPath) {
     ctx.sendText(404, '没有这个资源');
+    return;
+  }
+  if (mediaPath.endsWith('.json')) {
+    try {
+      ctx.sendJson(200, JSON.parse(readFileSync(mediaPath, 'utf8')));
+    } catch {
+      ctx.sendText(404, '没有这个资源');
+    }
     return;
   }
   ctx.sendFile(mediaPath, { noStore: true });

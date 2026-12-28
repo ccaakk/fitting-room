@@ -7,6 +7,7 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' fill='%23141310'/%3E%3Ctext x='31' y='46' font-family='Georgia,serif' font-style='italic' font-size='42' text-anchor='middle' fill='%23f4f0e6'%3EM%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/style.css" />
   <link rel="stylesheet" href="/pet/pet.css" />
+  <link rel="stylesheet" href="/pet/pet-rig.css" />
 </head>
 <body>
   <div class="app-header">
@@ -485,8 +486,15 @@
             <label class="pet-field">皮肤名称
               <input id="pet-display-name" type="text" maxlength="60" placeholder="例如 街拍桌宠" autocomplete="off" />
             </label>
+            <label class="pet-field">渲染类型
+              <select id="pet-render-kind">
+                <option value="action-sheet">动作表（8×5 帧）</option>
+                <option value="rig">2.5D 骨骼（多动作 + 表情）</option>
+              </select>
+            </label>
             <button type="button" id="pet-generate" class="primary small" disabled>生成动作表</button>
           </div>
+          <p class="hint pet-rig-hint" id="pet-rig-hint" hidden></p>
           <p class="muted" id="pet-generate-status" role="status" aria-live="polite"></p>
         </section>
 
@@ -1143,6 +1151,10 @@
   <p id="sr-status" class="sr-only" role="status" aria-live="polite"></p>
 
   <script src="/layer-plan.js"></script>
+  <script src="/rig-model.js"></script>
+  <script src="/pet/rig-preview.js"></script>
+  <script src="/pet/pet-cards.js"></script>
+  <script src="/pet/pet-rig.js"></script>
   <script src="/pet/pet.js"></script>
   <script src="/app.js"></script>
 </body>

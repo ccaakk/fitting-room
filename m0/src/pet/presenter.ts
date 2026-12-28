@@ -20,6 +20,7 @@ export function petSkinPayload(record: PetSkinRecord): Record<string, unknown> {
     idleCycle: record.idleCycle,
     actions: record.actions,
     actionStepsMs: record.actionStepsMs,
+    ...(record.renderKind ? { renderKind: record.renderKind } : {}),
   };
   if (record.finishedAt) base.finishedAt = record.finishedAt;
   if (record.error) base.error = record.error;
@@ -31,7 +32,18 @@ export function petSkinPayload(record: PetSkinRecord): Record<string, unknown> {
     base.frameUrls = Object.fromEntries(
       record.frameKeys.map((key) => [key, `/media/pet/${record.id}/${encodeURIComponent(key)}`]),
     );
-    base.sourceUrl = `/media/pet/${record.id}/source`;
+    if (record.render) {
+      base.render = record.render;
+      base.rigUrls = {
+        rig: `/media/pet/${record.id}/rig`,
+        template: `/media/pet/${record.id}/template`,
+        files: Object.fromEntries(
+          record.render.files.map((name) => [name, `/media/pet/${record.id}/${encodeURIComponent(name)}`]),
+        ),
+      };
+    } else {
+      base.sourceUrl = `/media/pet/${record.id}/source`;
+    }
     base.bundleUrl = `/api/pet/skins/${record.id}/bundle`;
   }
   return base;

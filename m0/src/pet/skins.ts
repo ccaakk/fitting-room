@@ -1,11 +1,16 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { strToU8, zipSync } from 'fflate';
+import { buildSkinBundleZip, expectedBundleFiles } from './bundle.ts';
 import { isPetSkinId } from './ids.ts';
 import type { PetActionSkinManifest } from './manifest.ts';
+import { petRigMediaPath } from './rig/media.ts';
+import type { PetRigRenderDescriptor } from './rig/types.ts';
 
 /** 桌宠皮肤在 DATA_DIR/users/<uid>/pets/<skinId>/ 下的持久化元数据。 */
 export type PetSkinStatus = 'running' | 'succeeded' | 'failed';
+
+/** 桌宠皮肤渲染类型：动作表帧序列（默认）或 2.5D 骨骼部件皮肤。 */
+export type PetSkinRenderKind = 'action-sheet' | 'rig';
 
 /** 桌宠来源图：试衣历史结果，或一套多拍的某张已完成造型图。 */
 export type PetSkinSourceKind = 'history' | 'lookset-shot';
@@ -32,6 +37,10 @@ export interface PetSkinRecord {
   /** 不含 idle 的动作组：waving / jumping / run_left / run_right / running / waiting / review / failed。 */
   actions: Record<string, string[]>;
   actionStepsMs: Record<string, number>;
+  /** 旧记录没有该字段，按 action-sheet 处理；rig 皮肤创建时就写入。 */
+  renderKind?: PetSkinRenderKind;
+  /** rig 皮肤成功后的渲染描述（动作/表情/文件清单），用于媒体解析和接口输出。 */
+  render?: PetRigRenderDescriptor;
   estimatedCostCny?: number;
   actualCostCny?: number;
   bundleBytes?: number;
@@ -136,6 +145,7 @@ export interface CreatePetSkinInput {
   setId?: string;
   slot?: string;
   slotLabel?: string;
+  renderKind?: PetSkinRenderKind;
 }
 
 export function createPetSkin(petsDir: string, input: CreatePetSkinInput): PetSkinRecord {
@@ -157,6 +167,7 @@ export function createPetSkin(petsDir: string, input: CreatePetSkinInput): PetSk
     sourceKind: input.sourceKind ?? 'lookset-shot',
     sourceLabel,
     sourceRunId: input.sourceRunId,
+    ...(input.renderKind === 'rig' ? { renderKind: 'rig' as const } : {}),
     frameKeys: [],
     idleCycle: [],
     actions: {},
@@ -172,25 +183,6 @@ export function failPetSkin(petsDir: string, id: string, error: string): PetSkin
     const now = new Date().toISOString();
     return { ...current, status: 'failed', error, updatedAt: now, finishedAt: now };
   });
-}
-
-function toZipBytes(buffer: Buffer): Uint8Array {
-  return new Uint8Array(buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength));
-}
-
-function expectedBundleFiles(manifest: PetActionSkinManifest): string[] {
-  const names: string[] = ['pet.json'];
-  for (const name of Object.values(manifest.frames)) {
-    if (typeof name !== 'string' || !/^[a-z0-9_]+\.png$/.test(name)) {
-      throw new Error(`皮肤帧文件名不合法：${String(name)}`);
-    }
-    names.push(name);
-  }
-  if (typeof manifest.mini !== 'string' || !/^[a-z0-9_]+\.png$/.test(manifest.mini)) {
-    throw new Error('皮肤 mini 文件名不合法');
-  }
-  names.push(manifest.mini);
-  return [...new Set(names)];
 }
 
 export interface CompletePetSkinInput {
@@ -221,16 +213,10 @@ export function completePetSkin(petsDir: string, id: string, input: CompletePetS
     if (!names.includes(name)) continue;
     writeFileSync(join(dir, name), bytes);
   }
-  const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
   writeJsonAtomic(join(dir, 'pet.json'), manifest);
   if (input.sourceSheetPng) writeFileSync(join(dir, 'source.png'), input.sourceSheetPng);
 
-  const zipEntries: Record<string, Uint8Array> = { 'pet.json': strToU8(manifestJson) };
-  for (const name of names) {
-    if (name === 'pet.json') continue;
-    zipEntries[name] = toZipBytes(files.get(name)!);
-  }
-  const bundle = Buffer.from(zipSync(zipEntries, { level: 0, mtime: new Date() }));
+  const bundle = buildSkinBundleZip(manifest, files);
   writeFileSync(join(dir, 'bundle.zip'), bundle);
 
   const frameKeys = Object.keys(manifest.frames);
@@ -248,6 +234,7 @@ export function completePetSkin(petsDir: string, id: string, input: CompletePetS
       idleCycle: [...manifest.idle_cycle],
       actions: Object.fromEntries(Object.entries(manifest.actions).map(([name, keys]) => [name, [...keys]])),
       actionStepsMs: { ...manifest.action_steps_ms },
+      ...(manifest.render ? { renderKind: 'rig' as const, render: manifest.render } : {}),
       ...(input.estimatedCostCny !== undefined ? { estimatedCostCny: input.estimatedCostCny } : {}),
       ...(input.actualCostCny !== undefined ? { actualCostCny: input.actualCostCny } : {}),
       bundleBytes: bundle.length,
@@ -289,7 +276,8 @@ export function petSkinMediaPath(petsDir: string, id: string, key: string): stri
   if (key === 'source') file = 'source.png';
   else if (key === 'mini') file = manifest.mini;
   else file = manifest.frames?.[key];
-  if (typeof file !== 'string' || !/^[a-z0-9_]+\.png$/.test(file)) return undefined;
+  if (typeof file !== 'string') return petRigMediaPath(manifest, dir, key);
+  if (!/^[a-z0-9_]+\.png$/.test(file)) return undefined;
   const resolved = join(dir, file);
   if (!resolved.startsWith(dir)) return undefined;
   return existsSync(resolved) && statSync(resolved).isFile() ? resolved : undefined;

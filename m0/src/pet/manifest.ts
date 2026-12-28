@@ -1,3 +1,5 @@
+import type { PetRigRenderDescriptor } from './rig/types.ts';
+
 /** 皮肤 manifest 的持久化契约：离线 3×2 导出与在线 8×5 动作表共用基础字段。 */
 export interface PetSkinManifest {
   schema: 1;
@@ -42,4 +44,6 @@ export interface PetActionSkinManifest {
   action_steps_ms: Record<string, number>;
   mini: string;
   source: { provider: string; slug: string; kind: string };
+  /** 2.5D 骨骼皮肤才有：客户端按 kind === 'rig' 分派骨骼渲染；动作表皮肤没有该字段。 */
+  render?: PetRigRenderDescriptor;
 }

@@ -1,8 +1,6 @@
 {
   "skin": "ai-dress",
   "name": "AI 藏青连衣裙",
-  "runDir": "scripts/pet/rig-spike/phase1/run-20261228T093901-549",
-  "sourceImage": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/selected/rig-plate.png",
   "imageSize": [
     1024,
     1536
@@ -149,7 +147,7 @@
   },
   "expressions": {
     "smile": {
-      "file": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/expressions/smile/result.png",
+      "name": "smile",
       "size": [
         1664,
         2496
@@ -165,7 +163,7 @@
       "reasons": []
     },
     "surprised": {
-      "file": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/expressions/surprised/result.png",
+      "name": "surprised",
       "size": [
         1664,
         2496
@@ -181,6 +179,13 @@
       "reasons": []
     }
   },
+  "expressionsAccepted": [
+    "smile",
+    "surprised"
+  ],
+  "expressionsRejected": [],
   "manual_touchups": [],
-  "generatedAt": "2026-12-28T18:10:10"
+  "generatedAt": "2026-12-28T19:23:59",
+  "runDir": "scripts/pet/rig-spike/phase1/run-20261228T093901-549",
+  "sourceImage": "scripts/pet/rig-spike/phase1/run-20261228T093901-549/selected/rig-plate.png"
 }

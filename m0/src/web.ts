@@ -279,6 +279,7 @@ import {
   type OotdShotOutcome,
 } from './ootd.ts';
 import type { PetActionSheetInput, PetActionSheetOutcome } from './pet/action-sheet/run.ts';
+import type { PetRigRunInput, PetRigRunOutcome } from './pet/rig/run.ts';
 import { PetHttpError } from './pet/http-error.ts';
 import {
   routePetBearer,
@@ -365,11 +366,9 @@ export const WEB_DIR = join(ROOT, 'web');
 
 /** 网页静态脚本/样式的精确白名单：URL 路径 → web/ 下固定相对路径，不做目录拼接。 */
 const WEB_STATIC_FILES: Readonly<Record<string, string>> = {
-  '/app.js': 'app.js',
-  '/layer-plan.js': 'layer-plan.js',
-  '/style.css': 'style.css',
-  '/pet/pet.js': 'pet/pet.js',
-  '/pet/pet.css': 'pet/pet.css',
+  '/app.js': 'app.js', '/layer-plan.js': 'layer-plan.js', '/style.css': 'style.css', '/rig-model.js': 'rig-model.js',
+  '/pet/pet.js': 'pet/pet.js', '/pet/pet.css': 'pet/pet.css', '/pet/pet-rig.css': 'pet/pet-rig.css',
+  '/pet/rig-preview.js': 'pet/rig-preview.js', '/pet/pet-cards.js': 'pet/pet-cards.js', '/pet/pet-rig.js': 'pet/pet-rig.js',
 };
 export const UPLOADS_DIR = join(RUNS_DIR, 'uploads');
 /** 本地模式的搭配集目录；托管模式按用户在 DATA_DIR/users/<id>/sets 下。 */
@@ -1577,6 +1576,8 @@ interface ServerDeps {
   generateOotdShotSprite?: (input: OotdShotSpriteInput) => Promise<OotdShotSpriteOutcome>;
   /** 测试时注入假桌宠动作表生成函数，默认走真实中转 + 内部抠图服务。 */
   generatePetActionSheet?: (input: PetActionSheetInput) => Promise<PetActionSheetOutcome>;
+  /** 测试时注入假 2.5D 桌宠生成函数，默认走真实生图 + 拆层服务。 */
+  generatePetRig?: (input: PetRigRunInput) => Promise<PetRigRunOutcome>;
   /** 测试时注入假 OOTD 拍摄方案生成函数，默认走真实视觉模型调用。 */
   generateOotdPlan?: (input: OotdPlanInput) => Promise<OotdPlanOutcome>;
   /** 测试时注入假候选识别函数，默认走真实视觉模型调用。 */
@@ -6491,6 +6492,7 @@ function petServicePort(deps: ServerDeps): PetServicePort {
     resolvePersonIdentity: (personId) => resolvePersonIdentityReference(deps, personId),
     resolveOotdIdentity: (set) => resolveOotdIdentityReference(deps, set),
     ...(deps.generatePetActionSheet ? { generatePetActionSheet: deps.generatePetActionSheet } : {}),
+    ...(deps.generatePetRig ? { generatePetRig: deps.generatePetRig } : {}),
   };
 }
 
