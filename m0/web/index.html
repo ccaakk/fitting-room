@@ -471,8 +471,15 @@
             <button type="button" id="pet-shots-reload" class="ghost small">刷新图片</button>
           </div>
           <p class="hint">选一张历史结果或一套多拍造型图：生成 1 张 8×5 动作表（40 帧）并自动抠图打包，预估 1 次生图（<span id="pet-unit-cost">—</span>）。</p>
+          <div class="pet-sources-toolbar">
+            <input type="search" id="pet-sources-search" placeholder="搜索模特名或标题" autocomplete="off" aria-label="搜索历史结果和一套多拍图片" />
+            <span class="muted" id="pet-sources-summary" role="status" aria-live="polite"></span>
+          </div>
           <div id="pet-shots" class="pet-shots" role="radiogroup" aria-label="选择来源图片"></div>
           <div id="pet-shots-empty" class="hint" hidden>还没有可用的图片。先到「试衣」生成结果图（会自动出现在这里），或点「一套多拍」生成造型图，再回到这里。</div>
+          <div class="pet-shots-foot">
+            <button type="button" id="pet-shots-more" class="ghost small" hidden>加载更多</button>
+          </div>
           <div class="pet-generate-row">
             <label class="pet-field">皮肤名称
               <input id="pet-display-name" type="text" maxlength="60" placeholder="例如 街拍桌宠" autocomplete="off" />

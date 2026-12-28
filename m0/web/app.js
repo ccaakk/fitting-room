@@ -12609,16 +12609,27 @@
     skins: [],
     skinsLoaded: false,
     generating: false,
+    sourcesQuery: '',
+    sourcesOffset: 0,
+    sourcesTotal: 0,
+    sourcesHasMore: false,
+    sourcesLoading: false,
+    sourcesSeq: 0,
   };
 
   const petPlayers = new Set();
   let petPollTimer = 0;
+  let petSourcesSearchTimer = 0;
 
   /** 停表、停动画：切走「桌宠」视图时调用，避免隐藏页签里持续跑定时器。 */
   function stopPetViewWork() {
     if (petPollTimer) {
       window.clearTimeout(petPollTimer);
       petPollTimer = 0;
+    }
+    if (petSourcesSearchTimer) {
+      window.clearTimeout(petSourcesSearchTimer);
+      petSourcesSearchTimer = 0;
     }
     for (const player of [...petPlayers]) player.destroy();
     petPlayers.clear();
@@ -12790,9 +12801,45 @@
     }
   }
 
+  function mapPetSource(item) {
+    if (!item || !item.kind || !item.key || !item.url) return undefined;
+    return {
+      kind: item.kind,
+      key: item.key,
+      url: item.url,
+      title: item.title || (item.kind === 'history' ? '试衣结果' : item.slotLabel || '一套多拍'),
+      createdAt: item.createdAt || '',
+      ...(item.runId ? { runId: item.runId } : {}),
+      ...(item.setId ? { setId: item.setId } : {}),
+      ...(item.slot ? { slot: item.slot } : {}),
+    };
+  }
+
+  function syncPetShotsFooter() {
+    const more = $('pet-shots-more');
+    const summary = $('pet-sources-summary');
+    const empty = $('pet-shots-empty');
+    if (summary) {
+      summary.textContent = petState.sourcesTotal > 0
+        ? `共 ${petState.sourcesTotal} 张，已显示 ${petState.shots.length} 张`
+        : '';
+    }
+    if (more) {
+      more.hidden = !petState.sourcesHasMore;
+      more.disabled = petState.sourcesLoading;
+      const remaining = Math.max(0, petState.sourcesTotal - petState.shots.length);
+      more.textContent = petState.sourcesLoading ? '加载中…' : `加载更多（剩余 ${remaining} 张）`;
+    }
+    if (empty) {
+      empty.hidden = petState.shots.length > 0;
+      empty.textContent = petState.sourcesQuery
+        ? '没有匹配的图片，换个关键词试试。'
+        : '还没有可用的图片。先到「试衣」生成结果图（会自动出现在这里），或点「一套多拍」生成造型图，再回到这里。';
+    }
+  }
+
   function renderPetShots() {
     const list = $('pet-shots');
-    const empty = $('pet-shots-empty');
     if (!list) return;
     list.textContent = '';
     for (const shot of petState.shots) {
@@ -12814,33 +12861,49 @@
       });
       list.append(card);
     }
-    if (empty) empty.hidden = petState.shots.length > 0;
+    syncPetShotsFooter();
     syncPetGenerateButton();
   }
 
-  async function loadPetShots() {
+  async function loadPetShots(options = {}) {
+    const append = Boolean(options.append);
+    const input = $('pet-sources-search');
+    const query = append ? petState.sourcesQuery : (input ? input.value.trim() : '');
+    if (!append) petState.sourcesQuery = query;
+    const offset = append ? petState.sourcesOffset : 0;
+    const seq = ++petState.sourcesSeq;
+    petState.sourcesLoading = true;
+    syncPetShotsFooter();
     try {
-      const response = await apiFetch('/api/pet/sources');
+      const params = new URLSearchParams({ limit: '20', offset: String(offset) });
+      if (query) params.set('q', query);
+      const response = await apiFetch(`/api/pet/sources?${params.toString()}`);
       const data = await response.json().catch(() => ({}));
+      if (seq !== petState.sourcesSeq) return;
       if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-      const shots = (Array.isArray(data.sources) ? data.sources : [])
-        .filter((item) => item && item.kind && item.key && item.url)
-        .map((item) => ({
-          kind: item.kind,
-          key: item.key,
-          url: item.url,
-          title: item.title || (item.kind === 'history' ? '试衣结果' : item.slotLabel || '一套多拍'),
-          createdAt: item.createdAt || '',
-          ...(item.runId ? { runId: item.runId } : {}),
-          ...(item.setId ? { setId: item.setId } : {}),
-          ...(item.slot ? { slot: item.slot } : {}),
-        }));
+      const raw = Array.isArray(data.sources) ? data.sources : [];
+      const next = raw.map(mapPetSource).filter(Boolean);
+      let shots;
+      if (append) {
+        const seen = new Set(petState.shots.map((item) => item.key));
+        shots = [...petState.shots, ...next.filter((item) => !seen.has(item.key))];
+      } else {
+        shots = next;
+      }
       petState.shots = shots;
+      petState.sourcesOffset = offset + raw.length;
+      petState.sourcesTotal = Number.isFinite(data.total) ? Number(data.total) : shots.length;
+      petState.sourcesHasMore = Boolean(data.hasMore);
+      petState.sourcesLoading = false;
       if (petState.selectedShot && !shots.some((item) => item.key === petState.selectedShot.key)) {
         petState.selectedShot = undefined;
       }
+      setFormError('pet-error', '');
       renderPetShots();
     } catch (error) {
+      if (seq !== petState.sourcesSeq) return;
+      petState.sourcesLoading = false;
+      syncPetShotsFooter();
       setFormError('pet-error', `读取可用图片失败：${petErrorMessage(error)}`);
     }
   }
@@ -13116,9 +13179,34 @@
     void loadPetSkins();
   }
 
+  function triggerPetSourcesSearch() {
+    if (petSourcesSearchTimer) {
+      window.clearTimeout(petSourcesSearchTimer);
+      petSourcesSearchTimer = 0;
+    }
+    void loadPetShots();
+  }
+
+  const petSourcesSearch = $('pet-sources-search');
+  if (petSourcesSearch) {
+    petSourcesSearch.addEventListener('input', () => {
+      if (petSourcesSearchTimer) window.clearTimeout(petSourcesSearchTimer);
+      petSourcesSearchTimer = window.setTimeout(() => {
+        petSourcesSearchTimer = 0;
+        void loadPetShots();
+      }, 250);
+    });
+    petSourcesSearch.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        triggerPetSourcesSearch();
+      }
+    });
+  }
   $('pet-token-create').addEventListener('click', () => void createPetToken());
   $('pet-token-copy').addEventListener('click', () => void copyPetToken());
-  $('pet-shots-reload').addEventListener('click', () => void loadPetShots());
+  $('pet-shots-reload').addEventListener('click', triggerPetSourcesSearch);
+  $('pet-shots-more').addEventListener('click', () => void loadPetShots({ append: true }));
   $('pet-skins-refresh').addEventListener('click', () => void loadPetSkins());
   $('pet-generate').addEventListener('click', () => void generatePetSkin());
 

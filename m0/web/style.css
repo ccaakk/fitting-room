@@ -5922,10 +5922,33 @@ html.overlay-open body {
   font-size: 12px;
 }
 
+.pet-sources-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.pet-sources-toolbar input[type="search"] {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
 .pet-shots {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(124px, 1fr));
   gap: 10px;
+}
+
+.pet-shots-foot {
+  display: flex;
+  justify-content: center;
+  margin-top: 10px;
+}
+
+.pet-shots-foot:has(#pet-shots-more[hidden]) {
+  display: none;
 }
 
 .pet-shots:empty {
