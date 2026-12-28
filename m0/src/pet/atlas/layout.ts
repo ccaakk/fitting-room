@@ -56,13 +56,13 @@ export const PET_ATLAS_ACTIONS: readonly PetAtlasAction[] = [
     loop: true,
     frames: [
       "Pose A in a three-quarter running view angled toward the viewer's right, both arms visible: right leg bent forward, left arm forward, right arm back, short compact step under the body",
-      'Pose B, the opposite of Pose A, same three-quarter view with both arms visible: left leg bent forward, right arm swinging forward across the front of the torso, left arm back, short compact step',
+      'Pose B, the opposite of Pose A, same three-quarter view with both arms visible: left leg bent forward, right arm swinging forward across the front of the torso, left arm pulled clearly back behind the hip, short compact step',
       "Pose A again, three-quarter view facing the viewer's right, both arms visible: right leg bent under the body, left arm forward, right arm back, short compact step",
-      'Pose B again, same three-quarter view, both arms visible: left leg bent under the body, right arm forward across the front of the torso, left arm back, short compact step',
+      'Pose B again, same three-quarter view, both arms visible: left leg bent under the body, right arm forward across the front of the torso, left arm pulled clearly back behind the hip, short compact step',
       "Pose A again, supporting, both arms visible: right leg bent under the hips, left arm forward, right arm back, short compact step",
-      'Pose B again, supporting, both arms visible: left leg bent under the hips, right arm forward across the front of the torso, left arm back, short compact step',
+      'Pose B again, supporting, both arms visible: left leg bent under the hips, right arm forward across the front of the torso, left arm pulled back behind the hip, short compact step',
       "Pose A again, pushing off close under the body, both arms visible: right leg bent, left arm forward, right arm back, short compact step",
-      'Pose B again, pushing off close under the body, both arms visible: left leg bent, right arm forward across the front of the torso, left arm back, short compact step, ready to loop',
+      'Pose B again, pushing off close under the body, both arms visible: left leg bent, right arm forward across the front of the torso, left arm pulled back behind the hip, short compact step, ready to loop',
     ],
   },
   {
@@ -73,13 +73,13 @@ export const PET_ATLAS_ACTIONS: readonly PetAtlasAction[] = [
     mirrorOf: 'running-right',
     frames: [
       "Pose A in a three-quarter running view angled toward the viewer's left, both arms visible: left leg bent forward, right arm forward, left arm back, short compact step under the body",
-      'Pose B, the opposite of Pose A, same three-quarter view with both arms visible: right leg bent forward, left arm swinging forward across the front of the torso, right arm back, short compact step',
+      'Pose B, the opposite of Pose A, same three-quarter view with both arms visible: right leg bent forward, left arm swinging forward across the front of the torso, right arm pulled clearly back behind the hip, short compact step',
       "Pose A again, three-quarter view facing the viewer's left, both arms visible: left leg bent under the body, right arm forward, left arm back, short compact step",
-      'Pose B again, same three-quarter view, both arms visible: right leg bent under the body, left arm forward across the front of the torso, right arm back, short compact step',
+      'Pose B again, same three-quarter view, both arms visible: right leg bent under the body, left arm forward across the front of the torso, right arm pulled clearly back behind the hip, short compact step',
       "Pose A again, supporting, both arms visible: left leg bent under the hips, right arm forward, left arm back, short compact step",
-      'Pose B again, supporting, both arms visible: right leg bent under the hips, left arm forward across the front of the torso, right arm back, short compact step',
+      'Pose B again, supporting, both arms visible: right leg bent under the hips, left arm forward across the front of the torso, right arm pulled back behind the hip, short compact step',
       "Pose A again, pushing off close under the body, both arms visible: left leg bent, right arm forward, left arm back, short compact step",
-      'Pose B again, pushing off close under the body, both arms visible: right leg bent, left arm forward across the front of the torso, right arm back, short compact step, ready to loop',
+      'Pose B again, pushing off close under the body, both arms visible: right leg bent, left arm forward across the front of the torso, right arm pulled back behind the hip, short compact step, ready to loop',
     ],
   },
   {
@@ -199,9 +199,9 @@ export function atlasActionSemantics(name: string): string {
     case 'jumping':
       return 'show vertical motion through body position only, with no shadow, dust or ground effects';
     case 'running-right':
-      return "the character is shown in a three-quarter running view angled toward the viewer's right, with the face and gaze toward the right, the body turned away from the camera so both arms and both legs stay clearly visible, with short, compact bent-knee strides kept small inside the cell and the leading leg switching on every cell: in odd-numbered cells (1, 3, 5, 7) the character's right leg (the near leg) leads with the left arm (the far arm) forward, and in even-numbered cells (2, 4, 6, 8) the character's left leg (the far leg) leads with the right arm (the near arm) swinging forward across the front of the torso. The leading leg and forward arm must swap between every pair of consecutive cells. Camera distance, viewing angle, figure size and foot line stay identical across all eight cells, with no long extended lunges";
+      return "the character is shown in a three-quarter running view angled toward the viewer's right, with the face and gaze toward the right, the body turned away from the camera so both arms and both legs stay clearly visible, with short, compact bent-knee strides kept small inside the cell and the leading leg switching on every cell: in odd-numbered cells (1, 3, 5, 7) the character's right leg (the near leg) leads with the left arm (the far arm) forward, and in even-numbered cells (2, 4, 6, 8) the character's left leg (the far leg) leads with the right arm (the near arm) swinging forward across the front of the torso while the left arm (the far arm) is pulled clearly back behind the hip. The leading leg and forward arm must swap between every pair of consecutive cells, with both arms always on opposite sides of the torso. Camera distance, viewing angle, figure size and foot line stay identical across all eight cells, with no long extended lunges";
     case 'running-left':
-      return "the character is shown in a three-quarter running view angled toward the viewer's left, with the face and gaze toward the left, the body turned away from the camera so both arms and both legs stay clearly visible, with short, compact bent-knee strides kept small inside the cell and the leading leg switching on every cell: in odd-numbered cells (1, 3, 5, 7) the character's left leg (the near leg) leads with the right arm (the far arm) forward, and in even-numbered cells (2, 4, 6, 8) the character's right leg (the far leg) leads with the left arm (the near arm) swinging forward across the front of the torso. The leading leg and forward arm must swap between every pair of consecutive cells. Camera distance, viewing angle, figure size and foot line stay identical across all eight cells, with no long extended lunges";
+      return "the character is shown in a three-quarter running view angled toward the viewer's left, with the face and gaze toward the left, the body turned away from the camera so both arms and both legs stay clearly visible, with short, compact bent-knee strides kept small inside the cell and the leading leg switching on every cell: in odd-numbered cells (1, 3, 5, 7) the character's left leg (the near leg) leads with the right arm (the far arm) forward, and in even-numbered cells (2, 4, 6, 8) the character's right leg (the far leg) leads with the left arm (the near arm) swinging forward across the front of the torso while the right arm (the far arm) is pulled clearly back behind the hip. The leading leg and forward arm must swap between every pair of consecutive cells, with both arms always on opposite sides of the torso. Camera distance, viewing angle, figure size and foot line stay identical across all eight cells, with no long extended lunges";
     case 'running':
       return 'this is not literal running, show active task work, processing, thinking, scanning or busy focused effort, with quick small steps in place and busy hands at chest height; legs mostly straight and close together, with no large running stride or arm swing, are expected and acceptable';
     case 'review':
