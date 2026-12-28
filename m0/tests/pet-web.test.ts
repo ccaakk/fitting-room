@@ -215,6 +215,8 @@ function seedHostedTryonState(
     resultFile?: string;
     startedAt?: string;
     reserveOnly?: boolean;
+    personName?: string;
+    personId?: string;
   } = {},
 ): void {
   const startedAt = options.startedAt ?? new Date().toISOString();
@@ -241,6 +243,8 @@ function seedHostedTryonState(
     status: options.status ?? 'succeeded',
     estimatedCostCny: 0.05,
     estimatedSummary: 'hosted pet source',
+    ...(options.personName ? { personName: options.personName } : {}),
+    ...(options.personId ? { personId: options.personId } : {}),
     ...(options.resultFile ? { resultFile: options.resultFile } : {}),
   });
 }
@@ -741,12 +745,114 @@ test('pet sources: returns all history results beyond the default run list limit
         startedAt: new Date(base + index * 1000).toISOString(),
       });
     }
-    const res = await call(ctx.port, 'GET', '/api/pet/sources', { cookie: aliceCookie });
-    assert.equal(res.status, 200, JSON.stringify(res.json));
-    const ids = res.json.sources.filter((item: any) => item.kind === 'history').map((item: any) => item.runId);
-    assert.equal(ids.length, 65);
-    assert.ok(ids.includes('run-bulk-00'));
-    assert.ok(ids.includes('run-bulk-64'));
+    const first = await call(ctx.port, 'GET', '/api/pet/sources', { cookie: aliceCookie });
+    assert.equal(first.status, 200, JSON.stringify(first.json));
+    assert.equal(first.json.sources.length, 20);
+    assert.equal(first.json.total, 65);
+    assert.equal(first.json.hasMore, true);
+    assert.equal(first.json.offset, 0);
+
+    const seen: string[] = [];
+    let offset = 0;
+    let pages = 0;
+    for (;;) {
+      const res = await call(ctx.port, 'GET', `/api/pet/sources?limit=20&offset=${offset}`, { cookie: aliceCookie });
+      assert.equal(res.status, 200, JSON.stringify(res.json));
+      assert.equal(res.json.offset, offset);
+      assert.equal(res.json.total, 65);
+      const ids = res.json.sources.map((item: any) => item.runId);
+      seen.push(...ids);
+      pages += 1;
+      if (!res.json.hasMore) break;
+      assert.ok(ids.length > 0);
+      offset += ids.length;
+      assert.ok(pages < 10);
+    }
+    assert.equal(pages, 4);
+    assert.equal(seen.length, 65);
+    assert.equal(new Set(seen).size, 65);
+    assert.ok(seen.includes('run-bulk-00'));
+    assert.ok(seen.includes('run-bulk-64'));
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('pet sources: searches model names and shot titles across both source kinds and paginates matches', async () => {
+  const ctx = await startHosted(ootdDeps());
+  try {
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    await seedHostedTryonResult(ctx, ctx.aliceId, 'run-search-alice');
+    const bytes = await jpegBytes();
+    const searchDir = join(ctx.dir, 'users', String(ctx.aliceId), 'runs', 'run-search-alice');
+    writeFileSync(join(searchDir, 'result.jpg'), bytes);
+    seedHostedTryonState(ctx, ctx.aliceId, 'run-search-alice-person', {
+      status: 'succeeded',
+      resultFile: join(searchDir, 'result.jpg'),
+      personName: 'Alice',
+    });
+    seedHostedTryonState(ctx, ctx.aliceId, 'run-search-bob-person', {
+      status: 'succeeded',
+      resultFile: join(searchDir, 'result.jpg'),
+      personName: 'Bob',
+    });
+    await createCompletedOotdSet(ctx, aliceCookie, 'run-search-bob-person');
+
+    const unfiltered = await call(ctx.port, 'GET', '/api/pet/sources', { cookie: aliceCookie });
+    assert.equal(unfiltered.status, 200, JSON.stringify(unfiltered.json));
+    assert.equal(unfiltered.json.total, 5);
+
+    const byPerson = await call(ctx.port, 'GET', '/api/pet/sources?q=alice', { cookie: aliceCookie });
+    assert.equal(byPerson.status, 200, JSON.stringify(byPerson.json));
+    assert.equal(byPerson.json.total, 1);
+    assert.equal(byPerson.json.sources[0].runId, 'run-search-alice-person');
+
+    const byTitle = await call(
+      ctx.port,
+      'GET',
+      `/api/pet/sources?q=${encodeURIComponent('拍摄方案 1')}`,
+      { cookie: aliceCookie },
+    );
+    assert.equal(byTitle.status, 200, JSON.stringify(byTitle.json));
+    assert.equal(byTitle.json.total, 1);
+    assert.equal(byTitle.json.sources[0].slot, 'shot-1');
+
+    const missing = await call(ctx.port, 'GET', '/api/pet/sources?q=no-such-source', { cookie: aliceCookie });
+    assert.equal(missing.status, 200);
+    assert.deepEqual(missing.json.sources, []);
+    assert.equal(missing.json.total, 0);
+    assert.equal(missing.json.hasMore, false);
+
+    const byBob = await call(ctx.port, 'GET', '/api/pet/sources?q=BOB', { cookie: aliceCookie });
+    assert.equal(byBob.status, 200, JSON.stringify(byBob.json));
+    assert.equal(byBob.json.total, 3);
+    assert.deepEqual(
+      byBob.json.sources.map((item: any) => item.kind).sort(),
+      ['history', 'lookset-shot', 'lookset-shot'],
+    );
+    const bobPageOne = await call(ctx.port, 'GET', '/api/pet/sources?q=BOB&limit=2', { cookie: aliceCookie });
+    assert.equal(bobPageOne.json.sources.length, 2);
+    assert.equal(bobPageOne.json.total, 3);
+    assert.equal(bobPageOne.json.hasMore, true);
+    const bobPageTwo = await call(ctx.port, 'GET', '/api/pet/sources?q=BOB&limit=2&offset=2', { cookie: aliceCookie });
+    assert.equal(bobPageTwo.json.sources.length, 1);
+    assert.equal(bobPageTwo.json.total, 3);
+    assert.equal(bobPageTwo.json.hasMore, false);
+    assert.equal(
+      new Set([...bobPageOne.json.sources, ...bobPageTwo.json.sources].map((item: any) => item.key)).size,
+      3,
+    );
+
+    const beyond = await call(ctx.port, 'GET', '/api/pet/sources?offset=999', { cookie: aliceCookie });
+    assert.equal(beyond.status, 200);
+    assert.deepEqual(beyond.json.sources, []);
+    assert.equal(beyond.json.total, 5);
+    assert.equal(beyond.json.hasMore, false);
+
+    for (const query of ['limit=0', 'limit=101', 'offset=-1', 'offset=abc']) {
+      const bad = await call(ctx.port, 'GET', `/api/pet/sources?${query}`, { cookie: aliceCookie });
+      assert.equal(bad.status, 400, `${query}: ${JSON.stringify(bad.json)}`);
+    }
   } finally {
     await ctx.close();
   }

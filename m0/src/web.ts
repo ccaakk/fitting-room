@@ -6525,6 +6525,41 @@ async function handlePetTokens(
 /** 桌宠来源列表的托管分页大小；默认 60 条的运行记录列表不够覆盖「所有历史结果」。 */
 const PET_SOURCE_HISTORY_PAGE = 200;
 const PET_SOURCE_HISTORY_MAX_PAGES = 1000;
+/** 桌宠来源接口的分页与搜索参数限制。 */
+const PET_SOURCE_PAGE_SIZE = 20;
+const PET_SOURCE_MAX_LIMIT = 100;
+const PET_SOURCE_QUERY_MAX_LENGTH = 100;
+
+interface PetSourcesQuery {
+  q: string;
+  limit: number;
+  offset: number;
+}
+
+function parsePetSourcesQuery(url: URL): PetSourcesQuery {
+  const params = url.searchParams;
+  const q = (params.get('q') ?? '').trim();
+  if (q.length > PET_SOURCE_QUERY_MAX_LENGTH) {
+    throw new WebError(`搜索关键词不能超过 ${PET_SOURCE_QUERY_MAX_LENGTH} 个字符`);
+  }
+  let limit = PET_SOURCE_PAGE_SIZE;
+  const limitRaw = (params.get('limit') ?? '').trim();
+  if (limitRaw) {
+    if (!/^\d+$/.test(limitRaw)) throw new WebError(`limit 必须是 1-${PET_SOURCE_MAX_LIMIT} 的整数`);
+    limit = Number(limitRaw);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > PET_SOURCE_MAX_LIMIT) {
+      throw new WebError(`limit 必须是 1-${PET_SOURCE_MAX_LIMIT} 的整数`);
+    }
+  }
+  let offset = 0;
+  const offsetRaw = (params.get('offset') ?? '').trim();
+  if (offsetRaw) {
+    if (!/^\d+$/.test(offsetRaw)) throw new WebError('offset 必须是非负整数');
+    offset = Number(offsetRaw);
+    if (!Number.isSafeInteger(offset)) throw new WebError('offset 必须是非负整数');
+  }
+  return { q, limit, offset };
+}
 
 function petHistoryLabel(record: StoredRunRecord): string {
   const person = record.personName?.trim();
@@ -6588,20 +6623,39 @@ function listAllPetHistoryRecords(deps: ServerDeps): StoredRunRecord[] {
   return records;
 }
 
-/** 桌宠可选的来源图：所有成功的历史结果 + 所有已完成的一套多拍造型图。 */
-function petSourcesPayload(deps: ServerDeps): Record<string, unknown>[] {
-  const items: Array<Record<string, unknown> & { kind: string; key: string; createdAt: string }> = [];
+interface PetSourceEntry {
+  kind: string;
+  key: string;
+  createdAt: string;
+  payload: Record<string, unknown>;
+  /** 小写后的搜索文本：模特名、标题、来源标签、案例等。 */
+  searchText: string;
+}
+
+/** 桌宠可选的来源图：所有成功的历史结果 + 所有已完成的一套多拍造型图，按时间倒序。 */
+function listPetSources(deps: ServerDeps): PetSourceEntry[] {
+  const items: PetSourceEntry[] = [];
   for (const record of listAllPetHistoryRecords(deps)) {
     if (!petHistoryResultFile(deps, record)) continue;
     const title = petHistoryLabel(record);
+    const key = `history:${record.runId}`;
     items.push({
       kind: 'history',
-      key: `history:${record.runId}`,
-      runId: record.runId,
-      url: `/media/run/${encodeURIComponent(record.runId)}/result`,
-      title,
-      ...(record.personName ? { personName: record.personName } : {}),
+      key,
       createdAt: record.startedAt,
+      payload: {
+        kind: 'history',
+        key,
+        runId: record.runId,
+        url: `/media/run/${encodeURIComponent(record.runId)}/result`,
+        title,
+        ...(record.personName ? { personName: record.personName } : {}),
+        createdAt: record.startedAt,
+      },
+      searchText: [title, record.personName, record.personId, record.caseId]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase(),
     });
   }
   const store = lookSetsOf(deps);
@@ -6611,17 +6665,28 @@ function petSourcesPayload(deps: ServerDeps): Record<string, unknown>[] {
       if (shot.status !== 'succeeded' || !store.hasSlot(set.id, shot.slot)) continue;
       const shotLabel = ootdShotLabel(set, shot).title;
       const person = set.personName?.trim();
+      const key = `lookset:${set.id}:${shot.slot}`;
+      const title = person ? `${person} · ${shotLabel}` : shotLabel;
       items.push({
         kind: 'lookset-shot',
-        key: `lookset:${set.id}:${shot.slot}`,
-        setId: set.id,
-        slot: shot.slot,
-        slotLabel: shotLabel,
-        sourceRunId: set.sourceRunId,
-        url: `/media/lookset/${set.id}/${shot.slot}`,
-        title: person ? `${person} · ${shotLabel}` : shotLabel,
-        ...(person ? { personName: person } : {}),
+        key,
         createdAt: set.createdAt,
+        payload: {
+          kind: 'lookset-shot',
+          key,
+          setId: set.id,
+          slot: shot.slot,
+          slotLabel: shotLabel,
+          sourceRunId: set.sourceRunId,
+          url: `/media/lookset/${set.id}/${shot.slot}`,
+          title,
+          ...(person ? { personName: person } : {}),
+          createdAt: set.createdAt,
+        },
+        searchText: [title, person, set.personId, shotLabel, shot.slot]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase(),
       });
     }
   }
@@ -6632,6 +6697,23 @@ function petSourcesPayload(deps: ServerDeps): Record<string, unknown>[] {
       a.key.localeCompare(b.key),
   );
   return items;
+}
+
+/** 搜索后分页：total/hasMore 都按过滤后的集合计算。 */
+function petSourcesPage(
+  deps: ServerDeps,
+  query: PetSourcesQuery,
+): { sources: Record<string, unknown>[]; total: number; hasMore: boolean; offset: number } {
+  const all = listPetSources(deps);
+  const needle = query.q.trim().toLowerCase();
+  const matched = needle ? all.filter((item) => item.searchText.includes(needle)) : all;
+  const visible = matched.slice(query.offset, query.offset + query.limit);
+  return {
+    sources: visible.map((item) => item.payload),
+    total: matched.length,
+    hasMore: query.offset + visible.length < matched.length,
+    offset: query.offset,
+  };
 }
 
 /** 从一张历史结果或已完成的多拍造型图启动桌宠动作表任务：1 次生图，后台抠图并打包。 */
@@ -7248,7 +7330,7 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
       sendJson(res, 405, { error: '不支持的请求方法' });
       return;
     }
-    sendJson(res, 200, { sources: petSourcesPayload(deps) });
+    sendJson(res, 200, petSourcesPage(deps, parsePetSourcesQuery(url)));
     return;
   }
   if (path === '/api/pet/skins' || path.startsWith('/api/pet/skins/')) {
