@@ -286,6 +286,62 @@ test('plan defaults, cost estimate and expression name normalization', () => {
   assert.equal(custom.estimatedCostCny, 0.8);
 });
 
+test('pipeline runs candidates, scoring and expressions concurrently while preserving order', withTempDir(async (dir) => {
+  const runDir = join(dir, 'run');
+  const png = await colorPng('#4466aa');
+  let activeImages = 0;
+  let maxImages = 0;
+  let activeExpressions = 0;
+  let maxExpressions = 0;
+  let activeScores = 0;
+  let maxScores = 0;
+  const execute: RigImageExecutor = async (_config, body) => {
+    const text = JSON.stringify(body);
+    const isExpression = text.includes(EXPRESSION_MARK);
+    activeImages += 1;
+    maxImages = Math.max(maxImages, activeImages);
+    if (isExpression) {
+      activeExpressions += 1;
+      maxExpressions = Math.max(maxExpressions, activeExpressions);
+    }
+    await new Promise((resolve) => setTimeout(resolve, isExpression && text.includes('clearly surprised') ? 30 : 12));
+    activeImages -= 1;
+    if (isExpression) activeExpressions -= 1;
+    return { status: 'succeeded', totalLatencyMs: 5, resultUrl: 'https://cdn.invalid/result.png' };
+  };
+  const vision: RigVisionExecutor = async (_config, body) => {
+    const text = JSON.stringify(body);
+    if (text.includes(SCORE_MARK)) {
+      activeScores += 1;
+      maxScores = Math.max(maxScores, activeScores);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      activeScores -= 1;
+      return { status: 'succeeded', totalLatencyMs: 5, content: scoreJson(8) };
+    }
+    if (text.includes(GEOMETRY_MARK)) {
+      return { status: 'succeeded', totalLatencyMs: 5, content: JSON.stringify(GEOMETRY_OK) };
+    }
+    return { status: 'failed', totalLatencyMs: 5, error: '未知提示词' };
+  };
+  const result = await runPetRigPipeline({
+    source: { bytes: png, mime: 'image/png' },
+    config: makeConfig(),
+    runDir,
+    skinId: 'pet-rig-concurrent',
+    candidates: 3,
+    expressions: ['smile', 'surprised'],
+    ai: { execute, vision, download: async () => png, normalize: normalizeStub },
+  });
+  assert.equal(result.ok, true);
+  assert.ok(maxImages >= 3, `候选生图应并发（实际最大 ${maxImages}）`);
+  assert.ok(maxExpressions >= 2, `表情生图应并发（实际最大 ${maxExpressions}）`);
+  assert.ok(maxScores >= 3, `候选打分应并发（实际最大 ${maxScores}）`);
+  assert.deepEqual(result.expressionPngs.map((item) => item.name), ['smile', 'surprised']);
+  const summary = JSON.parse(readFileSync(join(runDir, 'summary.json'), 'utf8'));
+  assert.deepEqual(summary.candidates.map((item: { index: number }) => item.index), [1, 2, 3]);
+  assert.deepEqual(summary.expressions.map((item: { name: string }) => item.name), ['smile', 'surprised']);
+}));
+
 test('pipeline refuses to run without relay key or vision model', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'fitting-rig-pipeline-'));
   mkdirSync(join(dir, 'run'), { recursive: true });

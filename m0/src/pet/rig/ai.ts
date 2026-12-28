@@ -120,48 +120,67 @@ export function createRigAi(deps: RigAiDeps): RigAi {
   const generationCalls: Array<Record<string, unknown>> = [];
   const protocolFallbacks: Array<Record<string, unknown>> = [];
   let aborted: string | undefined;
+  let reservedCny = 0;
 
-  function assertBudget(kind: 'image' | 'vision'): void {
+  /** 预算预留：并发调用时把在途调用也算进已用预估，防止多个请求同时通过检查后超预算。 */
+  function reserveBudget(kind: 'image' | 'vision'): () => void {
     const spent = stats.imageEstimatedCostCny + stats.visionEstimatedCostCny;
-    const next = kind === 'image' ? imageEstimateCny : visionEstimateCny;
-    if (spent + next > deps.budgetCny + 1e-9) {
-      aborted = `预估累计 ¥${(spent + next).toFixed(2)} 超过预算 ¥${deps.budgetCny.toFixed(2)}，停止后续调用`;
+    const cost = kind === 'image' ? imageEstimateCny : visionEstimateCny;
+    if (spent + reservedCny + cost > deps.budgetCny + 1e-9) {
+      aborted = `预估累计 ¥${(spent + reservedCny + cost).toFixed(2)} 超过预算 ¥${deps.budgetCny.toFixed(2)}，停止后续调用`;
       throw new Error(aborted);
     }
+    reservedCny += cost;
+    let committed = false;
+    return () => {
+      if (committed) return;
+      committed = true;
+      reservedCny -= cost;
+      if (kind === 'image') {
+        stats.imageCalls += 1;
+        stats.imageEstimatedCostCny += cost;
+      } else {
+        stats.visionCalls += 1;
+        stats.visionEstimatedCostCny += cost;
+      }
+    };
   }
 
   async function imageCall(tag: string, callDir: string, prompt: string, image: PoseSource): Promise<RigImageCallResult> {
-    assertBudget('image');
+    const commit = reserveBudget('image');
     mkdirSync(callDir, { recursive: true });
     const body = buildPoseStyleRequest(prompt, [{ image, label: 'source' }], runtime.relay);
     writeJson(join(callDir, 'request.json'), sanitizeRelayRequest(body));
     let result: ProviderRunResult = { status: 'failed', totalLatencyMs: 0, error: '未执行' };
     let callStart = now();
-    // 中转可能不提供 openai-images 的 /v1/images/edits/async：遇到明确的接口不存在错误时自动切到 media 协议重试一次。
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      callStart = now();
-      result = await execute(runtime, body);
-      const errText = result.error ?? '';
-      const invalidOpenAiImages = runtime.relay.protocol === 'openai-images'
-        && result.status === 'failed'
-        && (/Invalid URL \(POST \/v1\/images\//i.test(errText) || (/\/v1\/images\//.test(errText) && /v1\/media\/generate/i.test(errText)));
-      if (attempt === 0 && invalidOpenAiImages) {
-        protocolFallbacks.push({
-          tag,
-          from: 'openai-images',
-          to: 'media',
-          durationMs: now() - callStart,
-          status: result.status,
-          error: redactUrlsInText(errText),
-          at: new Date(now()).toISOString(),
-        });
-        runtime.relay.protocol = 'media';
-        continue;
+    const protocolAtStart = runtime.relay.protocol;
+    try {
+      // 中转可能不提供 openai-images 的 /v1/images/edits/async：遇到明确的接口不存在错误时自动切到 media 协议重试一次。
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        callStart = now();
+        result = await execute(runtime, body);
+        const errText = result.error ?? '';
+        const invalidOpenAiImages = protocolAtStart === 'openai-images'
+          && result.status === 'failed'
+          && (/Invalid URL \(POST \/v1\/images\//i.test(errText) || (/\/v1\/images\//.test(errText) && /v1\/media\/generate/i.test(errText)));
+        if (attempt === 0 && invalidOpenAiImages) {
+          if (runtime.relay.protocol === 'openai-images') runtime.relay.protocol = 'media';
+          protocolFallbacks.push({
+            tag,
+            from: 'openai-images',
+            to: 'media',
+            durationMs: now() - callStart,
+            status: result.status,
+            error: redactUrlsInText(errText),
+            at: new Date(now()).toISOString(),
+          });
+          continue;
+        }
+        break;
       }
-      break;
+    } finally {
+      commit();
     }
-    stats.imageCalls += 1;
-    stats.imageEstimatedCostCny += imageEstimateCny;
     const actual = actualRelayCost(result.usage);
     if (actual !== undefined) stats.imageActualCostCny += actual;
     const record: Record<string, unknown> = {
@@ -218,13 +237,16 @@ export function createRigAi(deps: RigAiDeps): RigAi {
     const dataUrl = await visionDataUrl(png);
     let lastError = '';
     for (const jsonMode of [true, false]) {
-      assertBudget('vision');
+      const commit = reserveBudget('vision');
       const body = buildVisionChatBody({ model: visionModel, prompt, imageDataUrl: dataUrl, jsonMode });
       writeJson(join(callDir, `request-jsonMode-${jsonMode}.json`), sanitizeChatRequest(body));
       const callStart = now();
-      stats.visionCalls += 1;
-      stats.visionEstimatedCostCny += visionEstimateCny;
-      const result = await runVision(runtime, body);
+      let result: ChatCompletionResult;
+      try {
+        result = await runVision(runtime, body);
+      } finally {
+        commit();
+      }
       const actual = actualRelayCost(result.usage);
       if (actual !== undefined) stats.visionActualCostCny += actual;
       const callRecord: RigVisionCallRecord = {

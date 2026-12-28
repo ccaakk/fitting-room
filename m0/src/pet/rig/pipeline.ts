@@ -59,6 +59,30 @@ export interface PetRigPipelineResult {
   summary: Record<string, unknown>;
 }
 
+const RIG_CALL_CONCURRENCY = 3;
+
+/** 有限并发执行：保持结果顺序；budget/abort 后不再领取新任务。 */
+async function mapLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+  shouldStop?: () => boolean,
+): Promise<R[]> {
+  const results: R[] = new Array<R>(items.length);
+  let next = 0;
+  const run = async (): Promise<void> => {
+    while (next < items.length) {
+      if (shouldStop?.()) return;
+      const index = next;
+      next += 1;
+      results[index] = await worker(items[index]!, index);
+    }
+  };
+  const count = Math.max(1, Math.min(limit, items.length));
+  await Promise.all(Array.from({ length: count }, () => run()));
+  return results;
+}
+
 const ZERO_SCORES: RigCandidateScores = {
   identityOutfit: 0,
   fullBody: 0,
@@ -168,18 +192,18 @@ export async function runPetRigPipeline(input: PetRigPipelineInput): Promise<Pet
     };
   };
 
-  // 1) 多候选 rig 底图
+  // 1) 多候选 rig 底图（并发，默认 3 张同时生成）
   const rigPrompt = buildRigPlatePrompt();
-  const successful: Array<{ index: number; png: Buffer; file: string }> = [];
-  for (let i = 1; i <= plan.candidates; i += 1) {
+  const candidateIndexes = Array.from({ length: plan.candidates }, (_, idx) => idx + 1);
+  const generated = await mapLimit(candidateIndexes, RIG_CALL_CONCURRENCY, async (i) => {
     const callDir = join(runDir, 'candidates', `candidate-${i}`);
     try {
       const call = await ai.imageCall(`candidate-${i}`, callDir, rigPrompt, source);
       if (call.png) {
-        successful.push({ index: i, png: call.png, file: relPath(runDir, join(callDir, 'result.png')) });
+        return { index: i, png: call.png, file: relPath(runDir, join(callDir, 'result.png')) };
       }
     } catch (error) {
-      if (ai.aborted) break;
+      if (ai.aborted) return undefined;
       ai.generationCalls.push({
         tag: `candidate-${i}`,
         kind: 'image',
@@ -188,15 +212,18 @@ export async function runPetRigPipeline(input: PetRigPipelineInput): Promise<Pet
         estimatedCostCny: 0,
       });
     }
-  }
+    return undefined;
+  }, () => Boolean(ai.aborted));
+  const successful = generated.filter(
+    (item): item is { index: number; png: Buffer; file: string } => Boolean(item),
+  );
   if (successful.length === 0) {
     const message = ai.aborted ?? '没有任何候选生成成功';
     return finish(false, message);
   }
 
-  // 2) 视觉打分选片
-  const scored: RigScoredCandidate[] = [];
-  for (const cand of successful) {
+  // 2) 视觉打分选片（并发打分，结果按候选顺序落盘）
+  const scored = await mapLimit(successful, RIG_CALL_CONCURRENCY, async (cand) => {
     const callDir = join(runDir, 'candidates', `candidate-${cand.index}`);
     let sc: RigScoredCandidate;
     try {
@@ -243,7 +270,9 @@ export async function runPetRigPipeline(input: PetRigPipelineInput): Promise<Pet
         error: describeError(error),
       };
     }
-    scored.push(sc);
+    return sc;
+  });
+  for (const sc of scored) {
     candidates.push({ ...sc, scoresFile: `candidates/candidate-${sc.index}/score.json` });
     writeJson(join(runDir, 'candidates', `candidate-${sc.index}`, 'score.json'), sc);
   }
@@ -272,22 +301,30 @@ export async function runPetRigPipeline(input: PetRigPipelineInput): Promise<Pet
     geometryError = ai.aborted ?? describeError(error);
   }
 
-  // 4) 表情变体（失败不影响主流程）
+  // 4) 表情变体（并发生成，失败不影响主流程）
   if (geometry && plan.expressions.length > 0) {
     const selectedSource: PoseSource = { bytes: selectedPng, mime: 'image/png' };
-    for (const name of plan.expressions) {
+    const done = await mapLimit(plan.expressions, RIG_CALL_CONCURRENCY, async (name) => {
       const safeName = name.replace(/[^A-Za-z0-9_-]/g, '_');
       const callDir = join(runDir, 'expressions', safeName);
       try {
         const call = await ai.imageCall(`expr-${safeName}`, callDir, buildExpressionPrompt(name), selectedSource);
         if (call.png) {
-          expressionRecords.push({ name, file: relPath(runDir, join(callDir, 'result.png')), status: 'succeeded' });
-          expressionPngs.push({ name, png: call.png });
-        } else expressionRecords.push({ name, file: null, status: 'failed' });
+          return {
+            record: { name, file: relPath(runDir, join(callDir, 'result.png')), status: 'succeeded' },
+            png: { name, png: call.png },
+          };
+        }
+        return { record: { name, file: null, status: 'failed' } };
       } catch (error) {
-        if (ai.aborted) break;
-        expressionRecords.push({ name, file: null, status: 'failed', error: describeError(error) });
+        if (ai.aborted) return undefined;
+        return { record: { name, file: null, status: 'failed', error: describeError(error) } };
       }
+    }, () => Boolean(ai.aborted));
+    for (const item of done) {
+      if (!item) continue;
+      expressionRecords.push(item.record);
+      if (item.png) expressionPngs.push(item.png);
     }
   }
 
