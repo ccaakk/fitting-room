@@ -2,10 +2,10 @@ import { strToU8, zipSync } from 'fflate';
 import type { PetActionSkinManifest } from './manifest.ts';
 
 const PNG_NAME = /^[a-z0-9_]+\.png$/;
-const BUNDLE_NAME = /^[a-z0-9_]+\.(png|json)$/;
+const ATLAS_NAME = /^[a-z0-9_]+\.(png|webp|json)$/;
 
 /**
- * bundle.zip 的预期成员：pet.json + 帧 PNG + mini + rig 皮肤的 render.files（rig.json/template.json/部件 PNG）。
+ * bundle.zip 的预期成员：pet.json + 帧 PNG + mini + 图集皮肤的 render.files（atlas.json / spritesheet.webp）。
  * 只接受单段扁平文件名，防止 zip-slip 和未声明文件混进皮肤包。
  */
 export function expectedBundleFiles(manifest: PetActionSkinManifest): string[] {
@@ -22,17 +22,21 @@ export function expectedBundleFiles(manifest: PetActionSkinManifest): string[] {
   names.push(manifest.mini);
   if (manifest.render) {
     const render = manifest.render;
-    if (render.kind !== 'rig' || render.version !== 1) throw new Error('皮肤渲染描述不合法');
-    if (!BUNDLE_NAME.test(render.rig) || !render.rig.endsWith('.json')) throw new Error('rig 清单文件名不合法');
-    if (!BUNDLE_NAME.test(render.template) || !render.template.endsWith('.json')) throw new Error('骨骼模板文件名不合法');
+    if (render.kind !== 'atlas' || render.version !== 1) throw new Error('皮肤渲染描述不合法');
+    if (!ATLAS_NAME.test(render.manifest) || !render.manifest.endsWith('.json')) {
+      throw new Error('图集清单文件名不合法');
+    }
+    if (!ATLAS_NAME.test(render.atlas) || !/\.(webp|png)$/.test(render.atlas)) {
+      throw new Error('图集图片文件名不合法');
+    }
     for (const name of render.files) {
-      if (typeof name !== 'string' || !BUNDLE_NAME.test(name) || name === 'pet.json') {
-        throw new Error(`rig 皮肤文件名不合法：${String(name)}`);
+      if (typeof name !== 'string' || !ATLAS_NAME.test(name) || name === 'pet.json') {
+        throw new Error(`图集皮肤文件名不合法：${String(name)}`);
       }
       names.push(name);
     }
-    for (const required of [render.rig, render.template]) {
-      if (!render.files.includes(required)) throw new Error(`rig 皮肤缺少文件声明：${required}`);
+    for (const required of [render.manifest, render.atlas]) {
+      if (!render.files.includes(required)) throw new Error(`图集皮肤缺少文件声明：${required}`);
     }
   }
   return [...new Set(names)];

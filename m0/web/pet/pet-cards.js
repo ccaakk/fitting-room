@@ -1,24 +1,9 @@
 /*
- * 桌宠皮肤卡片与动作表帧预览：从 pet.js 抽出，供动作表皮肤（每行帧播放）和 2.5D 皮肤共用卡片外壳。
- * 经典脚本命名空间 FittingRoomPetCards；不访问 DOM（元素由调用方传入的 el() 创建）。
+ * 桌宠皮肤卡片与预览：图集皮肤用 Canvas 按轨道表切帧播放，旧动作表皮肤回退到逐帧 PNG；
+ * 从 pet.js 抽出，经典脚本命名空间 FittingRoomPetCards；不访问 DOM（元素由调用方传入的 el() 创建）。
  */
 (function attachPetCards(root) {
   'use strict';
-
-  var EXPRESSION_LABELS = {
-    smile: '微笑',
-    surprised: '惊讶',
-    happy: '开心',
-    wink: '眨眼',
-  };
-
-  function petExpressionLabel(name) {
-    return EXPRESSION_LABELS[name] || name;
-  }
-
-  function isRigSkin(skin) {
-    return Boolean(skin && (skin.renderKind === 'rig' || (skin.render && skin.render.kind === 'rig')));
-  }
 
   function create(deps) {
     var el = deps.el;
@@ -29,8 +14,10 @@
     var petStatusLabel = deps.petStatusLabel;
     var players = deps.players;
     var onDelete = deps.onDelete;
-    var buildRigPreview = typeof deps.buildRigPreview === 'function' ? deps.buildRigPreview : function () { return undefined; };
     var petIdleStepMs = deps.petIdleStepMs || 360;
+    var atlasPreview = root.FittingRoomAtlasPreview && typeof root.FittingRoomAtlasPreview.create === 'function'
+      ? root.FittingRoomAtlasPreview.create({ el: el, players: players })
+      : undefined;
 
     /** 把动作表皮肤记录拆成可预览的动作行：待机循环 + 挥手/跳跃/向左跑/向右跑 等 actions。 */
     function petSkinRows(skin) {
@@ -142,28 +129,12 @@
       return wrap;
     }
 
-    function rigMeta(skin) {
-      var parts = [];
-      var render = skin.render || {};
-      var actions = Array.isArray(render.actions) ? render.actions : [];
-      if (actions.length) {
-        parts.push('动作：' + actions.map(petActionLabel).join(' / '));
-      }
-      var expressions = Array.isArray(render.expressions) ? render.expressions : [];
-      if (expressions.length) {
-        parts.push('表情：' + expressions.map(petExpressionLabel).join(' / '));
-      }
-      return parts;
-    }
-
     function buildPetSkinCard(skin) {
-      var rig = isRigSkin(skin);
       var card = el('div', 'pet-skin-card');
       var head = el('div', 'pet-skin-head');
       var title = el('div', 'pet-skin-title');
       title.append(
         el('strong', null, skin.displayName || skin.id),
-        el('span', 'pet-skin-kind', rig ? '2.5D 骨骼' : '动作表'),
         el('span', 'pet-skin-status is-' + skin.status, petStatusLabel(skin.status)),
       );
       head.append(title);
@@ -189,12 +160,12 @@
       card.append(head);
 
       var metaParts = [];
+      if (skin.renderKind === 'atlas' || (skin.render && skin.render.kind === 'atlas')) metaParts.push('类型：动作图集（8×9）');
+      else if (skin.renderKind === 'rig') metaParts.push('类型：2.5D 骨骼（旧）');
       if (skin.slotLabel) metaParts.push('来源：' + skin.slotLabel);
       if (skin.status === 'succeeded') {
         var rows = petSkinRows(skin);
-        if (rig) {
-          metaParts.push.apply(metaParts, rigMeta(skin));
-        } else if (rows.length) {
+        if (rows.length) {
           metaParts.push('动作：' + rows.map(function (row) { return row.label + ' ' + row.keys.length + ' 帧'; }).join(' / '));
         }
         if (typeof skin.estimatedCostCny === 'number' || typeof skin.actualCostCny === 'number') {
@@ -210,13 +181,14 @@
         return card;
       }
       if (skin.status === 'succeeded') {
-        var preview = rig ? buildRigPreview(skin) : buildPetPreview(skin);
+        var preview = atlasPreview && skin.render && skin.render.kind === 'atlas'
+          ? atlasPreview.buildPreview(skin)
+          : undefined;
+        if (!preview) preview = buildPetPreview(skin);
         if (preview) card.append(preview);
         return card;
       }
-      card.append(el('p', 'muted', rig
-        ? '正在生成 2.5D 候选底图、自动拆层并打包，通常需要 2–4 分钟左右…'
-        : '正在生成 8×5 动作表并本地抠图打包，通常需要 2–3 分钟左右…'));
+      card.append(el('p', 'muted', '正在生成 8×9 动作图集（9 次生图 + 逐行质检打包），通常需要 5–10 分钟左右…'));
       return card;
     }
 
@@ -224,9 +196,8 @@
       petSkinRows: petSkinRows,
       buildPetPreview: buildPetPreview,
       buildPetSkinCard: buildPetSkinCard,
-      petExpressionLabel: petExpressionLabel,
     };
   }
 
-  root.FittingRoomPetCards = { create: create, petExpressionLabel: petExpressionLabel };
+  root.FittingRoomPetCards = { create: create };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

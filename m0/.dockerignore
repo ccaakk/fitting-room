@@ -19,4 +19,3 @@ backups
 .gitignore
 .dockerignore
 .superpowers
-scripts/pet/rig-spike

@@ -28,6 +28,8 @@
       click: '点击',
       run_left: '向左跑',
       run_right: '向右跑',
+      'running-left': '向左跑',
+      'running-right': '向右跑',
       running: '忙碌',
       waiting: '等待',
       review: '张望',
@@ -48,6 +50,7 @@
       sourcesHasMore: false,
       sourcesLoading: false,
       sourcesSeq: 0,
+      atlasPlan: undefined,
     };
 
     const petPlayers = new Set();
@@ -55,7 +58,6 @@
     let petSourcesSearchTimer = 0;
     let active = false;
 
-    let petRig;
     const petCards = root.FittingRoomPetCards.create({
       el,
       openLightbox,
@@ -66,15 +68,6 @@
       players: petPlayers,
       petIdleStepMs: PET_IDLE_STEP_MS,
       onDelete: (skin) => void deletePetSkin(skin),
-      buildRigPreview: (skin) => (petRig ? petRig.buildRigPreview(skin, petPlayers) : undefined),
-    });
-    petRig = root.FittingRoomPetRig.create({
-      $,
-      el,
-      moneyFine,
-      state,
-      petActionLabel,
-      petExpressionLabel: petCards.petExpressionLabel,
     });
 
     /** 停表、停动画：切走「桌宠」视图时调用，避免隐藏页签里持续跑定时器。 */
@@ -123,11 +116,19 @@
     function syncPetGenerateButton() {
       const button = $('pet-generate');
       if (!button) return;
-      petRig.refresh();
-      button.disabled = petState.generating || !petState.selectedShot || petRig.generateBlocked();
-      button.textContent = petRig.generateLabel(petState.generating);
+      button.disabled = petState.generating || !petState.selectedShot;
+      button.textContent = petState.generating ? '提交中…' : '生成图集';
       const costEl = $('pet-unit-cost');
-      if (costEl) costEl.textContent = petRig.costHint();
+      if (costEl) {
+        const plan = petState.atlasPlan;
+        const unit = Number(state.relay && state.relay.unitCostCny);
+        if (plan && Number.isFinite(Number(plan.estimatedCostCny))) {
+          const calls = plan.visionQa ? `${plan.imageCalls} 次生图 + 1 次视觉复核` : `${plan.imageCalls} 次生图`;
+          costEl.textContent = `约 ${moneyFine(plan.estimatedCostCny)}（${calls}）`;
+        } else {
+          costEl.textContent = Number.isFinite(unit) && unit > 0 ? `约 ${moneyFine(unit * 9)}（9 次生图）` : '—';
+        }
+      }
     }
 
     function renderPetTokens() {
@@ -382,7 +383,7 @@
           state.budget = data.budget;
           renderHeader();
         }
-        if (data.rigPlan) petRig.setPlan(data.rigPlan);
+        if (data.atlasPlan) petState.atlasPlan = data.atlasPlan;
         const next = Array.isArray(data.skins) ? data.skins : [];
         const changed = !petState.skinsLoaded || JSON.stringify(next) !== JSON.stringify(petState.skins);
         petState.skins = next;
@@ -406,13 +407,11 @@
       setFormError('pet-error', '');
       syncPetGenerateButton();
       const statusEl = $('pet-generate-status');
-      const extras = petRig.requestExtras();
-      const submittedMessage = petRig.submittedMessage();
       statusEl.textContent = '正在提交生成任务…';
       try {
         const body = selected.kind === 'history'
-          ? { runId: selected.runId, displayName: $('pet-display-name').value.trim(), ...extras }
-          : { setId: selected.setId, slot: selected.slot, displayName: $('pet-display-name').value.trim(), ...extras };
+          ? { runId: selected.runId, displayName: $('pet-display-name').value.trim() }
+          : { setId: selected.setId, slot: selected.slot, displayName: $('pet-display-name').value.trim() };
         const response = await apiFetch('/api/pet/skins', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -424,9 +423,9 @@
           state.budget = data.budget;
           renderHeader();
         }
-        if (data.rigPlan) petRig.setPlan(data.rigPlan);
         $('pet-display-name').value = '';
-        statusEl.textContent = submittedMessage;
+        if (data.atlasPlan) petState.atlasPlan = data.atlasPlan;
+        statusEl.textContent = '已提交：正在生成 8×9 动作图集（1 张底图 + 8 个动作行 + 逐行质检），完成后会出现在下面的皮肤列表。';
         if (data.skin) upsertPetSkin(data.skin);
         schedulePetPoll();
       } catch (error) {
@@ -517,8 +516,6 @@
     $('pet-shots-more').addEventListener('click', () => void loadPetShots({ append: true }));
     $('pet-skins-refresh').addEventListener('click', () => void loadPetSkins());
     $('pet-generate').addEventListener('click', () => void generatePetSkin());
-    const renderKindSelect = $('pet-render-kind');
-    if (renderKindSelect) renderKindSelect.addEventListener('change', syncPetGenerateButton);
 
     return { enter: enterPetView, leave: leavePetView };
   }

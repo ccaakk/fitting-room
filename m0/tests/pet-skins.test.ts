@@ -217,3 +217,83 @@ test('pet skin store: history source records omit lookset fields; legacy input d
     rmSync(dir, { recursive: true, force: true });
   }
 });
+test('pet skin store: atlas render packs atlas.json/spritesheet.webp and exposes only declared media keys', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fitting-pet-skins-'));
+  const petsDir = join(dir, 'pets');
+  const id = 'pet-atlas-a1b2c3';
+  try {
+    createPetSkin(petsDir, {
+      id,
+      displayName: '图集皮肤',
+      setId: 'lookset-abc123',
+      slot: 'shot-1',
+      slotLabel: '街拍',
+      sourceRunId: 'run-source',
+    });
+    const manifest: PetActionSkinManifest = {
+      ...sampleManifest(),
+      id,
+      source: { provider: 'fitting-room', slug: id, kind: 'pet-atlas' },
+      render: {
+        kind: 'atlas',
+        version: 1,
+        manifest: 'atlas.json',
+        atlas: 'spritesheet.webp',
+        files: ['atlas.json', 'spritesheet.webp'],
+        actions: ['idle', 'waving'],
+        tracks: {
+          idle: { row: 0, frames: 8, stepMs: 240, loop: true },
+          waving: { row: 1, frames: 8, stepMs: 150, loop: false },
+        },
+      },
+    };
+    const files = new Map<string, Buffer>([
+      ['idle_0.png', Buffer.from('idle-0-bytes')],
+      ['waving_0.png', Buffer.from('waving-0-bytes')],
+      ['mini.png', Buffer.from('mini-bytes')],
+      ['atlas.json', Buffer.from('{"tracks":{}}')],
+      ['spritesheet.webp', Buffer.from('webp-bytes')],
+      ['evil.json', Buffer.from('should-not-be-packed')],
+    ]);
+    const done = completePetSkin(petsDir, id, { manifest, files, runId: 'petatlas-run-1' });
+    assert.equal(done.status, 'succeeded');
+    assert.equal(done.renderKind, 'atlas');
+    assert.equal(done.render?.kind, 'atlas');
+    assert.deepEqual(done.render?.files, ['atlas.json', 'spritesheet.webp']);
+
+    const bundlePath = petSkinBundlePath(petsDir, id);
+    assert.ok(bundlePath);
+    const entries = unzipSync(new Uint8Array(readFileSync(bundlePath)));
+    assert.deepEqual(Object.keys(entries).sort(), [
+      'atlas.json',
+      'idle_0.png',
+      'mini.png',
+      'pet.json',
+      'spritesheet.webp',
+      'waving_0.png',
+    ]);
+    assert.equal(Buffer.from(entries['spritesheet.webp']!).toString(), 'webp-bytes');
+
+    assert.ok(petSkinMediaPath(petsDir, id, 'atlas.json'));
+    assert.ok(petSkinMediaPath(petsDir, id, 'spritesheet.webp'));
+    assert.ok(petSkinMediaPath(petsDir, id, 'idle_0'));
+    assert.equal(petSkinMediaPath(petsDir, id, 'evil.json'), undefined);
+    assert.equal(petSkinMediaPath(petsDir, id, 'pet.json'), undefined);
+    assert.equal(petSkinMediaPath(petsDir, id, 'skin.json'), undefined);
+
+    const missingId = 'pet-missing-a1b2c4';
+    createPetSkin(petsDir, {
+      id: missingId,
+      displayName: '缺图集',
+      sourceRunId: 'run-source',
+    });
+    const missingFiles = new Map(files);
+    missingFiles.delete('spritesheet.webp');
+    assert.throws(
+      () => completePetSkin(petsDir, missingId, { manifest, files: missingFiles }),
+      /缺少皮肤文件：spritesheet\.webp/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

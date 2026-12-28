@@ -1,390 +1,21 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { request, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
 import { unzipSync } from 'fflate';
-import { LoginLimiter } from '../src/auth.ts';
-import type { AppConfig } from '../src/config.ts';
-import { openDb } from '../src/db.ts';
-import { reserveRun, settleRun } from '../src/run-store.ts';
-import { createUserWithPassword } from '../src/users.ts';
-import { createPreviewServer, WEB_HOST, type HostedConfig } from '../src/web.ts';
-import type { OotdPlanShot } from '../src/looksets.ts';
-import type { OotdShotInput } from '../src/ootd.ts';
-import type { PetActionSheetInput } from '../src/pet/action-sheet/run.ts';
 import {
-  PET_ACTION_CELL_H,
-  PET_ACTION_CELL_W,
-  PET_ACTION_SHEET_H,
-  PET_ACTION_SHEET_W,
-} from '../src/pet/action-sheet/layout.ts';
-import { runPetActionSheet } from '../src/pet/action-sheet/run.ts';
-import type { OotdSpriteRunRecord, ShotRunRecord } from '../src/types.ts';
-import type { AssetMap } from '../src/types.ts';
-
-const ASSETS: AssetMap = {
-  modelFemale: { file: 'fixtures/models/female-front.jpg' },
-  modelMale: { file: 'fixtures/models/male-front.jpg' },
-  topTee: { file: 'fixtures/garments/top-tee.jpg' },
-  bottomJeans: { file: 'fixtures/garments/bottom-jeans.jpg' },
-  dress: { file: 'fixtures/garments/dress.jpg' },
-  outfitTopBottomShoes: { file: 'fixtures/garments/outfit-top-bottom-shoes.jpg' },
-};
-
-function makeConfig(): AppConfig {
-  return {
-    sampleModel: 'gpt-image-1',
-    relay: {
-      apiKey: 'fake-key',
-      baseUrl: 'https://relay.invalid',
-      model: 'tt-image-2.5',
-      version: 'flare',
-      protocol: 'media',
-      unitCostCny: 0.05,
-    },
-    dashscopeBaseUrl: 'https://dashscope.aliyuncs.com/api/v1',
-    bailianModel: 'aitryon-plus',
-    aidgeEndpoint: 'https://aidge.invalid/',
-    signedUrlTtlSeconds: 3600,
-    pollIntervalMs: 5000,
-    pollTimeoutMs: 300_000,
-    costs: { bailianUnitCny: 0.5, aidge1kUnitCny: 0.4, aidge2kUnitCny: 0.5 },
-  };
-}
-
-interface HostedCtx {
-  dir: string;
-  db: ReturnType<typeof openDb>;
-  port: number;
-  adminId: number;
-  aliceId: number;
-  bobId: number;
-  close: () => Promise<void>;
-}
-
-async function startHosted(
-  extraDeps: Record<string, unknown> = {},
-  hosted: Partial<HostedConfig> = {},
-): Promise<HostedCtx> {
-  const dir = mkdtempSync(join(tmpdir(), 'fr-pet-hosted-'));
-  const db = openDb(join(dir, 'hosted.sqlite'));
-  const admin = await createUserWithPassword(db, { username: 'admin', password: 'admin-password-1', isAdmin: true });
-  const alice = await createUserWithPassword(db, { username: 'alice', password: 'alice-password-1' });
-  const bob = await createUserWithPassword(db, { username: 'bob', password: 'bob-password-1' });
-  const deps = {
-    checkModelPhoto: async () => ({ status: 'passed', imageSize: { width: 8, height: 8 } }),
-    ...extraDeps,
-  };
-  const server: Server = createPreviewServer({
-    config: {
-      ...makeConfig(),
-      relay: {
-        ...makeConfig().relay,
-        visionModel: 'vision-model',
-        visionUnitCostCny: 0.01,
-      },
-    },
-    assets: ASSETS,
-    ...deps,
-    hosted: {
-      db,
-      dataDir: dir,
-      cookieSecure: false,
-      limiter: new LoginLimiter(),
-      ...hosted,
-    },
-  } as Parameters<typeof createPreviewServer>[0]);
-  await new Promise<void>((res) => server.listen(0, WEB_HOST, res));
-  const port = (server.address() as AddressInfo).port;
-  return {
-    dir,
-    db,
-    port,
-    adminId: admin.id,
-    aliceId: alice.id,
-    bobId: bob.id,
-    close: async () => {
-      await new Promise<void>((res) => server.close(() => res()));
-      db.close();
-      rmSync(dir, { recursive: true, force: true });
-    },
-  };
-}
-
-interface CallOptions {
-  body?: unknown;
-  cookie?: string;
-  headers?: Record<string, string>;
-}
-
-function call(
-  port: number,
-  method: string,
-  path: string,
-  options: CallOptions = {},
-): Promise<{ status: number; json: any; buffer: Buffer; setCookie: string | undefined; headers: Record<string, string | string[] | undefined> }> {
-  return new Promise((resolve, reject) => {
-    const payload = options.body === undefined ? undefined : JSON.stringify(options.body);
-    const headers: Record<string, string | number> = { ...(options.headers ?? {}) };
-    if (method !== 'GET' && !('X-FR-Client' in headers)) headers['X-FR-Client'] = 'web';
-    if (payload !== undefined) {
-      headers['Content-Type'] = 'application/json';
-      headers['Content-Length'] = Buffer.byteLength(payload);
-    }
-    if (options.cookie) headers.Cookie = options.cookie;
-    const req = request({ host: WEB_HOST, port, method, path, headers }, (res) => {
-      const chunks: Buffer[] = [];
-      res.on('data', (chunk) => chunks.push(chunk as Buffer));
-      res.on('end', () => {
-        const buffer = Buffer.concat(chunks);
-        const text = buffer.toString('utf8');
-        let json: unknown;
-        try {
-          json = JSON.parse(text);
-        } catch {
-          json = text;
-        }
-        const rawCookie = res.headers['set-cookie'];
-        resolve({
-          status: res.statusCode ?? 0,
-          json,
-          buffer,
-          setCookie: Array.isArray(rawCookie) ? rawCookie[0] : rawCookie,
-          headers: res.headers,
-        });
-      });
-    });
-    req.on('error', reject);
-    if (payload !== undefined) req.write(payload);
-    req.end();
-  });
-}
-
-async function login(port: number, username: string, password: string): Promise<string> {
-  const res = await call(port, 'POST', '/api/auth/login', { body: { username, password } });
-  assert.equal(res.status, 200, `login failed: ${JSON.stringify(res.json)}`);
-  return (res.setCookie ?? '').split(';')[0]!;
-}
-
-async function jpegBytes(color = '#336699'): Promise<Buffer> {
-  return sharp({ create: { width: 60, height: 90, channels: 3, background: color } }).jpeg().toBuffer();
-}
-
-async function seedHostedTryonResult(ctx: HostedCtx, userId: number, runId: string): Promise<void> {
-  const resultDir = join(ctx.dir, 'users', String(userId), 'runs', runId);
-  mkdirSync(resultDir, { recursive: true });
-  const resultPath = join(resultDir, 'result.jpg');
-  writeFileSync(resultPath, await jpegBytes());
-  const startedAt = new Date().toISOString();
-  reserveRun(ctx.db, {
-    runId,
-    userId,
-    kind: 'tryon',
-    provider: 'relay',
-    unitCostCny: 0.05,
-    estimatedCostCny: 0.05,
-    startedAt,
-    monthlyCapCny: null,
-  });
-  settleRun(ctx.db, {
-    kind: 'tryon',
-    runId,
-    caseId: 'hosted-pet-source',
-    provider: 'relay',
-    mode: 'single',
-    startedAt,
-    finishedAt: startedAt,
-    durationMs: 10,
-    status: 'succeeded',
-    estimatedCostCny: 0.05,
-    estimatedSummary: 'hosted pet source',
-    resultFile: resultPath,
-  });
-}
-
-function seedHostedTryonState(
-  ctx: HostedCtx,
-  userId: number,
-  runId: string,
-  options: {
-    status?: 'succeeded' | 'failed';
-    resultFile?: string;
-    startedAt?: string;
-    reserveOnly?: boolean;
-    personName?: string;
-    personId?: string;
-  } = {},
-): void {
-  const startedAt = options.startedAt ?? new Date().toISOString();
-  reserveRun(ctx.db, {
-    runId,
-    userId,
-    kind: 'tryon',
-    provider: 'relay',
-    unitCostCny: 0.05,
-    estimatedCostCny: 0.05,
-    startedAt,
-    monthlyCapCny: null,
-  });
-  if (options.reserveOnly) return;
-  settleRun(ctx.db, {
-    kind: 'tryon',
-    runId,
-    caseId: 'hosted-pet-source',
-    provider: 'relay',
-    mode: 'single',
-    startedAt,
-    finishedAt: startedAt,
-    durationMs: 10,
-    status: options.status ?? 'succeeded',
-    estimatedCostCny: 0.05,
-    estimatedSummary: 'hosted pet source',
-    ...(options.personName ? { personName: options.personName } : {}),
-    ...(options.personId ? { personId: options.personId } : {}),
-    ...(options.resultFile ? { resultFile: options.resultFile } : {}),
-  });
-}
-
-const PLAN_LIST: OotdPlanShot[] = [1, 2, 3, 4].map((index) => ({
-  id: `plan-${index}`,
-  slot: `shot-${index}` as OotdPlanShot['slot'],
-  title: `拍摄方案 ${index}`,
-  labelEn: `LOOK ${index}`,
-  scene: `场景 ${index}`,
-  pose: `姿势 ${index}`,
-  composition: {
-    framing: `景别 ${index}`,
-    subjectScale: `人物占比 ${index}`,
-    cameraAngle: `机位 ${index}`,
-    lensLook: `构图 ${index}`,
-  },
-  lighting: `光线 ${index}`,
-  prompt: `A natural photograph for look ${index}.`,
-}));
-
-function ootdDeps(): Record<string, unknown> {
-  return {
-    generateOotdPlan: async () => ({ proposals: PLAN_LIST }),
-    generateOotdShot: async (input: OotdShotInput) => {
-      const id = input.plan?.id ?? 'unknown';
-      const now = '2026-12-26T02:00:00.000Z';
-      const record: ShotRunRecord = {
-        kind: 'shot',
-        runId: `hosted-shot-${id}`,
-        sourceRunId: input.sourceRunId,
-        sceneId: id,
-        label: input.plan?.title,
-        provider: 'relay',
-        startedAt: now,
-        finishedAt: now,
-        durationMs: 1,
-        status: 'succeeded',
-        estimatedCostCny: 0.05,
-        actualCostCny: 0.04,
-        estimatedSummary: 'hosted ootd shot',
-      };
-      input.recorder?.reserve({
-        runId: record.runId,
-        kind: 'shot',
-        provider: 'relay',
-        model: 'tt-image-2.5',
-        unitCostCny: 0.05,
-        estimatedCostCny: 0.05,
-        startedAt: now,
-      });
-      input.recorder?.settle(record);
-      return { record, image: await jpegBytes() };
-    },
-  };
-}
-
-async function waitFor<T>(
-  fn: () => Promise<T | undefined>,
-  timeoutMs = 20000,
-): Promise<T> {
-  const startedAt = Date.now();
-  for (;;) {
-    const value = await fn();
-    if (value !== undefined) return value;
-    if (Date.now() - startedAt > timeoutMs) throw new Error('等待任务结束超时');
-    await new Promise((resolve) => setTimeout(resolve, 15));
-  }
-}
-
-async function createCompletedOotdSet(ctx: HostedCtx, cookie: string, sourceRunId: string): Promise<string> {
-  const created = await call(ctx.port, 'POST', '/api/looksets/ootd', {
-    cookie,
-    body: { sourceRunId },
-  });
-  assert.equal(created.status, 200, JSON.stringify(created.json));
-  const setId: string = created.json.set.id;
-  await call(ctx.port, 'POST', `/api/looksets/${setId}/plan`, { cookie });
-  await waitFor(async () => {
-    const set = (await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie })).json.set;
-    return set?.job && set.job.status !== 'running' ? set : undefined;
-  });
-  const render = await call(ctx.port, 'POST', `/api/looksets/${setId}/render`, {
-    cookie,
-    body: { planIds: ['plan-1', 'plan-2'] },
-  });
-  assert.equal(render.status, 200, JSON.stringify(render.json));
-  await waitFor(async () => {
-    const set = (await call(ctx.port, 'GET', `/api/looksets/${setId}`, { cookie })).json.set;
-    return set?.job && set.job.status !== 'running' ? set : undefined;
-  });
-  return setId;
-}
-
-async function sheetPng(): Promise<Buffer> {
-  const colors = ['#f8f8f8', '#eeeeee', '#e4e4e4', '#dadada', '#d0d0d0', '#c6c6c6', '#bcbcbc', '#b2b2b2'];
-  const cols = 8;
-  const rows = 5;
-  const rects = Array.from({ length: cols * rows }, (_, index) => {
-    const col = index % cols;
-    const row = Math.floor(index / cols);
-    return `<rect x="${col * PET_ACTION_CELL_W}" y="${row * PET_ACTION_CELL_H}" width="${PET_ACTION_CELL_W}" height="${PET_ACTION_CELL_H}" fill="${colors[(row + col) % colors.length]}"/>`;
-  }).join('');
-  return sharp(
-    Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${PET_ACTION_SHEET_W}" height="${PET_ACTION_SHEET_H}">${rects}</svg>`),
-  )
-    .png()
-    .toBuffer();
-}
-
-async function mattedCell(): Promise<Buffer> {
-  return sharp(
-    Buffer.from(
-      `<svg xmlns="http://www.w3.org/2000/svg" width="${PET_ACTION_CELL_W}" height="${PET_ACTION_CELL_H}"><rect x="95" y="45" width="60" height="320" rx="10" fill="#c0504d"/></svg>`,
-    ),
-  )
-    .png()
-    .toBuffer();
-}
-
-function petSheetGenerator(mode: 'ok' | 'fail' = 'ok') {
-  const calls: PetActionSheetInput[] = [];
-  return {
-    calls,
-    generate: async (input: PetActionSheetInput) => {
-      calls.push(input);
-      const sheet = mode === 'ok' ? await sheetPng() : await sharp({ create: { width: 1200, height: 1600, channels: 3, background: '#ccc' } }).png().toBuffer();
-      return runPetActionSheet({
-        ...input,
-        execute: async () => ({
-          status: 'succeeded',
-          resultUrl: `data:image/png;base64,${sheet.toString('base64')}`,
-          totalLatencyMs: 5,
-          usage: { cost: 0.03 },
-        }),
-        matte: async () => mattedCell(),
-      });
-    },
-  };
-}
+  call,
+  createCompletedOotdSet,
+  jpegBytes,
+  login,
+  ootdDeps,
+  petAtlasGenerator,
+  seedHostedTryonResult,
+  seedHostedTryonState,
+  startHosted,
+  waitFor,
+} from './pet-web-harness.ts';
 
 test('pet tokens and Bearer auth: token only reaches /api/pet/* and is isolated per user', async () => {
   const ctx = await startHosted();
@@ -483,6 +114,14 @@ test('hosted static pet assets are served before auth and traversal-shaped paths
     assert.equal(css.headers['cache-control'], 'private, no-store');
     assert.match(css.buffer.toString('utf8'), /\.pet-view/);
 
+    const atlasJs = await call(ctx.port, 'GET', '/pet/atlas-preview.js');
+    assert.equal(atlasJs.status, 200);
+    assert.match(atlasJs.buffer.toString('utf8'), /FittingRoomAtlasPreview/);
+    const atlasCss = await call(ctx.port, 'GET', '/pet/atlas-preview.css');
+    assert.equal(atlasCss.status, 200);
+    assert.equal(atlasCss.headers['content-type'], 'text/css; charset=utf-8');
+    assert.match(atlasCss.buffer.toString('utf8'), /pet-atlas-canvas/);
+
     // 未登录时穿越形态的路径不能被静态白名单或任何接口放行。
     for (const path of ['/pet/..%2fpet.js', '/pet/%2e%2e%2fstyle.css']) {
       assert.equal((await call(ctx.port, 'GET', path)).status, 401, `${path} without cookie`);
@@ -497,8 +136,8 @@ test('hosted static pet assets are served before auth and traversal-shaped paths
 });
 
 test('hosted pet skins: generate from a completed shot, preview, bundle with cookie and Bearer, isolate and delete', async () => {
-  const gen = petSheetGenerator('ok');
-  const ctx = await startHosted({ ...ootdDeps(), generatePetActionSheet: gen.generate });
+  const gen = petAtlasGenerator('ok');
+  const ctx = await startHosted({ ...ootdDeps(), generatePetAtlas: gen.generate });
   try {
     const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
     const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
@@ -520,9 +159,25 @@ test('hosted pet skins: generate from a completed shot, preview, bundle with coo
       '别人的搭配集不可用',
     );
 
+    // 旧 2.5D 渲染类型已停用；未知渲染类型直接 400，不创建任务。
+    const rigStopped = await call(ctx.port, 'POST', '/api/pet/skins', {
+      cookie: aliceCookie,
+      body: { setId, slot: 'shot-1', render: 'rig' },
+    });
+    assert.equal(rigStopped.status, 400);
+    assert.match(rigStopped.json.error, /停用/);
+    assert.equal(
+      (await call(ctx.port, 'POST', '/api/pet/skins', { cookie: aliceCookie, body: { setId, slot: 'shot-1', render: 'nope' } })).status,
+      400,
+    );
+    const plan = (await call(ctx.port, 'GET', '/api/pet/skins', { cookie: aliceCookie })).json.atlasPlan;
+    assert.equal(plan.available, true);
+    assert.equal(plan.imageCalls, 9);
+    assert.equal(plan.maxImageCalls, 17);
+
     const started = await call(ctx.port, 'POST', '/api/pet/skins', {
       cookie: aliceCookie,
-      body: { setId, slot: 'shot-1', displayName: '街拍桌宠' },
+      body: { setId, slot: 'shot-1', render: 'atlas', displayName: '街拍桌宠' },
     });
     assert.equal(started.status, 200, JSON.stringify(started.json));
     const skinId: string = started.json.skin.id;
@@ -538,7 +193,7 @@ test('hosted pet skins: generate from a completed shot, preview, bundle with coo
     });
     assert.equal(done.status, 'succeeded', JSON.stringify(done));
     assert.equal(done.error, undefined);
-    assert.deepEqual(done.idleCycle, ['idle_0', 'idle_1', 'idle_2', 'idle_3']);
+    assert.deepEqual(done.idleCycle, ['idle_0', 'idle_1', 'idle_2', 'idle_3', 'idle_4', 'idle_5', 'idle_6', 'idle_7']);
     assert.deepEqual(Object.keys(done.actions).sort(), [
       'failed',
       'jumping',
@@ -551,8 +206,14 @@ test('hosted pet skins: generate from a completed shot, preview, bundle with coo
     ]);
     assert.equal(done.actionStepsMs.jumping, 110);
     assert.equal(done.actionStepsMs.failed, 160);
-    assert.equal(done.frameKeys.length, 40);
-    assert.equal(Object.keys(done.frameUrls).length, 40);
+    assert.equal(done.frameKeys.length, 72);
+    assert.equal(Object.keys(done.frameUrls).length, 72);
+    assert.equal(done.renderKind, 'atlas');
+    assert.equal(done.render.kind, 'atlas');
+    assert.equal(done.render.files.includes('atlas.json'), true);
+    assert.equal(done.render.files.includes('spritesheet.webp'), true);
+    assert.equal(done.atlasUrls.manifest, `/media/pet/${skinId}/atlas.json`);
+    assert.equal(done.atlasUrls.atlas, `/media/pet/${skinId}/spritesheet.webp`);
     assert.equal(done.frameUrls.idle_0, `/media/pet/${skinId}/idle_0`);
     assert.equal(done.sourceUrl, `/media/pet/${skinId}/source`);
     assert.equal(done.bundleUrl, `/api/pet/skins/${skinId}/bundle`);
@@ -565,6 +226,21 @@ test('hosted pet skins: generate from a completed shot, preview, bundle with coo
     assert.equal(frame.headers['content-type'], 'image/png');
     const frameMeta = await sharp(frame.buffer).metadata();
     assert.deepEqual([frameMeta.width, frameMeta.height], [480, 640]);
+
+    // 图集清单与 spritesheet.webp（Codex/DSH 8×9 规格）：alice 可看，bob/未登录不可看。
+    const atlasJson = await call(ctx.port, 'GET', done.atlasUrls.manifest, { cookie: aliceCookie });
+    assert.equal(atlasJson.status, 200);
+    assert.equal(atlasJson.headers['content-type'], 'application/json; charset=utf-8');
+    assert.equal(atlasJson.json.spritesheetPath, 'spritesheet.webp');
+    assert.equal(Object.keys(atlasJson.json.tracks).length, 9);
+    const sheetRes = await call(ctx.port, 'GET', done.atlasUrls.atlas, { cookie: aliceCookie });
+    assert.equal(sheetRes.status, 200);
+    assert.equal(sheetRes.headers['content-type'], 'image/webp');
+    const sheetMeta = await sharp(sheetRes.buffer).metadata();
+    assert.deepEqual([sheetMeta.width, sheetMeta.height], [1536, 1872]);
+    assert.equal((await call(ctx.port, 'GET', done.atlasUrls.atlas)).status, 401);
+    assert.equal((await call(ctx.port, 'GET', done.atlasUrls.manifest, { cookie: bobCookie })).status, 404);
+    assert.equal((await call(ctx.port, 'GET', `/media/pet/${skinId}/skin.json`, { cookie: aliceCookie })).status, 404);
     assert.equal((await call(ctx.port, 'GET', done.frameUrls.idle_0)).status, 401);
     assert.equal((await call(ctx.port, 'GET', done.frameUrls.idle_0, { cookie: bobCookie })).status, 404);
     assert.equal((await call(ctx.port, 'GET', `/media/pet/${skinId}/../pet` , { cookie: aliceCookie })).status, 404);
@@ -583,7 +259,9 @@ test('hosted pet skins: generate from a completed shot, preview, bundle with coo
     assert.match(String(cookieBundle.headers['content-disposition'] ?? ''), new RegExp(`fitting-${skinId}\\.zip`));
     const entries = unzipSync(new Uint8Array(cookieBundle.buffer));
     const names = Object.keys(entries).sort();
-    assert.equal(names.length, 42, '40 帧 + mini + pet.json');
+    assert.equal(names.length, 76, '72 帧 + mini + pet.json + atlas.json + spritesheet.webp');
+    assert.ok(names.includes('atlas.json'));
+    assert.ok(names.includes('spritesheet.webp'));
     assert.ok(names.includes('pet.json'));
     assert.ok(names.includes('mini.png'));
     assert.ok(names.includes('idle_0.png'));
@@ -595,12 +273,14 @@ test('hosted pet skins: generate from a completed shot, preview, bundle with coo
     assert.equal(manifest.id, skinId);
     assert.equal(manifest.display_name, '街拍桌宠');
     assert.equal(manifest.source.provider, 'fitting-room');
-    assert.equal(manifest.actions.waving.length, 4);
-    assert.equal(manifest.actions.run_left.length, 4);
-    assert.equal(manifest.actions.run_right.length, 4);
-    assert.equal(manifest.actions.running.length, 4);
-    assert.equal(manifest.actions.review.length, 4);
+    assert.equal(manifest.actions.waving.length, 8);
+    assert.equal(manifest.actions.run_left.length, 8);
+    assert.equal(manifest.actions.run_right.length, 8);
+    assert.equal(manifest.actions.running.length, 8);
+    assert.equal(manifest.actions.review.length, 8);
     assert.equal(manifest.actions.failed.length, 8);
+    assert.equal(manifest.render.kind, 'atlas');
+    assert.equal(manifest.source.kind, 'pet-atlas');
     assert.equal(manifest.action_steps_ms.waiting, 180);
     assert.equal(manifest.action_steps_ms.review, 180);
 
@@ -613,7 +293,7 @@ test('hosted pet skins: generate from a completed shot, preview, bundle with coo
     assert.equal(petList.json.skins[0].status, 'succeeded');
     const petOne = await call(ctx.port, 'GET', `/api/pet/skins/${skinId}`, { headers: aliceBearer });
     assert.equal(petOne.status, 200);
-    assert.equal(petOne.json.skin.frameKeys.length, 40);
+    assert.equal(petOne.json.skin.frameKeys.length, 72);
     const bearerBundle = await call(ctx.port, 'GET', `/api/pet/skins/${skinId}/bundle`, { headers: aliceBearer });
     assert.equal(bearerBundle.status, 200);
     assert.equal(bearerBundle.buffer.length, cookieBundle.buffer.length);
@@ -664,8 +344,8 @@ test('hosted pet skins: missing matte config is rejected before creating a skin;
   }
 
   // 2) 生成器返回失败：skin 状态落成 failed，错误信息可读，不产生 bundle。
-  const gen = petSheetGenerator('fail');
-  const ctx2 = await startHosted({ ...ootdDeps(), generatePetActionSheet: gen.generate });
+  const gen = petAtlasGenerator('fail');
+  const ctx2 = await startHosted({ ...ootdDeps(), generatePetAtlas: gen.generate });
   try {
     const cookie = await login(ctx2.port, 'alice', 'alice-password-1');
     await seedHostedTryonResult(ctx2, ctx2.aliceId, 'run-alice-pet-fail');
@@ -681,7 +361,7 @@ test('hosted pet skins: missing matte config is rejected before creating a skin;
       return res.json.skin.status === 'running' ? undefined : res.json.skin;
     });
     assert.equal(failed.status, 'failed');
-    assert.match(failed.error ?? '', /处理失败|1:1/);
+    assert.match(failed.error ?? '', /标准底图生成失败|模拟图集失败/);
     assert.equal('bundleUrl' in failed, false);
     assert.equal((await call(ctx2.port, 'GET', `/api/pet/skins/${skinId}/bundle`, { cookie })).status, 404);
     const list = (await call(ctx2.port, 'GET', '/api/pet/skins', { cookie })).json.skins;
@@ -899,8 +579,8 @@ test('pet sources: searches model names and shot titles across both source kinds
 });
 
 test('pet skins: generate from a history result and reject unusable run ids', async () => {
-  const gen = petSheetGenerator('ok');
-  const ctx = await startHosted({ ...ootdDeps(), generatePetActionSheet: gen.generate });
+  const gen = petAtlasGenerator('ok');
+  const ctx = await startHosted({ ...ootdDeps(), generatePetAtlas: gen.generate });
   try {
     const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
     const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
@@ -966,4 +646,4 @@ test('pet skins: generate from a history result and reject unusable run ids', as
   } finally {
     await ctx.close();
   }
-}); 
+});

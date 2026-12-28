@@ -1,6 +1,6 @@
 import type { PetSkinRecord } from './skins.ts';
 
-/** 桌宠皮肤接口的 JSON 输出形状：成品皮肤在基础字段上追加帧、原图与 zip 下载地址。 */
+/** 桌宠皮肤接口的 JSON 输出形状：成品皮肤在基础字段上追加帧、原图、图集与 zip 下载地址。 */
 export function petSkinPayload(record: PetSkinRecord): Record<string, unknown> {
   const sourceKind = record.sourceKind ?? 'lookset-shot';
   const sourceLabel = record.sourceLabel ?? record.slotLabel ?? record.slot ?? '桌宠';
@@ -21,6 +21,7 @@ export function petSkinPayload(record: PetSkinRecord): Record<string, unknown> {
     actions: record.actions,
     actionStepsMs: record.actionStepsMs,
     ...(record.renderKind ? { renderKind: record.renderKind } : {}),
+    ...(record.render ? { render: record.render } : {}),
   };
   if (record.finishedAt) base.finishedAt = record.finishedAt;
   if (record.error) base.error = record.error;
@@ -32,17 +33,15 @@ export function petSkinPayload(record: PetSkinRecord): Record<string, unknown> {
     base.frameUrls = Object.fromEntries(
       record.frameKeys.map((key) => [key, `/media/pet/${record.id}/${encodeURIComponent(key)}`]),
     );
-    if (record.render) {
-      base.render = record.render;
-      base.rigUrls = {
-        rig: `/media/pet/${record.id}/rig`,
-        template: `/media/pet/${record.id}/template`,
+    base.sourceUrl = `/media/pet/${record.id}/source`;
+    if (record.render?.kind === 'atlas') {
+      base.atlasUrls = {
+        manifest: `/media/pet/${record.id}/${encodeURIComponent(record.render.manifest)}`,
+        atlas: `/media/pet/${record.id}/${encodeURIComponent(record.render.atlas)}`,
         files: Object.fromEntries(
           record.render.files.map((name) => [name, `/media/pet/${record.id}/${encodeURIComponent(name)}`]),
         ),
       };
-    } else {
-      base.sourceUrl = `/media/pet/${record.id}/source`;
     }
     base.bundleUrl = `/api/pet/skins/${record.id}/bundle`;
   }

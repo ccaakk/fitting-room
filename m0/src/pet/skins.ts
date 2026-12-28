@@ -1,19 +1,20 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildSkinBundleZip, expectedBundleFiles } from './bundle.ts';
+import type { PetAtlasRenderDescriptor } from './atlas/types.ts';
 import { isPetSkinId } from './ids.ts';
 import type { PetActionSkinManifest } from './manifest.ts';
-import { petRigMediaPath } from './rig/media.ts';
-import type { PetRigRenderDescriptor } from './rig/types.ts';
 
 /** 桌宠皮肤在 DATA_DIR/users/<uid>/pets/<skinId>/ 下的持久化元数据。 */
 export type PetSkinStatus = 'running' | 'succeeded' | 'failed';
 
-/** 桌宠皮肤渲染类型：动作表帧序列（默认）或 2.5D 骨骼部件皮肤。 */
-export type PetSkinRenderKind = 'action-sheet' | 'rig';
-
 /** 桌宠来源图：试衣历史结果，或一套多拍的某张已完成造型图。 */
 export type PetSkinSourceKind = 'history' | 'lookset-shot';
+
+/** 桌宠皮肤渲染类型：动作表帧序列（含图集皮肤）或旧 2.5D 骨骼皮肤。 */
+export type PetSkinRenderKind = 'action-sheet' | 'atlas' | 'rig';
+
+const SKIN_FILE_NAME = /^[a-z0-9_]+\.(png|webp|json)$/;
 
 export interface PetSkinRecord {
   id: string;
@@ -31,16 +32,16 @@ export interface PetSkinRecord {
   sourceLabel?: string;
   sourceRunId: string;
   runId?: string;
-  /** 40 帧的键，按行优先（行内按动作块顺序）。 */
+  /** 帧键：图集皮肤 72 帧，旧动作表皮肤 40 帧。 */
   frameKeys: string[];
   idleCycle: string[];
   /** 不含 idle 的动作组：waving / jumping / run_left / run_right / running / waiting / review / failed。 */
   actions: Record<string, string[]>;
   actionStepsMs: Record<string, number>;
-  /** 旧记录没有该字段，按 action-sheet 处理；rig 皮肤创建时就写入。 */
+  /** 旧记录没有该字段；图集皮肤成功时写入 'atlas'，旧 rig 皮肤保留 'rig'。 */
   renderKind?: PetSkinRenderKind;
-  /** rig 皮肤成功后的渲染描述（动作/表情/文件清单），用于媒体解析和接口输出。 */
-  render?: PetRigRenderDescriptor;
+  /** 图集皮肤成功后的渲染描述（清单/图集文件与轨道表），用于媒体解析和接口输出。 */
+  render?: PetAtlasRenderDescriptor;
   estimatedCostCny?: number;
   actualCostCny?: number;
   bundleBytes?: number;
@@ -145,7 +146,6 @@ export interface CreatePetSkinInput {
   setId?: string;
   slot?: string;
   slotLabel?: string;
-  renderKind?: PetSkinRenderKind;
 }
 
 export function createPetSkin(petsDir: string, input: CreatePetSkinInput): PetSkinRecord {
@@ -167,7 +167,6 @@ export function createPetSkin(petsDir: string, input: CreatePetSkinInput): PetSk
     sourceKind: input.sourceKind ?? 'lookset-shot',
     sourceLabel,
     sourceRunId: input.sourceRunId,
-    ...(input.renderKind === 'rig' ? { renderKind: 'rig' as const } : {}),
     frameKeys: [],
     idleCycle: [],
     actions: {},
@@ -234,7 +233,7 @@ export function completePetSkin(petsDir: string, id: string, input: CompletePetS
       idleCycle: [...manifest.idle_cycle],
       actions: Object.fromEntries(Object.entries(manifest.actions).map(([name, keys]) => [name, [...keys]])),
       actionStepsMs: { ...manifest.action_steps_ms },
-      ...(manifest.render ? { renderKind: 'rig' as const, render: manifest.render } : {}),
+      ...(manifest.render?.kind === 'atlas' ? { renderKind: 'atlas' as const, render: manifest.render } : {}),
       ...(input.estimatedCostCny !== undefined ? { estimatedCostCny: input.estimatedCostCny } : {}),
       ...(input.actualCostCny !== undefined ? { actualCostCny: input.actualCostCny } : {}),
       bundleBytes: bundle.length,
@@ -258,8 +257,15 @@ export function petSkinBundlePath(petsDir: string, id: string): string | undefin
   return existsSync(path) && statSync(path).isFile() ? path : undefined;
 }
 
+function atlasRenderFile(manifest: PetActionSkinManifest, key: string): string | undefined {
+  const render = manifest.render;
+  if (!render || render.kind !== 'atlas') return undefined;
+  return render.files.includes(key) ? key : undefined;
+}
+
 /**
- * 按帧键 / mini / source 解析皮肤文件路径；只认 pet.json 里声明的文件，拒绝任意文件名。
+ * 按帧键 / mini / source / 图集文件（atlas.json、spritesheet.webp）解析皮肤文件路径；
+ * 只认 pet.json 里声明的文件，拒绝任意文件名。
  */
 export function petSkinMediaPath(petsDir: string, id: string, key: string): string | undefined {
   if (!isPetSkinId(id)) return undefined;
@@ -275,9 +281,8 @@ export function petSkinMediaPath(petsDir: string, id: string, key: string): stri
   let file: string | undefined;
   if (key === 'source') file = 'source.png';
   else if (key === 'mini') file = manifest.mini;
-  else file = manifest.frames?.[key];
-  if (typeof file !== 'string') return petRigMediaPath(manifest, dir, key);
-  if (!/^[a-z0-9_]+\.png$/.test(file)) return undefined;
+  else file = manifest.frames?.[key] ?? atlasRenderFile(manifest, key);
+  if (typeof file !== 'string' || !SKIN_FILE_NAME.test(file)) return undefined;
   const resolved = join(dir, file);
   if (!resolved.startsWith(dir)) return undefined;
   return existsSync(resolved) && statSync(resolved).isFile() ? resolved : undefined;

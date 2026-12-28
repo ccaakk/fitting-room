@@ -42,7 +42,7 @@ src/user-data.ts                 按用户的数据目录与模特/衣柜持久�
 src/server.ts                    托管网页端入口（多用户；只监听 127.0.0.1:8787）
 scripts/create-admin.ts          创建管理员账号并打印一次性初始密码
 scripts/import-legacy.ts         把旧本机数据导入到某个用户名下（可重复执行）
-scripts/pet/                     桌宠脚本：离线导出（export-pet-skin.ts / matte_pet_frames.py）；rig-spike/ 为 2.5D 原型实验
+scripts/pet/                     桌宠脚本：离线导出（export-pet-skin.ts / matte_pet_frames.py）
 deploy/                          托管部署示例：Caddyfile、systemd 单元
 deploy/matte/                    内部抠图服务（桌宠动作表素材抠图）
 src/report.ts                    生成 runs/report.md
