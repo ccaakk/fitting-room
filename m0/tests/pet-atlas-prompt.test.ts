@@ -99,12 +99,14 @@ test('跑步行单张八格要求侧身朝向、统一镜头比例、紧凑步�
   assert.match(right, /no extended lunges/i);
   assert.match(right, /draw the eight cells strictly A, B, A, B, A, B, A, B/i);
   assert.match(right, /Pose A has the right leg bent forward with the left arm forward and the right arm back/i);
-  assert.match(right, /pose B is the exact opposite, with the left leg bent forward, the right arm swinging clearly forward across the front of the torso, and the left arm back/i);
+  assert.match(right, /pose B is the exact opposite, with the left leg bent forward, the right arm swinging clearly forward across the front of the torso, and the left arm pulled clearly back behind the hip — the left arm must not stay forward/i);
   assert.match(right, /short and compact with bent knees and both feet under the hips — no extended lunges/i);
   assert.match(right, /Never draw two consecutive cells with the same pose/i);
-  assert.match(right, /on every pose B cell the near arm \(right arm\) must visibly cross the front of the torso and swing forward/i);
+  assert.match(right, /on every pose B cell the near arm \(right arm\) must visibly cross the front of the torso and swing forward while the far arm \(left arm\) is pulled clearly back behind the hip/i);
+  assert.match(right, /both arms must be on opposite sides of the torso, never both forward/i);
   assert.match(right, /Both arms must stay visible in every cell/i);
-  assert.match(right, /On every B cell the near arm must visibly cross the front of the torso and swing forward/i);
+  assert.match(right, /On every B cell the near arm must visibly cross the front of the torso and swing forward while the far arm is pulled clearly back behind the hip/i);
+  assert.match(right, /if the far arm stays forward or both arms point forward, redraw that cell/i);
   assert.match(right, /Cell 1 and cell 2 must show opposite legs and opposite arms/i);
   assert.match(right, /no green rim light, glow, reflection, spill or bright green fringe/i);
   assert.match(right, /shoe soles, heels, hair, hands and clothing edges clean and free of green pixels/i);
@@ -121,7 +123,7 @@ test('跑步行单张八格要求侧身朝向、统一镜头比例、紧凑步�
   for (let index = 1; index < frames.length; index += 2) {
     assert.match(frames[index]!, /Pose B/i);
     assert.match(frames[index]!, /left leg bent/i);
-    assert.match(frames[index]!, /right arm.*forward.*left arm back/i);
+    assert.match(frames[index]!, /right arm.*forward.*left arm.*back/i);
   }
   assert.match(frames[0]!, /three-quarter running view angled toward the viewer's right/i);
   assert.match(frames[1]!, /same three-quarter view/i);
@@ -137,7 +139,7 @@ test('跑步行单张八格要求侧身朝向、统一镜头比例、紧凑步�
   for (let index = 1; index < leftFrames.length; index += 2) {
     assert.match(leftFrames[index]!, /Pose B/i);
     assert.match(leftFrames[index]!, /right leg bent/i);
-    assert.match(leftFrames[index]!, /left arm.*forward.*right arm back/i);
+    assert.match(leftFrames[index]!, /left arm.*forward.*right arm.*back/i);
   }
 
   const busy = buildAtlasRowPrompt('running');
