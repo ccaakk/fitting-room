@@ -1,9 +1,8 @@
-import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { strToU8, zipSync } from 'fflate';
-import type { PetActionSkinManifest } from './pet-action-sheet.ts';
-import { validatePetSkinSlug } from './pet-skin-export.ts';
+import { isPetSkinId } from './ids.ts';
+import type { PetActionSkinManifest } from './manifest.ts';
 
 /** 桌宠皮肤在 DATA_DIR/users/<uid>/pets/<skinId>/ 下的持久化元数据。 */
 export type PetSkinStatus = 'running' | 'succeeded' | 'failed';
@@ -38,20 +37,7 @@ export interface PetSkinRecord {
   bundleBytes?: number;
 }
 
-const SKIN_ID_RE = /^pet-[a-z0-9]{1,20}-[a-z0-9]{1,16}$/;
 const SHORT_ID_MAX = 60;
-
-/** 校验皮肤 ID：只允许服务端生成的 ASCII 形式，不能含路径分隔符或 `..`。 */
-export function isPetSkinId(value: string): value is string {
-  if (!SKIN_ID_RE.test(value)) return false;
-  return validatePetSkinSlug(value) === value;
-}
-
-export function newPetSkinId(now: number = Date.now()): string {
-  const stamp = Math.floor(now).toString(36);
-  const suffix = randomBytes(3).toString('hex');
-  return `pet-${stamp}-${suffix}`;
-}
 
 export function normalizePetSkinDisplayName(raw: unknown, fallback: string): string {
   const text = typeof raw === 'string' ? raw.replace(/[\x00-\x1f\x7f]/g, '').trim() : '';

@@ -8,8 +8,13 @@ import type { AppConfig } from '../src/config.ts';
 import {
   buildPetActionSheetPrompt,
   buildPetActionSheetRequest,
+} from '../src/pet/action-sheet/prompt.ts';
+import {
   composePetActionSkin,
   normalizePetActionSheet,
+  slicePetActionSheet,
+} from '../src/pet/action-sheet/compose.ts';
+import {
   PET_ACTION_CELL_H,
   PET_ACTION_CELL_PLAN,
   PET_ACTION_CELL_W,
@@ -17,10 +22,9 @@ import {
   PET_ACTION_ROWS,
   PET_ACTION_SHEET_H,
   PET_ACTION_SHEET_W,
-  runPetActionSheet,
-  slicePetActionSheet,
-} from '../src/pet-action-sheet.ts';
-import { analyzeAlpha } from '../src/pet-skin-export.ts';
+} from '../src/pet/action-sheet/layout.ts';
+import { runPetActionSheet } from '../src/pet/action-sheet/run.ts';
+import { analyzeAlpha } from '../src/pet/frame.ts';
 import type { OotdIdentityReference } from '../src/ootd.ts';
 import type { OotdSpriteRunRecord } from '../src/types.ts';
 

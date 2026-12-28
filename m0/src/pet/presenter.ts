@@ -1,0 +1,38 @@
+import type { PetSkinRecord } from './skins.ts';
+
+/** 桌宠皮肤接口的 JSON 输出形状：成品皮肤在基础字段上追加帧、原图与 zip 下载地址。 */
+export function petSkinPayload(record: PetSkinRecord): Record<string, unknown> {
+  const sourceKind = record.sourceKind ?? 'lookset-shot';
+  const sourceLabel = record.sourceLabel ?? record.slotLabel ?? record.slot ?? '桌宠';
+  const base: Record<string, unknown> = {
+    id: record.id,
+    displayName: record.displayName,
+    status: record.status,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    ...(record.setId ? { setId: record.setId } : {}),
+    ...(record.slot ? { slot: record.slot } : {}),
+    slotLabel: record.slotLabel ?? sourceLabel,
+    sourceKind,
+    sourceLabel,
+    sourceRunId: record.sourceRunId,
+    frameKeys: record.frameKeys,
+    idleCycle: record.idleCycle,
+    actions: record.actions,
+    actionStepsMs: record.actionStepsMs,
+  };
+  if (record.finishedAt) base.finishedAt = record.finishedAt;
+  if (record.error) base.error = record.error;
+  if (record.runId) base.runId = record.runId;
+  if (record.estimatedCostCny !== undefined) base.estimatedCostCny = record.estimatedCostCny;
+  if (record.actualCostCny !== undefined) base.actualCostCny = record.actualCostCny;
+  if (record.bundleBytes !== undefined) base.bundleBytes = record.bundleBytes;
+  if (record.status === 'succeeded') {
+    base.frameUrls = Object.fromEntries(
+      record.frameKeys.map((key) => [key, `/media/pet/${record.id}/${encodeURIComponent(key)}`]),
+    );
+    base.sourceUrl = `/media/pet/${record.id}/source`;
+    base.bundleUrl = `/api/pet/skins/${record.id}/bundle`;
+  }
+  return base;
+}

@@ -1,0 +1,180 @@
+{
+  "version": 1,
+  "legacy": {
+    "m0/scripts/pet/rig-spike/app.js": {
+      "baselineLines": 649,
+      "allowance": 0,
+      "maxLines": 649
+    },
+    "m0/scripts/pet/rig-spike/phase1_generate.ts": {
+      "baselineLines": 779,
+      "allowance": 0,
+      "maxLines": 779
+    },
+    "m0/src/garment-attributes.ts": {
+      "baselineLines": 976,
+      "allowance": 0,
+      "maxLines": 976
+    },
+    "m0/src/garment-gen.ts": {
+      "baselineLines": 640,
+      "allowance": 0,
+      "maxLines": 640
+    },
+    "m0/src/garment-shape-spec.ts": {
+      "baselineLines": 750,
+      "allowance": 0,
+      "maxLines": 750
+    },
+    "m0/src/looksets.ts": {
+      "baselineLines": 587,
+      "allowance": 0,
+      "maxLines": 587
+    },
+    "m0/src/models.ts": {
+      "baselineLines": 642,
+      "allowance": 0,
+      "maxLines": 642
+    },
+    "m0/src/photo-import-jobs.ts": {
+      "baselineLines": 665,
+      "allowance": 0,
+      "maxLines": 665
+    },
+    "m0/src/prebuy.ts": {
+      "baselineLines": 771,
+      "allowance": 0,
+      "maxLines": 771
+    },
+    "m0/src/providers/relay-media.ts": {
+      "baselineLines": 2024,
+      "allowance": 0,
+      "maxLines": 2024
+    },
+    "m0/src/providers/relay-openai-images.ts": {
+      "baselineLines": 668,
+      "allowance": 0,
+      "maxLines": 668
+    },
+    "m0/src/providers/relay-vision.ts": {
+      "baselineLines": 1292,
+      "allowance": 0,
+      "maxLines": 1292
+    },
+    "m0/src/run-store.ts": {
+      "baselineLines": 600,
+      "allowance": 0,
+      "maxLines": 600
+    },
+    "m0/src/runner.ts": {
+      "baselineLines": 570,
+      "allowance": 0,
+      "maxLines": 570
+    },
+    "m0/src/settings.ts": {
+      "baselineLines": 656,
+      "allowance": 0,
+      "maxLines": 656
+    },
+    "m0/src/shape-check.ts": {
+      "baselineLines": 606,
+      "allowance": 0,
+      "maxLines": 606
+    },
+    "m0/src/wardrobe-vision.ts": {
+      "baselineLines": 1139,
+      "allowance": 0,
+      "maxLines": 1139
+    },
+    "m0/src/wardrobe.ts": {
+      "baselineLines": 1299,
+      "allowance": 0,
+      "maxLines": 1299
+    },
+    "m0/src/web.ts": {
+      "baselineLines": 7120,
+      "allowance": 20,
+      "maxLines": 7140
+    },
+    "m0/tests/garment-gen.test.ts": {
+      "baselineLines": 781,
+      "allowance": 0,
+      "maxLines": 781
+    },
+    "m0/tests/model-photo-check.test.ts": {
+      "baselineLines": 709,
+      "allowance": 0,
+      "maxLines": 709
+    },
+    "m0/tests/pet-web.test.ts": {
+      "baselineLines": 969,
+      "allowance": 0,
+      "maxLines": 969
+    },
+    "m0/tests/prebuy.test.ts": {
+      "baselineLines": 652,
+      "allowance": 0,
+      "maxLines": 652
+    },
+    "m0/tests/relay-openai-images.test.ts": {
+      "baselineLines": 677,
+      "allowance": 0,
+      "maxLines": 677
+    },
+    "m0/tests/relay-vision.test.ts": {
+      "baselineLines": 1005,
+      "allowance": 0,
+      "maxLines": 1005
+    },
+    "m0/tests/relay.test.ts": {
+      "baselineLines": 1560,
+      "allowance": 0,
+      "maxLines": 1560
+    },
+    "m0/tests/run-store.test.ts": {
+      "baselineLines": 1029,
+      "allowance": 0,
+      "maxLines": 1029
+    },
+    "m0/tests/settings.test.ts": {
+      "baselineLines": 638,
+      "allowance": 0,
+      "maxLines": 638
+    },
+    "m0/tests/wardrobe-vision.test.ts": {
+      "baselineLines": 2158,
+      "allowance": 0,
+      "maxLines": 2158
+    },
+    "m0/tests/wardrobe.test.ts": {
+      "baselineLines": 1345,
+      "allowance": 0,
+      "maxLines": 1345
+    },
+    "m0/tests/web-hosted.test.ts": {
+      "baselineLines": 4245,
+      "allowance": 0,
+      "maxLines": 4245
+    },
+    "m0/tests/web.test.ts": {
+      "baselineLines": 8864,
+      "allowance": 0,
+      "maxLines": 8864
+    },
+    "m0/web/app.js": {
+      "baselineLines": 12842,
+      "allowance": 30,
+      "maxLines": 12872
+    },
+    "m0/web/index.html": {
+      "baselineLines": 1149,
+      "allowance": 20,
+      "maxLines": 1169
+    },
+    "m0/web/style.css": {
+      "baselineLines": 5795,
+      "allowance": 0,
+      "maxLines": 5795
+    }
+  }
+}

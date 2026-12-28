@@ -1,4 +1,4 @@
-import { RunBlockedError } from './run-service.ts';
+import { RunBlockedError } from '../run-service.ts';
 
 /** 内部抠图服务地址（deploy/matte，rembg 本地推理）；不调用任何外部 AI 接口。 */
 export function petMatteUrl(): string | undefined {

@@ -1951,6 +1951,32 @@ test('preview server serves bootstrap, media whitelist and tryon', async () => {
   }
 });
 
+test('preview server serves pet static assets from the exact allowlist', async () => {
+  const server = createPreviewServer({ config: makeConfig(), assets: ASSETS });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const assets: Array<[string, string, RegExp]> = [
+      ['/pet/pet.js', 'text/javascript; charset=utf-8', /FittingRoomPet/],
+      ['/pet/pet.css', 'text/css; charset=utf-8', /\.pet-view/],
+    ];
+    for (const [path, contentType, needle] of assets) {
+      const res = await fetch(`http://${WEB_HOST}:${port}${path}`);
+      assert.equal(res.status, 200, path);
+      assert.equal(res.headers.get('content-type'), contentType, path);
+      assert.equal(res.headers.get('cache-control'), 'private, no-store', path);
+      assert.match(await res.text(), needle, path);
+    }
+    // 只按精确白名单命中，编码后的穿越形态路径不能被当成静态资源服务。
+    for (const path of ['/pet/..%2fpet.js', '/pet/%2e%2e%2fstyle.css']) {
+      const res = await fetch(`http://${WEB_HOST}:${port}${path}`);
+      assert.equal(res.status, 404, path);
+    }
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 test('preview server paginates history with keyset cursor and validates params', async () => {
   const record = (
     runId: string,

@@ -8,9 +8,9 @@ import {
   pickPetSkinCells,
   PET_SKIN_FRAME_SOURCES,
   slicePetSkinSheet,
-  validatePetSkinSlug,
   type MattedPetFrame,
-} from '../src/pet-skin-export.ts';
+} from '../../src/pet/offline-export.ts';
+import { validatePetSkinSlug } from '../../src/pet/ids.ts';
 
 const USAGE = `用法：
   npm run pet-skin -- <精灵图.png> --slug <皮肤目录名> --out <输出目录> [选项]

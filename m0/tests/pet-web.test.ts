@@ -15,14 +15,14 @@ import { createUserWithPassword } from '../src/users.ts';
 import { createPreviewServer, WEB_HOST, type HostedConfig } from '../src/web.ts';
 import type { OotdPlanShot } from '../src/looksets.ts';
 import type { OotdShotInput } from '../src/ootd.ts';
-import type { PetActionSheetInput } from '../src/pet-action-sheet.ts';
+import type { PetActionSheetInput } from '../src/pet/action-sheet/run.ts';
 import {
   PET_ACTION_CELL_H,
   PET_ACTION_CELL_W,
   PET_ACTION_SHEET_H,
   PET_ACTION_SHEET_W,
-  runPetActionSheet,
-} from '../src/pet-action-sheet.ts';
+} from '../src/pet/action-sheet/layout.ts';
+import { runPetActionSheet } from '../src/pet/action-sheet/run.ts';
 import type { OotdSpriteRunRecord, ShotRunRecord } from '../src/types.ts';
 import type { AssetMap } from '../src/types.ts';
 
@@ -463,6 +463,34 @@ test('pet tokens and Bearer auth: token only reaches /api/pet/* and is isolated 
     assert.equal(revoked.status, 200);
     assert.deepEqual(revoked.json.tokens, []);
     assert.equal((await call(ctx.port, 'GET', '/api/pet/skins', { headers: bearer })).status, 401);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('hosted static pet assets are served before auth and traversal-shaped paths are rejected', async () => {
+  const ctx = await startHosted();
+  try {
+    const js = await call(ctx.port, 'GET', '/pet/pet.js');
+    assert.equal(js.status, 200);
+    assert.equal(js.headers['content-type'], 'text/javascript; charset=utf-8');
+    assert.equal(js.headers['cache-control'], 'private, no-store');
+    assert.match(js.buffer.toString('utf8'), /FittingRoomPet/);
+
+    const css = await call(ctx.port, 'GET', '/pet/pet.css');
+    assert.equal(css.status, 200);
+    assert.equal(css.headers['content-type'], 'text/css; charset=utf-8');
+    assert.equal(css.headers['cache-control'], 'private, no-store');
+    assert.match(css.buffer.toString('utf8'), /\.pet-view/);
+
+    // 未登录时穿越形态的路径不能被静态白名单或任何接口放行。
+    for (const path of ['/pet/..%2fpet.js', '/pet/%2e%2e%2fstyle.css']) {
+      assert.equal((await call(ctx.port, 'GET', path)).status, 401, `${path} without cookie`);
+    }
+    const cookie = await login(ctx.port, 'alice', 'alice-password-1');
+    for (const path of ['/pet/..%2fpet.js', '/pet/%2e%2e%2fstyle.css']) {
+      assert.equal((await call(ctx.port, 'GET', path, { cookie })).status, 404, `${path} with cookie`);
+    }
   } finally {
     await ctx.close();
   }

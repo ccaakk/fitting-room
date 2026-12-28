@@ -278,28 +278,18 @@ import {
   type OotdShotInput,
   type OotdShotOutcome,
 } from './ootd.ts';
+import type { PetActionSheetInput, PetActionSheetOutcome } from './pet/action-sheet/run.ts';
+import { PetHttpError } from './pet/http-error.ts';
 import {
-  assertPetActionSheetReady,
-  runPetActionSheet,
-  type PetActionSheetInput,
-  type PetActionSheetOutcome,
-} from './pet-action-sheet.ts';
-import {
-  completePetSkin,
-  createPetSkin,
-  deletePetSkin,
-  failPetSkin,
-  getPetSkin,
-  isPetSkinId,
-  listPetSkins,
-  newPetSkinId,
-  normalizePetSkinDisplayName,
-  petSkinBundlePath,
-  petSkinMediaPath,
-  type PetSkinRecord,
-  type PetSkinSourceKind,
-} from './pet-skins.ts';
-import { createPetToken, getPetTokenUser, listPetTokens, revokePetToken } from './pet-tokens.ts';
+  routePetBearer,
+  routePetMedia,
+  routePetSkins,
+  routePetSources,
+  routePetTokens,
+  type PetHttpContext,
+  type PetServicePort,
+} from './pet/routes.ts';
+import { getPetTokenUser } from './pet/tokens.ts';
 import { startDailySchedule } from './retention.ts';
 import {
   createUserModelStore,
@@ -372,6 +362,15 @@ import {
 export const WEB_HOST = '127.0.0.1';
 export const WEB_PORT = 5173;
 export const WEB_DIR = join(ROOT, 'web');
+
+/** 网页静态脚本/样式的精确白名单：URL 路径 → web/ 下固定相对路径，不做目录拼接。 */
+const WEB_STATIC_FILES: Readonly<Record<string, string>> = {
+  '/app.js': 'app.js',
+  '/layer-plan.js': 'layer-plan.js',
+  '/style.css': 'style.css',
+  '/pet/pet.js': 'pet/pet.js',
+  '/pet/pet.css': 'pet/pet.css',
+};
 export const UPLOADS_DIR = join(RUNS_DIR, 'uploads');
 /** 本地模式的搭配集目录；托管模式按用户在 DATA_DIR/users/<id>/sets 下。 */
 export const LOOKSETS_DIR = join(ROOT, 'sets');
@@ -1889,6 +1888,14 @@ function mediaTypeFor(filePath: string): string {
     default:
       return 'image/jpeg';
   }
+}
+
+/** 命中白名单静态资源时发送并返回 true；不在白名单里的路径交回调用方继续路由。 */
+function serveWebStatic(res: ServerResponse, path: string): boolean {
+  const relativePath = WEB_STATIC_FILES[path];
+  if (!relativePath) return false;
+  sendFile(res, join(WEB_DIR, relativePath), { noStore: true });
+  return true;
 }
 
 function sendFile(
@@ -6429,512 +6436,49 @@ async function serveAdminRunResult(res: ServerResponse, runId: string, hosted: H
   });
 }
 
-/** 桌宠皮肤的本地默认目录（托管模式用 DATA_DIR/users/<id>/pets）。 */
-function petSkinsDirOf(deps: ServerDeps): string {
-  return deps.petsDir ?? join(RUNS_DIR, 'pets');
-}
-
-/** 桌宠生成任务在共享任务表里的 owner 命名空间，避免和搭配集任务冲突。 */
-function petJobOwner(deps: ServerDeps): string {
-  return `${ownerKeyOf(deps)}:pet`;
-}
-
-function petSkinPayload(record: PetSkinRecord): Record<string, unknown> {
-  const sourceKind = record.sourceKind ?? 'lookset-shot';
-  const sourceLabel = record.sourceLabel ?? record.slotLabel ?? record.slot ?? '桌宠';
-  const base: Record<string, unknown> = {
-    id: record.id,
-    displayName: record.displayName,
-    status: record.status,
-    createdAt: record.createdAt,
-    updatedAt: record.updatedAt,
-    ...(record.setId ? { setId: record.setId } : {}),
-    ...(record.slot ? { slot: record.slot } : {}),
-    slotLabel: record.slotLabel ?? sourceLabel,
-    sourceKind,
-    sourceLabel,
-    sourceRunId: record.sourceRunId,
-    frameKeys: record.frameKeys,
-    idleCycle: record.idleCycle,
-    actions: record.actions,
-    actionStepsMs: record.actionStepsMs,
-  };
-  if (record.finishedAt) base.finishedAt = record.finishedAt;
-  if (record.error) base.error = record.error;
-  if (record.runId) base.runId = record.runId;
-  if (record.estimatedCostCny !== undefined) base.estimatedCostCny = record.estimatedCostCny;
-  if (record.actualCostCny !== undefined) base.actualCostCny = record.actualCostCny;
-  if (record.bundleBytes !== undefined) base.bundleBytes = record.bundleBytes;
-  if (record.status === 'succeeded') {
-    base.frameUrls = Object.fromEntries(
-      record.frameKeys.map((key) => [key, `/media/pet/${record.id}/${encodeURIComponent(key)}`]),
-    );
-    base.sourceUrl = `/media/pet/${record.id}/source`;
-    base.bundleUrl = `/api/pet/skins/${record.id}/bundle`;
-  }
-  return base;
-}
-
-/** 托管网页端的个人令牌管理：仅在登录 Cookie 分支调用，依赖数据库。 */
-async function handlePetTokens(
-  req: IncomingMessage,
-  res: ServerResponse,
-  path: string,
-  hosted: HostedConfig,
-  user: SessionUser,
-): Promise<void> {
-  const method = req.method ?? 'GET';
-  if (path === '/api/pet-tokens') {
-    if (method === 'GET') {
-      sendJson(res, 200, {
-        tokens: listPetTokens(hosted.db, user.id),
-        serverUrl: hosted.appOrigin ?? '',
-      });
-      return;
-    }
-    if (method === 'POST') {
-      const raw = await readBody(req);
-      const body = asObject(raw);
-      const created = createPetToken(hosted.db, user.id, body.name);
-      sendJson(res, 200, {
-        token: created.token,
-        summary: created.summary,
-        tokens: listPetTokens(hosted.db, user.id),
-        serverUrl: hosted.appOrigin ?? '',
-      });
-      return;
-    }
-    sendJson(res, 405, { error: '不支持的请求方法' });
-    return;
-  }
-  const match = /^\/api\/pet-tokens\/([^/]+)$/.exec(path);
-  if (match && method === 'DELETE') {
-    let id: string;
-    try {
-      id = decodeURIComponent(match[1]!);
-    } catch {
-      throw new WebError('令牌不存在', 404);
-    }
-    if (!revokePetToken(hosted.db, user.id, id)) throw new WebError('令牌不存在或已撤销', 404);
-    sendJson(res, 200, { tokens: listPetTokens(hosted.db, user.id) });
-    return;
-  }
-  sendJson(res, 405, { error: '不支持的请求方法' });
-}
-
-/** 桌宠来源列表的托管分页大小；默认 60 条的运行记录列表不够覆盖「所有历史结果」。 */
-const PET_SOURCE_HISTORY_PAGE = 200;
-const PET_SOURCE_HISTORY_MAX_PAGES = 1000;
-/** 桌宠来源接口的分页与搜索参数限制。 */
-const PET_SOURCE_PAGE_SIZE = 20;
-const PET_SOURCE_MAX_LIMIT = 100;
-const PET_SOURCE_QUERY_MAX_LENGTH = 100;
-
-interface PetSourcesQuery {
-  q: string;
-  limit: number;
-  offset: number;
-}
-
-function parsePetSourcesQuery(url: URL): PetSourcesQuery {
-  const params = url.searchParams;
-  const q = (params.get('q') ?? '').trim();
-  if (q.length > PET_SOURCE_QUERY_MAX_LENGTH) {
-    throw new WebError(`搜索关键词不能超过 ${PET_SOURCE_QUERY_MAX_LENGTH} 个字符`);
-  }
-  let limit = PET_SOURCE_PAGE_SIZE;
-  const limitRaw = (params.get('limit') ?? '').trim();
-  if (limitRaw) {
-    if (!/^\d+$/.test(limitRaw)) throw new WebError(`limit 必须是 1-${PET_SOURCE_MAX_LIMIT} 的整数`);
-    limit = Number(limitRaw);
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > PET_SOURCE_MAX_LIMIT) {
-      throw new WebError(`limit 必须是 1-${PET_SOURCE_MAX_LIMIT} 的整数`);
-    }
-  }
-  let offset = 0;
-  const offsetRaw = (params.get('offset') ?? '').trim();
-  if (offsetRaw) {
-    if (!/^\d+$/.test(offsetRaw)) throw new WebError('offset 必须是非负整数');
-    offset = Number(offsetRaw);
-    if (!Number.isSafeInteger(offset)) throw new WebError('offset 必须是非负整数');
-  }
-  return { q, limit, offset };
-}
-
-function petHistoryLabel(record: StoredRunRecord): string {
-  const person = record.personName?.trim();
-  return person ? `${person} · 试衣结果` : '试衣结果';
-}
-
-/** 历史结果图的实际文件路径；记录类型不是试衣、文件缺失或越界都返回 undefined。 */
-function petHistoryResultFile(
-  deps: ServerDeps,
-  record: StoredRunRecord,
-): string | undefined {
-  if (record.kind !== 'tryon' || record.status !== 'succeeded' || !record.resultFile) return undefined;
-  const filePath = safeRunFile(resolve(ROOT, record.resultFile), deps.runsDir ?? RUNS_DIR);
-  if (!filePath) return undefined;
-  try {
-    if (!statSync(filePath).isFile()) return undefined;
-  } catch {
-    return undefined;
-  }
-  return filePath;
-}
-
-function petResultMime(filePath: string): string {
-  const ext = extname(filePath).toLowerCase();
-  if (ext === '.png') return 'image/png';
-  if (ext === '.webp') return 'image/webp';
-  return 'image/jpeg';
-}
-
-/**
- * 取当前用户全部成功且有文件的历史结果记录。
- * 托管模式的 listRuns 默认只返回 60 条，必须用 keyset 游标翻到底；
- * 本地 loadRunRecords 忽略 before，只能调用一次。
- */
-function listAllPetHistoryRecords(deps: ServerDeps): StoredRunRecord[] {
-  if (!deps.listRuns) return loadRunRecords().filter((record) => record.kind === 'tryon');
-  const seen = new Set<string>();
-  const records: StoredRunRecord[] = [];
-  let before: KeysetCursor | undefined;
-  for (let page = 0; page < PET_SOURCE_HISTORY_MAX_PAGES; page += 1) {
-    const rows = deps.listRuns({
-      limit: PET_SOURCE_HISTORY_PAGE,
-      status: 'succeeded',
-      excludeReserved: true,
-      ...(before ? { before } : {}),
-    });
-    let last: StoredRunRecord | undefined;
-    let added = 0;
-    for (const row of rows) {
-      last = row;
-      if (seen.has(row.runId)) continue;
-      seen.add(row.runId);
-      records.push(row);
-      added += 1;
-    }
-    if (rows.length < PET_SOURCE_HISTORY_PAGE || added === 0 || !last) break;
-    const next: KeysetCursor = { startedAt: last.startedAt, runId: last.runId };
-    if (before && before.startedAt === next.startedAt && before.runId === next.runId) break;
-    before = next;
-  }
-  return records;
-}
-
-interface PetSourceEntry {
-  kind: string;
-  key: string;
-  createdAt: string;
-  payload: Record<string, unknown>;
-  /** 小写后的搜索文本：模特名、标题、来源标签、案例等。 */
-  searchText: string;
-}
-
-/** 桌宠可选的来源图：所有成功的历史结果 + 所有已完成的一套多拍造型图，按时间倒序。 */
-function listPetSources(deps: ServerDeps): PetSourceEntry[] {
-  const items: PetSourceEntry[] = [];
-  for (const record of listAllPetHistoryRecords(deps)) {
-    if (!petHistoryResultFile(deps, record)) continue;
-    const title = petHistoryLabel(record);
-    const key = `history:${record.runId}`;
-    items.push({
-      kind: 'history',
-      key,
-      createdAt: record.startedAt,
-      payload: {
-        kind: 'history',
-        key,
-        runId: record.runId,
-        url: `/media/run/${encodeURIComponent(record.runId)}/result`,
-        title,
-        ...(record.personName ? { personName: record.personName } : {}),
-        createdAt: record.startedAt,
-      },
-      searchText: [title, '历史结果', record.personName, record.personId, record.caseId]
-        .filter(Boolean)
-        .join(' ')
-        .toLowerCase(),
-    });
-  }
-  const store = lookSetsOf(deps);
-  for (const set of store.list('ootd')) {
-    if (set.kind !== 'ootd') continue;
-    for (const shot of set.shots) {
-      if (shot.status !== 'succeeded' || !store.hasSlot(set.id, shot.slot)) continue;
-      const shotLabel = ootdShotLabel(set, shot).title;
-      const person = set.personName?.trim();
-      const key = `lookset:${set.id}:${shot.slot}`;
-      const title = person ? `${person} · ${shotLabel}` : shotLabel;
-      items.push({
-        kind: 'lookset-shot',
-        key,
-        createdAt: set.createdAt,
-        payload: {
-          kind: 'lookset-shot',
-          key,
-          setId: set.id,
-          slot: shot.slot,
-          slotLabel: shotLabel,
-          sourceRunId: set.sourceRunId,
-          url: `/media/lookset/${set.id}/${shot.slot}`,
-          title,
-          ...(person ? { personName: person } : {}),
-          createdAt: set.createdAt,
-        },
-        searchText: [title, '一套多拍', person, set.personId, shotLabel, shot.slot]
-          .filter(Boolean)
-          .join(' ')
-          .toLowerCase(),
-      });
-    }
-  }
-  items.sort(
-    (a, b) =>
-      b.createdAt.localeCompare(a.createdAt) ||
-      a.kind.localeCompare(b.kind) ||
-      a.key.localeCompare(b.key),
-  );
-  return items;
-}
-
-/** 搜索后分页：total/hasMore 都按过滤后的集合计算。 */
-function petSourcesPage(
-  deps: ServerDeps,
-  query: PetSourcesQuery,
-): { sources: Record<string, unknown>[]; total: number; hasMore: boolean; offset: number } {
-  const all = listPetSources(deps);
-  const needle = query.q.trim().toLowerCase();
-  const matched = needle ? all.filter((item) => item.searchText.includes(needle)) : all;
-  const visible = matched.slice(query.offset, query.offset + query.limit);
+/** 桌宠路由适配：把请求/响应和当前请求作用域的依赖绑成桌宠模块端口。 */
+function petHttpContext(req: IncomingMessage, res: ServerResponse, url: URL): PetHttpContext {
   return {
-    sources: visible.map((item) => item.payload),
-    total: matched.length,
-    hasMore: query.offset + visible.length < matched.length,
-    offset: query.offset,
+    method: req.method ?? 'GET',
+    path: url.pathname,
+    url,
+    readJsonObject: async () => asObject(await readBody(req)),
+    sendJson: (status, body, extraHeaders) => sendJson(res, status, body, extraHeaders),
+    sendText: (status, text) => sendText(res, status, text),
+    sendFile: (filePath, options) => sendFile(res, filePath, options),
+    sendZip: (filePath, downloadFilename) => {
+      res.writeHead(200, {
+        'Content-Type': 'application/zip',
+        'Content-Length': statSync(filePath).size,
+        'Content-Disposition': `attachment; filename="${downloadFilename}"`,
+        'Cache-Control': 'no-store',
+        ...securityHeaders(),
+      });
+      res.end(readFileSync(filePath));
+    },
   };
 }
 
-/** 从一张历史结果或已完成的多拍造型图启动桌宠动作表任务：1 次生图，后台抠图并打包。 */
-async function handlePetSkinCreate(
-  req: IncomingMessage,
-  res: ServerResponse,
-  deps: ServerDeps,
-  petsDir: string,
-): Promise<void> {
-  const body = asObject(await readBody(req));
-  const runIdRaw = typeof body.runId === 'string' ? body.runId.trim() : '';
-  const setId = typeof body.setId === 'string' ? body.setId.trim() : '';
-  const slotRaw = typeof body.slot === 'string' ? body.slot.trim() : '';
-  if (runIdRaw && (setId || slotRaw)) throw new WebError('只能选择一张来源图片', 400);
-
-  let sourceKind: PetSkinSourceKind;
-  let sourceRunId: string;
-  let sourceLabel: string;
-  let setIdForRecord: string | undefined;
-  let slot: string;
-  let shotBytes: Buffer;
-  let shotMime: string;
-  let identity: Awaited<ReturnType<typeof resolvePersonIdentityReference>>;
-
-  if (runIdRaw) {
-    const resultRecord = findRunRecord(deps, runIdRaw);
-    if (!resultRecord || resultRecord.kind !== 'tryon') throw new WebError('结果图不存在', 404);
-    if (resultRecord.status !== 'succeeded') throw new WebError('这张历史结果还没生成成功', 409);
-    const filePath = petHistoryResultFile(deps, resultRecord);
-    if (!filePath) throw new WebError('结果图文件不存在', 409);
-    try {
-      shotBytes = readFileSync(filePath);
-    } catch {
-      throw new WebError('结果图文件不存在', 409);
-    }
-    sourceKind = 'history';
-    sourceRunId = resultRecord.runId;
-    sourceLabel = petHistoryLabel(resultRecord);
-    slot = 'history';
-    shotMime = petResultMime(filePath);
-    identity = await resolvePersonIdentityReference(deps, resultRecord.personId);
-  } else {
-    if (!setId || !isLookSetId(setId)) throw new WebError('请选择一套搭配造型');
-    if (!slotRaw || !isShotSlot(slotRaw)) throw new WebError('造型图不存在', 404);
-    const store = lookSetsOf(deps);
-    const set = store.get(setId);
-    if (!set || set.kind !== 'ootd') throw new WebError('搭配集不存在', 404);
-    const shot = set.shots.find((item) => item.slot === slotRaw);
-    if (!shot) throw new WebError('造型图不存在', 404);
-    if (shot.status !== 'succeeded' || !store.hasSlot(set.id, shot.slot)) {
-      throw new WebError('请先完成这张造型图', 409);
-    }
-    shotBytes = readFileSync(store.slotPath(set.id, shot.slot));
-    sourceKind = 'lookset-shot';
-    sourceRunId = set.sourceRunId;
-    sourceLabel = ootdShotLabel(set, shot).title;
-    setIdForRecord = set.id;
-    slot = shot.slot;
-    shotMime = 'image/jpeg';
-    identity = await resolveOotdIdentityReference(deps, set);
-  }
-
-  const needsMatte = !deps.generatePetActionSheet;
-  assertPetActionSheetReady(deps.config, { matte: needsMatte });
-  assertLookSetQuota(deps, 1);
-  const id = newPetSkinId();
-  const displayName = normalizePetSkinDisplayName(body.displayName, `${sourceLabel} 桌宠`);
-  const record = createPetSkin(petsDir, {
-    id,
-    displayName,
-    sourceRunId,
-    sourceKind,
-    sourceLabel,
-    ...(setIdForRecord ? { setId: setIdForRecord, slot, slotLabel: sourceLabel } : {}),
-  });
-
-  const runner = async (): Promise<{ runId: string }> => {
-    try {
-      const generate = deps.generatePetActionSheet ?? runPetActionSheet;
-      const outcome = await generate({
-        sourceRunId,
-        ...(setIdForRecord ? { setId: setIdForRecord } : {}),
-        slot,
-        slotLabel: sourceLabel,
-        shot: { bytes: shotBytes, mime: shotMime },
-        ...(identity ? { identity } : {}),
-        config: deps.config,
-        skinId: id,
-        displayName,
-        ...(deps.runsDir ? { runsDir: deps.runsDir } : {}),
-        ...(deps.recorder ? { recorder: deps.recorder } : {}),
-      });
-      if (outcome.record.status !== 'succeeded' || !outcome.skin) {
-        const message = outcome.record.error || '桌宠动作表生成失败';
-        failPetSkin(petsDir, id, message);
-        throw new Error(message);
-      }
-      completePetSkin(petsDir, id, {
-        manifest: outcome.skin.manifest,
-        files: outcome.skin.files,
-        ...(outcome.sheetPng ? { sourceSheetPng: outcome.sheetPng } : {}),
-        runId: outcome.record.runId,
-        estimatedCostCny: outcome.record.estimatedCostCny,
-        actualCostCny: outcome.record.actualCostCny,
-      });
-      return { runId: outcome.record.runId };
-    } catch (error) {
-      failPetSkin(petsDir, id, describeError(error));
-      throw error;
-    }
+function petServicePort(deps: ServerDeps): PetServicePort {
+  return {
+    config: deps.config,
+    ...(deps.petsDir ? { petsDir: deps.petsDir } : {}),
+    ...(deps.runsDir ? { runsDir: deps.runsDir } : {}),
+    ...(deps.recorder ? { recorder: deps.recorder } : {}),
+    ...(deps.listRuns ? { listRuns: deps.listRuns } : {}),
+    loadLocalRecords: () => loadRunRecords(),
+    safeRunFile,
+    getRunRecord: (runId) => findRunRecord(deps, runId),
+    lookSets: () => lookSetsOf(deps),
+    looksetJobs: () => looksetJobsOf(deps),
+    jobOwner: `${ownerKeyOf(deps)}:pet`,
+    budget: () => budgetOf(deps),
+    assertQuota: (count) => assertLookSetQuota(deps, count),
+    shotTitle: (set, shot) => ootdShotLabel(set, shot).title,
+    resolvePersonIdentity: (personId) => resolvePersonIdentityReference(deps, personId),
+    resolveOotdIdentity: (set) => resolveOotdIdentityReference(deps, set),
+    ...(deps.generatePetActionSheet ? { generatePetActionSheet: deps.generatePetActionSheet } : {}),
   };
-
-  try {
-    looksetJobsOf(deps).start(petJobOwner(deps), id, 'sprite', [slot], runner, { concurrency: 1 });
-  } catch (error) {
-    if (error instanceof LookSetJobConflictError) {
-      failPetSkin(petsDir, id, '任务启动冲突，请重试');
-      throw new WebError(error.message, 409);
-    }
-    throw error;
-  }
-  sendJson(res, 200, {
-    skin: petSkinPayload(getPetSkin(petsDir, id) ?? record),
-    budget: budgetOf(deps),
-  });
-}
-
-/**
- * 桌宠皮肤接口：Cookie 网页端可用全部方法；Bearer 令牌端（routePet）只允许查询和下载。
- */
-async function handlePetSkinsApi(
-  req: IncomingMessage,
-  res: ServerResponse,
-  deps: ServerDeps,
-  options: { allowMutations: boolean },
-): Promise<void> {
-  const method = req.method ?? 'GET';
-  const path = new URL(req.url ?? '/', `http://${WEB_HOST}`).pathname;
-  const petsDir = petSkinsDirOf(deps);
-
-  if (path === '/api/pet/skins') {
-    if (method === 'GET' || method === 'HEAD') {
-      sendJson(res, 200, {
-        skins: listPetSkins(petsDir).map(petSkinPayload),
-        budget: budgetOf(deps),
-      });
-      return;
-    }
-    if (method === 'POST' && options.allowMutations) {
-      await handlePetSkinCreate(req, res, deps, petsDir);
-      return;
-    }
-    sendJson(res, method === 'POST' ? 403 : 405, { error: '不支持的请求方法' });
-    return;
-  }
-
-  const bundleMatch = /^\/api\/pet\/skins\/([^/]+)\/bundle$/.exec(path);
-  if (bundleMatch && (method === 'GET' || method === 'HEAD')) {
-    let id: string;
-    try {
-      id = decodeURIComponent(bundleMatch[1]!);
-    } catch {
-      throw new WebError('桌宠皮肤不存在', 404);
-    }
-    const bundlePath = petSkinBundlePath(petsDir, id);
-    if (!bundlePath) throw new WebError('桌宠皮肤还没生成好或不存在', 404);
-    res.writeHead(200, {
-      'Content-Type': 'application/zip',
-      'Content-Length': statSync(bundlePath).size,
-      'Content-Disposition': `attachment; filename="fitting-${id}.zip"`,
-      'Cache-Control': 'no-store',
-      ...securityHeaders(),
-    });
-    res.end(readFileSync(bundlePath));
-    return;
-  }
-
-  const itemMatch = /^\/api\/pet\/skins\/([^/]+)$/.exec(path);
-  if (!itemMatch) {
-    sendJson(res, 404, { error: '没有这个接口' });
-    return;
-  }
-  let id: string;
-  try {
-    id = decodeURIComponent(itemMatch[1]!);
-  } catch {
-    throw new WebError('桌宠皮肤不存在', 404);
-  }
-  if (method === 'GET' || method === 'HEAD') {
-    const record = getPetSkin(petsDir, id);
-    if (!record) throw new WebError('桌宠皮肤不存在', 404);
-    sendJson(res, 200, { skin: petSkinPayload(record), budget: budgetOf(deps) });
-    return;
-  }
-  if (method === 'DELETE' && options.allowMutations) {
-    if (!isPetSkinId(id)) throw new WebError('桌宠皮肤不存在', 404);
-    if (looksetJobsOf(deps).isActive(petJobOwner(deps), id)) {
-      throw new WebError('这个桌宠皮肤正在生成，等它完成后再删', 409);
-    }
-    if (!deletePetSkin(petsDir, id)) throw new WebError('桌宠皮肤不存在', 404);
-    sendJson(res, 200, {
-      skins: listPetSkins(petsDir).map(petSkinPayload),
-      budget: budgetOf(deps),
-    });
-    return;
-  }
-  sendJson(res, method === 'DELETE' ? 403 : 405, { error: '不支持的请求方法' });
-}
-
-/** 桌宠个人令牌专用路由：只开放 /api/pet/skins*（列表、详情、bundle 下载；写入类方法一律 403）。 */
-async function routePet(
-  req: IncomingMessage,
-  res: ServerResponse,
-  deps: ServerDeps,
-  url: URL,
-): Promise<void> {
-  if (url.pathname === '/api/pet/skins' || url.pathname.startsWith('/api/pet/skins/')) {
-    await handlePetSkinsApi(req, res, deps, { allowMutations: false });
-    return;
-  }
-  sendJson(res, 404, { error: '没有这个接口' });
 }
 
 /** 本地模式与托管模式共用的路由表；deps 在托管模式下已经是当前用户的作用域。 */
@@ -6945,8 +6489,7 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
     sendFile(res, join(WEB_DIR, 'index.html'), { noStore: true });
     return;
   }
-  if (isHeadOrGet && (path === '/app.js' || path === '/layer-plan.js' || path === '/style.css')) {
-    sendFile(res, join(WEB_DIR, path.slice(1)), { noStore: true });
+  if (isHeadOrGet && serveWebStatic(res, path)) {
     return;
   }
   if (req.method === 'GET' && path.startsWith('/media/model/')) {
@@ -7004,27 +6547,7 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
     return;
   }
   if (req.method === 'GET' && path.startsWith('/media/pet/')) {
-    const rest = path.slice('/media/pet/'.length);
-    const match = /^([^/]+)\/([^/]+)$/.exec(rest);
-    if (!match) {
-      sendText(res, 404, '没有这个资源');
-      return;
-    }
-    let petId: string;
-    let petKey: string;
-    try {
-      petId = decodeURIComponent(match[1]!);
-      petKey = decodeURIComponent(match[2]!);
-    } catch {
-      sendText(res, 404, '没有这个资源');
-      return;
-    }
-    const mediaPath = petSkinMediaPath(petSkinsDirOf(deps), petId, petKey);
-    if (!mediaPath) {
-      sendText(res, 404, '没有这个资源');
-      return;
-    }
-    sendFile(res, mediaPath, { noStore: true });
+    await routePetMedia(petHttpContext(req, res, url), petServicePort(deps));
     return;
   }
   if (req.method === 'POST' && path === '/api/models') {
@@ -7326,15 +6849,11 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
     return;
   }
   if (path === '/api/pet/sources') {
-    if (!isHeadOrGet) {
-      sendJson(res, 405, { error: '不支持的请求方法' });
-      return;
-    }
-    sendJson(res, 200, petSourcesPage(deps, parsePetSourcesQuery(url)));
+    await routePetSources(petHttpContext(req, res, url), petServicePort(deps));
     return;
   }
   if (path === '/api/pet/skins' || path.startsWith('/api/pet/skins/')) {
-    await handlePetSkinsApi(req, res, deps, { allowMutations: true });
+    await routePetSkins(petHttpContext(req, res, url), petServicePort(deps), { allowMutations: true });
     return;
   }
   sendText(res, 404, '没有这个页面');
@@ -7351,8 +6870,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, deps: Se
     sendFile(res, join(WEB_DIR, 'index.html'), { noStore: true });
     return;
   }
-  if (isHeadOrGet && (path === '/app.js' || path === '/layer-plan.js' || path === '/style.css')) {
-    sendFile(res, join(WEB_DIR, path.slice(1)), { noStore: true });
+  if (isHeadOrGet && serveWebStatic(res, path)) {
     return;
   }
   if (isHeadOrGet && path === '/healthz') {
@@ -7374,7 +6892,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, deps: Se
       sendJson(res, 401, { error: '桌宠令牌无效或已撤销' });
       return;
     }
-    await routePet(req, res, scopedDeps(deps, petUser), url);
+    await routePetBearer(petHttpContext(req, res, url), petServicePort(scopedDeps(deps, petUser)));
     return;
   }
 
@@ -7420,7 +6938,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, deps: Se
     return;
   }
   if (path === '/api/pet-tokens' || path.startsWith('/api/pet-tokens/')) {
-    await handlePetTokens(req, res, path, hosted, user);
+    await routePetTokens(petHttpContext(req, res, url), { db: hosted.db, userId: user.id, appOrigin: hosted.appOrigin });
     return;
   }
   if (path === '/api/me/model') {
@@ -7477,6 +6995,7 @@ function sendError(res: ServerResponse, error: unknown): void {
   }
   const status =
     error instanceof WebError ||
+    error instanceof PetHttpError ||
     error instanceof RunBlockedError ||
     error instanceof ModelError ||
     error instanceof RelaySettingsError ||
@@ -7490,7 +7009,9 @@ function sendError(res: ServerResponse, error: unknown): void {
       : 500;
   const message = error instanceof Error ? error.message : String(error);
   if (status >= 500) console.error(`[preview] ${message}`);
-  const payload = error instanceof WebError && error.details ? { ...error.details, error: message } : { error: message };
+  const payload = (error instanceof WebError || error instanceof PetHttpError) && error.details
+    ? { ...error.details, error: message }
+    : { error: message };
   sendJson(res, status, payload);
 }
 

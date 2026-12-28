@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
-import type { Db } from './db.ts';
-import type { SessionUser } from './auth.ts';
+import type { Db } from '../db.ts';
+import type { SessionUser } from '../auth.ts';
 
 /** 桌宠个人令牌：明文只在创建时返回一次，数据库只存 SHA-256。 */
 export interface PetTokenSummary {

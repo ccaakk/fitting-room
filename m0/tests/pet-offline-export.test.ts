@@ -3,15 +3,17 @@ import test from 'node:test';
 import sharp from 'sharp';
 import {
   composePetSkin,
-  PET_SKIN_CANVAS_H,
-  PET_SKIN_CANVAS_W,
   PET_SKIN_FRAME_SOURCES,
-  PET_SKIN_IDLE_STEP_MS,
   pickPetSkinCells,
   slicePetSkinSheet,
-  validatePetSkinSlug,
   type PetSkinFrameKey,
-} from '../src/pet-skin-export.ts';
+} from '../src/pet/offline-export.ts';
+import {
+  PET_SKIN_CANVAS_H,
+  PET_SKIN_CANVAS_W,
+  PET_SKIN_IDLE_STEP_MS,
+} from '../src/pet/frame.ts';
+import { validatePetSkinSlug } from '../src/pet/ids.ts';
 
 async function makePersonFrame(options: { x?: number; opaqueBackground?: boolean } = {}): Promise<Buffer> {
   const canvas = sharp({

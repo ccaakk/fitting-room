@@ -20,7 +20,9 @@ src/model-presets.ts             可生成的姿势预设和英文提示词
 src/pose-gen.ts                  姿势生成：请求体、提交轮询、费用记录和运行目录
 src/wardrobe.ts                  衣服品类表、衣柜条目存储和图片路径校验
 src/ootd-anim.ts                 一套多拍动态画册：原图 + 多拍图合成循环动态 WebP（纯本地合成，不计费）
+src/pet/                         桌宠：皮肤存取/打包、来源收集、离线导出、动作表生成与 HTTP 路由
 web/                             预览页静态文件（index.html / app.js / style.css）
+web/pet/                         桌宠视图前端逻辑与样式（pet.js / pet.css）
 src/sample-prompts.ts            6 个样图单元、提示词、尺寸和检查项
 src/sample-gen.ts                样图生成、候选保存、promote 入库
 src/providers/openai-images.ts   外部中转生图适配器
@@ -40,7 +42,9 @@ src/user-data.ts                 按用户的数据目录与模特/衣柜持久�
 src/server.ts                    托管网页端入口（多用户；只监听 127.0.0.1:8787）
 scripts/create-admin.ts          创建管理员账号并打印一次性初始密码
 scripts/import-legacy.ts         把旧本机数据导入到某个用户名下（可重复执行）
+scripts/pet/                     桌宠脚本：离线导出（export-pet-skin.ts / matte_pet_frames.py）；rig-spike/ 为 2.5D 原型实验
 deploy/                          托管部署示例：Caddyfile、systemd 单元
+deploy/matte/                    内部抠图服务（桌宠动作表素材抠图）
 src/report.ts                    生成 runs/report.md
 cases/                           11 个试衣用例（4 中转 + 4 百炼 + 3 Aidge）
 assets.json                      正式样图路径或公网 URL
