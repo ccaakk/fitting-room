@@ -75,6 +75,36 @@ function workerResponse(overrides: Partial<PetRigWorkerResponse> = {}): PetRigWo
   return { ...base, ...overrides };
 }
 
+test('packageRigSkin accepts optional parts omitted from rig textures', () => {
+  const base = workerResponse();
+  const template = {
+    ...workerTemplate(),
+    bones: [
+      { id: 'root', parent: null, at: [0.5, 0.9375] },
+      { id: 'torso', parent: 'root', at: [0.5, 0.45] },
+      { id: 'arm_r_lower', parent: 'torso', at: [0.63, 0.43] },
+    ],
+    parts: [
+      { id: 'body', bone: 'root', z: 10 },
+      { id: 'arm_r_lower', bone: 'arm_r_lower', z: 23, optional: true },
+      { id: 'head', bone: 'torso', z: 30 },
+    ],
+  };
+  const worker: PetRigWorkerResponse = {
+    ...base,
+    template,
+    rig: {
+      ...base.rig,
+      textures: { body: 'body.png', head: 'head.png', eye_l: 'eye_l.png', eye_r: 'eye_r.png' },
+    },
+  };
+  const { manifest, files } = packageRigSkin({ worker, skinId: 'pet-opt-1', displayName: '可选部件' });
+  assert.equal(manifest.render?.files.includes('arm_r_lower.png'), false);
+  const rigJson = JSON.parse(files.get('rig.json')!.toString('utf8'));
+  assert.equal(rigJson.textures.arm_r_lower, undefined);
+  assert.equal(JSON.parse(files.get('template.json')!.toString('utf8')).parts[1].optional, true);
+});
+
 test('packageRigSkin builds a schema-1 compatible manifest with render descriptor', () => {
   const { manifest, files } = packageRigSkin({
     worker: workerResponse(),

@@ -7,6 +7,8 @@ import json
 import sys
 import threading
 import unittest
+
+import numpy as np
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -255,6 +257,178 @@ class ContractFixtureTests(unittest.TestCase):
             self.assertTrue(base64.b64decode(encoded), name)
         for required in ("idle_0.png", "mini.png"):
             self.assertIn(required, resp["files"])
+
+
+class SplitQualityTests(unittest.TestCase):
+    def test_fill_interior_holes_fills_only_enclosed_gaps(self):
+        from rigfit.image_ops import fill_interior_holes
+        mask = np.zeros((40, 40), np.uint8)
+        mask[8:32, 8:32] = 255
+        mask[16:24, 16:24] = 0
+        mask[12:20, 32:40] = 0  # 与右侧外部连通的缺口
+        filled = fill_interior_holes(mask)
+        self.assertEqual(int(filled[20, 20]), 255)
+        self.assertEqual(int(filled[16, 34]), 0)
+
+    def test_trim_floor_shadow_removes_grey_floor_but_keeps_white_shoes(self):
+        from rigfit.image_ops import trim_floor_shadow
+        h, w = 120, 100
+        rgb = np.full((h, w, 3), 230, np.uint8)
+        alpha = np.zeros((h, w), np.uint8)
+        rgb[10:100, 40:55] = (245, 245, 245)
+        alpha[10:100, 40:55] = 255
+        rgb[96:106, 20:80] = (205, 205, 205)
+        alpha[96:106, 20:80] = 255
+        removed = trim_floor_shadow(rgb, alpha)
+        self.assertGreater(removed, 100)
+        self.assertEqual(int(alpha[100, 30]), 0)
+        self.assertEqual(int(alpha[50, 48]), 255)
+
+    def test_assess_arm_rejects_sparse_or_tiny_lower_arm(self):
+        from rigfit.quality import assess_arm
+        alpha = np.full((200, 200), 255, np.uint8)
+        body_px = int((alpha > 0).sum())
+        upper = np.zeros((200, 200), np.uint8)
+        upper[20:80, 20:60] = 255
+        lower_sparse = np.zeros((200, 200), np.uint8)
+        for i in range(40):
+            lower_sparse[90 + i, 20 + i] = 255
+            lower_sparse[90 + i, 21 + i] = 255
+            lower_sparse[90 + i, 22 + i] = 255
+        bad = assess_arm("r", upper, lower_sparse, alpha, body_px)
+        self.assertFalse(bad["accepted"])
+        self.assertTrue(any("稀疏" in r or "过短" in r for r in bad["reasons"]))
+        lower_tiny = np.zeros((200, 200), np.uint8)
+        lower_tiny[90:96, 20:30] = 255
+        tiny = assess_arm("l", upper, lower_tiny, alpha, body_px)
+        self.assertFalse(tiny["accepted"])
+        lower_ok = np.zeros((200, 200), np.uint8)
+        lower_ok[90:140, 22:62] = 255
+        good = assess_arm("l", upper, lower_ok, alpha, body_px)
+        self.assertTrue(good["accepted"], good)
+
+    def test_assess_skirt_rejects_long_robe_and_accepts_short_skirt(self):
+        from rigfit.quality import assess_skirt
+
+        class A:
+            body_box = (20.0, 10.0, 180.0, 290.0)
+            waist = (100.0, 120.0)
+            hem_l = (50.0, 180.0)
+            hem_r = (150.0, 180.0)
+
+        alpha = np.zeros((300, 200), np.uint8)
+        alpha[60:290, 60:140] = 255
+        sil = np.zeros((300, 200), np.uint8)
+        sil[115:185, 50:150] = 255
+        robe = assess_skirt(A(), alpha, sil, 1.0)
+        self.assertFalse(robe["accepted"])
+        self.assertTrue(any("大面积衣物" in r for r in robe["reasons"]))
+
+        short_alpha = np.zeros((300, 200), np.uint8)
+        short_alpha[60:200, 50:150] = 255
+        short_alpha[200:290, 80:120] = 255
+        short = assess_skirt(A(), short_alpha, sil, 1.0)
+        self.assertTrue(short["accepted"], short)
+
+    def test_skirt_split_masks_curved_with_full_overlap(self):
+        from rigfit.quality import skirt_split_masks
+        full = np.zeros((120, 160, 4), np.uint8)
+        full[20:100, 30:130] = (200, 200, 200, 255)
+        upper, lower = skirt_split_masks(full[..., 3], 60, overlap=6, bulge=8)
+        self.assertEqual(int(upper[60, 80]), 255)
+        self.assertEqual(int(lower[60, 80]), 0)
+        self.assertEqual(int(upper[68, 80]), 255)
+        self.assertEqual(int(lower[68, 80]), 255)
+        self.assertEqual(int(upper[70, 80]), 255)
+        self.assertEqual(int(upper[70, 32]), 0)
+        self.assertEqual(int(upper[90, 80]), 0)
+
+    def test_expression_alignment_rejects_identical_and_accepts_changed_face(self):
+        from rigfit.expressions import check_expression_alignment
+        base = np.full((200, 200, 3), 120, np.uint8)
+        face = (70.0, 60.0, 130.0, 120.0)
+        same = check_expression_alignment(base, base.copy(), face)
+        self.assertFalse(same["accepted"])
+        self.assertTrue(any("变化太小" in r for r in same["reasons"]))
+        variant = base.copy()
+        variant[75:115, 80:120] = (230, 60, 60)
+        changed = check_expression_alignment(base, variant, face)
+        self.assertTrue(changed["accepted"], changed)
+        self.assertGreater(changed["insideChangedFraction"], 0.02)
+
+
+class BuildIntegrationTests(unittest.TestCase):
+    def _plate(self) -> tuple[bytes, dict]:
+        import cv2
+        W, H = 768, 1152
+        img = np.full((H, W, 3), 210, np.uint8)
+
+        def poly(points, color):
+            cv2.fillPoly(img, [np.array(points, np.int32)], color)
+
+        poly([(300, 250), (240, 980), (620, 980), (468, 250)], (244, 244, 244))
+        poly([(150, 330), (130, 960), (300, 1000), (330, 330)], (240, 240, 245))
+        poly([(618, 330), (640, 960), (470, 1000), (438, 330)], (240, 240, 245))
+        poly([(300, 250), (330, 480), (438, 480), (468, 250)], (40, 50, 90))
+        poly([(330, 470), (438, 470), (450, 700), (384, 760), (318, 700)], (250, 250, 250))
+        poly([(350, 760), (418, 760), (430, 980), (340, 980)], (225, 190, 165))
+        poly([(170, 330), (250, 330), (230, 720), (150, 720)], (238, 220, 205))
+        poly([(518, 330), (598, 330), (618, 720), (538, 720)], (238, 220, 205))
+        cv2.rectangle(img, (360, 220), (408, 270), (225, 190, 165), -1)
+        cv2.ellipse(img, (384, 170), (62, 78), 0, 0, 360, (232, 198, 172), -1)
+        cv2.ellipse(img, (384, 135), (66, 45), 0, 180, 360, (180, 185, 195), -1)
+        cv2.ellipse(img, (362, 170), (8, 5), 0, 0, 360, (40, 30, 25), -1)
+        cv2.ellipse(img, (406, 170), (8, 5), 0, 0, 360, (40, 30, 25), -1)
+        cv2.ellipse(img, (384, 205), (12, 4), 0, 0, 360, (190, 100, 100), -1)
+        poly([(250, 1000), (520, 1000), (600, 1050), (220, 1050)], (185, 185, 185))
+        img = cv2.resize(img, (W // 2, H // 2), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".png", cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+        self.assertTrue(ok)
+        geometry = {
+            "garmentType": "dress",
+            "bodyBox": {"left": 0.16, "top": 0.07, "right": 0.84, "bottom": 0.94},
+            "headBox": {"left": 0.40, "top": 0.08, "right": 0.60, "bottom": 0.23},
+            "faceBox": {"left": 0.43, "top": 0.10, "right": 0.57, "bottom": 0.20},
+            "legsBox": {"left": 0.44, "top": 0.66, "right": 0.56, "bottom": 0.90},
+            "eyeLeft": {"x": 362 / W, "y": 170 / H, "r": 0.015},
+            "eyeRight": {"x": 406 / W, "y": 170 / H, "r": 0.015},
+            "neck": [384 / W, 235 / H],
+            "shoulderL": [270 / W, 300 / H], "shoulderR": [498 / W, 300 / H],
+            "elbowL": [200 / W, 500 / H], "elbowR": [568 / W, 500 / H],
+            "wristL": [180 / W, 680 / H], "wristR": [588 / W, 680 / H],
+            "hipL": [320 / W, 490 / H], "hipR": [448 / W, 490 / H],
+            "waist": [384 / W, 480 / H],
+            "hemL": [300 / W, 760 / H], "hemR": [468 / W, 760 / H],
+        }
+        return buf.tobytes(), geometry
+
+    def test_build_rig_long_robe_falls_back_without_broken_layers(self):
+        from io import BytesIO
+        from PIL import Image
+        from rigfit.image_ops import fill_interior_holes
+        png, geometry = self._plate()
+        result = rig_build.build_rig(
+            skin_id="pet-long-robe", skin_name="长袍", plate_png=png,
+            geometry=geometry, expressions=[],
+        )
+        self.assertEqual(result["v"], 1)
+        files = result["files"]
+        for required in ("body.png", "head.png", "eye_l.png", "eye_r.png",
+                         "idle_0.png", "mini.png"):
+            self.assertIn(required, files)
+        for part, name in result["rig"]["textures"].items():
+            self.assertIn(name, files, part)
+        split = result["report"]["split"]
+        self.assertIn("arms", split)
+        self.assertFalse(split["skirt"]["accepted"])
+        self.assertTrue(split["skirt"]["reasons"])
+        body = Image.open(BytesIO(files["body.png"]))
+        alpha = np.array(body.getchannel("A"))
+        filled = fill_interior_holes(alpha)
+        self.assertEqual(int((filled > 0).sum() - (alpha > 0).sum()), int(((filled > 0) & (alpha == 0)).sum()))
+        self.assertGreater(int((alpha >= 128).sum()), 0)
+        gold = Image.open(BytesIO(files["idle_0.png"])).getchannel("A")
+        self.assertGreater(int((np.array(gold) >= 128).sum()), 0)
 
 
 if __name__ == "__main__":

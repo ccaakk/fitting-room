@@ -34,10 +34,13 @@ from .image_ops import (
     character_alpha,
     crop_mask,
     feather,
+    fill_interior_holes,
     png_bytes,
     robust_polyfit,
+    trim_floor_shadow,
     warp_to_canvas,
 )
+from .quality import assess_arm, assess_skirt, skirt_split_masks
 
 PART_ORDER = [
     "body", "skirt", "skirt_hem",
@@ -156,6 +159,7 @@ def build_rig(
     )
     bgr_work = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     alpha = character_alpha(bgr_work, bbox)
+    floor_shadow_px = trim_floor_shadow(rgb, alpha)
     gap_y0 = min(anchors.shoulder_l[1], anchors.shoulder_r[1]) - 0.02 * h
     gap_y1 = max(anchors.wrist_l[1], anchors.wrist_r[1]) + 0.10 * h
     arm_gap_px = clear_arm_background_gaps(alpha, rgb, gap_y0, gap_y1)
@@ -192,12 +196,25 @@ def build_rig(
     arm_r_mask = keep_largest_component(arm_r_mask, anchors.elbow_r)
     arm_l_mask = cv2.morphologyEx(arm_l_mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     arm_r_mask = cv2.morphologyEx(arm_r_mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-    arms_region = cv2.bitwise_or(arm_l_mask, arm_r_mask)
     elbow_overlap = int(0.03 * h)
     arm_l_upper_mask = cv2.bitwise_and(arm_l_mask, ((Y <= anchors.elbow_l[1] + elbow_overlap) * 255).astype(np.uint8))
     arm_l_lower_mask = cv2.bitwise_and(arm_l_mask, ((Y >= anchors.elbow_l[1] - elbow_overlap) * 255).astype(np.uint8))
     arm_r_upper_mask = cv2.bitwise_and(arm_r_mask, ((Y <= anchors.elbow_r[1] + elbow_overlap) * 255).astype(np.uint8))
     arm_r_lower_mask = cv2.bitwise_and(arm_r_mask, ((Y >= anchors.elbow_r[1] - elbow_overlap) * 255).astype(np.uint8))
+
+    # 2b) 手臂质量门：走廊切到宽袖/布片或左右不可信时整侧放弃，像素留在 body。
+    body_px = int((alpha > 0).sum())
+    arm_l_check = assess_arm("l", arm_l_upper_mask, arm_l_lower_mask, alpha, body_px)
+    arm_r_check = assess_arm("r", arm_r_upper_mask, arm_r_lower_mask, alpha, body_px)
+    if not arm_l_check["accepted"]:
+        arm_l_mask[:] = 0
+        arm_l_upper_mask[:] = 0
+        arm_l_lower_mask[:] = 0
+    if not arm_r_check["accepted"]:
+        arm_r_mask[:] = 0
+        arm_r_upper_mask[:] = 0
+        arm_r_lower_mask[:] = 0
+    arms_region = cv2.bitwise_or(arm_l_mask, arm_r_mask)
 
     # 3) 头部遮罩：视觉头框外扩 + 颈部/发尾收口曲线，与 alpha 求交
     fbx0, _, fbx1, _ = anchors.face_box
@@ -224,7 +241,7 @@ def build_rig(
     # 4) 眼睛：视觉粗定位 + 暗像素质心修正
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     # 视觉模型常把眼睛半径报小（只给瞳孔/虹膜）：用脸宽比例兜底，避免眼层太小、头部 inpaint 盖不住原眼睛。
-    eye_min_r = max(0.10 * face_w, 0.008 * w)
+    eye_min_r = max(0.16 * face_w, 0.011 * w)
     eye_l = refine_eye(gray, anchors.eye_l_guess, eye_min_r)
     eye_r = refine_eye(gray, anchors.eye_r_guess, eye_min_r)
     eye_l_center, eye_l_axes = eye_axes(eye_l)
@@ -242,6 +259,9 @@ def build_rig(
     body_rgb = rgb.copy()
     body_alpha = alpha.copy()
     skirt_fabric_rgb: tuple[int, int, int] | None = None
+    split_report: dict[str, object] = {
+        "arms": {"l": arm_l_check, "r": arm_r_check},
+    }
 
     if anchors.has_skirt:
         waist_x, waist_y = anchors.waist
@@ -270,6 +290,11 @@ def build_rig(
             raise FitError(f"裙装区域太小，无法拟合裙身轮廓（rows={len(fit_rows)}）")
         left_coef = robust_polyfit(fit_rows, fit_left, 2)
         right_coef = robust_polyfit(fit_rows, fit_right, 2)
+        fit_arr = np.asarray(fit_rows, dtype=np.float64)
+        fit_residual = float(np.mean(np.concatenate([
+            np.abs(np.asarray(fit_left, dtype=np.float64) - np.polyval(left_coef, fit_arr)),
+            np.abs(np.asarray(fit_right, dtype=np.float64) - np.polyval(right_coef, fit_arr)),
+        ])))
         for y, (raw_l, raw_r) in raw_extents.items():
             if y <= fit_limit:
                 xl = int(round(float(np.polyval(left_coef, y)))) - 1
@@ -281,43 +306,7 @@ def build_rig(
             skirt_silhouette[y, xl : xr + 1] = 255
         skirt_silhouette = cv2.morphologyEx(skirt_silhouette, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
 
-        # 布色：从裙面中部采样，用来补轮廓内漏掉 alpha 的像素/裙下裙里。
-        body_w = anchors.body_box[2] - anchors.body_box[0]
-        sy0 = int(np.clip(waist_y + 0.09 * skirt_height, 0, h - 1))
-        sy1 = int(np.clip(waist_y + 0.24 * skirt_height, sy0 + 1, h))
-        sx0 = int(np.clip(waist_x - 0.06 * body_w, 0, w - 1))
-        sx1 = int(np.clip(waist_x + 0.06 * body_w, sx0 + 1, w))
-        sample = (alpha[sy0:sy1, sx0:sx1] > 0) & (arms_region[sy0:sy1, sx0:sx1] == 0)
-        if sample.sum() >= 20:
-            fabric_color = np.median(rgb[sy0:sy1, sx0:sx1][sample], axis=0).astype(np.uint8)
-        else:
-            fabric_color = np.array([60, 60, 70], np.uint8)
-        skirt_fabric_rgb = tuple(int(v) for v in fabric_color)
-
-        skirt_base = rgb.copy()
-        fill_holes = (skirt_silhouette > 0) & (alpha == 0)
-        skirt_base[fill_holes] = fabric_color
-        skirt_clean = skirt_base
-        skirt_alpha = (feather(skirt_silhouette).astype(np.float32) / 255.0) * (alpha.astype(np.float32) / 255.0)
-        skirt_alpha = (skirt_alpha * 255.0).clip(0, 255).astype(np.uint8)
-        full_skirt = np.array(warp_to_canvas(skirt_clean, skirt_alpha, transform))
-        top_src = float(min(raw_extents))
-        bottom_src = float(max(raw_extents))
-        seam_src = top_src + (bottom_src - top_src) * 0.62
-        seam_y = int(round(transform.offset_y + seam_src * transform.scale))
-        seam_src_x = float((np.polyval(left_coef, seam_src) + np.polyval(right_coef, seam_src)) / 2.0)
-        skirt_seam_canvas = (
-            round(transform.offset_x + seam_src_x * transform.scale, 1),
-            round(transform.offset_y + seam_src * transform.scale, 1),
-        )
-        overlap = 14
-        upper_pixels = full_skirt.copy()
-        upper_pixels[min(CANVAS_H, seam_y + overlap + 1) :, :, :] = 0
-        lower_pixels = full_skirt.copy()
-        lower_pixels[: max(0, seam_y - overlap), :, :] = 0
-        layers["skirt"] = Image.fromarray(upper_pixels, mode="RGBA")
-        layers["skirt_hem"] = Image.fromarray(lower_pixels, mode="RGBA")
-
+        skirt_check = assess_skirt(anchors, alpha, skirt_silhouette, fit_residual)
         legs_box = anchors.legs_box
         legs_top = max(legs_box[1], hem_y + 0.005 * h)
         legs_src = (
@@ -327,39 +316,85 @@ def build_rig(
             int(np.clip(legs_box[3], 1, h)),
         )
         if legs_src[3] - legs_src[1] < 0.04 * h or legs_src[2] - legs_src[0] < 0.05 * w:
-            raise FitError(f"legsBox 太小，无法补裙下腿：{legs_src}")
-        under = build_under_skirt(
-            rgb,
-            alpha,
-            cv2.bitwise_and(skirt_silhouette, alpha),
-            (mask_region > 0) & (alpha > 0),
-            {"legs_src": legs_src},
-        )
-        under_fill_region = cv2.dilate(skirt_silhouette, np.ones((7, 7), np.uint8), iterations=1)
-        body_rgb[under_fill_region > 0] = under[under_fill_region > 0]
+            skirt_check = {
+                "accepted": False,
+                "reasons": skirt_check["reasons"] + [f"legsBox 太小，无法补裙下腿：{legs_src}"],
+                "metrics": {**skirt_check["metrics"], "legsSrc": list(legs_src)},
+            }
+        split_report["skirt"] = skirt_check
+        if not skirt_check["accepted"]:
+            skirt_silhouette[:] = 0
+        else:
+            # 布色：从裙面中部采样，用来补轮廓内漏掉 alpha 的像素/裙下裙里。
+            body_w = anchors.body_box[2] - anchors.body_box[0]
+            sy0 = int(np.clip(waist_y + 0.09 * skirt_height, 0, h - 1))
+            sy1 = int(np.clip(waist_y + 0.24 * skirt_height, sy0 + 1, h))
+            sx0 = int(np.clip(waist_x - 0.06 * body_w, 0, w - 1))
+            sx1 = int(np.clip(waist_x + 0.06 * body_w, sx0 + 1, w))
+            sample = (alpha[sy0:sy1, sx0:sx1] > 0) & (arms_region[sy0:sy1, sx0:sx1] == 0)
+            if sample.sum() >= 20:
+                fabric_color = np.median(rgb[sy0:sy1, sx0:sx1][sample], axis=0).astype(np.uint8)
+            else:
+                fabric_color = np.array([60, 60, 70], np.uint8)
+            skirt_fabric_rgb = tuple(int(v) for v in fabric_color)
 
-    # 6) body：手臂区域挖空 + 头部底下按头发深色补全 + 裙摆区域保留 alpha
+            skirt_base = rgb.copy()
+            fill_holes = (skirt_silhouette > 0) & (alpha == 0)
+            skirt_base[fill_holes] = fabric_color
+            skirt_clean = skirt_base
+            skirt_alpha = (feather(skirt_silhouette).astype(np.float32) / 255.0) * (alpha.astype(np.float32) / 255.0)
+            skirt_alpha = (skirt_alpha * 255.0).clip(0, 255).astype(np.uint8)
+            full_skirt = np.array(warp_to_canvas(skirt_clean, skirt_alpha, transform))
+            top_src = float(min(raw_extents))
+            bottom_src = float(max(raw_extents))
+            seam_src = top_src + (bottom_src - top_src) * 0.62
+            seam_y = int(round(transform.offset_y + seam_src * transform.scale))
+            seam_src_x = float((np.polyval(left_coef, seam_src) + np.polyval(right_coef, seam_src)) / 2.0)
+            skirt_seam_canvas = (
+                round(transform.offset_x + seam_src_x * transform.scale, 1),
+                round(transform.offset_y + seam_src * transform.scale, 1),
+            )
+            full_alpha = full_skirt[..., 3]
+            upper_alpha, lower_alpha = skirt_split_masks(full_alpha, seam_y)
+            upper_pixels = full_skirt.copy()
+            upper_pixels[..., 3] = upper_alpha
+            lower_pixels = full_skirt.copy()
+            lower_pixels[..., 3] = lower_alpha
+            layers["skirt"] = Image.fromarray(upper_pixels, mode="RGBA")
+            layers["skirt_hem"] = Image.fromarray(lower_pixels, mode="RGBA")
+
+            under = build_under_skirt(
+                rgb,
+                alpha,
+                cv2.bitwise_and(skirt_silhouette, alpha),
+                (mask_region > 0) & (alpha > 0),
+                {"legs_src": legs_src},
+            )
+            apply_under = (skirt_silhouette > 0) & (alpha > 0)
+            body_rgb[apply_under] = under[apply_under]
+
+    # 6) body：头部/已拆手臂在 RGB 上修补，只去掉躯干外侧的手臂 alpha，内部洞填实
     head_inpaint_mask = cv2.dilate(head_mask, np.ones((5, 5), np.uint8), iterations=1)
-    hair_like = (head_mask > 0) & (alpha > 0) & (rgb.mean(axis=2) < 95)
-    if hair_like.any():
-        hair_fill_color = np.median(rgb[hair_like], axis=0).astype(np.uint8)
-    else:
-        hair_fill_color = np.array([55, 42, 35], np.uint8)
     body_rgb = cv2.inpaint(body_rgb, head_inpaint_mask, 12, cv2.INPAINT_TELEA)
-    body_alpha[arms_region > 0] = 0
-    if anchors.has_skirt:
-        body_alpha[skirt_silhouette > 0] = alpha[skirt_silhouette > 0]
+    if arms_region.any():
+        arm_inpaint_mask = cv2.dilate(arms_region, np.ones((3, 3), np.uint8), iterations=1)
+        body_rgb = cv2.inpaint(body_rgb, arm_inpaint_mask, 7, cv2.INPAINT_TELEA)
+        inside_torso = (X >= torso_xl[:, None]) & (X <= torso_xr[:, None])
+        body_alpha[(arms_region > 0) & ~inside_torso] = 0
+    body_alpha = fill_interior_holes(body_alpha)
     body_alpha = cv2.GaussianBlur(body_alpha, (0, 0), 0.5)
     layers["body"] = warp_to_canvas(body_rgb, body_alpha, transform)
 
-    # 7) 头（先补眼睛再做贴图）+ 眼睛层
+    # 7) 头（先补眼睛再做贴图）+ 眼睛层；未通过质量门的手臂不输出
     head_rgb, head_alpha = crop_mask(rgb, alpha, head_mask)
     head_rgb = cv2.inpaint(head_rgb, eye_fill, 4, cv2.INPAINT_TELEA)
     layers["head"] = warp_to_canvas(head_rgb, head_alpha, transform)
-    layers["arm_l_upper"] = warp_to_canvas(*crop_mask(rgb, alpha, arm_l_upper_mask), transform)
-    layers["arm_l_lower"] = warp_to_canvas(*crop_mask(rgb, alpha, arm_l_lower_mask), transform)
-    layers["arm_r_upper"] = warp_to_canvas(*crop_mask(rgb, alpha, arm_r_upper_mask), transform)
-    layers["arm_r_lower"] = warp_to_canvas(*crop_mask(rgb, alpha, arm_r_lower_mask), transform)
+    if arm_l_check["accepted"]:
+        layers["arm_l_upper"] = warp_to_canvas(*crop_mask(rgb, alpha, arm_l_upper_mask), transform)
+        layers["arm_l_lower"] = warp_to_canvas(*crop_mask(rgb, alpha, arm_l_lower_mask), transform)
+    if arm_r_check["accepted"]:
+        layers["arm_r_upper"] = warp_to_canvas(*crop_mask(rgb, alpha, arm_r_upper_mask), transform)
+        layers["arm_r_lower"] = warp_to_canvas(*crop_mask(rgb, alpha, arm_r_lower_mask), transform)
     layers["eye_l"] = build_eye_layer(rgb, alpha, eye_l_center, eye_l_axes, transform)
     layers["eye_r"] = build_eye_layer(rgb, alpha, eye_r_center, eye_r_axes, transform)
 
@@ -391,6 +426,7 @@ def build_rig(
             "outsideMeanDiff": check["outsideMeanDiff"],
             "outsideChangedFraction": check["outsideChangedFraction"],
             "insideMeanDiff": check["insideMeanDiff"],
+            "insideChangedFraction": check["insideChangedFraction"],
             "accepted": check["accepted"],
             "reasons": check["reasons"],
         })
@@ -463,6 +499,8 @@ def build_rig(
         "autoBBox": [int(v) for v in auto_bbox],
         "transform": {"scale": round(transform.scale, 5), "offsetX": round(transform.offset_x, 2), "offsetY": round(transform.offset_y, 2)},
         "geometryFallbacks": list(geometry.get("_fallbacks", []) or []),
+        "floorShadowPixels": floor_shadow_px,
+        "split": split_report,
         "parts": {
             "head": int((head_mask > 0).sum()),
             "arm_l": int((arm_l_mask > 0).sum()),

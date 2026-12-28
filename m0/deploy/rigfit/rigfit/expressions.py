@@ -66,19 +66,26 @@ def check_expression_alignment(base_rgb: np.ndarray, variant_rgb: np.ndarray, fa
     outside_mean = float(diff[outside].mean())
     changed_frac = float((diff[outside] > 24.0).mean())
     inside_mean = float(diff[face_region].mean())
-    accepted = outside_mean <= 7.0 and changed_frac <= 0.08 and inside_mean >= 1.0
+    inside_changed = float((diff[face_region] > 24.0).mean())
+    accepted = (
+        outside_mean <= 7.0 and changed_frac <= 0.08
+        and inside_mean >= 3.0 and inside_changed >= 0.02
+    )
     reasons: list[str] = []
     if outside_mean > 7.0:
         reasons.append(f"表情区之外改动过大（平均差 {outside_mean:.2f}/255）")
     if changed_frac > 0.08:
         reasons.append(f"表情区之外明显改动像素 {changed_frac * 100:.1f}%")
-    if inside_mean < 1.0:
-        reasons.append(f"表情区几乎没有变化（平均差 {inside_mean:.2f}/255）")
+    if inside_mean < 3.0 or inside_changed < 0.02:
+        reasons.append(
+            f"表情区变化太小（平均差 {inside_mean:.2f}/255，明显变化像素 {inside_changed * 100:.1f}%）"
+        )
     return {
         "shift": [dx, dy],
         "outsideMeanDiff": round(outside_mean, 3),
         "outsideChangedFraction": round(changed_frac, 4),
         "insideMeanDiff": round(inside_mean, 3),
+        "insideChangedFraction": round(inside_changed, 4),
         "accepted": accepted,
         "reasons": reasons,
         "alignedRgb": aligned,

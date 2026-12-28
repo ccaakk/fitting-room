@@ -37,6 +37,62 @@ def keep_character(mask: np.ndarray) -> np.ndarray:
     return cv2.bitwise_or(mask, cv2.bitwise_not(flood))
 
 
+def fill_interior_holes(alpha: np.ndarray) -> np.ndarray:
+    """只填内部透明洞（不与画布边界连通的背景），外部轮廓保持透明。"""
+    binary = ((alpha > 0) * 255).astype(np.uint8)
+    h, w = binary.shape
+    padded = np.zeros((h + 2, w + 2), np.uint8)
+    padded[1:-1, 1:-1] = binary
+    cv2.floodFill(padded, None, (0, 0), 255)
+    holes = ((padded[1:-1, 1:-1] == 0) * 255).astype(np.uint8)
+    return cv2.bitwise_or(binary, holes)
+
+
+def trim_floor_shadow(rgb: np.ndarray, alpha: np.ndarray) -> int:
+    """剔除脚下与外部背景连通的浅灰地面投影（比背景略暗、低彩度、集中在画面下部）。"""
+    h, w = alpha.shape
+    margin = max(4, w // 100)
+    border = np.concatenate([rgb[:, :margin], rgb[:, -margin:]], axis=1)
+    bg = np.median(border.reshape(-1, 3), axis=0)
+    bg_lum = float(bg.mean())
+    rgb_f = rgb.astype(np.float32)
+    chroma = rgb.max(axis=2).astype(np.float32) - rgb.min(axis=2).astype(np.float32)
+    lum = rgb_f.mean(axis=2)
+    dist = np.linalg.norm(rgb_f - bg.reshape(1, 1, 3), axis=2)
+    bottom = np.zeros((h, w), bool)
+    bottom[int(h * 0.86):, :] = True
+    shadow_like = (
+        (alpha > 0) & (chroma < 16.0) & (lum > 100.0)
+        & (lum < bg_lum - 6.0) & (dist < 70.0) & (lum > 0.72 * bg_lum)
+    )
+    # 脚下还会残留一点和背景几乎同色的误抠像素（GrabCut 在投影附近的灰边）。
+    bottom_bg = bottom & (alpha > 0) & (chroma < 10.0) & (dist < 16.0)
+    shadow_like = (shadow_like | bottom_bg).astype(np.uint8)
+    free = (alpha == 0).astype(np.uint8)
+    adjacent = cv2.dilate(free, np.ones((3, 3), np.uint8)) > 0
+    n, labels, stats, centroids = cv2.connectedComponentsWithStats(shadow_like, 4)
+    if n <= 1:
+        return 0
+    remove = np.zeros((h, w), bool)
+    min_area = max(24, int(0.0015 * h * w))
+    for i in range(1, n):
+        if stats[i, cv2.CC_STAT_AREA] < min_area:
+            continue
+        if centroids[i][1] < 0.78 * h:
+            continue
+        comp = labels == i
+        if (comp & (adjacent | bottom)).any():
+            remove |= comp
+    if not remove.any():
+        return 0
+    # 阴影边缘还带有抗锯齿过渡像素，一并清掉再保留人物外部轮廓。
+    remove = cv2.dilate(remove.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    remove &= (alpha > 0) & (chroma < 20.0) & (lum < bg_lum + 2.0)
+    count = int(remove.sum())
+    alpha[remove] = 0
+    return count
+
+
 def character_alpha(bgr: np.ndarray, bbox: tuple[int, int, int, int]) -> np.ndarray:
     """GrabCut 一次抠出整个人物，再对轮廓带做一次 trimap 细化并轻微内收，减少浅色背景灰边。"""
     h, w = bgr.shape[:2]

@@ -237,7 +237,7 @@ def torso_boundaries(anchors: Anchors, height: int, half: float) -> tuple[np.nda
 def refine_eye(gray: np.ndarray, guess: dict, min_r: float = 0.0) -> dict:
     h, w = gray.shape
     cx0, cy0 = float(guess["cx"]), float(guess["cy"])
-    r0 = float(np.clip(max(float(guess["r"]), min_r), 4.0, 0.024 * w))
+    r0 = float(np.clip(max(float(guess["r"]), min_r), 4.0, 0.030 * w))
     half = int(max(2.0 * r0, 0.022 * w))
     half = min(half, int(0.075 * w))
     x0 = max(0, int(round(cx0)) - half)
@@ -276,7 +276,7 @@ def refine_eye(gray: np.ndarray, guess: dict, min_r: float = 0.0) -> dict:
 def eye_axes(eye: dict) -> tuple[tuple[int, int], tuple[int, int]]:
     center = (int(round(eye["cx"])), int(round(eye["cy"])))
     rx = int(round(eye["r"]))
-    ry = int(round(max(3.0, eye["r"] * 0.58)))
+    ry = int(round(max(3.0, eye["r"] * 0.72)))
     return center, (rx, ry)
 
 

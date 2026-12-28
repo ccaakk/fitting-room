@@ -102,7 +102,7 @@ test('pipeline generates candidates, picks the best score, writes geometry and t
   const execute: RigImageExecutor = async (_config, body) => {
     const text = JSON.stringify(body);
     imageCount += 1;
-    if (text.includes(EXPRESSION_MARK) && text.includes('mildly surprised')) {
+    if (text.includes(EXPRESSION_MARK) && text.includes('clearly surprised')) {
       return { status: 'failed', totalLatencyMs: 7, error: '中转失败' };
     }
     return { status: 'succeeded', totalLatencyMs: 5, resultUrl: `https://cdn.invalid/${imageCount}.png` };
