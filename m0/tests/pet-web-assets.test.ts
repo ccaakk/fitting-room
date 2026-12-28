@@ -14,13 +14,22 @@ test('pet view assets are linked in order and pet.js loads without touching the 
   assert.ok(styleIndex >= 0 && petCssIndex > styleIndex, 'pet.css 应在 style.css 之后加载');
   const atlasCssIndex = html.indexOf('href="/pet/atlas-preview.css"');
   assert.ok(atlasCssIndex > petCssIndex, 'atlas-preview.css 应在 pet.css 之后加载');
+  const dialogCssIndex = html.indexOf('href="/pet/pet-atlas-dialog.css"');
+  assert.ok(dialogCssIndex > atlasCssIndex, 'pet-atlas-dialog.css 应在 atlas-preview.css 之后加载');
   const petCardsIndex = html.indexOf('src="/pet/pet-cards.js"');
   const atlasPreviewIndex = html.indexOf('src="/pet/atlas-preview.js"');
+  const draftRunnerIndex = html.indexOf('src="/pet/pet-draft-runner.js"');
+  const atlasDialogIndex = html.indexOf('src="/pet/pet-atlas-dialog.js"');
   const petJsIndex = html.indexOf('src="/pet/pet.js"');
   const appIndex = html.indexOf('src="/app.js"');
   assert.ok(
-    petCardsIndex >= 0 && atlasPreviewIndex > petCardsIndex && petJsIndex > atlasPreviewIndex && appIndex > petJsIndex,
-    'pet-cards.js、atlas-preview.js 应在 pet.js 之前、pet.js 在 app.js 之前加载',
+    petCardsIndex >= 0 &&
+      atlasPreviewIndex > petCardsIndex &&
+      draftRunnerIndex > atlasPreviewIndex &&
+      atlasDialogIndex > draftRunnerIndex &&
+      petJsIndex > atlasDialogIndex &&
+      appIndex > petJsIndex,
+    'pet-cards.js、atlas-preview.js、pet-draft-runner.js、pet-atlas-dialog.js 应在 pet.js 之前、pet.js 在 app.js 之前加载',
   );
   assert.match(html, /<script src="\/pet\/pet\.js"><\/script>/, 'pet.js 应为同步经典脚本');
   assert.equal(
@@ -52,6 +61,22 @@ test('pet view assets are linked in order and pet.js loads without touching the 
   assert.equal(typeof atlasApi.nextStep, 'function');
   const atlasCss = readFileSync(join(webDir, 'pet', 'atlas-preview.css'), 'utf8');
   assert.match(atlasCss, /pet-atlas-canvas/);
+
+  const runnerJs = readFileSync(join(webDir, 'pet', 'pet-draft-runner.js'), 'utf8');
+  const runnerSandbox: Record<string, unknown> = {};
+  vm.runInNewContext(runnerJs, runnerSandbox, { filename: 'web/pet/pet-draft-runner.js' });
+  const runnerApi = runnerSandbox.FittingRoomPetDraftRunner as { create?: unknown } | undefined;
+  assert.ok(runnerApi, 'pet-draft-runner.js 应暴露 FittingRoomPetDraftRunner 命名空间');
+  assert.equal(typeof runnerApi.create, 'function');
+
+  const dialogJs = readFileSync(join(webDir, 'pet', 'pet-atlas-dialog.js'), 'utf8');
+  const dialogSandbox: Record<string, unknown> = {};
+  vm.runInNewContext(dialogJs, dialogSandbox, { filename: 'web/pet/pet-atlas-dialog.js' });
+  const dialogApi = dialogSandbox.FittingRoomPetAtlasDialog as { create?: unknown } | undefined;
+  assert.ok(dialogApi, 'pet-atlas-dialog.js 应暴露 FittingRoomPetAtlasDialog 命名空间');
+  assert.equal(typeof dialogApi.create, 'function');
+  const dialogCss = readFileSync(join(webDir, 'pet', 'pet-atlas-dialog.css'), 'utf8');
+  assert.match(dialogCss, /pet-atlas-dialog/);
 
   const appJs = readFileSync(join(webDir, 'app.js'), 'utf8');
   assert.match(appJs, /globalThis\.FittingRoomPet\.create\(\{/);

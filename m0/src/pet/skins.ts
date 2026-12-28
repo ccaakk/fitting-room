@@ -6,7 +6,7 @@ import { isPetSkinId } from './ids.ts';
 import type { PetActionSkinManifest } from './manifest.ts';
 
 /** 桌宠皮肤在 DATA_DIR/users/<uid>/pets/<skinId>/ 下的持久化元数据。 */
-export type PetSkinStatus = 'running' | 'succeeded' | 'failed';
+export type PetSkinStatus = 'preparing' | 'running' | 'succeeded' | 'failed';
 
 /** 桌宠来源图：试衣历史结果，或一套多拍的某张已完成造型图。 */
 export type PetSkinSourceKind = 'history' | 'lookset-shot';
@@ -61,6 +61,11 @@ export function normalizePetSkinDisplayName(raw: unknown, fallback: string): str
 
 export function petSkinDir(petsDir: string, id: string): string {
   return join(petsDir, id);
+}
+
+/** 图集草稿中间目录：底图、已完成动作行与失败原因。 */
+export function petSkinWorkDir(petsDir: string, id: string): string {
+  return join(petSkinDir(petsDir, id), 'work');
 }
 
 function skinJsonPath(petsDir: string, id: string): string {
@@ -144,6 +149,9 @@ export function getPetSkin(petsDir: string, id: string): PetSkinRecord | undefin
 export interface CreatePetSkinInput {
   id: string;
   displayName: string;
+  /** 新流程默认 preparing 草稿；旧测试/调用可显式传 status。 */
+  status?: PetSkinStatus;
+  estimatedCostCny?: number;
   /** 历史结果来源时是历史 runId；一套多拍来源时是搭配集的原始试衣 runId。 */
   sourceRunId: string;
   sourceKind?: PetSkinSourceKind;
@@ -164,7 +172,7 @@ export function createPetSkin(petsDir: string, input: CreatePetSkinInput): PetSk
   const record: PetSkinRecord = {
     id: input.id,
     displayName: input.displayName,
-    status: 'running',
+    status: input.status ?? 'preparing',
     createdAt: now,
     updatedAt: now,
     ...(input.setId ? { setId: input.setId } : {}),
@@ -177,6 +185,7 @@ export function createPetSkin(petsDir: string, input: CreatePetSkinInput): PetSk
     idleCycle: [],
     actions: {},
     actionStepsMs: {},
+    ...(input.estimatedCostCny !== undefined ? { estimatedCostCny: input.estimatedCostCny } : {}),
   };
   writeJsonAtomic(skinJsonPath(petsDir, input.id), record);
   return record;
@@ -218,6 +227,28 @@ export function markPetSkinRunning(petsDir: string, id: string): PetSkinRecord |
     error: undefined,
     failedActions: undefined,
     retryable: undefined,
+  }));
+}
+
+/** 草稿/finalize 复核退回 preparing，清掉上一次整体失败信息但保留 work 进度。 */
+export function markPetSkinPreparing(petsDir: string, id: string): PetSkinRecord | undefined {
+  return updatePetSkinRecord(petsDir, id, (current) => ({
+    ...current,
+    status: 'preparing',
+    updatedAt: new Date().toISOString(),
+    finishedAt: undefined,
+    error: undefined,
+    failedActions: undefined,
+    retryable: undefined,
+  }));
+}
+
+/** 把单项或 finalize 实际花费累加到皮肤记录的 actualCostCny。 */
+export function accumulatePetSkinCost(petsDir: string, id: string, costCny: number | undefined): PetSkinRecord | undefined {
+  if (costCny === undefined || !Number.isFinite(costCny)) return getPetSkin(petsDir, id);
+  return updatePetSkinRecord(petsDir, id, (current) => ({
+    ...current,
+    actualCostCny: Math.round(((current.actualCostCny ?? 0) + costCny) * 10000) / 10000,
   }));
 }
 

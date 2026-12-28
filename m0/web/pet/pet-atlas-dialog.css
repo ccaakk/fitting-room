@@ -1,0 +1,197 @@
+/* ---------- 桌宠九项生成进度弹窗 ---------- */
+
+.pet-skin-status.is-preparing {
+  color: var(--accent);
+  border-color: #d8c3b3;
+  background: var(--ok-soft);
+}
+
+.pet-atlas-dialog {
+  align-items: center;
+}
+
+.pet-atlas-dialog-card {
+  width: min(680px, 100%);
+  max-height: calc(100vh - 64px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pet-atlas-dialog .modal-head {
+  margin-bottom: 0;
+}
+
+.pet-atlas-dialog-summary,
+.pet-atlas-dialog-error,
+.pet-atlas-dialog-note,
+.pet-atlas-dialog-status {
+  margin: 0;
+  font-size: 13px;
+}
+
+.pet-atlas-dialog-summary {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.pet-atlas-dialog-error {
+  padding: 8px 10px;
+  border: 1px solid #e2b7b0;
+  border-radius: 4px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.pet-atlas-dialog-items {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.pet-atlas-dialog-item {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--card);
+}
+
+.pet-atlas-dialog-item.is-pending {
+  opacity: 0.72;
+}
+
+.pet-atlas-dialog-item.is-running {
+  border-color: var(--accent);
+}
+
+.pet-atlas-dialog-item.is-ready {
+  border-color: #b9d4c2;
+  background: var(--ok-soft);
+}
+
+.pet-atlas-dialog-item.is-failed {
+  border-color: #e2b7b0;
+  background: var(--danger-soft);
+}
+
+.pet-atlas-dialog-thumb {
+  width: 52px;
+  height: 56px;
+  display: block;
+  object-fit: contain;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: var(--card);
+}
+
+.pet-atlas-dialog-thumb.is-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  font-size: 10px;
+  line-height: 1.2;
+  text-align: center;
+  color: var(--muted);
+}
+
+.pet-atlas-dialog-item-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pet-atlas-dialog-item-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pet-atlas-dialog-key {
+  font-size: 11px;
+}
+
+.pet-atlas-dialog-item-status {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.pet-atlas-dialog-item.is-running .pet-atlas-dialog-item-status {
+  color: var(--accent);
+}
+
+.pet-atlas-dialog-item.is-ready .pet-atlas-dialog-item-status {
+  color: var(--ok);
+}
+
+.pet-atlas-dialog-item.is-failed .pet-atlas-dialog-item-status {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.pet-atlas-dialog-problem {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.pet-atlas-dialog-retry {
+  white-space: nowrap;
+}
+
+.pet-atlas-dialog-note {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.pet-atlas-dialog-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.pet-atlas-dialog-foot .pet-atlas-dialog-status {
+  flex: 1;
+  min-width: 0;
+  color: var(--muted);
+}
+
+.pet-atlas-dialog-foot .primary {
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .pet-atlas-dialog-card {
+    max-height: calc(100vh - 32px);
+    padding: 16px;
+  }
+
+  .pet-atlas-dialog-item {
+    grid-template-columns: 44px minmax(0, 1fr) auto;
+    gap: 8px;
+  }
+
+  .pet-atlas-dialog-thumb {
+    width: 44px;
+    height: 48px;
+  }
+
+  .pet-atlas-dialog-foot {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}

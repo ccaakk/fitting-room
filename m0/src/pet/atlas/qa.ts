@@ -129,6 +129,7 @@ export interface QaReport {
   verdict?: AtlasQaVerdict;
   error?: string;
   reason?: string;
+  costCny?: number;
 }
 
 export function repairActions(verdict: AtlasQaVerdict): string[] {
@@ -168,6 +169,7 @@ export async function evaluateAtlasQa(
     ...(outcome.verdict ? { verdict: outcome.verdict } : {}),
     ...(outcome.error ? { error: outcome.error } : {}),
     ...(outcome.reason ? { reason: outcome.reason } : {}),
+    ...(outcome.costCny !== undefined ? { costCny: outcome.costCny } : {}),
   };
   writeFileSync(join(qaDir, 'report.json'), `${JSON.stringify(report, null, 2)}\n`, 'utf8');
   return report;

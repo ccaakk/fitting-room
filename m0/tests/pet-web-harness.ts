@@ -16,7 +16,7 @@ import type { OotdPlanShot } from '../src/looksets.ts';
 import type { OotdShotInput } from '../src/ootd.ts';
 import { ATLAS_GENERATED_ACTIONS } from '../src/pet/atlas/layout.ts';
 import { PET_ATLAS_KEY_COLOR } from '../src/pet/atlas/prompt.ts';
-import { runPetAtlas, type PetAtlasInput } from '../src/pet/atlas/run.ts';
+import type { PetAtlasRuntime } from '../src/pet/atlas/runtime.ts';
 import type { OotdSpriteRunRecord, ShotRunRecord } from '../src/types.ts';
 import type { AssetMap } from '../src/types.ts';
 
@@ -368,52 +368,75 @@ export function atlasActionFromPrompt(prompt: string): string {
   throw new Error(`无法识别动作行：${prompt.slice(0, 80)}`);
 }
 
-export interface PetAtlasGeneratorOptions {
+export interface PetAtlasRuntimeOptions {
   mode?: 'ok' | 'fail';
   failActions?: string[];
   delayMs?: number;
+  vision?: 'ok' | 'fail-rows' | 'error';
 }
 
-export function petAtlasGenerator(options: 'ok' | 'fail' | PetAtlasGeneratorOptions = 'ok') {
-  const initial: PetAtlasGeneratorOptions = typeof options === 'string' ? { mode: options } : options;
+/** 测试注入的新流程运行时：只替换生图 execute、matte 与视觉 model，单项/合成/落盘全走生产代码。 */
+export function petAtlasRuntime(options: 'ok' | 'fail' | PetAtlasRuntimeOptions = 'ok') {
+  const initial: PetAtlasRuntimeOptions = typeof options === 'string' ? { mode: options } : options;
   const state = {
     mode: initial.mode ?? 'ok',
     failActions: new Set(initial.failActions ?? []),
     delayMs: initial.delayMs ?? 0,
+    vision: initial.vision ?? 'ok',
   };
-  const calls: PetAtlasInput[] = [];
   const executeActions: string[] = [];
+  const prompts: string[] = [];
+  let visionCalls = 0;
+  const runtime: PetAtlasRuntime = {
+    execute: async (_config, body) => {
+      const prompt = String(body.prompt);
+      prompts.push(prompt);
+      const action = atlasActionFromPrompt(prompt);
+      executeActions.push(action);
+      if (state.delayMs > 0) await new Promise((resolve) => setTimeout(resolve, state.delayMs));
+      if (state.mode === 'fail') {
+        return { status: 'failed', totalLatencyMs: 5, error: '模拟图集失败' };
+      }
+      const png = action === 'base' ? await atlasBasePng() : await atlasStripPng(action, state.failActions.has(action));
+      return {
+        status: 'succeeded',
+        resultUrl: `data:image/png;base64,${png.toString('base64')}`,
+        totalLatencyMs: 5,
+        usage: { cost: 0.03 },
+      };
+    },
+    matte: async () => atlasStripPng('idle'),
+    vision: async () => {
+      visionCalls += 1;
+      if (state.vision === 'error') throw new Error('视觉服务不可用');
+      const verdict = state.vision === 'fail-rows'
+        ? {
+            ok: false,
+            problems: ['waving arm torn', 'running-left faces wrong way'],
+            repairRows: ['waving', 'running-left'],
+          }
+        : { ok: true, problems: [], repairRows: [] };
+      return { skipped: false, verdict, costCny: 0.01 };
+    },
+  };
   return {
-    calls,
+    runtime,
     executeActions,
+    prompts,
+    get visionCalls() {
+      return visionCalls;
+    },
     setFailActions(actions: string[]) {
       state.failActions = new Set(actions);
     },
     setMode(mode: 'ok' | 'fail') {
       state.mode = mode;
     },
-    generate: async (input: PetAtlasInput) => {
-      calls.push(input);
-      if (state.delayMs > 0) await new Promise((resolve) => setTimeout(resolve, state.delayMs));
-      return runPetAtlas({
-        ...input,
-        execute: async (_config, body) => {
-          const action = atlasActionFromPrompt(String(body.prompt));
-          executeActions.push(action);
-          if (state.mode === 'fail') {
-            return { status: 'failed', totalLatencyMs: 5, error: '模拟图集失败' };
-          }
-          const png = action === 'base' ? await atlasBasePng() : await atlasStripPng(action, state.failActions.has(action));
-          return {
-            status: 'succeeded',
-            resultUrl: `data:image/png;base64,${png.toString('base64')}`,
-            totalLatencyMs: 5,
-            usage: { cost: 0.03 },
-          };
-        },
-        matte: async () => atlasStripPng('idle'),
-        vision: false,
-      });
+    setVision(vision: 'ok' | 'fail-rows' | 'error') {
+      state.vision = vision;
+    },
+    setDelayMs(delayMs: number) {
+      state.delayMs = delayMs;
     },
   };
 }

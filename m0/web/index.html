@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/style.css" />
   <link rel="stylesheet" href="/pet/pet.css" />
   <link rel="stylesheet" href="/pet/atlas-preview.css" />
+  <link rel="stylesheet" href="/pet/pet-atlas-dialog.css" />
 </head>
 <body>
   <div class="app-header">
@@ -472,7 +473,7 @@
             <h2 id="pet-generate-title"><span class="step-no">02</span>生成桌宠动作图集</h2>
             <button type="button" id="pet-shots-reload" class="ghost small">刷新图片</button>
           </div>
-          <p class="hint">选一张历史结果或一套多拍造型图：同步生成 8×9 动作图集（72 帧 + spritesheet.webp + atlas.json，约 5–10 分钟）并自动抠图质检打包，预估花费 <span id="pet-unit-cost">—</span>（底图 1 次 + 动作行 8 次生图，含 1 次视觉复核；底图/单行失败自动重试 1 次，失败后可在卡片上只重跑缺失动作行）。</p>
+          <p class="hint">选一张历史结果或一套多拍造型图：弹出九项进度弹窗（标准底图 + 8 个动作行，可在弹窗里看到每项状态并单独重试失败项），九项就绪后点击“下一步：生成桌宠”合成 8×9 动作图集（72 帧 + spritesheet.webp + atlas.json）并做视觉复核，预估花费 <span id="pet-unit-cost">—</span>（9 次生图 + 1 次视觉复核；单次失败自动重试 1 次；中途关闭弹窗草稿保留，可从卡片“继续生成”续跑）。</p>
           <div class="pet-sources-toolbar">
             <input type="search" id="pet-sources-search" maxlength="100" placeholder="搜索模特名或标题" autocomplete="off" aria-label="搜索历史结果和一套多拍图片" />
             <span class="muted" id="pet-sources-summary" role="status" aria-live="polite"></span>
@@ -1146,6 +1147,8 @@
   <script src="/layer-plan.js"></script>
   <script src="/pet/pet-cards.js"></script>
   <script src="/pet/atlas-preview.js"></script>
+  <script src="/pet/pet-draft-runner.js"></script>
+  <script src="/pet/pet-atlas-dialog.js"></script>
   <script src="/pet/pet.js"></script>
   <script src="/app.js"></script>
 </body>

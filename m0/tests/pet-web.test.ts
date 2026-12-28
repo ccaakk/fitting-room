@@ -4,19 +4,29 @@ import { join } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
 import { unzipSync } from 'fflate';
-import { createPetSkin, failPetSkin } from '../src/pet/skins.ts';
+import { ATLAS_GENERATED_ACTIONS } from '../src/pet/atlas/layout.ts';
 import {
   call,
   createCompletedOotdSet,
   jpegBytes,
   login,
   ootdDeps,
-  petAtlasGenerator,
+  petAtlasRuntime,
   seedHostedTryonResult,
   seedHostedTryonState,
   startHosted,
   waitFor,
 } from './pet-web-harness.ts';
+
+async function runDraftAll(ctx: Awaited<ReturnType<typeof startHosted>>, cookie: string, skinId: string) {
+  for (const key of ['base', ...ATLAS_GENERATED_ACTIONS]) {
+    const res = await call(ctx.port, 'POST', `/api/pet/skins/${skinId}/items/${key}`, { cookie });
+    assert.equal(res.status, 200, `${key}: ${JSON.stringify(res.json)}`);
+  }
+  const done = await call(ctx.port, 'POST', `/api/pet/skins/${skinId}/finalize`, { cookie });
+  assert.equal(done.status, 200, JSON.stringify(done.json));
+  return done.json.skin;
+}
 
 test('pet tokens and Bearer auth: token only reaches /api/pet/* and is isolated per user', async () => {
   const ctx = await startHosted();
@@ -122,6 +132,16 @@ test('hosted static pet assets are served before auth and traversal-shaped paths
     assert.equal(atlasCss.status, 200);
     assert.equal(atlasCss.headers['content-type'], 'text/css; charset=utf-8');
     assert.match(atlasCss.buffer.toString('utf8'), /pet-atlas-canvas/);
+    const runnerJs = await call(ctx.port, 'GET', '/pet/pet-draft-runner.js');
+    assert.equal(runnerJs.status, 200);
+    assert.match(runnerJs.buffer.toString('utf8'), /FittingRoomPetDraftRunner/);
+    const dialogJs = await call(ctx.port, 'GET', '/pet/pet-atlas-dialog.js');
+    assert.equal(dialogJs.status, 200);
+    assert.match(dialogJs.buffer.toString('utf8'), /FittingRoomPetAtlasDialog/);
+    const dialogCss = await call(ctx.port, 'GET', '/pet/pet-atlas-dialog.css');
+    assert.equal(dialogCss.status, 200);
+    assert.equal(dialogCss.headers['content-type'], 'text/css; charset=utf-8');
+    assert.match(dialogCss.buffer.toString('utf8'), /pet-atlas-dialog/);
 
     // 未登录时穿越形态的路径不能被静态白名单或任何接口放行。
     for (const path of ['/pet/..%2fpet.js', '/pet/%2e%2e%2fstyle.css']) {
@@ -137,8 +157,8 @@ test('hosted static pet assets are served before auth and traversal-shaped paths
 });
 
 test('hosted pet skins: generate from a completed shot, preview, bundle with cookie and Bearer, isolate and delete', async () => {
-  const gen = petAtlasGenerator('ok');
-  const ctx = await startHosted({ ...ootdDeps(), generatePetAtlas: gen.generate });
+  const gen = petAtlasRuntime('ok');
+  const ctx = await startHosted({ ...ootdDeps(), atlasRuntime: gen.runtime });
   try {
     const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
     const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
@@ -185,11 +205,12 @@ test('hosted pet skins: generate from a completed shot, preview, bundle with coo
     const skinId: string = started.json.skin.id;
     assert.match(skinId, /^pet-[a-z0-9]+-[a-z0-9]+$/);
     assert.equal(started.json.skin.displayName, '街拍桌宠');
-    assert.equal(gen.calls.length, 1);
-    assert.equal(gen.calls[0]!.slot, 'shot-1');
-    assert.equal(gen.calls[0]!.workDir, join(ctx.dir, 'users', String(ctx.aliceId), 'pets', skinId, 'work'));
+    assert.equal(started.json.skin.status, 'preparing');
+    assert.equal(started.json.draft.readyCount, 0);
+    assert.equal(gen.executeActions.length, 0, '创建草稿不应调用生图');
 
-    const done = started.json.skin;
+    const done = await runDraftAll(ctx, aliceCookie, skinId);
+    assert.equal(gen.executeActions.length, 9);
     assert.equal(done.status, 'succeeded', JSON.stringify(done));
     assert.equal(done.error, undefined);
     assert.deepEqual(done.idleCycle, ['idle_0', 'idle_1', 'idle_2', 'idle_3', 'idle_4', 'idle_5', 'idle_6', 'idle_7']);
@@ -342,9 +363,9 @@ test('hosted pet skins: missing matte config is rejected before creating a skin;
     if (savedMatte !== undefined) process.env.MATTE_URL = savedMatte;
   }
 
-  // 2) 生成器返回失败：skin 状态落成 failed，错误信息可读，不产生 bundle。
-  const gen = petAtlasGenerator('fail');
-  const ctx2 = await startHosted({ ...ootdDeps(), generatePetAtlas: gen.generate });
+  // 2) 生图返回失败：只记在底图项上，草稿仍可继续重试，不产生 bundle。
+  const gen = petAtlasRuntime('fail');
+  const ctx2 = await startHosted({ ...ootdDeps(), atlasRuntime: gen.runtime });
   try {
     const cookie = await login(ctx2.port, 'alice', 'alice-password-1');
     await seedHostedTryonResult(ctx2, ctx2.aliceId, 'run-alice-pet-fail');
@@ -355,16 +376,18 @@ test('hosted pet skins: missing matte config is rejected before creating a skin;
     });
     assert.equal(started.status, 200, JSON.stringify(started.json));
     const skinId: string = started.json.skin.id;
-    const failed = started.json.skin;
-    assert.equal(failed.status, 'failed');
-    assert.match(failed.error ?? '', /标准底图生成失败|模拟图集失败/);
-    assert.equal(failed.retryable, true);
-    assert.equal(failed.failedActions.length, 8);
-    assert.equal('bundleUrl' in failed, false);
+    const base = await call(ctx2.port, 'POST', `/api/pet/skins/${skinId}/items/base`, { cookie });
+    assert.equal(base.status, 200, JSON.stringify(base.json));
+    assert.equal(base.json.skin.status, 'preparing');
+    assert.equal('bundleUrl' in base.json.skin, false);
+    const baseItem = base.json.draft.items[0];
+    assert.equal(baseItem.status, 'failed');
+    assert.match(baseItem.problems?.[0] ?? '', /标准底图生成失败|模拟图集失败/);
+    assert.equal(base.json.skin.draft.readyCount, 0);
     assert.equal((await call(ctx2.port, 'GET', `/api/pet/skins/${skinId}/bundle`, { cookie })).status, 404);
     const list = (await call(ctx2.port, 'GET', '/api/pet/skins', { cookie })).json.skins;
     assert.equal(list.length, 1);
-    assert.equal(list[0].status, 'failed');
+    assert.equal(list[0].status, 'preparing');
   } finally {
     await ctx2.close();
   }
@@ -577,8 +600,8 @@ test('pet sources: searches model names and shot titles across both source kinds
 });
 
 test('pet skins: generate from a history result and reject unusable run ids', async () => {
-  const gen = petAtlasGenerator('ok');
-  const ctx = await startHosted({ ...ootdDeps(), generatePetAtlas: gen.generate });
+  const gen = petAtlasRuntime('ok');
+  const ctx = await startHosted({ ...ootdDeps(), atlasRuntime: gen.runtime });
   try {
     const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
     const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
@@ -603,17 +626,14 @@ test('pet skins: generate from a history result and reject unusable run ids', as
     });
     assert.equal(started.status, 200, JSON.stringify(started.json));
     const skinId: string = started.json.skin.id;
-    assert.equal(started.json.skin.status, 'succeeded');
-    assert.equal(gen.calls.length, 1);
-    assert.deepEqual(gen.calls[0]!.shot.bytes, sourceBytes);
-    assert.equal(gen.calls[0]!.shot.mime, 'image/jpeg');
-    assert.equal(gen.calls[0]!.sourceRunId, 'run-alice-history');
-    assert.equal(gen.calls[0]!.setId, undefined);
-    assert.equal(gen.calls[0]!.slot, 'history');
-    assert.ok(gen.calls[0]!.slotLabel);
+    assert.equal(started.json.skin.status, 'preparing');
+    assert.equal(started.json.draft.items[0].status, 'pending');
 
-    const done = started.json.skin;
+    const done = await runDraftAll(ctx, aliceCookie, skinId);
     assert.equal(done.status, 'succeeded', JSON.stringify(done));
+    assert.equal(gen.executeActions.length, 9);
+    assert.equal(gen.executeActions[0], 'base');
+    assert.ok(sourceBytes.length > 0);
     assert.equal(done.sourceKind, 'history');
     assert.ok(done.sourceLabel);
     assert.equal('setId' in done, false);
@@ -638,116 +658,6 @@ test('pet skins: generate from a history result and reject unusable run ids', as
       body: { runId: 'run-alice-history' },
     });
     assert.equal(crossUser.status, 404);
-  } finally {
-    await ctx.close();
-  }
-});
-
-test('pet skins: generation is synchronous and delete/retry are blocked while running', async () => {
-  const gen = petAtlasGenerator({ delayMs: 300 });
-  const ctx = await startHosted({ ...ootdDeps(), generatePetAtlas: gen.generate });
-  try {
-    const cookie = await login(ctx.port, 'alice', 'alice-password-1');
-    await seedHostedTryonResult(ctx, ctx.aliceId, 'run-alice-sync');
-    const setId = await createCompletedOotdSet(ctx, cookie, 'run-alice-sync');
-
-    const pending = call(ctx.port, 'POST', '/api/pet/skins', {
-      cookie,
-      body: { setId, slot: 'shot-1', displayName: '同步桌宠' },
-    });
-    const running = await waitFor(async () => {
-      const list = (await call(ctx.port, 'GET', '/api/pet/skins', { cookie })).json.skins as any[];
-      return list.find((item) => item.status === 'running');
-    });
-    assert.match(running.id, /^pet-[a-z0-9]+-[a-z0-9]+$/);
-
-    const remove = await call(ctx.port, 'DELETE', `/api/pet/skins/${running.id}`, { cookie });
-    assert.equal(remove.status, 409);
-    assert.match(remove.json.error, /正在生成/);
-    const retry = await call(ctx.port, 'POST', `/api/pet/skins/${running.id}/retry`, { cookie });
-    assert.equal(retry.status, 409);
-    assert.match(retry.json.error, /正在生成/);
-
-    const created = await pending;
-    assert.equal(created.status, 200, JSON.stringify(created.json));
-    assert.equal(created.json.skin.id, running.id);
-    assert.equal(created.json.skin.status, 'succeeded');
-    assert.equal(gen.calls.length, 1);
-    const workDir = join(ctx.dir, 'users', String(ctx.aliceId), 'pets', running.id, 'work');
-    assert.equal(existsSync(workDir), false, '成品完成后应清理 work 目录');
-
-    assert.equal((await call(ctx.port, 'DELETE', `/api/pet/skins/${running.id}`, { cookie })).status, 200);
-  } finally {
-    await ctx.close();
-  }
-});
-
-test('pet skins: retry only regenerates failed action rows and reuses saved work', async () => {
-  const gen = petAtlasGenerator({ failActions: ['waving'] });
-  const ctx = await startHosted({ ...ootdDeps(), generatePetAtlas: gen.generate });
-  try {
-    const cookie = await login(ctx.port, 'alice', 'alice-password-1');
-    const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
-    await seedHostedTryonResult(ctx, ctx.aliceId, 'run-alice-retry');
-    const setId = await createCompletedOotdSet(ctx, cookie, 'run-alice-retry');
-
-    const first = await call(ctx.port, 'POST', '/api/pet/skins', {
-      cookie,
-      body: { setId, slot: 'shot-1', displayName: '重试桌宠' },
-    });
-    assert.equal(first.status, 200, JSON.stringify(first.json));
-    const failed = first.json.skin;
-    assert.equal(failed.status, 'failed');
-    assert.deepEqual(failed.failedActions, ['waving']);
-    assert.equal(failed.retryable, true);
-    assert.match(failed.error ?? '', /waving/);
-    assert.equal(gen.executeActions.filter((action) => action === 'waving').length, 2);
-    const workDir = join(ctx.dir, 'users', String(ctx.aliceId), 'pets', failed.id, 'work');
-    assert.equal(existsSync(join(workDir, 'base.png')), true);
-    assert.equal(existsSync(join(workDir, 'rows', 'idle', '0.png')), true);
-    assert.equal(existsSync(join(workDir, 'rows', 'waving')), false);
-    const savedProblems = JSON.parse(readFileSync(join(workDir, 'failed.json'), 'utf8'));
-    assert.ok(Array.isArray(savedProblems.waving) && savedProblems.waving.some((item: string) => item.includes('cell 1')));
-
-    gen.setFailActions([]);
-    gen.executeActions.length = 0;
-    const retried = await call(ctx.port, 'POST', `/api/pet/skins/${failed.id}/retry`, { cookie });
-    assert.equal(retried.status, 200, JSON.stringify(retried.json));
-    assert.equal(retried.json.skin.id, failed.id);
-    assert.equal(retried.json.skin.status, 'succeeded', JSON.stringify(retried.json.skin));
-    assert.deepEqual(gen.executeActions, ['waving'], '重试只调用失败行，不重跑底图与已完成行');
-    assert.equal(existsSync(workDir), false);
-    assert.equal(retried.json.skin.failedActions, undefined);
-    assert.equal(retried.json.skin.retryable, undefined);
-    const bundle = await call(ctx.port, 'GET', retried.json.skin.bundleUrl, { cookie });
-    assert.equal(bundle.status, 200);
-
-    const again = await call(ctx.port, 'POST', `/api/pet/skins/${failed.id}/retry`, { cookie });
-    assert.equal(again.status, 409);
-    assert.match(again.json.error, /已经生成成功/);
-
-    const petsDir = join(ctx.dir, 'users', String(ctx.aliceId), 'pets');
-    createPetSkin(petsDir, {
-      id: 'pet-oldfail-a1b2c3',
-      displayName: '旧失败',
-      sourceRunId: 'run-x',
-      setId,
-      slot: 'shot-1',
-      slotLabel: '旧造型',
-    });
-    failPetSkin(petsDir, 'pet-oldfail-a1b2c3', '旧失败');
-    const old = await call(ctx.port, 'POST', '/api/pet/skins/pet-oldfail-a1b2c3/retry', { cookie });
-    assert.equal(old.status, 409);
-    assert.match(old.json.error, /没有可重试/);
-    assert.equal((await call(ctx.port, 'POST', '/api/pet/skins/pet-missing-a1b2c3/retry', { cookie })).status, 404);
-    assert.equal((await call(ctx.port, 'POST', `/api/pet/skins/${failed.id}/retry`, { cookie: bobCookie })).status, 404);
-    assert.equal((await call(ctx.port, 'POST', `/api/pet/skins/${failed.id}/retry`)).status, 401);
-
-    const tokenRes = await call(ctx.port, 'POST', '/api/pet-tokens', { cookie, body: { name: '桌宠' } });
-    const bearerRetry = await call(ctx.port, 'POST', `/api/pet/skins/${failed.id}/retry`, {
-      headers: { Authorization: `Bearer ${tokenRes.json.token}`, 'X-FR-Client': 'web' },
-    });
-    assert.equal(bearerRetry.status, 403);
   } finally {
     await ctx.close();
   }

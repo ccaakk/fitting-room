@@ -14,8 +14,7 @@
     var petStatusLabel = deps.petStatusLabel;
     var players = deps.players;
     var onDelete = deps.onDelete;
-    var onRetry = deps.onRetry;
-    var isRetrying = deps.isRetrying;
+    var onResume = deps.onResume;
     var petIdleStepMs = deps.petIdleStepMs || 360;
     var atlasPreview = root.FittingRoomAtlasPreview && typeof root.FittingRoomAtlasPreview.create === 'function'
       ? root.FittingRoomAtlasPreview.create({ el: el, players: players })
@@ -165,6 +164,12 @@
       if (skin.renderKind === 'atlas' || (skin.render && skin.render.kind === 'atlas')) metaParts.push('类型：动作图集（8×9）');
       else if (skin.renderKind === 'rig') metaParts.push('类型：2.5D 骨骼（旧）');
       if (skin.slotLabel) metaParts.push('来源：' + skin.slotLabel);
+      if (skin.status === 'preparing') {
+        var draftInfo = skin.draft || {};
+        var readyCount = Number(draftInfo.readyCount) || 0;
+        var totalCount = Number(draftInfo.totalCount) || 9;
+        metaParts.push('草稿进度：已完成 ' + readyCount + ' / ' + totalCount + ' 项');
+      }
       if (skin.status === 'succeeded') {
         var rows = petSkinRows(skin);
         if (rows.length) {
@@ -178,17 +183,25 @@
       metaParts.push('更新：' + formatDateTime(skin.updatedAt || skin.createdAt));
       card.append(el('p', 'pet-skin-meta', metaParts.join(' · ')));
 
+      if (skin.status === 'preparing') {
+        card.append(el('p', 'muted', '草稿已保存，关闭弹窗或刷新页面后可继续生成；已完成的项不会重跑。'));
+        var resume = el('button', 'ghost small', '继续生成');
+        resume.type = 'button';
+        resume.addEventListener('click', function () { if (typeof onResume === 'function') onResume(skin); });
+        var resumeRow = el('div', 'pet-skin-actions');
+        resumeRow.append(resume);
+        card.append(resumeRow);
+        return card;
+      }
       if (skin.status === 'failed') {
         if (Array.isArray(skin.failedActions) && skin.failedActions.length) {
           card.append(el('p', 'muted', '缺失动作：' + skin.failedActions.map(petActionLabel).join('、')));
         }
         card.append(el('p', 'error', '生成失败：' + (skin.error || '未知错误')));
         if (skin.retryable) {
-          var retrying = typeof isRetrying === 'function' && isRetrying(skin.id);
-          var retry = el('button', 'ghost small', retrying ? '重试中…' : '重试失败动作');
+          var retry = el('button', 'ghost small', '重试失败动作');
           retry.type = 'button';
-          retry.disabled = retrying;
-          retry.addEventListener('click', function () { if (typeof onRetry === 'function') onRetry(skin); });
+          retry.addEventListener('click', function () { if (typeof onResume === 'function') onResume(skin); });
           var retryRow = el('div', 'pet-skin-actions');
           retryRow.append(retry);
           card.append(retryRow);

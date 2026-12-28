@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import sharp from 'sharp';
 import { assessAtlasCell } from './chroma.ts';
 import { ATLAS_GENERATED_ACTIONS, PET_ATLAS_FRAMES } from './layout.ts';
 
@@ -10,6 +11,61 @@ import { ATLAS_GENERATED_ACTIONS, PET_ATLAS_FRAMES } from './layout.ts';
 const BASE_FILE = 'base.png';
 const ROWS_DIR = 'rows';
 const FAILED_FILE = 'failed.json';
+const PREVIEWS_DIR = 'previews';
+const PREVIEW_HEIGHT = 256;
+
+function previewKeyValid(key: string): boolean {
+  return key === 'base' || ATLAS_GENERATED_ACTIONS.includes(key);
+}
+
+function previewPath(workDir: string, key: string): string {
+  return join(workDir, PREVIEWS_DIR, `${key}.png`);
+}
+
+/** 缩略图来源：底图原图或动作行首帧；不存在返回 undefined。 */
+export function atlasPreviewSourcePath(workDir: string, key: string): string | undefined {
+  if (!previewKeyValid(key)) return undefined;
+  const source = key === 'base' ? join(workDir, BASE_FILE) : framePath(workDir, key, 0);
+  try {
+    return existsSync(source) && statSync(source).isFile() ? source : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 缩略图 URL 的版本参数：取产物源文件的 mtime，重试覆盖后自动变化。 */
+export function atlasPreviewVersion(workDir: string, key: string): number | undefined {
+  const source = atlasPreviewSourcePath(workDir, key);
+  if (!source) return undefined;
+  try {
+    return Math.round(statSync(source).mtimeMs);
+  } catch {
+    return undefined;
+  }
+}
+
+/** 按需把底图/动作行首帧缩成小图缓存到 work/previews；key 必须在白名单内。 */
+export async function ensureAtlasPreview(workDir: string, key: string): Promise<string | undefined> {
+  const source = atlasPreviewSourcePath(workDir, key);
+  if (!source) return undefined;
+  const target = previewPath(workDir, key);
+  try {
+    if (existsSync(target) && statSync(target).mtimeMs >= statSync(source).mtimeMs && statSync(target).size > 0) {
+      return target;
+    }
+    const bytes = await sharp(source).resize({ height: PREVIEW_HEIGHT, withoutEnlargement: true }).png().toBuffer();
+    mkdirSync(join(workDir, PREVIEWS_DIR), { recursive: true });
+    writeFileSync(target, bytes);
+    return target;
+  } catch {
+    return undefined;
+  }
+}
+
+export function removeAtlasPreview(workDir: string, key: string): void {
+  if (!previewKeyValid(key)) return;
+  rmSync(previewPath(workDir, key), { force: true });
+}
 
 function rowDir(workDir: string, action: string): string {
   return join(workDir, ROWS_DIR, action);
@@ -109,6 +165,7 @@ export async function loadAtlasRow(workDir: string, action: string): Promise<Buf
 export function removeAtlasRow(workDir: string, action: string): void {
   if (!ATLAS_GENERATED_ACTIONS.includes(action)) return;
   rmSync(rowDir(workDir, action), { recursive: true, force: true });
+  removeAtlasPreview(workDir, action);
 }
 
 export interface AtlasWorkState {

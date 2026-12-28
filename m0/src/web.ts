@@ -278,7 +278,7 @@ import {
   type OotdShotInput,
   type OotdShotOutcome,
 } from './ootd.ts';
-import type { PetAtlasInput, PetAtlasOutcome } from './pet/atlas/run.ts';
+import type { PetAtlasRuntime } from './pet/atlas/runtime.ts';
 import { PetHttpError } from './pet/http-error.ts';
 import {
   routePetBearer,
@@ -368,6 +368,7 @@ const WEB_STATIC_FILES: Readonly<Record<string, string>> = {
   '/app.js': 'app.js', '/layer-plan.js': 'layer-plan.js', '/style.css': 'style.css',
   '/pet/pet.js': 'pet/pet.js', '/pet/pet.css': 'pet/pet.css', '/pet/pet-cards.js': 'pet/pet-cards.js',
   '/pet/atlas-preview.js': 'pet/atlas-preview.js', '/pet/atlas-preview.css': 'pet/atlas-preview.css',
+  '/pet/pet-draft-runner.js': 'pet/pet-draft-runner.js', '/pet/pet-atlas-dialog.js': 'pet/pet-atlas-dialog.js', '/pet/pet-atlas-dialog.css': 'pet/pet-atlas-dialog.css',
 };
 export const UPLOADS_DIR = join(RUNS_DIR, 'uploads');
 /** 本地模式的搭配集目录；托管模式按用户在 DATA_DIR/users/<id>/sets 下。 */
@@ -1573,8 +1574,8 @@ interface ServerDeps {
   generateOotdShot?: (input: OotdShotInput) => Promise<OotdShotOutcome>;
   /** 测试时注入假精灵动图生成函数，默认走真实中转调用。 */
   generateOotdShotSprite?: (input: OotdShotSpriteInput) => Promise<OotdShotSpriteOutcome>;
-  /** 测试时注入假桌宠图集生成函数，默认走真实中转 + 内部抠图服务。 */
-  generatePetAtlas?: (input: PetAtlasInput) => Promise<PetAtlasOutcome>;
+  /** 测试时注入桌宠图集运行时替身；缺省走真实 relay、内部抠图与视觉模型。 */
+  atlasRuntime?: PetAtlasRuntime;
   /** 测试时注入假 OOTD 拍摄方案生成函数，默认走真实视觉模型调用。 */
   generateOotdPlan?: (input: OotdPlanInput) => Promise<OotdPlanOutcome>;
   /** 测试时注入假候选识别函数，默认走真实视觉模型调用。 */
@@ -6486,7 +6487,7 @@ function petServicePort(deps: ServerDeps): PetServicePort {
     shotTitle: (set, shot) => ootdShotLabel(set, shot).title,
     resolvePersonIdentity: (personId) => resolvePersonIdentityReference(deps, personId),
     resolveOotdIdentity: (set) => resolveOotdIdentityReference(deps, set),
-    ...(deps.generatePetAtlas ? { generatePetAtlas: deps.generatePetAtlas } : {}),
+    ...(deps.atlasRuntime ? { atlasRuntime: deps.atlasRuntime } : {}),
   };
 }
 

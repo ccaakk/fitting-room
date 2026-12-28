@@ -5,17 +5,20 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { strFromU8, unzipSync } from 'fflate';
 import {
+  accumulatePetSkinCost,
   completePetSkin,
   createPetSkin,
   deletePetSkin,
   failPetSkin,
   getPetSkin,
   listPetSkins,
+  markPetSkinPreparing,
   markPetSkinRunning,
   normalizePetSkinDisplayName,
   petSkinBundlePath,
   petSkinMediaPath,
 } from '../src/pet/skins.ts';
+import { petSkinPayload } from '../src/pet/presenter.ts';
 import { isPetSkinId, newPetSkinId } from '../src/pet/ids.ts';
 import type { PetActionSkinManifest } from '../src/pet/manifest.ts';
 
@@ -95,8 +98,8 @@ test('pet skin store: create, stale recovery, complete with zip bundle, media lo
       slotLabel: '街拍',
       sourceRunId: 'run-source',
     });
-    assert.equal(created.status, 'running');
-    assert.equal(getPetSkin(petsDir, id)?.status, 'running');
+    assert.equal(created.status, 'preparing');
+    assert.equal(getPetSkin(petsDir, id)?.status, 'preparing');
     assert.equal(getPetSkin(petsDir, 'pet-missing-000000'), undefined);
     assert.equal(getPetSkin(petsDir, '../x'), undefined);
 
@@ -105,7 +108,7 @@ test('pet skin store: create, stale recovery, complete with zip bundle, media lo
     const stale = list.find((item) => item.id === staleId);
     assert.equal(stale?.status, 'failed', '上次进程残留的 running 首次访问应标成 failed');
     assert.match(stale?.error ?? '', /中断/);
-    assert.equal(list.find((item) => item.id === id)?.status, 'running');
+    assert.equal(list.find((item) => item.id === id)?.status, 'preparing');
 
     const manifest = sampleManifest();
     const files = new Map<string, Buffer>([
@@ -162,6 +165,7 @@ test('pet skin store: create, stale recovery, complete with zip bundle, media lo
     createPetSkin(petsDir, {
       id: missingId,
       displayName: '缺文件',
+      status: 'running',
       setId: 'lookset-abc123',
       slot: 'shot-1',
       slotLabel: '街拍',
@@ -327,6 +331,7 @@ test('pet skin store: failed retry metadata persists, clears on retry/complete, 
 
     const id = 'pet-retry-a1b2c3';
     createPetSkin(petsDir, { id, displayName: '重试皮肤', sourceRunId: 'run-source' });
+    markPetSkinRunning(petsDir, id);
     const failed = failPetSkin(petsDir, id, 'waving 失败', { failedActions: ['waving'], retryable: true });
     assert.equal(failed?.status, 'failed');
     assert.deepEqual(failed?.failedActions, ['waving']);
@@ -356,6 +361,44 @@ test('pet skin store: failed retry metadata persists, clears on retry/complete, 
     const finalRecord = JSON.parse(readFileSync(join(petsDir, id, 'skin.json'), 'utf8'));
     assert.equal('failedActions' in finalRecord, false);
     assert.equal('retryable' in finalRecord, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pet skin store: preparing 恢复清掉旧错误，累计成本四舍五入，presenter 输出 draft 摘要', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fitting-pet-skins-draft-'));
+  const petsDir = join(dir, 'pets');
+  try {
+    const id = 'pet-draft-a1b2c3';
+    const created = createPetSkin(petsDir, {
+      id,
+      displayName: '草稿皮肤',
+      sourceRunId: 'run-source',
+      estimatedCostCny: 2.72,
+    });
+    assert.equal(created.status, 'preparing');
+    assert.equal(created.estimatedCostCny, 2.72);
+    assert.deepEqual(petSkinPayload(created, { readyCount: 3, totalCount: 9, allReady: false }).draft, {
+      readyCount: 3,
+      totalCount: 9,
+      allReady: false,
+    });
+    assert.equal('frameUrls' in petSkinPayload(created), false);
+
+    markPetSkinRunning(petsDir, id);
+    failPetSkin(petsDir, id, '视觉复核未通过', { retryable: true });
+    const prepared = markPetSkinPreparing(petsDir, id);
+    assert.equal(prepared?.status, 'preparing');
+    assert.equal(prepared?.error, undefined);
+    assert.equal(prepared?.retryable, undefined);
+    assert.equal(prepared?.failedActions, undefined);
+    assert.equal(prepared?.finishedAt, undefined);
+
+    accumulatePetSkinCost(petsDir, id, 0.03);
+    accumulatePetSkinCost(petsDir, id, 0.015);
+    accumulatePetSkinCost(petsDir, id, undefined);
+    assert.equal(getPetSkin(petsDir, id)?.actualCostCny, 0.045);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

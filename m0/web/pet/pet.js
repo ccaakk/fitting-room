@@ -51,7 +51,6 @@
       sourcesLoading: false,
       sourcesSeq: 0,
       atlasPlan: undefined,
-      retryingIds: new Set(),
     };
 
     const petPlayers = new Set();
@@ -69,8 +68,19 @@
       players: petPlayers,
       petIdleStepMs: PET_IDLE_STEP_MS,
       onDelete: (skin) => void deletePetSkin(skin),
-      onRetry: (skin) => void retryPetSkin(skin),
-      isRetrying: (id) => petState.retryingIds.has(id),
+      onResume: (skin) => resumePetSkin(skin),
+    });
+    const petAtlasDialog = root.FittingRoomPetAtlasDialog.create({
+      el,
+      apiFetch,
+      onUpdate: (data) => applyPetData(data),
+      onFinished: (skin) => {
+        const statusEl = $('pet-generate-status');
+        if (statusEl) statusEl.textContent = `桌宠「${skin.displayName || skin.id}」已生成完成，可在下方预览或下载。`;
+        setFormError('pet-error', '');
+        void loadPetSkins({ silent: true });
+      },
+      onClosed: () => { if (active) void loadPetSkins({ silent: true }); },
     });
 
     /** 停表、停动画：切走「桌宠」视图时调用，避免隐藏页签里持续跑定时器。 */
@@ -96,6 +106,7 @@
     }
 
     function petStatusLabel(status) {
+      if (status === 'preparing') return '待继续';
       if (status === 'running') return '生成中…';
       if (status === 'failed') return '生成失败';
       if (status === 'succeeded') return '已完成';
@@ -120,7 +131,7 @@
       const button = $('pet-generate');
       if (!button) return;
       button.disabled = petState.generating || !petState.selectedShot;
-      button.textContent = petState.generating ? '生成中…' : '生成图集';
+      button.textContent = petState.generating ? '创建中…' : '生成图集';
       const costEl = $('pet-unit-cost');
       if (costEl) {
         const plan = petState.atlasPlan;
@@ -377,6 +388,18 @@
       renderPetSkins();
     }
 
+    function applyPetData(data) {
+      if (data.budget) {
+        state.budget = data.budget;
+        renderHeader();
+      }
+      if (data.atlasPlan) {
+        petState.atlasPlan = data.atlasPlan;
+        syncPetGenerateButton();
+      }
+      if (data.skin) upsertPetSkin(data.skin);
+    }
+
     async function loadPetSkins(options = {}) {
       try {
         const response = await apiFetch('/api/pet/skins');
@@ -403,6 +426,12 @@
       }
     }
 
+    function resumePetSkin(skin) {
+      if (!skin || !skin.id) return;
+      setFormError('pet-error', '');
+      void petAtlasDialog.open(skin);
+    }
+
     async function generatePetSkin() {
       const selected = petState.selectedShot;
       if (!selected || petState.generating) return;
@@ -410,7 +439,7 @@
       setFormError('pet-error', '');
       syncPetGenerateButton();
       const statusEl = $('pet-generate-status');
-      statusEl.textContent = '正在同步生成 8×9 动作图集（1 张底图 + 8 个动作行 + 逐行质检，约 5–10 分钟，请勿关闭页面）…';
+      statusEl.textContent = '正在创建生成草稿…';
       try {
         const body = selected.kind === 'history'
           ? { runId: selected.runId, displayName: $('pet-display-name').value.trim() }
@@ -422,72 +451,15 @@
         });
         const data = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-        if (data.budget) {
-          state.budget = data.budget;
-          renderHeader();
-        }
+        applyPetData(data);
         $('pet-display-name').value = '';
-        if (data.atlasPlan) petState.atlasPlan = data.atlasPlan;
-        if (data.skin) upsertPetSkin(data.skin);
-        if (data.skin && data.skin.status === 'failed') {
-          statusEl.textContent = `生成失败：${data.skin.error || data.error || '未知错误'}`
-            + (data.skin.retryable ? '，可点击卡片上的「重试失败动作」只重跑缺失动作行。' : '');
-        } else if (data.skin && data.skin.status === 'succeeded') {
-          statusEl.textContent = '图集生成完成，已出现在下面的皮肤列表。';
-        } else {
-          statusEl.textContent = '已提交：正在生成 8×9 动作图集，完成后会出现在下面的皮肤列表。';
-          schedulePetPoll();
-        }
+        statusEl.textContent = '草稿已创建：在弹窗中逐项生成，关闭弹窗进度会保留。';
+        if (data.skin) void petAtlasDialog.open(data.skin);
       } catch (error) {
-        if (error instanceof TypeError) {
-          statusEl.textContent = '请求中断，生成可能仍在后台继续，正在刷新最新进度…';
-          await loadPetSkins({ silent: true });
-        } else {
-          statusEl.textContent = '';
-          setFormError('pet-error', `生成失败：${petErrorMessage(error)}`);
-        }
+        statusEl.textContent = '';
+        setFormError('pet-error', `创建草稿失败：${petErrorMessage(error)}`);
       } finally {
         petState.generating = false;
-        syncPetGenerateButton();
-      }
-    }
-
-    async function retryPetSkin(skin) {
-      if (!skin || petState.retryingIds.has(skin.id)) return;
-      petState.retryingIds.add(skin.id);
-      setFormError('pet-error', '');
-      const statusEl = $('pet-generate-status');
-      statusEl.textContent = `正在重试「${skin.displayName || skin.id}」缺失的动作行，请勿关闭页面…`;
-      renderPetSkins();
-      try {
-        const response = await apiFetch(`/api/pet/skins/${encodeURIComponent(skin.id)}/retry`, {
-          method: 'POST',
-        });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-        if (data.budget) {
-          state.budget = data.budget;
-          renderHeader();
-        }
-        if (data.atlasPlan) petState.atlasPlan = data.atlasPlan;
-        if (data.skin) upsertPetSkin(data.skin);
-        if (data.skin && data.skin.status === 'failed') {
-          statusEl.textContent = `重试失败：${data.skin.error || data.error || '未知错误'}`
-            + (data.skin.retryable ? '，可再次重试或重新生成。' : '');
-        } else {
-          statusEl.textContent = '重试完成，已补跑缺失动作行。';
-        }
-      } catch (error) {
-        if (error instanceof TypeError) {
-          statusEl.textContent = '重试请求中断，生成可能仍在后台继续，正在刷新最新进度…';
-          await loadPetSkins({ silent: true });
-        } else {
-          statusEl.textContent = '';
-          setFormError('pet-error', `重试失败：${petErrorMessage(error)}`);
-        }
-      } finally {
-        petState.retryingIds.delete(skin.id);
-        renderPetSkins();
         syncPetGenerateButton();
       }
     }
@@ -538,6 +510,7 @@
     /** 离开「桌宠」视图：停止轮询、搜索防抖和预览播放器。 */
     function leavePetView() {
       active = false;
+      petAtlasDialog.close();
       stopPetViewWork();
     }
 

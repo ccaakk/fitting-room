@@ -40,6 +40,7 @@ export interface PetAtlasPlanInfo extends PetAtlasPlan {
 export interface PetAtlasPlanOverrides {
   baseCalls?: number;
   rowCalls?: number;
+  visionCalls?: number;
 }
 
 export function buildPetAtlasPlan(relay: RelayConfig, overrides: PetAtlasPlanOverrides = {}): PetAtlasPlan {
@@ -49,7 +50,7 @@ export function buildPetAtlasPlan(relay: RelayConfig, overrides: PetAtlasPlanOve
   const maxBaseCalls = baseCalls * (1 + maxBaseRetries);
   const imageCalls = baseCalls + rowCalls;
   const maxImageCalls = maxBaseCalls + rowCalls * (1 + PET_ATLAS_MAX_ROW_RETRIES);
-  const visionCalls = PET_ATLAS_VISION_CALLS;
+  const visionCalls = overrides.visionCalls ?? PET_ATLAS_VISION_CALLS;
   const estimatedCostCny = Math.round(
     (imageCalls * relayEstimateCostCny(relay) + visionCalls * visionEstimateCostCny(relay)) * 10000,
   ) / 10000;

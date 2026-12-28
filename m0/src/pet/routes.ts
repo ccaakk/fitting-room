@@ -8,24 +8,28 @@ import type { OotdIdentityReference } from '../ootd.ts';
 import type { ListRunsOptions, RunRecorder } from '../run-store.ts';
 import type { StoredRunRecord } from '../types.ts';
 import { petAtlasPlanInfo } from './atlas/plan.ts';
-import { assertPetAtlasReady, type PetAtlasInput, type PetAtlasOutcome } from './atlas/run.ts';
-import { hasAtlasWork } from './atlas/work.ts';
-import { petSkinWorkDir, runAtlasForSkin } from './generate.ts';
-import { PetHttpError } from './http-error.ts';
-import { isPetSkinId, newPetSkinId } from './ids.ts';
-import { petSkinPayload } from './presenter.ts';
+import type { PetAtlasRuntime } from './atlas/runtime.ts';
 import {
-  createPetSkin,
+  createPetDraft,
+  finalizePetDraft,
+  generatePetDraftItem,
+  getPetDraft,
+  hasActiveAtlasDraft,
+  openPetDraft,
+  petSkinPayloadWithDraft,
+  sendPetDraftPreview,
+} from './draft-routes.ts';
+import { PetHttpError } from './http-error.ts';
+import { isPetSkinId } from './ids.ts';
+import {
   deletePetSkin,
   getPetSkin,
   listPetSkins,
-  markPetSkinRunning,
-  normalizePetSkinDisplayName,
   petSkinBundlePath,
   petSkinMediaPath,
 } from './skins.ts';
 import { parsePetSourcesQuery, petSourcesPage } from './sources.ts';
-import { petSourcesPortOf, resolvePetSkinSource } from './start-source.ts';
+import { petSourcesPortOf } from './start-source.ts';
 import { createPetToken, listPetTokens, revokePetToken } from './tokens.ts';
 
 /** 桌宠路由的传输端口：由 web.ts 绑定真实的请求/响应 helper。 */
@@ -56,8 +60,8 @@ export interface PetServicePort {
   shotTitle: (set: OotdSet, shot: OotdSet['shots'][number]) => string;
   resolvePersonIdentity: (personId: string | undefined) => Promise<OotdIdentityReference | undefined>;
   resolveOotdIdentity: (set: OotdSet) => Promise<OotdIdentityReference | undefined>;
-  /** 测试时注入假生成函数；缺省走真实 runPetAtlas。 */
-  generatePetAtlas?: (input: PetAtlasInput) => Promise<PetAtlasOutcome>;
+  /** 测试时注入的图集运行时替身；缺省走真实 relay、内部抠图与视觉模型。 */
+  atlasRuntime?: PetAtlasRuntime;
 }
 
 export interface PetTokenPort {
@@ -69,6 +73,22 @@ export interface PetTokenPort {
 /** 桌宠皮肤的本地默认目录（托管模式用 DATA_DIR/users/<id>/pets）。 */
 function petSkinsDirOf(port: Pick<PetServicePort, 'petsDir'>): string {
   return port.petsDir ?? join(RUNS_DIR, 'pets');
+}
+
+function decodeSkinId(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new PetHttpError('桌宠皮肤不存在', 404);
+  }
+}
+
+function decodeItemKey(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new PetHttpError('没有这个资源', 404);
+  }
 }
 
 /** 托管网页端的个人令牌管理：仅在登录 Cookie 分支调用，依赖数据库。 */
@@ -111,85 +131,14 @@ export async function routePetTokens(ctx: PetHttpContext, port: PetTokenPort): P
   ctx.sendJson(405, { error: '不支持的请求方法' });
 }
 
-/** 从一张历史结果或已完成的多拍造型图同步生成桌宠图集（典型 9 次生图 + 1 次视觉复核）。 */
-async function createPetSkinFromSource(
-  ctx: PetHttpContext,
-  port: PetServicePort,
-  petsDir: string,
-): Promise<void> {
-  const body = await ctx.readJsonObject();
-  if (body.render === 'rig') {
-    throw new PetHttpError('2.5D 骨骼生成已停用，请使用动作图集', 400);
-  }
-  if (body.render !== undefined && body.render !== 'atlas') {
-    throw new PetHttpError('不支持的渲染类型', 400);
-  }
-  const source = await resolvePetSkinSource(port, body);
-  const { sourceKind, sourceRunId, sourceLabel, setIdForRecord, slot } = source;
-  const needsMatte = !port.generatePetAtlas;
-  assertPetAtlasReady(port.config, { matte: needsMatte });
-  port.assertQuota(1);
-  const id = newPetSkinId();
-  const displayName = normalizePetSkinDisplayName(body.displayName, `${sourceLabel} 桌宠`);
-  createPetSkin(petsDir, {
-    id,
-    displayName,
-    sourceRunId,
-    sourceKind,
-    sourceLabel,
-    ...(setIdForRecord ? { setId: setIdForRecord, slot, slotLabel: sourceLabel } : {}),
-  });
-  const finalRecord = await runAtlasForSkin({ port, petsDir, id, displayName, source });
-  ctx.sendJson(200, {
-    skin: petSkinPayload(finalRecord),
-    budget: port.budget(),
-    atlasPlan: petAtlasPlanInfo(port.config.relay),
-    ...(finalRecord.status === 'failed' && finalRecord.error ? { error: finalRecord.error } : {}),
-  });
-}
-
-/** 重试失败皮肤的缺失动作行：复用 work 里的底图与已完成行，只补跑缺失部分。 */
-async function retryPetSkinFromSavedWork(
-  ctx: PetHttpContext,
-  port: PetServicePort,
-  petsDir: string,
-  id: string,
-): Promise<void> {
-  const record = getPetSkin(petsDir, id);
-  if (!record) throw new PetHttpError('桌宠皮肤不存在', 404);
-  if (record.status === 'running') {
-    throw new PetHttpError('这个桌宠皮肤正在生成，等它完成后再重试', 409);
-  }
-  if (record.status === 'succeeded') {
-    throw new PetHttpError('这个桌宠皮肤已经生成成功', 409);
-  }
-  if (record.retryable !== true || !hasAtlasWork(petSkinWorkDir(petsDir, id))) {
-    throw new PetHttpError('没有可重试的生成进度，请重新生成', 409);
-  }
-  const sourceBody: Record<string, unknown> = (record.sourceKind ?? 'lookset-shot') === 'history'
-    ? { runId: record.sourceRunId }
-    : { setId: record.setId, slot: record.slot };
-  const source = await resolvePetSkinSource(port, sourceBody);
-  assertPetAtlasReady(port.config, { matte: !port.generatePetAtlas });
-  port.assertQuota(1);
-  if (!markPetSkinRunning(petsDir, id)) throw new PetHttpError('桌宠皮肤不存在', 404);
-  const finalRecord = await runAtlasForSkin({
-    port,
-    petsDir,
-    id,
-    displayName: record.displayName,
-    source,
-  });
-  ctx.sendJson(200, {
-    skin: petSkinPayload(finalRecord),
-    budget: port.budget(),
-    atlasPlan: petAtlasPlanInfo(port.config.relay),
-    ...(finalRecord.status === 'failed' && finalRecord.error ? { error: finalRecord.error } : {}),
-  });
+function mutationForbidden(ctx: PetHttpContext, options: { allowMutations: boolean }): boolean {
+  if (options.allowMutations) return false;
+  ctx.sendJson(403, { error: '桌宠令牌只能查看和下载皮肤，不能生成桌宠' });
+  return true;
 }
 
 /**
- * 桌宠皮肤接口：Cookie 网页端可用全部方法；Bearer 令牌端只允许查询和下载。
+ * 桌宠皮肤接口：Cookie 网页端可用全部方法；Bearer 令牌端只允许查询、预览和下载。
  */
 export async function routePetSkins(
   ctx: PetHttpContext,
@@ -199,55 +148,85 @@ export async function routePetSkins(
   const method = ctx.method;
   const path = ctx.path;
   const petsDir = petSkinsDirOf(port);
+  const readMethod = method === 'GET' || method === 'HEAD';
 
   if (path === '/api/pet/skins') {
-    if (method === 'GET' || method === 'HEAD') {
+    if (readMethod) {
       ctx.sendJson(200, {
-        skins: listPetSkins(petsDir).map(petSkinPayload),
+        skins: listPetSkins(petsDir).map((record) => petSkinPayloadWithDraft(petsDir, record)),
         budget: port.budget(),
         atlasPlan: petAtlasPlanInfo(port.config.relay),
       });
       return;
     }
-    if (method === 'POST' && options.allowMutations) {
-      await createPetSkinFromSource(ctx, port, petsDir);
+    if (method === 'POST') {
+      if (mutationForbidden(ctx, options)) return;
+      await createPetDraft(ctx, port, petsDir);
       return;
     }
-    ctx.sendJson(method === 'POST' ? 403 : 405, { error: '不支持的请求方法' });
+    ctx.sendJson(405, { error: '不支持的请求方法' });
     return;
   }
 
   const bundleMatch = /^\/api\/pet\/skins\/([^/]+)\/bundle$/.exec(path);
-  if (bundleMatch && (method === 'GET' || method === 'HEAD')) {
-    let id: string;
-    try {
-      id = decodeURIComponent(bundleMatch[1]!);
-    } catch {
-      throw new PetHttpError('桌宠皮肤不存在', 404);
-    }
+  if (bundleMatch && readMethod) {
+    const id = decodeSkinId(bundleMatch[1]!);
     const bundlePath = petSkinBundlePath(petsDir, id);
     if (!bundlePath) throw new PetHttpError('桌宠皮肤还没生成好或不存在', 404);
     ctx.sendZip(bundlePath, `fitting-${id}.zip`);
     return;
   }
 
-  const retryMatch = /^\/api\/pet\/skins\/([^/]+)\/retry$/.exec(path);
-  if (retryMatch) {
+  const draftMatch = /^\/api\/pet\/skins\/([^/]+)\/draft$/.exec(path);
+  if (draftMatch) {
+    const id = decodeSkinId(draftMatch[1]!);
+    if (readMethod) {
+      await getPetDraft(ctx, port, petsDir, id);
+      return;
+    }
+    if (method === 'POST') {
+      if (mutationForbidden(ctx, options)) return;
+      await openPetDraft(ctx, port, petsDir, id);
+      return;
+    }
+    ctx.sendJson(405, { error: '不支持的请求方法' });
+    return;
+  }
+
+  const previewMatch = /^\/api\/pet\/skins\/([^/]+)\/items\/([^/]+)\/preview$/.exec(path);
+  if (previewMatch) {
+    if (!readMethod) {
+      ctx.sendJson(405, { error: '不支持的请求方法' });
+      return;
+    }
+    const id = decodeSkinId(previewMatch[1]!);
+    const key = decodeItemKey(previewMatch[2]!);
+    await sendPetDraftPreview(ctx, port, petsDir, id, key);
+    return;
+  }
+
+  const itemGenerateMatch = /^\/api\/pet\/skins\/([^/]+)\/items\/([^/]+)$/.exec(path);
+  if (itemGenerateMatch) {
     if (method !== 'POST') {
       ctx.sendJson(405, { error: '不支持的请求方法' });
       return;
     }
-    if (!options.allowMutations) {
-      ctx.sendJson(403, { error: '桌宠令牌只能查看和下载皮肤，不能重试生成' });
+    if (mutationForbidden(ctx, options)) return;
+    const id = decodeSkinId(itemGenerateMatch[1]!);
+    const key = decodeItemKey(itemGenerateMatch[2]!);
+    await generatePetDraftItem(ctx, port, petsDir, id, key);
+    return;
+  }
+
+  const finalizeMatch = /^\/api\/pet\/skins\/([^/]+)\/finalize$/.exec(path);
+  if (finalizeMatch) {
+    if (method !== 'POST') {
+      ctx.sendJson(405, { error: '不支持的请求方法' });
       return;
     }
-    let id: string;
-    try {
-      id = decodeURIComponent(retryMatch[1]!);
-    } catch {
-      throw new PetHttpError('桌宠皮肤不存在', 404);
-    }
-    await retryPetSkinFromSavedWork(ctx, port, petsDir, id);
+    if (mutationForbidden(ctx, options)) return;
+    const id = decodeSkinId(finalizeMatch[1]!);
+    await finalizePetDraft(ctx, port, petsDir, id);
     return;
   }
 
@@ -256,28 +235,27 @@ export async function routePetSkins(
     ctx.sendJson(404, { error: '没有这个接口' });
     return;
   }
-  let id: string;
-  try {
-    id = decodeURIComponent(itemMatch[1]!);
-  } catch {
-    throw new PetHttpError('桌宠皮肤不存在', 404);
-  }
-  if (method === 'GET' || method === 'HEAD') {
+  const id = decodeSkinId(itemMatch[1]!);
+  if (readMethod) {
     const record = getPetSkin(petsDir, id);
     if (!record) throw new PetHttpError('桌宠皮肤不存在', 404);
-    ctx.sendJson(200, { skin: petSkinPayload(record), budget: port.budget(), atlasPlan: petAtlasPlanInfo(port.config.relay) });
+    ctx.sendJson(200, {
+      skin: petSkinPayloadWithDraft(petsDir, record),
+      budget: port.budget(),
+      atlasPlan: petAtlasPlanInfo(port.config.relay),
+    });
     return;
   }
   if (method === 'DELETE' && options.allowMutations) {
     if (!isPetSkinId(id)) throw new PetHttpError('桌宠皮肤不存在', 404);
     const record = getPetSkin(petsDir, id);
     if (!record) throw new PetHttpError('桌宠皮肤不存在', 404);
-    if (record.status === 'running') {
+    if (record.status === 'running' || hasActiveAtlasDraft(petsDir, id)) {
       throw new PetHttpError('这个桌宠皮肤正在生成，等它完成后再删', 409);
     }
     if (!deletePetSkin(petsDir, id)) throw new PetHttpError('桌宠皮肤不存在', 404);
     ctx.sendJson(200, {
-      skins: listPetSkins(petsDir).map(petSkinPayload),
+      skins: listPetSkins(petsDir).map((entry) => petSkinPayloadWithDraft(petsDir, entry)),
       budget: port.budget(),
       atlasPlan: petAtlasPlanInfo(port.config.relay),
     });
@@ -286,7 +264,7 @@ export async function routePetSkins(
   ctx.sendJson(method === 'DELETE' ? 403 : 405, { error: '不支持的请求方法' });
 }
 
-/** 桌宠个人令牌专用路由：只开放 /api/pet/skins*（列表、详情、bundle 下载；写入类方法一律 403）。 */
+/** 桌宠个人令牌专用路由：只开放 /api/pet/skins*（列表、详情、预览、bundle 下载；写入类方法一律 403）。 */
 export async function routePetBearer(ctx: PetHttpContext, port: PetServicePort): Promise<void> {
   if (ctx.path === '/api/pet/skins' || ctx.path.startsWith('/api/pet/skins/')) {
     await routePetSkins(ctx, port, { allowMutations: false });
