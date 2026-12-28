@@ -1,5 +1,5 @@
 import type { AppConfig } from '../config.ts';
-import { relayEstimateCostCny, relayVersionParam, type RelayConfig } from '../config.ts';
+import { relayEstimateCostCny, relayVersionParam, requireRelayBaseUrl, type RelayConfig } from '../config.ts';
 import {
   describeGarmentAttributesEn,
   describeGarmentShapeInstructionsEn,
@@ -1790,6 +1790,7 @@ export async function runGeminiGenerate(
   body: Record<string, unknown>,
   model: string,
 ): Promise<ProviderRunResult> {
+  const baseUrl = requireRelayBaseUrl(config.relay);
   if (!config.relay.apiKey) throw new Error('缺少 RELAY_API_KEY（未设置时会回退到 SAMPLE_API_KEY）');
 
   const startedAt = Date.now();
@@ -1803,7 +1804,7 @@ export async function runGeminiGenerate(
   const submitStartedAt = Date.now();
   try {
     response = await requestJson(
-      buildGeminiUrl(config.relay.baseUrl, model),
+      buildGeminiUrl(baseUrl, model),
       { method: 'POST', headers, body: JSON.stringify(body) },
       Math.max(60_000, config.pollTimeoutMs),
     );
@@ -1863,6 +1864,7 @@ export async function runRelayRequest(
   body: Record<string, unknown>,
   model: string = config.relay.model,
 ): Promise<ProviderRunResult> {
+  requireRelayBaseUrl(config.relay);
   if (config.relay.protocol === 'gemini') return runGeminiGenerate(config, body, model);
   if (config.relay.protocol === 'openai-images') return runOpenAiImages(config, body, model);
   if (config.relay.protocol === 'openai-images-sync') return runOpenAiImagesSync(config, body, model);
@@ -1877,6 +1879,7 @@ export async function runRelayMedia(
   config: AppConfig,
   body: Record<string, unknown>,
 ): Promise<ProviderRunResult> {
+  const baseUrl = requireRelayBaseUrl(config.relay);
   if (!config.relay.apiKey) throw new Error('缺少 RELAY_API_KEY（未设置时会回退到 SAMPLE_API_KEY）');
 
   const startedAt = Date.now();
@@ -1890,7 +1893,7 @@ export async function runRelayMedia(
   const submitStartedAt = Date.now();
   try {
     submit = await requestJson(
-      `${config.relay.baseUrl}/v1/media/generate`,
+      `${baseUrl}/v1/media/generate`,
       { method: 'POST', headers, body: JSON.stringify(body) },
       90_000,
     );
@@ -1937,7 +1940,7 @@ export async function runRelayMedia(
     let poll: Awaited<ReturnType<typeof requestJson>>;
     try {
       poll = await requestJson(
-        `${config.relay.baseUrl}/v1/media/status?task_id=${encodeURIComponent(taskId)}`,
+        `${baseUrl}/v1/media/status?task_id=${encodeURIComponent(taskId)}`,
         { method: 'GET', headers: { Authorization: `Bearer ${config.relay.apiKey}` } },
         30_000,
       );

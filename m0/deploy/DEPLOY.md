@@ -40,6 +40,7 @@ chmod 600 deploy/fitting.env
 
 - `APP_ORIGIN=https://你的域名`（https，不带路径；必须和浏览器访问的地址完全一致，否则非 GET 请求会返回 403）
 - `RELAY_API_KEY=新的中转 Key`（**换新 Key**，不要用开发机上曾经明文落盘的旧 Key）
+- `RELAY_BASE_URL`（或部署级默认 `RELAY_DEFAULT_BASE_URL`）至少填写一个；也可以在管理员登录后的「模型设置」里保存中转地址（优先级最高）。三者都没有时服务仍可启动，但所有 AI 调用会在发起前被拒绝并提示“未配置中转地址”。
 - 其余 `RELAY_*` 按需保留或修改
 
 `deploy/Caddyfile.compose` 的站点地址要和 `APP_ORIGIN` 一致：仓库里当前是未备案过渡用的 IP + HTTPS 配置（见下）；用域名时把站点地址、`default_sni` 换成你的域名并删掉 `tls` 块：
@@ -71,7 +72,7 @@ docker compose up -d
 docker compose ps
 ```
 
-- `app` 和 `matte` 状态应在约 30 秒内变成 `healthy`（镜像自带健康检查，分别打 `/healthz`）。`matte` 是内部抠图服务：构建镜像时会装 `rembg[cpu]` 并把 `u2net_human_seg` 模型下载进镜像 / `matte-models` 卷（首次构建较慢，约多几分钟），运行期不再联网；只在 compose 内部网络暴露 `8790`，不发布到宿主机。构建默认用清华 PyPI 镜像（`--build-arg PIP_INDEX_URL=https://pypi.org/simple` 可改回官方源），模型下载先试 GitHub 发布地址、失败自动回退 `hf-mirror.com` 并校验官方 MD5。
+- `app` 状态应在约 30 秒内变成 `healthy`（镜像自带健康检查，打 `/healthz`）。
 - `caddy` 会立即开始申请 HTTPS 证书（仓库默认是未备案 IP 的 IP 证书；用域名配置时申请域名证书）。
 - 看日志确认启动信息（不打印 Key 明文）：
 
@@ -125,32 +126,6 @@ curl -s -o /dev/null -w '%{http_code}\n' --max-time 3 http://服务器公网IP:8
 2. 右上角「用户管理」建一个普通账号，记下生成的临时密码；换个浏览器（或无痕窗口）用它登录并改密。
 3. 用管理员账号点右上角「模型设置」，填写中转地址和 API Key，从下拉选择管理员全局默认模型并选择「接口协议」（tt-image 选「中转媒体接口」，`banana-3` 等 banana 系列选「Gemini generateContent 接口」，SSSAiCode 等网关的 gpt-image 系列选「OpenAI Images 异步接口」，必安等标准同步网关选「OpenAI Images 同步接口」；可在弹窗里维护“AI 模型列表（全站可选）”，每条模型带自己的协议，默认 `tt-image-2.5`（媒体）、`tt-image-3`（媒体）、`banana-3`（Gemini），可点协议标签循环切换、增删或恢复默认；不上网页改的话继续用 `deploy/fitting.env` 的 `RELAY_*` 作为默认），保存后所有账号共享生效；普通账号看不到「模型设置」，但页面顶部会出现「AI 模型」下拉框，可按账号选择自己使用的模型（换浏览器/重新登录仍记住，选「跟随管理员默认」可清除；管理员移除该模型后会自动回退全局默认）。分别用 admin 与普通账号导入一个模特 / 衣柜条目，选内置模特试衣，确认结果图正常显示；普通账号切换模型后刷新页面确认选择保留；管理员还可在「生图记录」里按用户名/任务 ID/模型/错误搜索所有用户的试衣与姿势记录，并预览、下载结果图。
 4. 浏览器开发者工具里看 `fr_session` Cookie 带 `Secure`、`HttpOnly`。
-
-### 桌宠皮肤与内部抠图服务（可选）
-
-网页新增「桌宠」Tab：从该用户全部可用的历史结果（试衣结果图）和已完成的一套多拍造型图中选一张 → 生成 8×5 多动作动作表（40 格：待机 4 帧 + 挥手/跳跃/向左跑/向右跑/忙碌/等待/张望/沮丧，1 次生图请求，整表在服务器本地由 `matte` 服务抠图，不产生额外外部请求）→ 打包成 momoyu 皮肤（`DATA_DIR/users/<uid>/pets/<skinId>/` + `bundle.zip`）。验证：
-
-```bash
-# matte 只在内部网络：宿主机直连应失败（预期）
-curl -s -o /dev/null -w '%{http_code}\n' --max-time 3 http://服务器公网IP:8790/healthz
-# → 000；容器内健康检查正常：docker compose ps 里 matte 为 healthy
-docker compose logs matte | tail -5
-# → [matte] model ready / listening on 0.0.0.0:8790
-
-# 没带个人令牌访问桌宠接口应被拒绝（401）
-curl -s -o /dev/null -w '%{http_code}\n' https://你的域名/api/pet/skins
-# → 401
-```
-
-浏览器登录后在「桌宠」Tab：
-
-1. 「接入信息」里生成个人令牌（明文只显示一次，站内只保存 SHA-256 哈希；撤销后立即 401）。
-2. 「生成动作表」选一张历史结果或一套多拍造型图 → 生成：约 2–3 分钟（生图 + 40 格逐格抠图 + 打包）；完成后列表出现皮肤，并按行预览 40 帧动画。
-3. 「下载 zip」可拿到 `bundle.zip`；桌宠端（momoyu 设置 →「试衣间桌宠（可选）」）填服务器地址 + 个人令牌 →「测试连接」→「刷新皮肤列表」→「下载并换装」。
-4. 确认账本只增加 1 次生图费用；刷新列表 / 下载皮肤 / 桌宠离线播放动画不产生 AI 或生图请求。
-5. 若生成报「抠图服务未配置」或 502：检查 `docker-compose.yml` 里 `app` 的 `MATTE_URL: http://matte:8790`、`matte` 是否 healthy（`docker compose logs matte`）；`MATTE_URL` 由 compose 固定写入，不需要在 `fitting.env` 里重复。`matte` 请求串行执行，多个生成任务同时进行时会排队，不会抢内存。
-
-`pet_tokens` 表由迁移 `012_pet_tokens.sql` 自动创建（升级时随 `docker compose up -d` 执行，无需手动步骤）；令牌无法恢复，遗失只能撤销重建。
 
 ## 6. 备份与恢复
 
@@ -211,8 +186,7 @@ docker compose up -d --force-recreate caddy   # 或 docker compose restart caddy
 
 - `deploy/fitting.env` 权限 600，且没被提交到仓库（`.gitignore` 已忽略）。
 - 上线前已换新 `RELAY_API_KEY`；服务器上没有从开发机拷来的 `.env` / `settings.local.json` 旧 Key。若管理员在网页保存过中转 Key，它会明文存在于 `DATA_DIR/fr.sqlite`（`app_settings` 表）及其备份里，按与环境文件同等的敏感级别保管。
-- `docker-compose.yml` 里 `app` 只有 `expose: 8787`，没有 `ports`；8787 只有容器网络内的 caddy 能访问。`matte` 同样只 `expose: 8790`，不发布到宿主机；它不做鉴权，绝不能直接暴露公网。
-- 桌宠个人令牌只以 SHA-256 存在于 `pet_tokens` 表，明文只在创建时显示一次；`/api/pet/*` 只认 `Authorization: Bearer`，令牌不能访问其他接口（来源列表 `GET /api/pet/sources` 仅允许网页 Cookie 会话，令牌访问返回 404）；桌宠客户端只通过 HTTPS 访问并拒绝跨源跳转。
+- `docker-compose.yml` 里 `app` 只有 `expose: 8787`，没有 `ports`；8787 只有容器网络内的 caddy 能访问。
 - `APP_ORIGIN` 与 `deploy/Caddyfile.compose` 的站点地址一致；`TRUST_PROXY=1`、`COOKIE_SECURE=1` 保持开启（未备案 IP + HTTPS 过渡期也是 1）。
 - 定时备份已配置，并且实际恢复演练过一次。
 - 镜像里不含 `.env`、`settings.local.json`、本机数据（`.dockerignore` 已排除）。

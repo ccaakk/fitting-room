@@ -1,4 +1,5 @@
 import type { AppConfig } from '../config.ts';
+import { requireRelayBaseUrl } from '../config.ts';
 import { asRecord, describeError, errorSnippet, HttpError, redactUrlsDeep, requestJson, sleep, type JsonResponse } from '../http.ts';
 import type { ProviderRunResult } from '../types.ts';
 
@@ -170,7 +171,7 @@ function buildSubmit(
   input: OpenAiImagesInput,
   mode: 'async' | 'sync' = 'async',
 ): { url: string; init: RequestInit } {
-  const baseUrl = config.relay.baseUrl.replace(/\/+$/, '');
+  const baseUrl = requireRelayBaseUrl(config.relay).replace(/\/+$/, '');
   const apiKey = config.relay.apiKey ?? '';
   const sync = mode === 'sync';
   // 同步网关（必安）支持任意具体宽高和 4K：按分辨率+画幅换算宽高并附 image_resolution；
@@ -464,6 +465,7 @@ export async function runOpenAiImages(
   body: Record<string, unknown>,
   model: string = config.relay.model,
 ): Promise<ProviderRunResult> {
+  const baseUrl = requireRelayBaseUrl(config.relay).replace(/\/+$/, '');
   if (!config.relay.apiKey) throw new Error('缺少 RELAY_API_KEY（未设置时会回退到 SAMPLE_API_KEY）');
 
   const startedAt = Date.now();
@@ -520,7 +522,7 @@ export async function runOpenAiImages(
 
   const deadline = startedAt + config.pollTimeoutMs;
   const interval = Math.max(5000, config.pollIntervalMs);
-  const pollUrl = `${config.relay.baseUrl.replace(/\/+$/, '')}/v1/images/tasks/${encodeURIComponent(taskId)}`;
+  const pollUrl = `${baseUrl}/v1/images/tasks/${encodeURIComponent(taskId)}`;
   const pollHeaders = { Authorization: `Bearer ${config.relay.apiKey}`, Accept: 'application/json' };
   let rawFinal: unknown = rawSubmit;
   let lastStatus: OpenAiImagesTaskStatus | undefined;
@@ -608,6 +610,7 @@ export async function runOpenAiImagesSync(
   body: Record<string, unknown>,
   model: string = config.relay.model,
 ): Promise<ProviderRunResult> {
+  requireRelayBaseUrl(config.relay);
   if (!config.relay.apiKey) throw new Error('缺少 RELAY_API_KEY（未设置时会回退到 SAMPLE_API_KEY）');
 
   const startedAt = Date.now();

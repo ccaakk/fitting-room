@@ -1,4 +1,10 @@
-import { resolveVisionApiKey, visionProtocolOf, type AppConfig, type RelayConfig } from '../config.ts';
+import {
+  requireVisionBaseUrl,
+  resolveVisionApiKey,
+  visionProtocolOf,
+  type AppConfig,
+  type RelayConfig,
+} from '../config.ts';
 import { asRecord, describeError, errorSnippet, requestJson } from '../http.ts';
 import type { ProviderRunResult } from '../types.ts';
 
@@ -8,7 +14,7 @@ export function buildChatCompletionsUrl(baseUrl: string): string {
 
 /** 视觉请求优先用单独的 visionBaseUrl；未设置时沿用当前图像中转地址。 */
 export function resolveVisionBaseUrl(relay: Pick<RelayConfig, 'baseUrl' | 'visionBaseUrl'>): string {
-  return relay.visionBaseUrl || relay.baseUrl;
+  return requireVisionBaseUrl(relay);
 }
 
 export interface VisionChatBodyInput {

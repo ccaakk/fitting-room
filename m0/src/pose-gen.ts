@@ -1,6 +1,14 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { ROOT, relayEstimateCostCny, relayVersionParam, type AppConfig, type RelayConfig } from './config.ts';
+import {
+  hasRelayBaseUrl,
+  RELAY_BASE_URL_MISSING_MESSAGE,
+  ROOT,
+  relayEstimateCostCny,
+  relayVersionParam,
+  type AppConfig,
+  type RelayConfig,
+} from './config.ts';
 import { describeError, redactUrlsDeep, redactUrlsInText } from './http.ts';
 import { downloadImageBytes } from './image-download.ts';
 import { normalizeResultImage } from './image-prep.ts';
@@ -221,6 +229,9 @@ export function buildPoseStyleRequest(
 
 /** 调用前检查凭证；缺 Key 时抛 RunBlockedError（400）。 */
 export function assertPoseReady(config: AppConfig): void {
+  if (!hasRelayBaseUrl(config.relay)) {
+    throw new RunBlockedError(RELAY_BASE_URL_MISSING_MESSAGE);
+  }
   if (!config.relay.apiKey) {
     throw new RunBlockedError('生成姿势需要 RELAY_API_KEY 或 SAMPLE_API_KEY');
   }

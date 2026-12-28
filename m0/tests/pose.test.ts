@@ -159,8 +159,12 @@ test('preserve keywords are appended to both pose modes and omitted when empty',
   }
 });
 
-test('pose readiness check only requires a relay key', () => {
+test('pose readiness check requires both a relay key and a configured base URL', () => {
   assert.doesNotThrow(() => assertPoseReady(makeConfig()));
+  assert.throws(
+    () => assertPoseReady(makeConfig({ relay: { ...makeConfig().relay, baseUrl: '' } })),
+    (error: unknown) => error instanceof RunBlockedError && error.status === 400 && /未配置中转地址/.test(error.message),
+  );
   assert.throws(
     () => assertPoseReady(makeConfig({ relay: { ...makeConfig().relay, apiKey: undefined } })),
     (error: unknown) => error instanceof RunBlockedError && error.status === 400 && /RELAY_API_KEY/.test(error.message),

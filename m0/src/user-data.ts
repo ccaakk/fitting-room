@@ -28,7 +28,6 @@ export interface UserPaths {
   runsDir: string;
   uploadsDir: string;
   setsDir: string;
-  petsDir: string;
 }
 
 export function userPaths(dataDir: string, userId: number): UserPaths {
@@ -40,7 +39,6 @@ export function userPaths(dataDir: string, userId: number): UserPaths {
     runsDir: join(root, 'runs'),
     uploadsDir: join(root, 'runs', 'uploads'),
     setsDir: join(root, 'sets'),
-    petsDir: join(root, 'pets'),
   };
 }
 

@@ -1,6 +1,13 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { relayEstimateCostCny, relayVersionParam, type AppConfig, type RelayConfig } from './config.ts';
+import {
+  hasRelayBaseUrl,
+  RELAY_BASE_URL_MISSING_MESSAGE,
+  relayEstimateCostCny,
+  relayVersionParam,
+  type AppConfig,
+  type RelayConfig,
+} from './config.ts';
 import { describeError, redactUrlsDeep, redactUrlsInText } from './http.ts';
 import { normalizeUploadImage } from './image-prep.ts';
 import { appendLedger, ensureRunsDir, RUNS_DIR } from './ledger.ts';
@@ -366,6 +373,9 @@ export function buildGarmentRequest(
 
 /** 调用前检查凭证；缺 Key 时抛 RunBlockedError（400）。 */
 export function assertGarmentReady(config: AppConfig): void {
+  if (!hasRelayBaseUrl(config.relay)) {
+    throw new RunBlockedError(RELAY_BASE_URL_MISSING_MESSAGE);
+  }
   if (!config.relay.apiKey) {
     throw new RunBlockedError('生成单品图需要 RELAY_API_KEY 或 SAMPLE_API_KEY');
   }

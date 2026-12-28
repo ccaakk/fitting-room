@@ -59,6 +59,7 @@ export interface VisionModelOption {
 
 export interface RelayConfig {
   apiKey?: string;
+  /** 中转根地址；空串表示未配置，调用前会被明确阻断，不会回退到任何内置地址。 */
   baseUrl: string;
   model: string;
   version: RelayVersion;
@@ -141,19 +142,48 @@ function numberEnv(name: string, fallback: number, options?: { positive?: boolea
   return value;
 }
 
-/** Relay root URL: explicit value, else the origin of SAMPLE_API_BASE_URL, else lk888. */
-export function resolveRelayBaseUrl(explicit: string | undefined, sampleApiBaseUrl: string | undefined): string {
-  if (explicit) {
-    return stripRelayApiSuffix(explicit);
-  }
-  if (sampleApiBaseUrl) {
-    try {
-      return new URL(sampleApiBaseUrl).origin;
-    } catch {
-      // Fall through to the default below.
-    }
-  }
-  return 'https://api.lk888.ai';
+/** 未配置中转地址时的统一阻断提示。 */
+export const RELAY_BASE_URL_MISSING_MESSAGE =
+  '未配置中转地址：请在“模型设置”中填写中转地址，或设置 RELAY_BASE_URL / RELAY_DEFAULT_BASE_URL';
+
+/** 未配置视觉地址且没有可用中转地址时的统一阻断提示。 */
+export const VISION_BASE_URL_MISSING_MESSAGE =
+  '未配置视觉模型地址或中转地址：请在“模型设置”中填写，或设置 RELAY_BASE_URL / RELAY_DEFAULT_BASE_URL';
+
+/** 中转地址是否已配置；空串表示未配置。 */
+export function hasRelayBaseUrl(relay: Pick<RelayConfig, 'baseUrl'>): boolean {
+  return Boolean(relay.baseUrl?.trim());
+}
+
+/** 视觉请求地址是否可用：独立视觉地址优先，否则要求中转地址已配置。 */
+export function hasVisionBaseUrl(relay: Pick<RelayConfig, 'baseUrl' | 'visionBaseUrl'>): boolean {
+  return Boolean(relay.visionBaseUrl?.trim() || relay.baseUrl?.trim());
+}
+
+/** 返回中转根地址；未配置时直接抛错，禁止带着空地址发请求。 */
+export function requireRelayBaseUrl(relay: Pick<RelayConfig, 'baseUrl'>): string {
+  const baseUrl = relay.baseUrl?.trim() ?? '';
+  if (!baseUrl) throw new Error(RELAY_BASE_URL_MISSING_MESSAGE);
+  return baseUrl;
+}
+
+/** 视觉请求根地址：专用地址优先；独立地址与中转地址都没有时抛错。 */
+export function requireVisionBaseUrl(relay: Pick<RelayConfig, 'baseUrl' | 'visionBaseUrl'>): string {
+  const dedicated = relay.visionBaseUrl?.trim();
+  if (dedicated) return dedicated;
+  const baseUrl = relay.baseUrl?.trim();
+  if (baseUrl) return baseUrl;
+  throw new Error(VISION_BASE_URL_MISSING_MESSAGE);
+}
+
+/**
+ * 解析部署级中转根地址，优先级：显式 RELAY_BASE_URL > RELAY_DEFAULT_BASE_URL。
+ * 两者都没有时返回空串（未配置），由调用前的配置检查明确阻断；不再回退到任何内置厂商地址，
+ * 也不再从 SAMPLE_API_BASE_URL 隐式推导。
+ */
+export function resolveRelayBaseUrl(explicit: string | undefined, defaultBaseUrl?: string): string {
+  const chosen = explicit?.trim() || defaultBaseUrl?.trim();
+  return chosen ? stripRelayApiSuffix(chosen) : '';
 }
 
 /** 去掉误粘进根地址的 /v1、/v1beta 及其后的接口路径（如 /v1/media/generate、/v1beta/models/...）。 */
@@ -255,7 +285,7 @@ export function loadConfig(): AppConfig {
 
   const sampleApiBaseUrl = optionalEnv('SAMPLE_API_BASE_URL');
   const sampleApiKey = optionalEnv('SAMPLE_API_KEY');
-  const relayBaseUrl = resolveRelayBaseUrl(optionalEnv('RELAY_BASE_URL'), sampleApiBaseUrl);
+  const relayBaseUrl = resolveRelayBaseUrl(optionalEnv('RELAY_BASE_URL'), optionalEnv('RELAY_DEFAULT_BASE_URL'));
   const relayModel = optionalEnv('RELAY_TRYON_MODEL') ?? 'tt-image-2.5';
   const relayVersion = resolveRelayVersion(optionalEnv('RELAY_VERSION'), relayModel);
   const relayProtocol = resolveRelayProtocol(optionalEnv('RELAY_PROTOCOL'));
@@ -326,6 +356,7 @@ export function credentialPresence(config: AppConfig): Record<string, boolean | 
     SAMPLE_UNIT_COST_CNY:
       config.sampleUnitCostCny === undefined ? false : `¥${config.sampleUnitCostCny.toFixed(2)}/张`,
     RELAY_API_KEY: Boolean(config.relay.apiKey),
+    RELAY_BASE_URL: Boolean(config.relay.baseUrl),
     RELAY_TRYON_MODEL: `${config.relay.model} · ${config.relay.protocol} · ${config.relay.version} · ¥${relayEstimateCostCny(config.relay).toFixed(2)}/次`,
     DASHSCOPE_API_KEY: Boolean(config.dashscopeApiKey),
     AIDGE_API_KEY: Boolean(config.aidgeApiKey),

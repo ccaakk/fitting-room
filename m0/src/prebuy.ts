@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { resolveVisionApiKey, visionEstimateCostCny, type AppConfig } from './config.ts';
+import { hasVisionBaseUrl, resolveVisionApiKey, visionEstimateCostCny, type AppConfig } from './config.ts';
 import { extractJsonRecord, wantsJsonModeRetry } from './chat-json.ts';
 import { asRecord, describeError, redactUrlsDeep, redactUrlsInText } from './http.ts';
 import { appendLedger, ensureRunsDir, RUNS_DIR } from './ledger.ts';
@@ -100,8 +100,8 @@ export async function runCandidateRecognition(
 ): Promise<CandidateRecognitionOutcome> {
   const { config } = input;
   const visionModel = config.relay.visionModel?.trim();
-  if (!visionModel || !resolveVisionApiKey(config.relay)) {
-    return { candidates: [], skipped: true, error: '视觉模型未配置，请手动填写品类和颜色' };
+  if (!visionModel || !resolveVisionApiKey(config.relay) || !hasVisionBaseUrl(config.relay)) {
+    return { candidates: [], skipped: true, error: '视觉模型未配置或地址未配置，请手动填写品类和颜色' };
   }
 
   try {
@@ -661,10 +661,10 @@ export async function generatePrebuyProposals(
   const fallbackProposals = assertFallbackFeasible(candidate, catalog, { genderFiltered });
 
   const visionModel = config.relay.visionModel?.trim();
-  if (!visionModel || !resolveVisionApiKey(config.relay)) {
+  if (!visionModel || !resolveVisionApiKey(config.relay) || !hasVisionBaseUrl(config.relay)) {
     return {
       proposals: renumberProposals(fallbackProposals),
-      warning: '视觉模型未配置，已使用基础搭配建议',
+      warning: '视觉模型未配置或地址未配置，已使用基础搭配建议',
     };
   }
 

@@ -86,7 +86,8 @@ function commandDoctor(config: AppConfig, assets: AssetMap, cases: TestCase[]): 
   const relayCases = plans.filter((plan) => plan.testCase.provider === 'relay').length;
   if (relayCases > 0) {
     const keyState = config.relay.apiKey ? '已配置' : '未配置';
-    console.log(`中转试衣：${relayCases} 个用例，模型 ${config.relay.model}（${config.relay.version}），Key ${keyState}，本地图片直接内联，不需要 OSS 或百炼 Key`);
+    const baseState = config.relay.baseUrl ? '已配置' : '未配置';
+    console.log(`中转试衣：${relayCases} 个用例，模型 ${config.relay.model}（${config.relay.version}），地址 ${baseState}，Key ${keyState}，本地图片直接内联，不需要 OSS 或百炼 Key`);
   }
   if (bailianLocalCases > 0) {
     if (config.dashscopeApiKey) {

@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { extractJsonRecord, wantsJsonModeRetry } from './chat-json.ts';
-import { resolveVisionApiKey, visionEstimateCostCny, type AppConfig } from './config.ts';
+import { hasVisionBaseUrl, resolveVisionApiKey, visionEstimateCostCny, type AppConfig } from './config.ts';
 import { asRecord, describeError, redactUrlsDeep, redactUrlsInText } from './http.ts';
 import { appendLedger, ensureRunsDir, RUNS_DIR } from './ledger.ts';
 import {
@@ -163,8 +163,8 @@ export interface OotdPlanOutcome {
 export async function generateOotdPlan(input: OotdPlanInput): Promise<OotdPlanOutcome> {
   const { config } = input;
   const visionModel = config.relay.visionModel?.trim();
-  if (!visionModel || !resolveVisionApiKey(config.relay)) {
-    return { proposals: [], error: '未配置视觉模型，无法分析穿搭生成拍摄方案' };
+  if (!visionModel || !resolveVisionApiKey(config.relay) || !hasVisionBaseUrl(config.relay)) {
+    return { proposals: [], error: '未配置视觉模型或地址，无法分析穿搭生成拍摄方案' };
   }
 
   const estimatedCostCny = visionEstimateCostCny(config.relay);

@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import { createServer, type IncomingHttpHeaders } from 'node:http';
 import test from 'node:test';
-import { relayVersionParam, resolveRelayBaseUrl, resolveRelayVersion } from '../src/config.ts';
+import {
+  loadConfig,
+  relayVersionParam,
+  requireRelayBaseUrl,
+  resolveRelayBaseUrl,
+  resolveRelayVersion,
+} from '../src/config.ts';
 import {
   actualRelayCost,
   bodyLockLine,
@@ -982,10 +988,13 @@ test('actual relay cost comes from usage and refunds reduce it', async () => {
   assert.equal(actualRelayCost(undefined), undefined);
 });
 
-test('relay base URL and version defaults resolve sensibly', () => {
-  assert.equal(resolveRelayBaseUrl(undefined, 'https://api.lk888.ai/v1/images/generations'), 'https://api.lk888.ai');
+test('relay base URL has no built-in default and follows explicit > deployment default > missing', () => {
+  assert.equal(resolveRelayBaseUrl(undefined, undefined), '');
+  assert.equal(resolveRelayBaseUrl('   ', ''), '');
+  assert.equal(resolveRelayBaseUrl(undefined, 'https://default.example/v1/'), 'https://default.example');
+  assert.equal(resolveRelayBaseUrl('https://relay.example.com/v1/', 'https://default.example'), 'https://relay.example.com');
   assert.equal(resolveRelayBaseUrl('https://relay.example.com/', undefined), 'https://relay.example.com');
-  assert.equal(resolveRelayBaseUrl(undefined, undefined), 'https://api.lk888.ai');
+  assert.throws(() => requireRelayBaseUrl({ baseUrl: '   ' }), /未配置中转地址/);
   assert.equal(resolveRelayVersion(undefined, 'tt-image-2.5'), 'flare');
   assert.equal(resolveRelayVersion(undefined, 'banana-2'), 'sunburst');
   assert.equal(resolveRelayVersion('sunburst', 'tt-image-2.5'), 'sunburst');
@@ -994,6 +1003,32 @@ test('relay base URL and version defaults resolve sensibly', () => {
   assert.equal(resolveRelayVersion('flare', 'minimax-h3-image'), 'standard');
   assert.equal(resolveRelayVersion('sunburst', 'minimax-h3-image'), 'standard');
   assert.throws(() => resolveRelayVersion('fast', 'tt-image-2.5'), /RELAY_VERSION/);
+});
+
+test('loadConfig wires RELAY_DEFAULT_BASE_URL below RELAY_BASE_URL and allows no address', () => {
+  const saved = {
+    RELAY_BASE_URL: process.env.RELAY_BASE_URL,
+    RELAY_DEFAULT_BASE_URL: process.env.RELAY_DEFAULT_BASE_URL,
+  };
+  try {
+    delete process.env.RELAY_BASE_URL;
+    delete process.env.RELAY_DEFAULT_BASE_URL;
+    assert.equal(loadConfig().relay.baseUrl, '');
+    process.env.RELAY_DEFAULT_BASE_URL = 'https://default.example/v1/';
+    assert.equal(loadConfig().relay.baseUrl, 'https://default.example');
+    process.env.RELAY_BASE_URL = 'https://explicit.example/v1/';
+    assert.equal(loadConfig().relay.baseUrl, 'https://explicit.example');
+  } finally {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+});
+
+test('relay requests fail before contacting any server when base URL is missing', async () => {
+  const missing = { relay: { ...RELAY, baseUrl: '' } } as AppConfig;
+  await assert.rejects(() => runRelayRequest(missing, {}, 'tt-image-2.5'), /未配置中转地址/);
 });
 
 test('relay version parameter follows the model family', () => {

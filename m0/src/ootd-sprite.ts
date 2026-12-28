@@ -2,7 +2,14 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join, relative } from 'node:path';
 import sharp, { type OutputInfo as SharpOutputInfo } from 'sharp';
-import { ROOT, relayEstimateCostCny, type AppConfig, type RelayConfig } from './config.ts';
+import {
+  hasRelayBaseUrl,
+  RELAY_BASE_URL_MISSING_MESSAGE,
+  ROOT,
+  relayEstimateCostCny,
+  type AppConfig,
+  type RelayConfig,
+} from './config.ts';
 import { describeError, redactUrlsDeep, redactUrlsInText } from './http.ts';
 import { appendLedger, ensureRunsDir, RUNS_DIR } from './ledger.ts';
 import type { OotdIdentityReference, OotdSource } from './ootd.ts';
@@ -169,6 +176,9 @@ export function ootdSpriteInputKey(shotBytes: Buffer, identity?: OotdIdentityRef
 }
 
 export function assertOotdSpriteReady(config: AppConfig): void {
+  if (!hasRelayBaseUrl(config.relay)) {
+    throw new RunBlockedError(RELAY_BASE_URL_MISSING_MESSAGE);
+  }
   if (!config.relay.apiKey) {
     throw new RunBlockedError('生成灵动图需要 RELAY_API_KEY 或 SAMPLE_API_KEY');
   }

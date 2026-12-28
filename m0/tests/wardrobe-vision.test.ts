@@ -977,6 +977,13 @@ test('assertVisionReady accepts a dedicated vision API key without a relay key',
   assert.doesNotThrow(() =>
     assertVisionReady({ ...base, relay: { ...base.relay, apiKey: '', visionApiKey: 'vision-only-key' } }),
   );
+  assert.doesNotThrow(() =>
+    assertVisionReady({ ...base, relay: { ...base.relay, baseUrl: '', visionBaseUrl: 'https://vision.example' } }),
+  );
+  assert.throws(
+    () => assertVisionReady({ ...base, relay: { ...base.relay, baseUrl: '', visionBaseUrl: '' } }),
+    /未配置视觉模型地址或中转地址/,
+  );
   assert.throws(
     () => assertVisionReady({ ...base, relay: { ...base.relay, apiKey: '', visionApiKey: '' } }),
     /视觉模型 API Key 或中转 API Key|RELAY_API_KEY/,

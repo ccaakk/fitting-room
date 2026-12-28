@@ -1,5 +1,6 @@
 import type { AppConfig, RelayConfig } from './config.ts';
 import {
+  hasVisionBaseUrl,
   relayEstimateCostCny,
   relayVersionParam,
   resolveVisionApiKey,
@@ -306,7 +307,7 @@ export async function checkGeneratedShape(input: CheckGeneratedShapeInput): Prom
   if (targets.length === 0) return unverifiable('no-shape-targets');
   if (config.relay.shapeCheck === false) return unverifiable('shape-check-disabled');
   const model = config.relay.visionModel?.trim();
-  if (!model) return unverifiable('vision-not-configured');
+  if (!model || !hasVisionBaseUrl(config.relay)) return unverifiable('vision-not-configured');
 
   const body = buildVisionChatBody({
     model,
@@ -345,7 +346,7 @@ export async function checkGeneratedShapes(input: CheckGeneratedShapesInput): Pr
   if (checks.length === 0) return unverifiable('no-shape-targets');
   if (config.relay.shapeCheck === false) return unverifiable('shape-check-disabled');
   const model = config.relay.visionModel?.trim();
-  if (!model) return unverifiable('vision-not-configured');
+  if (!model || !hasVisionBaseUrl(config.relay)) return unverifiable('vision-not-configured');
 
   const entries = checks.map((item, index) => ({
     key: `G${index + 1}`,
@@ -507,7 +508,7 @@ const SKIP_REASONS = new Set(['vision-not-configured', 'shape-check-disabled', '
  */
 export function estimateShapeReviewCostCny(testCase: Pick<TestCase, 'garmentImages'>, config: AppConfig): number {
   if (config.relay.shapeCheck === false) return 0;
-  if (!config.relay.visionModel?.trim() || !resolveVisionApiKey(config.relay)) return 0;
+  if (!config.relay.visionModel?.trim() || !resolveVisionApiKey(config.relay) || !hasVisionBaseUrl(config.relay)) return 0;
   const hasTargets = testCase.garmentImages.some(
     (garment) =>
       hasRelayBlueprint(garment) &&

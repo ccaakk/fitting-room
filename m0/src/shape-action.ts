@@ -29,7 +29,7 @@ import type {
   StoredRunRecord,
   TestCase,
 } from './types.ts';
-import { relayEstimateCostCny, resolveVisionApiKey, visionEstimateCostCny } from './config.ts';
+import { hasVisionBaseUrl, relayEstimateCostCny, resolveVisionApiKey, visionEstimateCostCny } from './config.ts';
 
 export class ShapeActionError extends Error {
   readonly status: number;
@@ -46,7 +46,8 @@ export function shapeRepairAvailable(config: AppConfig): boolean {
   return Boolean(
     config.relay.shapeCheck &&
     config.relay.visionModel?.trim() &&
-    resolveVisionApiKey(config.relay),
+    resolveVisionApiKey(config.relay) &&
+    hasVisionBaseUrl(config.relay),
   );
 }
 

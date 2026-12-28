@@ -1,7 +1,13 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import sharp from 'sharp';
-import { resolveVisionApiKey, visionEstimateCostCny, type AppConfig } from './config.ts';
+import {
+  hasVisionBaseUrl,
+  resolveVisionApiKey,
+  VISION_BASE_URL_MISSING_MESSAGE,
+  visionEstimateCostCny,
+  type AppConfig,
+} from './config.ts';
 import {
   GARMENT_BOOT_SHAFT_VALUES,
   GARMENT_CUFF_LANDMARK_VALUES,
@@ -872,6 +878,9 @@ export function assertVisionReady(config: AppConfig): void {
   if (!config.relay.visionModel?.trim()) {
     throw new RunBlockedError('视觉模型未配置，请联系管理员在“模型设置”中填写', 409);
   }
+  if (!hasVisionBaseUrl(config.relay)) {
+    throw new RunBlockedError(VISION_BASE_URL_MISSING_MESSAGE, 409);
+  }
   if (!resolveVisionApiKey(config.relay)) {
     throw new RunBlockedError('照片解析需要视觉模型 API Key 或中转 API Key');
   }
@@ -959,6 +968,9 @@ export async function runVisionRecognition(input: VisionRecognitionInput): Promi
   const visionModel = config.relay.visionModel?.trim();
   if (!visionModel) {
     throw new RunBlockedError('视觉模型未配置，请联系管理员在“模型设置”中填写', 409);
+  }
+  if (!hasVisionBaseUrl(config.relay)) {
+    throw new RunBlockedError(VISION_BASE_URL_MISSING_MESSAGE, 409);
   }
   if (!resolveVisionApiKey(config.relay)) {
     throw new RunBlockedError('照片解析需要视觉模型 API Key 或中转 API Key', 409);

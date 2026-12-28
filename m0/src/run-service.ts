@@ -1,7 +1,7 @@
 import { reservedSpendCny } from './ledger.ts';
 import type { CasePlan } from './plan.ts';
 import { AssetUrlResolver, caseNeedsOss, executeCase } from './runner.ts';
-import type { AppConfig } from './config.ts';
+import { RELAY_BASE_URL_MISSING_MESSAGE, type AppConfig } from './config.ts';
 import type { AssetMap, RunRecord } from './types.ts';
 
 /**
@@ -42,6 +42,9 @@ export function checkRunPrerequisites(
 
   if (plans.some((plan) => plan.testCase.provider === 'bailian') && !config.dashscopeApiKey) {
     throw new RunBlockedError('选中的百炼用例需要 DASHSCOPE_API_KEY；只跑中转用例可不填');
+  }
+  if (plans.some((plan) => plan.testCase.provider === 'relay') && !config.relay.baseUrl?.trim()) {
+    throw new RunBlockedError(RELAY_BASE_URL_MISSING_MESSAGE);
   }
   if (plans.some((plan) => plan.testCase.provider === 'relay') && !config.relay.apiKey) {
     throw new RunBlockedError('选中的中转用例需要 RELAY_API_KEY 或 SAMPLE_API_KEY');

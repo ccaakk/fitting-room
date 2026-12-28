@@ -43,7 +43,6 @@
     <a id="nav-wardrobe" class="view-nav-item" href="#/wardrobe" data-view="wardrobe">衣柜</a>
     <a id="nav-works" class="view-nav-item" href="#/works" data-view="works">作品</a>
     <a id="nav-prebuy" class="view-nav-item" href="#/prebuy" data-view="prebuy">买前试搭</a>
-    <a id="nav-pet" class="view-nav-item" href="#/pet" data-view="pet">桌宠</a>
   </nav>
   </div>
 
@@ -375,9 +374,14 @@
                   <label>大类
                     <span id="prebuy-category" class="prebuy-readonly">—</span>
                   </label>
-                  <label>颜色
-                    <input id="prebuy-color" maxlength="40" placeholder="例如 白色" autocomplete="off" />
-                  </label>
+                  <div class="color-field">
+                    <label for="prebuy-color">颜色</label>
+                    <div class="color-combo">
+                      <input id="prebuy-color" maxlength="40" placeholder="选择或输入，例如 白色" autocomplete="off" />
+                      <button type="button" class="ghost color-picker-toggle" data-color-palette-open="prebuy-color"
+                        aria-haspopup="dialog">调色板</button>
+                    </div>
+                  </div>
                   <label>图案
                     <input id="prebuy-pattern" maxlength="40" placeholder="可选，例如 条纹" autocomplete="off" />
                   </label>
@@ -432,67 +436,6 @@
       </div>
     </section>
 
-    <section id="view-pet" class="view" data-view="pet" aria-label="桌宠" tabindex="-1" hidden>
-      <div class="view-inner view-inner-narrow pet-view">
-        <div class="view-head">
-          <h2>桌宠</h2>
-        </div>
-        <p class="hint">从「作品 → 历史结果」的试衣结果或已完成的「一套多拍」造型图中选一张生成一张 8 列 × 5 行动作表（待机 4 帧，挥手、跳跃、向左跑、向右跑、忙碌、等待、张望、沮丧 8 个动作共 36 帧，合计 40 帧），每次生成只消耗 1 次生图；抠图在本站服务器本地完成。生成后在 momoyu 桌宠设置里填下面的服务器地址和个人令牌，刷新列表即可下载并换装。桌宠播放动画、拖拽和换装都不消耗请求。</p>
-
-        <section class="panel" aria-labelledby="pet-access-title">
-          <div class="section-head">
-            <h2 id="pet-access-title"><span class="step-no">01</span>接入信息</h2>
-          </div>
-          <p class="hint" id="pet-hosted-note" hidden>个人令牌只在多用户托管服务模式下可用；当前是本地预览模式，桌宠无法用令牌接入。</p>
-          <div id="pet-access" class="pet-access">
-            <label class="pet-field">服务器地址
-              <input id="pet-server-url" type="text" readonly aria-readonly="true" />
-            </label>
-            <div class="pet-token-create">
-              <label class="pet-field">令牌名称
-                <input id="pet-token-name" type="text" maxlength="60" placeholder="例如 我的桌宠" autocomplete="off" />
-              </label>
-              <button type="button" id="pet-token-create" class="primary small">生成个人令牌</button>
-            </div>
-            <div id="pet-token-reveal" class="pet-token-reveal" hidden>
-              <p class="hint">令牌只显示这一次，复制后填到 momoyu 设置里的「试衣间桌宠」。</p>
-              <div class="pet-token-row">
-                <code id="pet-token-value"></code>
-                <button type="button" id="pet-token-copy" class="ghost small">复制令牌</button>
-              </div>
-            </div>
-            <ul id="pet-tokens" class="pet-tokens" aria-label="已生成的个人令牌"></ul>
-          </div>
-        </section>
-
-        <section class="panel" aria-labelledby="pet-generate-title">
-          <div class="section-head">
-            <h2 id="pet-generate-title"><span class="step-no">02</span>生成桌宠动作表</h2>
-            <button type="button" id="pet-shots-reload" class="ghost small">刷新图片</button>
-          </div>
-          <p class="hint">选一张历史结果或一套多拍造型图：生成 1 张 8×5 动作表（40 帧）并自动抠图打包，预估 1 次生图（<span id="pet-unit-cost">—</span>）。</p>
-          <div id="pet-shots" class="pet-shots" role="radiogroup" aria-label="选择来源图片"></div>
-          <div id="pet-shots-empty" class="hint" hidden>还没有可用的图片。先到「试衣」生成结果图（会自动出现在这里），或点「一套多拍」生成造型图，再回到这里。</div>
-          <div class="pet-generate-row">
-            <label class="pet-field">皮肤名称
-              <input id="pet-display-name" type="text" maxlength="60" placeholder="例如 街拍桌宠" autocomplete="off" />
-            </label>
-            <button type="button" id="pet-generate" class="primary small" disabled>生成动作表</button>
-          </div>
-          <p class="muted" id="pet-generate-status" role="status" aria-live="polite"></p>
-        </section>
-
-        <section class="panel" aria-labelledby="pet-skins-title">
-          <div class="section-head">
-            <h2 id="pet-skins-title"><span class="step-no">03</span>我的桌宠皮肤</h2>
-            <button type="button" id="pet-skins-refresh" class="ghost small">刷新</button>
-          </div>
-          <div id="pet-error" class="error" role="alert" hidden></div>
-          <div id="pet-skins" class="pet-skins"></div>
-          <div id="pet-skins-empty" class="hint" hidden>还没有生成过桌宠皮肤。</div>
-        </section>
-      </div>
-    </section>
   </main>
 
   <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="放大查看" hidden>
@@ -575,7 +518,7 @@
             <div class="color-combo" id="color-combo">
               <input id="import-color" maxlength="40" placeholder="选择或输入，例如 黑色 / black" autocomplete="off" />
               <button type="button" class="ghost color-picker-toggle" id="color-picker-toggle"
-                aria-haspopup="listbox" aria-expanded="false" aria-controls="color-picker-list">选择</button>
+                data-color-palette-open="import-color" aria-haspopup="dialog">调色板</button>
             </div>
           </div>
           <label>图案
@@ -640,20 +583,36 @@
     </div>
   </div>
 
-  <!-- 颜色选择：桌面为输入框下方的候选浮层，手机为底部弹层 -->
+  <!-- 调色板：预设色卡 + RGB 三原色直接输入；桌面为居中弹窗，手机为底部弹层 -->
   <div id="color-picker" class="color-picker" hidden>
     <div class="color-picker-backdrop" id="color-picker-backdrop"></div>
     <div class="color-picker-panel" id="color-picker-panel" role="dialog" aria-modal="true" aria-labelledby="color-picker-title">
       <div class="color-picker-head">
-        <h2 id="color-picker-title">选择颜色</h2>
+        <h2 id="color-picker-title">调色板</h2>
         <button type="button" class="ghost" id="color-picker-close">关闭</button>
       </div>
-      <div class="color-picker-search-wrap">
-        <input id="color-picker-search" type="search" maxlength="40" placeholder="搜索或输入新颜色"
-          aria-label="搜索颜色" autocomplete="off" />
+      <p class="color-picker-hint">点选预设颜色，或直接输入 R、G、B 三个 0–255 的整数生成自定义颜色。</p>
+      <div id="color-palette-presets" class="color-palette-presets" role="group" aria-label="预设颜色"></div>
+      <div class="color-rgb-custom">
+        <div class="color-rgb-preview-wrap">
+          <span class="color-rgb-preview" id="color-rgb-preview" aria-hidden="true"></span>
+          <span class="color-rgb-value" id="color-rgb-value">rgb(0, 0, 0) · #000000</span>
+        </div>
+        <div class="color-rgb-fields">
+          <label>R
+            <input id="color-rgb-r" type="number" inputmode="numeric" min="0" max="255" step="1" value="0" autocomplete="off" />
+          </label>
+          <label>G
+            <input id="color-rgb-g" type="number" inputmode="numeric" min="0" max="255" step="1" value="0" autocomplete="off" />
+          </label>
+          <label>B
+            <input id="color-rgb-b" type="number" inputmode="numeric" min="0" max="255" step="1" value="0" autocomplete="off" />
+          </label>
+        </div>
+        <p id="color-rgb-error" class="color-rgb-error" role="alert" hidden>R、G、B 必须是 0–255 的整数。</p>
+        <button type="button" class="primary small" id="color-rgb-apply">使用这个 RGB 颜色</button>
       </div>
-      <div id="color-picker-list" class="color-picker-list" role="listbox" aria-labelledby="color-picker-title"></div>
-      <p id="color-picker-empty" class="color-picker-empty" hidden>没有匹配的颜色，直接输入即可作为新颜色</p>
+      <p class="color-picker-current">当前颜色：<span id="color-picker-current">未设置</span></p>
     </div>
   </div>
 
@@ -889,8 +848,8 @@
             </div>
             <div class="relay-field">
               <label for="relay-settings-base-url">生图模型地址</label>
-              <input id="relay-settings-base-url" autocomplete="off" spellcheck="false" placeholder="https://api.lk888.ai" aria-describedby="relay-settings-base-url-hint" />
-              <span class="settings-field-hint" id="relay-settings-base-url-hint">填根地址，自动补接口路径（/v1/media/generate、/v1beta/models/{model}:generateContent、/v1/images/edits/async 或 /v1/images/edits）；留空则用 .env 的值。</span>
+              <input id="relay-settings-base-url" autocomplete="off" spellcheck="false" placeholder="https://relay.example" aria-describedby="relay-settings-base-url-hint" />
+              <span class="settings-field-hint" id="relay-settings-base-url-hint">填根地址，自动补接口路径（/v1/media/generate、/v1beta/models/{model}:generateContent、/v1/images/edits/async 或 /v1/images/edits）；留空则回退 RELAY_BASE_URL / RELAY_DEFAULT_BASE_URL，都没有时调用前会提示未配置中转地址。</span>
             </div>
             <div class="relay-field">
               <label for="relay-settings-model">模型</label>

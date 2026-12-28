@@ -86,6 +86,11 @@ test('resolveVisionBaseUrl prefers visionBaseUrl and falls back to the image rel
   );
 });
 
+test('resolveVisionBaseUrl refuses when neither vision nor relay address is configured', () => {
+  assert.throws(() => resolveVisionBaseUrl({ baseUrl: '' }), /未配置视觉模型地址或中转地址/);
+  assert.throws(() => resolveVisionBaseUrl({ baseUrl: '   ', visionBaseUrl: '' }), /未配置视觉模型地址或中转地址/);
+});
+
 test('runChatCompletion uses visionBaseUrl when set and falls back to baseUrl when blank', async () => {
   const urls: string[] = [];
   await withServer(

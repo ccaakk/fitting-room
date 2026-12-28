@@ -118,7 +118,7 @@ export function normalizeRelayBaseUrl(raw: string, label = '中转地址'): stri
   try {
     url = new URL(trimmed);
   } catch {
-    throw new RelaySettingsError(`${label}不是合法 URL，例如 https://api.lk888.ai`);
+    throw new RelaySettingsError(`${label}不是合法 URL，例如 https://relay.example`);
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new RelaySettingsError(`${label}只支持 http:// 或 https://`);

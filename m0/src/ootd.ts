@@ -1,6 +1,13 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
-import { ROOT, relayEstimateCostCny, type AppConfig, type RelayConfig } from './config.ts';
+import {
+  hasRelayBaseUrl,
+  RELAY_BASE_URL_MISSING_MESSAGE,
+  ROOT,
+  relayEstimateCostCny,
+  type AppConfig,
+  type RelayConfig,
+} from './config.ts';
 import { describeError, redactUrlsDeep, redactUrlsInText } from './http.ts';
 import { normalizeResultImage } from './image-prep.ts';
 import { appendLedger, ensureRunsDir, RUNS_DIR } from './ledger.ts';
@@ -229,6 +236,9 @@ export interface OotdShotOutcome {
 }
 
 export function assertOotdReady(config: AppConfig): void {
+  if (!hasRelayBaseUrl(config.relay)) {
+    throw new RunBlockedError(RELAY_BASE_URL_MISSING_MESSAGE);
+  }
   if (!config.relay.apiKey) {
     throw new RunBlockedError('生成多拍需要 RELAY_API_KEY 或 SAMPLE_API_KEY');
   }
