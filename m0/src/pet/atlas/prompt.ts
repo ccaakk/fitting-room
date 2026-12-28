@@ -53,21 +53,26 @@ const ROW_FRAMING_LINES = [
 
 function runningStrideRule(actionName: string): string | undefined {
   if (actionName === 'running-right') {
-    return "Running profile rule for this row: turn the character into a side-on running profile facing and moving toward the viewer's right — the chest, face and gaze point right, never toward the camera. Every cell keeps the same viewing angle, camera distance, figure size and foot line from cell 1 to cell 8; do not zoom in, zoom out, reframe or change angle between cells. Use short, compact bent-knee strides with the feet close under the body — no long extended lunges. Odd-numbered cells (1, 3, 5, 7) are led by the character's right leg (the near leg), with the left arm (the far arm) forward and the right arm back. Even-numbered cells (2, 4, 6, 8) are led by the character's left leg (the far leg), with the right arm (the near arm) forward and the left arm back. The leading leg and the forward arm must swap on every step from cell to cell; never show the same leading leg in two consecutive cells.";
+    return "STRIDE PATTERN for this row: draw the eight cells strictly A, B, A, B, A, B, A, B. Pose A has the right leg bent forward with the left arm forward and the right arm back; pose B is the exact opposite, with the left leg bent forward and the right arm forward and the left arm back. Every cell is a side-on running profile facing and moving toward the viewer's right — the chest, face and gaze point right, never toward the camera. Every cell keeps the same viewing angle, camera distance, figure size and foot line from cell 1 to cell 8; do not zoom, reframe or change angle. Every step is short and compact with bent knees and both feet under the hips — no extended lunges. Never draw two consecutive cells with the same pose, and on every pose B cell the near arm (right arm) must clearly swing forward.";
   }
   if (actionName === 'running-left') {
-    return "Running profile rule for this row: turn the character into a side-on running profile facing and moving toward the viewer's left — the chest, face and gaze point left, never toward the camera. Every cell keeps the same viewing angle, camera distance, figure size and foot line from cell 1 to cell 8; do not zoom in, zoom out, reframe or change angle between cells. Use short, compact bent-knee strides with the feet close under the body — no long extended lunges. Odd-numbered cells (1, 3, 5, 7) are led by the character's left leg (the near leg), with the right arm (the far arm) forward and the left arm back. Even-numbered cells (2, 4, 6, 8) are led by the character's right leg (the far leg), with the left arm (the near arm) forward and the right arm back. The leading leg and the forward arm must swap on every step from cell to cell; never show the same leading leg in two consecutive cells.";
+    return "STRIDE PATTERN for this row: draw the eight cells strictly A, B, A, B, A, B, A, B. Pose A has the left leg bent forward with the right arm forward and the left arm back; pose B is the exact opposite, with the right leg bent forward and the left arm forward and the right arm back. Every cell is a side-on running profile facing and moving toward the viewer's left — the chest, face and gaze point left, never toward the camera. Every cell keeps the same viewing angle, camera distance, figure size and foot line from cell 1 to cell 8; do not zoom, reframe or change angle. Every step is short and compact with bent knees and both feet under the hips — no extended lunges. Never draw two consecutive cells with the same pose, and on every pose B cell the near arm (left arm) must clearly swing forward.";
   }
   return undefined;
 }
 
-const RUNNING_STRIDE_FINAL_CHECK = 'Final check before finishing: every cell must be a side-on running profile facing and moving in the required direction, never toward the camera; every cell must use the same viewing angle, camera distance, figure size and foot line; every stride must stay short and compact with bent knees and feet close under the body. Then compare every pair of consecutive cells: the leading leg and forward arm must alternate cell by cell (cell 2 opposite cell 1, cell 3 opposite cell 2, and so on through cell 8). Redraw any cell that faces the camera, changes scale or angle, takes a long lunge, or repeats the leading leg of the previous cell.';
+const RUNNING_STRIDE_FINAL_CHECK = 'Final check before finishing: the eight cells must read A, B, A, B, A, B, A, B. Cell 1 and cell 2 must show opposite legs and opposite arms; every neighboring pair must swap both the leading leg and the forward arm. On every B cell the near arm must swing forward, not stay back. Every cell must be side-on toward the required direction, keep the same viewing angle, camera distance, figure size and foot line, and stay short and compact with bent knees and feet under the body. Redraw any cell that faces the camera, changes scale or angle, extends the stride, or repeats the previous pose.';
 
 function actionSummary(action: PetAtlasAction): string {
+  const semantics = action.name === 'running-right'
+    ? "side-on running profile facing and moving toward the viewer's right, strictly alternating pose A (right leg forward, left arm forward) and pose B (left leg forward, right arm forward) with short compact bent-knee steps"
+    : action.name === 'running-left'
+      ? "side-on running profile facing and moving toward the viewer's left, strictly alternating pose A (left leg forward, right arm forward) and pose B (right leg forward, left arm forward) with short compact bent-knee steps"
+      : atlasActionSemantics(action.name);
   const tail = action.loop
     ? 'The eight poses must progress smoothly and the last pose should lead naturally back to the first for a clean loop.'
     : 'The eight poses must progress smoothly from the neutral pose and finish settled in a natural end pose.';
-  return `${action.name.toUpperCase()}: ${atlasActionSemantics(action.name)}. ${tail}`;
+  return `${action.name.toUpperCase()}: ${semantics}. ${tail}`;
 }
 
 function cellLines(action: PetAtlasAction): string[] {
