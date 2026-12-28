@@ -71,7 +71,7 @@ docker compose up -d
 docker compose ps
 ```
 
-- `app` 和 `matte` 状态应在约 30 秒内变成 `healthy`（镜像自带健康检查，分别打 `/healthz`）。`matte` 是内部抠图服务：构建镜像时会装 `rembg[cpu]` 并把 `u2net_human_seg` 模型下载进镜像 / `matte-models` 卷（首次构建较慢，约多几分钟），运行期不再联网；只在 compose 内部网络暴露 `8790`，不发布到宿主机。
+- `app` 和 `matte` 状态应在约 30 秒内变成 `healthy`（镜像自带健康检查，分别打 `/healthz`）。`matte` 是内部抠图服务：构建镜像时会装 `rembg[cpu]` 并把 `u2net_human_seg` 模型下载进镜像 / `matte-models` 卷（首次构建较慢，约多几分钟），运行期不再联网；只在 compose 内部网络暴露 `8790`，不发布到宿主机。构建默认用清华 PyPI 镜像（`--build-arg PIP_INDEX_URL=https://pypi.org/simple` 可改回官方源），模型下载先试 GitHub 发布地址、失败自动回退 `hf-mirror.com` 并校验官方 MD5。
 - `caddy` 会立即开始申请 HTTPS 证书（仓库默认是未备案 IP 的 IP 证书；用域名配置时申请域名证书）。
 - 看日志确认启动信息（不打印 Key 明文）：
 
