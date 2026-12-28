@@ -7,6 +7,7 @@ import {
   PET_ATLAS_ROW_H,
   PET_ATLAS_ROW_W,
 } from './layout.ts';
+import { despillGreenEdge } from './green-despill.ts';
 
 /** 生图提示词指定的色键绿（与 prompt.ts 的 PET_ATLAS_KEY_COLOR 一致）。 */
 export const PET_ATLAS_KEY_RGB: readonly [number, number, number] = [0, 177, 64];
@@ -110,6 +111,7 @@ export async function keyAtlasBackground(png: Buffer): Promise<KeyBackgroundResu
     }
     if (data[p + 3]! >= VISIBLE_ALPHA) visible += 1;
   }
+  if (isGreenKey) despillGreenEdge(raw, true);
   const total = width * height;
   const foregroundRatio = visible / total;
   const transparentRatio = transparent / total;
