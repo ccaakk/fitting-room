@@ -38,11 +38,10 @@ export function buildAtlasBasePrompt(identity?: OotdIdentityReference): string {
   ].join('\n');
 }
 
-const ROW_GRID_LINE = 'Edit Image 1. Turn Image 1 into ONE single photographic action strip of exactly eight photographs arranged in 4 equal-width columns and 2 equal-height rows; the grid fills the whole 3:2 landscape image edge to edge with no outer margin. Each cell is a vertical portrait photograph, and the eight cells sit directly next to each other. Read the cells left to right, top row first, then the bottom row.';
-const HALF_GRID_LINE = 'Edit Image 1. Turn Image 1 into ONE single photographic action strip of exactly four photographs arranged in 2 equal-width columns and 2 equal-height rows; the grid fills the whole 3:4 portrait image edge to edge with no outer margin. Each cell is a vertical portrait photograph, and the four cells sit directly next to each other. Read the cells left to right, top row first, then the bottom row.';
-const FRAMING_COMMON_LINES = [
-  'All cells in the image show the exact same person and the exact same outfit as Image 1: keep the hairstyle, hair colour, face, body proportions, clothing, shoes, accessories, layering, colours, patterns, logos and fabric details exactly unchanged. Do not add, remove, replace, recolour or restyle anything.',
-  'All cells use the same camera position, lens, distance, lighting and scale as Image 1. Keep the subject centred and the complete figure from head to toe inside every cell at the same scale and on the same foot line, fully visible in each cell. If needed, draw each figure slightly smaller than in Image 1 so the whole action stays comfortably inside its cell.',
+const ROW_FRAMING_LINES = [
+  'Edit Image 1. Turn Image 1 into ONE single photographic action strip of exactly eight photographs arranged in 4 equal-width columns and 2 equal-height rows; the grid fills the whole 3:2 landscape image edge to edge with no outer margin. Each cell is a vertical portrait photograph, and the eight cells sit directly next to each other. Read the cells left to right, top row first, then the bottom row.',
+  'All eight cells show the exact same person and the exact same outfit as Image 1: keep the hairstyle, hair colour, face, body proportions, clothing, shoes, accessories, layering, colours, patterns, logos and fabric details exactly unchanged. Do not add, remove, replace, recolour or restyle anything.',
+  'All eight cells use the same camera position, lens, distance, lighting and scale as Image 1. Keep the subject centred and the complete figure from head to toe inside every cell at the same scale and on the same foot line, fully visible in each cell. If needed, draw each figure slightly smaller than in Image 1 so the whole action stays comfortably inside its cell.',
   'Inside every cell keep a generous, completely empty chroma-green safety margin on all four sides: the figure should occupy roughly 70–75% of the cell height and stay inside the central 80% of the cell, with clear green space above the hair, below the feet and on both sides. Hair, hands, elbows, knees, feet, shoes and clothing must never touch, cross or approach any cell border, even in leaning, waving, running or review poses.',
   'Every cell uses a solid flat chroma-key background of exact colour ' + PET_ATLAS_KEY_COLOR + ', identical to Image 1, with no gradient, no floor line, no shadow cast on the background, no props and no scenery.',
   'There must be no borders, no frames, no gutters, no grid lines, no divider lines, no text, no numbers, no labels, no logos and no watermarks anywhere in the image.',
@@ -50,20 +49,18 @@ const FRAMING_COMMON_LINES = [
   'Keep anatomy natural in every cell: no extra limbs, no duplicated arms or legs, no extra fingers, no missing limbs, no swapped faces.',
   'Effects are strictly limited: no shadows, no glow, no motion lines, no afterimages, no speed lines, no blur, no dust, no sparks, no floating icons or symbols, no speech bubbles, no props that are not part of the character.',
 ];
-const ROW_FRAMING_LINES = [ROW_GRID_LINE, ...FRAMING_COMMON_LINES];
-const HALF_FRAMING_LINES = [HALF_GRID_LINE, ...FRAMING_COMMON_LINES];
 
 function runningStrideRule(actionName: string): string | undefined {
   if (actionName === 'running-right') {
-    return "Running stride rule for this row: cells 1–4 show the first stride led by the character's right leg (the near leg), with the left arm (the far arm) forward and the right arm back. Cells 5–8 show the second stride led by the character's left leg (the far leg), with the right arm (the near arm) forward and the left arm back. The leading leg and the forward arm must both swap between cells 1–4 and cells 5–8; never keep the same leg leading or the same hand forward all the way through the row.";
+    return "Running profile rule for this row: turn the character into a side-on running profile facing and moving toward the viewer's right — the chest, face and gaze point right, never toward the camera. Every cell keeps the same viewing angle, camera distance, figure size and foot line from cell 1 to cell 8; do not zoom in, zoom out, reframe or change angle between cells. Use short, compact bent-knee strides with the feet close under the body — no long extended lunges. Cells 1–4 are led by the character's right leg (the near leg), with the left arm (the far arm) forward and the right arm back. Cells 5–8 are led by the character's left leg (the far leg), with the right arm (the near arm) forward and the left arm back. The leading leg and the forward arm must both swap between cells 1–4 and cells 5–8; never keep the same leg leading or the same hand forward all the way through the row.";
   }
   if (actionName === 'running-left') {
-    return "Running stride rule for this row: cells 1–4 show the first stride led by the character's left leg (the near leg), with the right arm (the far arm) forward and the left arm back. Cells 5–8 show the second stride led by the character's right leg (the far leg), with the left arm (the near arm) forward and the right arm back. The leading leg and the forward arm must both swap between cells 1–4 and cells 5–8; never keep the same leg leading or the same hand forward all the way through the row.";
+    return "Running profile rule for this row: turn the character into a side-on running profile facing and moving toward the viewer's left — the chest, face and gaze point left, never toward the camera. Every cell keeps the same viewing angle, camera distance, figure size and foot line from cell 1 to cell 8; do not zoom in, zoom out, reframe or change angle between cells. Use short, compact bent-knee strides with the feet close under the body — no long extended lunges. Cells 1–4 are led by the character's left leg (the near leg), with the right arm (the far arm) forward and the left arm back. Cells 5–8 are led by the character's right leg (the far leg), with the left arm (the near arm) forward and the right arm back. The leading leg and the forward arm must both swap between cells 1–4 and cells 5–8; never keep the same leg leading or the same hand forward all the way through the row.";
   }
   return undefined;
 }
 
-const RUNNING_STRIDE_FINAL_CHECK = 'Final check before drawing cells 5–8: compare each of cells 5–8 with cells 1–4. Cell 5 must show the opposite leading leg and opposite forward arm from cell 1; cell 6 must differ from cell 2 in the same way. If cells 5–8 would copy the leg positions or arm positions of cells 1–4, redraw them with the legs and arms swapped.';
+const RUNNING_STRIDE_FINAL_CHECK = 'Final check before finishing: every cell must be a side-on running profile facing and moving in the required direction, never toward the camera; every cell must use the same viewing angle, camera distance, figure size and foot line; every stride must stay short and compact with bent knees and feet close under the body. Then compare cells 5–8 with cells 1–4: cell 5 must show the opposite leading leg and opposite forward arm from cell 1, and cell 6 must differ from cell 2 in the same way. Redraw any cell that faces the camera, changes scale or angle, takes a long lunge, or copies the leg or arm positions of cells 1–4.';
 
 function actionSummary(action: PetAtlasAction): string {
   const tail = action.loop
@@ -72,16 +69,13 @@ function actionSummary(action: PetAtlasAction): string {
   return `${action.name.toUpperCase()}: ${atlasActionSemantics(action.name)}. ${tail}`;
 }
 
-function cellLines(action: PetAtlasAction, columns = 4, start = 0, count = action.frames.length): string[] {
+function cellLines(action: PetAtlasAction): string[] {
   const rows = ['top row', 'bottom row'];
-  const lines: string[] = [];
-  for (let index = start; index < start + count; index += 1) {
-    const local = index - start;
-    const row = rows[Math.floor(local / columns)];
-    const col = (local % columns) + 1;
-    lines.push(`Cell ${index + 1} (${row}, column ${col}): ${action.frames[index]}.`);
-  }
-  return lines;
+  return action.frames.map((frame, index) => {
+    const row = rows[Math.floor(index / 4)];
+    const col = (index % 4) + 1;
+    return `Cell ${index + 1} (${row}, column ${col}): ${frame}.`;
+  });
 }
 
 export interface AtlasRowPromptOptions {
@@ -114,17 +108,6 @@ export function retryProblemsForAction(actionName: string, problems: readonly st
   });
 }
 
-function pushRetryLines(lines: string[], actionName: string, options: AtlasRowPromptOptions): void {
-  const retryProblems = options.retry && options.retry > 0 && options.problems && options.problems.length > 0
-    ? retryProblemsForAction(actionName, options.problems)
-    : [];
-  if (retryProblems.length === 0) return;
-  lines.push(
-    'Leave a wider empty green margin around every figure; redraw any cell where hair, hands, feet, clothing or other body parts touched or came close to a cell border, keeping the full figure smaller and centred inside its cell with clear green space on all four sides.',
-    `The previous attempt was rejected: ${retryProblems.join('; ')}. Fix these problems in this attempt.`,
-  );
-}
-
 /** 单个动作行：4×2 共 8 格，Image 1 为标准底图。 */
 export function buildAtlasRowPrompt(actionName: string, options: AtlasRowPromptOptions = {}): string {
   const action = atlasAction(actionName);
@@ -142,38 +125,15 @@ export function buildAtlasRowPrompt(actionName: string, options: AtlasRowPromptO
     'Within one action only the pose, hands, head angle and a slight natural change of expression may change between cells; the identity, outfit, scale and background must stay identical.',
     ...REAL_PHOTO_LINES,
   ];
-  pushRetryLines(lines, action.name, options);
-  return lines.join('\n');
-}
-
-export type AtlasRunningHalf = 'first' | 'second';
-
-const FIRST_HALF_FINAL_CHECK = 'Before finishing, verify all four cells show the same first stride — the right leg leading and the left arm forward — with no cell switching to the other leg or the other arm.';
-const SECOND_HALF_FINAL_CHECK = 'Before finishing, verify all four cells show the left leg leading — clearly ahead of the trailing right leg — and the right arm swung forward across the chest with the left arm back. If any cell shows the right leg leading or the left arm forward instead, redraw that cell with both limbs swapped.';
-
-/** 字面跑步行拆成前后两张 2×2：第一张 cells 1–4，第二张 cells 5–8 独立生成并要求换到另一条腿和对侧手臂。 */
-export function buildAtlasRunningHalfPrompt(
-  actionName: string,
-  half: AtlasRunningHalf,
-  options: AtlasRowPromptOptions = {},
-): string {
-  const action = atlasAction(actionName);
-  if (action.name !== 'running-right') {
-    throw new Error(`动作 ${actionName} 不支持分半生成，只有 running-right 使用前后半程生图`);
+  const retryProblems = options.retry && options.retry > 0 && options.problems && options.problems.length > 0
+    ? retryProblemsForAction(action.name, options.problems)
+    : [];
+  if (retryProblems.length > 0) {
+    lines.push(
+      'Leave a wider empty green margin around every figure; redraw any cell where hair, hands, feet, clothing or other body parts touched or came close to a cell border, keeping the full figure smaller and centred inside its cell with clear green space on all four sides.',
+      `The previous attempt was rejected: ${retryProblems.join('; ')}. Fix these problems in this attempt.`,
+    );
   }
-  const start = half === 'first' ? 0 : 4;
-  const summary = half === 'first'
-    ? "RUNNING-RIGHT — FIRST HALF: the character faces and travels toward the viewer's right. This image contains only cells 1–4, the first stride: the character's right leg (the near leg) leads in every cell, with the left arm (the far arm) forward and the right arm back."
-    : "RUNNING-RIGHT — SECOND HALF: the character faces and travels toward the viewer's right. This image contains only cells 5–8, the second stride: the character's left leg (the far leg) leads in every cell — clearly ahead of the right leg — with the right arm (the near arm) forward across the chest and the left arm back. Both the leading leg and the forward arm are the opposite ones from the first half.";
-  const lines = [
-    ...HALF_FRAMING_LINES,
-    summary,
-    ...cellLines(action, 2, start, 4),
-    half === 'first' ? FIRST_HALF_FINAL_CHECK : SECOND_HALF_FINAL_CHECK,
-    'Within one action only the pose, hands, head angle and a slight natural change of expression may change between cells; the identity, outfit, scale and background must stay identical.',
-    ...REAL_PHOTO_LINES,
-  ];
-  pushRetryLines(lines, action.name, options);
   return lines.join('\n');
 }
 
@@ -206,21 +166,5 @@ export function buildAtlasRowRequest(
     [{ image: base, label: 'source' }],
     relay,
     { resolution: '2K', aspectRatio: '3:2' },
-  );
-}
-
-/** 跑步半程请求：两张都只用标准底图独立生成，避免第二张照抄第一张姿势；2K 3:4（2×2 四格）。 */
-export function buildAtlasRunningHalfRequest(
-  actionName: string,
-  half: AtlasRunningHalf,
-  base: { bytes: Buffer; mime: string },
-  relay: RelayConfig,
-  options: AtlasRowPromptOptions = {},
-): Record<string, unknown> {
-  return buildPoseStyleRequest(
-    buildAtlasRunningHalfPrompt(actionName, half, options),
-    [{ image: base, label: 'source' }],
-    relay,
-    { resolution: '2K', aspectRatio: '3:4' },
   );
 }

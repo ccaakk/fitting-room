@@ -8,8 +8,6 @@ import {
   buildAtlasBaseRequest,
   buildAtlasRowPrompt,
   buildAtlasRowRequest,
-  buildAtlasRunningHalfPrompt,
-  buildAtlasRunningHalfRequest,
   PET_ATLAS_KEY_COLOR,
   retryProblemsForAction,
 } from '../src/pet/atlas/prompt.ts';
@@ -81,7 +79,7 @@ test('动作行提示词要求 4×2 共 8 格、身份/服装/比例锁定底图
 test('动作行提示词按动作收敛语义：挥手只用手臂，跳跃只用身体位置，跑步有方向', () => {
   assert.match(buildAtlasRowPrompt('waving'), /show the wave through the arm and hand pose only/i);
   assert.match(buildAtlasRowPrompt('jumping'), /show vertical motion through body position only/i);
-  assert.match(buildAtlasRowPrompt('running-right'), /face and travel toward the viewer's right/i);
+  assert.match(buildAtlasRowPrompt('running-right'), /side-on running profile.*turned toward the viewer's right/i);
   assert.match(buildAtlasRowPrompt('running'), /not literal running, show active task work/i);
   assert.match(buildAtlasRowPrompt('running'), /legs mostly straight and close together/i);
   assert.match(buildAtlasRowPrompt('running'), /expected and acceptable/i);
@@ -89,30 +87,41 @@ test('动作行提示词按动作收敛语义：挥手只用手臂，跳跃只�
   assert.match(buildAtlasRowPrompt('failed'), /disappointed, sad and tired/i);
 });
 
-test('跑步行八格明确交替领先腿与对侧摆臂，忙碌行不加强制跑步约束', () => {
+test('跑步行单张八格要求侧身朝向、统一镜头比例、紧凑步幅并交替领先腿与对侧摆臂', () => {
   const right = buildAtlasRowPrompt('running-right');
-  assert.match(right, /two clearly alternating strides across the eight cells/i);
-  assert.match(right, /cells 1–4 show the first stride led by the character's right leg \(the near leg\), with the left arm \(the far arm\) forward/i);
-  assert.match(right, /cells 5–8 show the second stride led by the character's left leg \(the far leg\), with the right arm \(the near arm\) forward/i);
+  assert.match(right, /exactly eight photographs arranged in 4 equal-width columns and 2 equal-height rows/i);
+  assert.match(right, /side-on running profile facing and moving toward the viewer's right/i);
+  assert.match(right, /never toward the camera/i);
+  assert.match(right, /same viewing angle, camera distance, figure size and foot line from cell 1 to cell 8/i);
+  assert.match(right, /do not zoom in, zoom out, reframe or change angle/i);
+  assert.match(right, /short, compact bent-knee strides with the feet close under the body/i);
+  assert.match(right, /no long extended lunges/i);
+  assert.match(right, /Cells 1–4 are led by the character's right leg \(the near leg\), with the left arm \(the far arm\) forward/i);
+  assert.match(right, /Cells 5–8 are led by the character's left leg \(the far leg\), with the right arm \(the near arm\) forward/i);
   assert.match(right, /leading leg and the forward arm must both swap/i);
-  assert.match(right, /never keep the same leg leading or the same hand forward/i);
   assert.match(right, /Cell 5 must show the opposite leading leg and opposite forward arm from cell 1/i);
-  assert.match(right, /If cells 5–8 would copy the leg positions or arm positions of cells 1–4, redraw them/i);
   assert.doesNotMatch(right, /same direction/i);
   assert.equal(atlasAction('running-left').mirrorOf, 'running-right');
 
   const frames = atlasAction('running-right').frames;
+  for (const frame of frames) {
+    assert.match(frame, /side-on.*profile facing the viewer's right/i);
+    assert.match(frame, /short compact/i);
+  }
   for (const frame of frames.slice(0, 4)) {
     assert.match(frame, /left arm.*forward.*right arm.*back/i);
   }
   for (const frame of frames.slice(4)) {
     assert.match(frame, /right arm.*forward.*left arm.*back/i);
   }
-  assert.match(frames[0]!, /right leg \(the near leg\) reaches forward.*left leg trailing/i);
-  assert.match(frames[4]!, /left leg \(the far leg\) reaches forward.*in front of the trailing right leg/i);
-  assert.match(frames[7]!, /for a clean loop/i);
+  assert.match(frames[0]!, /right leg \(near leg\) lifts forward.*short compact stride/i);
+  assert.match(frames[4]!, /left leg \(far leg\) lifts forward.*short compact stride/i);
+  assert.match(frames[7]!, /ready to loop/i);
 
   const leftFrames = atlasAction('running-left').frames;
+  for (const frame of leftFrames) {
+    assert.match(frame, /side-on.*profile facing the viewer's left/i);
+  }
   for (const frame of leftFrames.slice(0, 4)) {
     assert.match(frame, /right arm.*forward.*left arm.*back/i);
   }
@@ -121,48 +130,10 @@ test('跑步行八格明确交替领先腿与对侧摆臂，忙碌行不加强�
   }
 
   const busy = buildAtlasRowPrompt('running');
-  assert.doesNotMatch(busy, /Running stride rule/i);
-  assert.doesNotMatch(busy, /Final check before drawing cells 5–8/i);
+  assert.doesNotMatch(busy, /Running profile rule/i);
+  assert.doesNotMatch(busy, /Final check before finishing/i);
+  assert.doesNotMatch(busy, /side-on running profile/i);
   assert.match(busy, /not literal running/i);
-});
-
-test('跑步前后半程独立生成：第二张不带参考图，明确要求换到左腿领先和右臂前摆', () => {
-  const first = buildAtlasRunningHalfPrompt('running-right', 'first');
-  assert.match(first, /exactly four photographs arranged in 2 equal-width columns and 2 equal-height rows/i);
-  assert.match(first, /whole 3:4 portrait image/i);
-  assert.match(first, /only cells 1–4, the first stride/i);
-  assert.match(first, /right leg \(the near leg\) leads.*left arm \(the far arm\) forward/i);
-  assert.match(first, /Cell 1 \(top row, column 1\)/);
-  assert.match(first, /Cell 4 \(bottom row, column 2\)/);
-  assert.doesNotMatch(first, /Cell 5 \(/);
-  assert.doesNotMatch(first, /Image 2/);
-
-  const second = buildAtlasRunningHalfPrompt('running-right', 'second');
-  assert.match(second, /only cells 5–8, the second stride/i);
-  assert.match(second, /left leg \(the far leg\) leads in every cell — clearly ahead of the right leg/i);
-  assert.match(second, /right arm \(the near arm\) forward across the chest and the left arm back/i);
-  assert.match(second, /opposite ones from the first half/i);
-  assert.match(second, /Before finishing, verify all four cells show the left leg leading/i);
-  assert.match(second, /If any cell shows the right leg leading or the left arm forward instead, redraw that cell/i);
-  assert.match(second, /Cell 5 \(top row, column 1\)/);
-  assert.match(second, /Cell 8 \(bottom row, column 2\)/);
-  assert.doesNotMatch(second, /Cell 1 \(/);
-  assert.doesNotMatch(second, /Image 2/);
-
-  const relay = makeRelay();
-  const base = { bytes: Buffer.from('base-bytes'), mime: 'image/png' };
-  const firstRequest = buildAtlasRunningHalfRequest('running-right', 'first', base, relay);
-  const firstParams = firstRequest.params as { images: string[]; aspect_ratio: string; resolution: string };
-  assert.equal(firstParams.images.length, 1);
-  assert.equal(firstParams.aspect_ratio, '3:4');
-  assert.equal(firstParams.resolution, '2K');
-
-  const secondRequest = buildAtlasRunningHalfRequest('running-right', 'second', base, relay);
-  const secondParams = secondRequest.params as { images: string[]; aspect_ratio: string; resolution: string };
-  assert.equal(secondParams.images.length, 1);
-  assert.equal(secondParams.images[0], firstParams.images[0]);
-  assert.equal(secondParams.aspect_ratio, '3:4');
-  assert.throws(() => buildAtlasRunningHalfPrompt('running-left', 'first'), /不支持分半生成/);
 });
 
 test('动作行重试提示词带上上一轮失败原因并要求加大格内安全边距', () => {
