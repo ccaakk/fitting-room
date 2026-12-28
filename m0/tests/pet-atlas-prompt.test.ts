@@ -1,0 +1,106 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import type { AppConfig } from '../src/config.ts';
+import type { OotdIdentityReference } from '../src/ootd.ts';
+import {
+  buildAtlasBasePrompt,
+  buildAtlasBaseRequest,
+  buildAtlasRowPrompt,
+  buildAtlasRowRequest,
+  PET_ATLAS_KEY_COLOR,
+} from '../src/pet/atlas/prompt.ts';
+
+function makeRelay(overrides: Partial<AppConfig['relay']> = {}): AppConfig['relay'] {
+  return {
+    apiKey: 'fake-key',
+    baseUrl: 'https://relay.invalid',
+    model: 'tt-image-2.5',
+    version: 'flare',
+    protocol: 'media',
+    unitCostCny: 0.3,
+    ...overrides,
+  };
+}
+
+const IDENTITY: OotdIdentityReference = {
+  bytes: Buffer.from('face-detail-bytes'),
+  mime: 'image/jpeg',
+  source: 'face-detail',
+};
+
+test('底图提示词要求正面全身、色键背景、无阴影无文字，并锁定原图身份与服装', () => {
+  const prompt = buildAtlasBasePrompt();
+  assert.match(prompt, /full-body/i);
+  assert.match(prompt, /facing (?:the camera|forward|straight ahead)/i);
+  assert.match(prompt, /arms? (?:slightly|a little) away from (?:the )?(?:torso|body)/i);
+  assert.match(prompt, /head to toe/i);
+  assert.match(prompt, new RegExp(PET_ATLAS_KEY_COLOR.replace('#', '#'), 'i'));
+  assert.match(prompt, /solid flat (?:chroma|color-key) background/i);
+  assert.match(prompt, /no shadows?/i);
+  assert.match(prompt, /no text/i);
+  assert.match(prompt, /exact same person/i);
+  assert.match(prompt, /exact same outfit/i);
+  assert.doesNotMatch(prompt, /Image 2/);
+});
+
+test('底图提示词有面部参考时只拿 Image 2 的面部特征', () => {
+  const prompt = buildAtlasBasePrompt(IDENTITY);
+  assert.match(prompt, /Image 2 is a close-up facial-detail reference/i);
+  assert.match(prompt, /facial-features reference only/i);
+  assert.match(prompt, /Never take its pose, head angle, gaze, expression, hairstyle, hair colour, body, limbs, clothing, outfit, accessories, framing, lighting or background from Image 2/);
+});
+
+test('动作行提示词要求 4×2 共 8 格、身份/服装/比例锁定底图、禁止越格/特效/文字', () => {
+  const prompt = buildAtlasRowPrompt('waving');
+  assert.match(prompt, /4 equal-width columns and 2 equal-height rows/);
+  assert.match(prompt, /exactly eight photographs/);
+  assert.match(prompt, /3:2 landscape/);
+  assert.match(prompt, /WAVING/);
+  assert.match(prompt, /Cell 1 \(top row, column 1\)/);
+  assert.match(prompt, /Cell 8 \(bottom row, column 4\)/);
+  assert.match(prompt, /raises the hand up beside the head/);
+  assert.match(prompt, /exact same person and the exact same outfit as Image 1/i);
+  assert.match(prompt, /same camera position, lens, distance, lighting and scale/i);
+  assert.match(prompt, new RegExp(PET_ATLAS_KEY_COLOR, 'i'));
+  assert.match(prompt, /no borders, no frames, no gutters, no grid lines/i);
+  assert.match(prompt, /no text, no numbers, no labels/i);
+  assert.match(prompt, /no shadows?, no glow, no motion lines, no afterimages/i);
+  assert.match(prompt, /no body part may touch or cross a cell border/i);
+  assert.match(prompt, /no extra limbs/i);
+});
+
+test('动作行提示词按动作收敛语义：挥手只用手臂，跳跃只用身体位置，跑步有方向', () => {
+  assert.match(buildAtlasRowPrompt('waving'), /show the wave through the arm and hand pose only/i);
+  assert.match(buildAtlasRowPrompt('jumping'), /show vertical motion through body position only/i);
+  assert.match(buildAtlasRowPrompt('running-right'), /face and travel toward the viewer's right/i);
+  assert.match(buildAtlasRowPrompt('running'), /not literal running, show active task work/i);
+  assert.match(buildAtlasRowPrompt('review'), /curious and watchful/i);
+  assert.match(buildAtlasRowPrompt('failed'), /disappointed, sad and tired/i);
+});
+
+test('动作行重试提示词带上上一轮失败原因', () => {
+  const prompt = buildAtlasRowPrompt('running-right', {
+    retry: 1,
+    problems: ['cell 3 shows a duplicated arm', 'cell 6 crosses the cell border'],
+  });
+  assert.match(prompt, /previous attempt was rejected/i);
+  assert.match(prompt, /cell 3 shows a duplicated arm/);
+  assert.match(prompt, /cell 6 crosses the cell border/);
+});
+
+test('请求尺寸：底图 2K 2:3，动作行 2K 3:2 且只带底图一张参考', () => {
+  const shot = { bytes: Buffer.from('scene-bytes'), mime: 'image/jpeg' };
+  const base = buildAtlasBaseRequest(shot, makeRelay(), IDENTITY);
+  const baseParams = base.params as { images: string[]; aspect_ratio: string; resolution: string };
+  assert.equal(baseParams.images.length, 2);
+  assert.equal(baseParams.aspect_ratio, '2:3');
+  assert.equal(baseParams.resolution, '2K');
+
+  const row = buildAtlasRowRequest('waving', shot, makeRelay());
+  const rowParams = row.params as { images: string[]; aspect_ratio: string; resolution: string };
+  assert.equal(rowParams.images.length, 1);
+  assert.equal(rowParams.images[0], `data:image/jpeg;base64,${shot.bytes.toString('base64')}`);
+  assert.equal(rowParams.aspect_ratio, '3:2');
+  assert.equal(rowParams.resolution, '2K');
+  assert.match(String(row.prompt), /WAVING/);
+});

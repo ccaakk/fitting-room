@@ -9,18 +9,16 @@ import { type LookSetStore, type OotdSet } from '../looksets.ts';
 import type { OotdIdentityReference } from '../ootd.ts';
 import type { ListRunsOptions, RunRecorder } from '../run-store.ts';
 import type { StoredRunRecord } from '../types.ts';
+import { petAtlasPlanInfo } from './atlas/plan.ts';
 import {
-  assertPetActionSheetReady,
-  runPetActionSheet,
-  type PetActionSheetInput,
-  type PetActionSheetOutcome,
-} from './action-sheet/run.ts';
+  assertPetAtlasReady,
+  runPetAtlas,
+  type PetAtlasInput,
+  type PetAtlasOutcome,
+} from './atlas/run.ts';
 import { PetHttpError } from './http-error.ts';
 import { isPetSkinId, newPetSkinId } from './ids.ts';
 import { petSkinPayload } from './presenter.ts';
-import { createPetRigSkinFromSource } from './rig/start.ts';
-import type { PetRigRunInput, PetRigRunOutcome } from './rig/run.ts';
-import { petRigPlanInfo } from './rig/worker-client.ts';
 import {
   completePetSkin,
   createPetSkin,
@@ -67,10 +65,8 @@ export interface PetServicePort {
   shotTitle: (set: OotdSet, shot: OotdSet['shots'][number]) => string;
   resolvePersonIdentity: (personId: string | undefined) => Promise<OotdIdentityReference | undefined>;
   resolveOotdIdentity: (set: OotdSet) => Promise<OotdIdentityReference | undefined>;
-  /** 测试时注入假生成函数；缺省走真实 runPetActionSheet。 */
-  generatePetActionSheet?: (input: PetActionSheetInput) => Promise<PetActionSheetOutcome>;
-  /** 测试时注入假 2.5D 生成函数；缺省走真实 runPetRig。 */
-  generatePetRig?: (input: PetRigRunInput) => Promise<PetRigRunOutcome>;
+  /** 测试时注入假生成函数；缺省走真实 runPetAtlas。 */
+  generatePetAtlas?: (input: PetAtlasInput) => Promise<PetAtlasOutcome>;
 }
 
 export interface PetTokenPort {
@@ -124,24 +120,23 @@ export async function routePetTokens(ctx: PetHttpContext, port: PetTokenPort): P
   ctx.sendJson(405, { error: '不支持的请求方法' });
 }
 
-/** 从一张历史结果或已完成的多拍造型图启动桌宠任务：默认动作表（1 次生图），传 render:"rig" 走 2.5D 骨骼。 */
+/** 从一张历史结果或已完成的多拍造型图启动桌宠图集任务（典型 9 次生图 + 1 次视觉复核）。 */
 async function createPetSkinFromSource(
   ctx: PetHttpContext,
   port: PetServicePort,
   petsDir: string,
 ): Promise<void> {
   const body = await ctx.readJsonObject();
-  if (body.render !== undefined && body.render !== 'rig' && body.render !== 'action-sheet') {
+  if (body.render === 'rig') {
+    throw new PetHttpError('2.5D 骨骼生成已停用，请使用动作图集', 400);
+  }
+  if (body.render !== undefined && body.render !== 'atlas') {
     throw new PetHttpError('不支持的渲染类型', 400);
   }
   const source = await resolvePetSkinSource(port, body);
-  if (body.render === 'rig') {
-    await createPetRigSkinFromSource(ctx, port, petsDir, body, source);
-    return;
-  }
   const { sourceKind, sourceRunId, sourceLabel, setIdForRecord, slot, shotBytes, shotMime, identity } = source;
-  const needsMatte = !port.generatePetActionSheet;
-  assertPetActionSheetReady(port.config, { matte: needsMatte });
+  const needsMatte = !port.generatePetAtlas;
+  assertPetAtlasReady(port.config, { matte: needsMatte });
   port.assertQuota(1);
   const id = newPetSkinId();
   const displayName = normalizePetSkinDisplayName(body.displayName, `${sourceLabel} 桌宠`);
@@ -156,7 +151,7 @@ async function createPetSkinFromSource(
 
   const runner = async (): Promise<{ runId: string }> => {
     try {
-      const generate = port.generatePetActionSheet ?? runPetActionSheet;
+      const generate = port.generatePetAtlas ?? runPetAtlas;
       const outcome = await generate({
         sourceRunId,
         ...(setIdForRecord ? { setId: setIdForRecord } : {}),
@@ -171,14 +166,14 @@ async function createPetSkinFromSource(
         ...(port.recorder ? { recorder: port.recorder } : {}),
       });
       if (outcome.record.status !== 'succeeded' || !outcome.skin) {
-        const message = outcome.record.error || '桌宠动作表生成失败';
+        const message = outcome.record.error || '桌宠图集生成失败';
         failPetSkin(petsDir, id, message);
         throw new Error(message);
       }
       completePetSkin(petsDir, id, {
         manifest: outcome.skin.manifest,
         files: outcome.skin.files,
-        ...(outcome.sheetPng ? { sourceSheetPng: outcome.sheetPng } : {}),
+        ...(outcome.atlasPng ? { sourceSheetPng: outcome.atlasPng } : {}),
         runId: outcome.record.runId,
         estimatedCostCny: outcome.record.estimatedCostCny,
         actualCostCny: outcome.record.actualCostCny,
@@ -202,7 +197,7 @@ async function createPetSkinFromSource(
   ctx.sendJson(200, {
     skin: petSkinPayload(getPetSkin(petsDir, id) ?? record),
     budget: port.budget(),
-    rigPlan: petRigPlanInfo(port.config.relay),
+    atlasPlan: petAtlasPlanInfo(port.config.relay),
   });
 }
 
@@ -223,7 +218,7 @@ export async function routePetSkins(
       ctx.sendJson(200, {
         skins: listPetSkins(petsDir).map(petSkinPayload),
         budget: port.budget(),
-        rigPlan: petRigPlanInfo(port.config.relay),
+        atlasPlan: petAtlasPlanInfo(port.config.relay),
       });
       return;
     }
@@ -263,7 +258,7 @@ export async function routePetSkins(
   if (method === 'GET' || method === 'HEAD') {
     const record = getPetSkin(petsDir, id);
     if (!record) throw new PetHttpError('桌宠皮肤不存在', 404);
-    ctx.sendJson(200, { skin: petSkinPayload(record), budget: port.budget(), rigPlan: petRigPlanInfo(port.config.relay) });
+    ctx.sendJson(200, { skin: petSkinPayload(record), budget: port.budget(), atlasPlan: petAtlasPlanInfo(port.config.relay) });
     return;
   }
   if (method === 'DELETE' && options.allowMutations) {
@@ -275,6 +270,7 @@ export async function routePetSkins(
     ctx.sendJson(200, {
       skins: listPetSkins(petsDir).map(petSkinPayload),
       budget: port.budget(),
+      atlasPlan: petAtlasPlanInfo(port.config.relay),
     });
     return;
   }

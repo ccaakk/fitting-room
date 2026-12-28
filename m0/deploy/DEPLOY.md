@@ -71,7 +71,7 @@ docker compose up -d
 docker compose ps
 ```
 
-- `app`、`matte`、`rigfit` 状态应在约 30 秒内变成 `healthy`（镜像自带健康检查，分别打 `/healthz`）。`matte` 是内部抠图服务：构建镜像时会装 `rembg[cpu]` 并把 `u2net_human_seg` 模型下载进镜像 / `matte-models` 卷（首次构建较慢，约多几分钟），运行期不再联网；只在 compose 内部网络暴露 `8790`，不发布到宿主机。构建默认用清华 PyPI 镜像（`--build-arg PIP_INDEX_URL=https://pypi.org/simple` 可改回官方源），模型下载先试 GitHub 发布地址、失败自动回退 `hf-mirror.com` 并校验官方 MD5。`rigfit` 是内部 2.5D 自动拆层服务（Python + OpenCV/numpy/Pillow，纯 CPU、无状态、无外部请求），只暴露 `8791`，不发布到宿主机。
+- `app`、`matte` 状态应在约 30 秒内变成 `healthy`（镜像自带健康检查，分别打 `/healthz`）。`matte` 是内部抠图服务：构建镜像时会装 `rembg[cpu]` 并把 `u2net_human_seg` 模型下载进镜像 / `matte-models` 卷（首次构建较慢，约多几分钟），运行期不再联网；只在 compose 内部网络暴露 `8790`，不发布到宿主机。构建默认用清华 PyPI 镜像（`--build-arg PIP_INDEX_URL=https://pypi.org/simple` 可改回官方源），模型下载先试 GitHub 发布地址、失败自动回退 `hf-mirror.com` 并校验官方 MD5。
 - `caddy` 会立即开始申请 HTTPS 证书（仓库默认是未备案 IP 的 IP 证书；用域名配置时申请域名证书）。
 - 看日志确认启动信息（不打印 Key 明文）：
 
@@ -128,36 +128,36 @@ curl -s -o /dev/null -w '%{http_code}\n' --max-time 3 http://服务器公网IP:8
 
 ### 桌宠皮肤与内部抠图服务（可选）
 
-网页新增「桌宠」Tab：从该用户全部可用的历史结果（试衣结果图）和已完成的一套多拍造型图中选一张 → 生成 8×5 多动作动作表（40 格：待机 4 帧 + 挥手/跳跃/向左跑/向右跑/忙碌/等待/张望/沮丧，1 次生图请求，整表在服务器本地由 `matte` 服务抠图，不产生额外外部请求）→ 打包成 momoyu 皮肤（`DATA_DIR/users/<uid>/pets/<skinId>/` + `bundle.zip`）。验证：
+网页「桌宠」Tab 已切换为 **8×9 动作图集帧动画**（对齐 OpenAI Codex hatch-pet / DeepSeek dsh-pet 规格）：从该用户全部可用的历史结果（试衣结果图）和已完成的一套多拍造型图中选一张 → 先生成 1 张纯绿色键底图（`#00B140`，正面全身站姿），再逐行生成 8 个动作行（`idle, running-right, waving, jumping, failed, waiting, running, review`，每行 4×2 共 8 格；`running-left` 由 `running-right` 逐帧水平镜像派生）→ 每格色键去背（检测失败回退内部 `matte` 服务）并逐格质检（空帧、触格裁切、多连通域/重影、人物过小）→ 合成 `spritesheet.webp`（1536×1872，单格 192×208）+ `atlas.json`，同时输出兼容 momoyu 的 72 张 480×640 PNG + `pet.json` → 打包到 `DATA_DIR/users/<uid>/pets/<skinId>/` + `bundle.zip` 并登记账本。
+
+- **费用与调用次数**：典型 9 次生图（底图 1 + 动作行 8）+ 视觉复核 1 次（仅配置 `RELAY_VISION_MODEL` 时，不算生图）；单行质检失败只重试该行，每行最多重试 1 次，最坏 17 次生图。预估按 9 次生图 + 1 次视觉费用展示，实际按每次调用 usage 累加。
+- **视觉复核（可选）**：生成后拼 `qa/contact-sheet.png` 调视觉模型检查身份漂移/多肢/方向/裁切；不通过只重生成被点名的动作行并再复核一次。未配置 `RELAY_VISION_MODEL` 时自动跳过并记录在 `qa/report.json`。
+- **旧 2.5D 骨骼生成已停用**：`POST /api/pet/skins` 传 `render: "rig"` 会返回 400「2.5D 骨骼生成已停用，请使用动作图集」；线上旧 `rigfit` 部署不再是生成链路依赖，可下线。历史上已生成的旧 rig 皮肤记录仍可列出/删除（标记「2.5D 骨骼（旧）」），但不再提供网页端骨骼预览。
+- **排查目录**：每次生成在 `runs/<runId>/` 下落盘 `base/result.png`、`<action>/result.png`、`result.png`（合成图集）、`spritesheet.webp`、`atlas-summary.json`、`qa/report.json`、`summary.json`，可按动作行直接定位哪一帧/哪一行被质检拒绝。
+
+验证：
 
 ```bash
 # matte 只在内部网络：宿主机直连应失败（预期）
-curl -s -o /dev/null -w '%{http_code}\n' --max-time 3 http://服务器公网IP:8790/healthz
+curl -s -o /dev/null -w '%{http_code}
+' --max-time 3 http://服务器公网IP:8790/healthz
 # → 000；容器内健康检查正常：docker compose ps 里 matte 为 healthy
 docker compose logs matte | tail -5
 # → [matte] model ready / listening on 0.0.0.0:8790
 
 # 没带个人令牌访问桌宠接口应被拒绝（401）
-curl -s -o /dev/null -w '%{http_code}\n' https://你的域名/api/pet/skins
+curl -s -o /dev/null -w '%{http_code}
+' https://你的域名/api/pet/skins
 # → 401
 ```
 
 浏览器登录后在「桌宠」Tab：
 
 1. 「接入信息」里生成个人令牌（明文只显示一次，站内只保存 SHA-256 哈希；撤销后立即 401）。
-2. 「生成动作表」选一张历史结果或一套多拍造型图 → 生成：约 2–3 分钟（生图 + 40 格逐格抠图 + 打包）；完成后列表出现皮肤，并按行预览 40 帧动画。
-3. 「下载 zip」可拿到 `bundle.zip`；桌宠端（momoyu 设置 →「试衣间桌宠（可选）」）填服务器地址 + 个人令牌 →「测试连接」→「刷新皮肤列表」→「下载并换装」。
-4. 确认账本只增加 1 次生图费用；刷新列表 / 下载皮肤 / 桌宠离线播放动画不产生 AI 或生图请求。
-5. 若生成报「抠图服务未配置」或 502：检查 `docker-compose.yml` 里 `app` 的 `MATTE_URL: http://matte:8790`、`matte` 是否 healthy（`docker compose logs matte`）；`MATTE_URL` 由 compose 固定写入，不需要在 `fitting.env` 里重复。`matte` 请求串行执行，多个生成任务同时进行时会排队，不会抢内存。
-
-### 2.5D 骨骼桌宠（可选）
-
-同一「桌宠」Tab 里还可以选「2.5D 骨骼」模式（`POST /api/pet/skins` 带 `render: "rig"`）：
-
-- 服务端做 3 张候选生图 + 视觉打分选片 + 几何锚点 + 2 张表情变体（默认 smile/surprised，共约 5 次生图 + 4 次视觉，费用预估见接口 `rigPlan`）→ 把入选底图与几何/表情发给内部 `rigfit` 服务自动拆层 → 打包成扁平 bundle（`pet.json` + `rig.json` + `template.json` + 部件 PNG + `idle_0.png` + `mini.png`）。
-- 依赖：`RIGFIT_URL=http://rigfit:8791`（compose 已固定写入）和视觉模型 `RELAY_VISION_MODEL`（或在网页「模型设置」里配置视觉模型）。未配置时接口 `rigPlan.available=false` 并给出原因，前端会禁用 2.5D 选项；原有动作表链路不受影响。
-- 验证：`docker compose logs rigfit | tail -5` 应有启动日志；检查接口 `curl -s https://你的域名/api/pet/skins`（带 Cookie）的 `rigPlan`；生成一次后确认 `bundle.zip` 里只有扁平文件名、账本新增对应费用、桌宠端 momoyu 能装并能播放待机/挥手/跳跃/点击/左右跑与表情切换。
-- 已知限制：自动拆层目前只在深色连衣裙上验证过（裤装/浅色衣物可能拆层不完整）；`rigfit` 串行执行，生成任务会排队；momoyu 端是预烘焙离散帧（约 110–200ms 一帧），不是 60fps 实时物理，也不做鼠标视线跟随/拖拽弹簧。
+2. 「生成桌宠动作图集」选一张历史结果或一套多拍造型图 → 生成：典型 9 次生图 + 1 次视觉复核，约 5–10 分钟（逐行生成、色键抠图质检、打包）；完成后卡片出现「动作图集（8×9）」，网页按轨道表切帧播放 9 个动作（待机/向右跑/向左跑/挥手/跳跃/沮丧/等待/忙碌/张望），`spritesheet.webp` 加载失败时回退 `idle_0.png`。
+3. 「下载 zip」可拿到 `bundle.zip`（含 `pet.json`、72 帧 PNG、`mini.png`、`atlas.json`、`spritesheet.webp`）；桌宠端（momoyu 设置 →「试衣间桌宠（可选）」）填服务器地址 + 个人令牌 →「测试连接」→「刷新皮肤列表」→「下载并换装」。
+4. 确认账本按实际生图调用累加（典型 9 次）；刷新列表 / 下载皮肤 / 桌宠离线播放动画不产生 AI 或生图请求。
+5. 若生成报「抠图服务未配置」或 502：检查 `docker-compose.yml` 里 `app` 的 `MATTE_URL: http://matte:8790`、`matte` 是否 healthy（`docker compose logs matte`）；`MATTE_URL` 由 compose 固定写入，不需要在 `fitting.env` 里重复。`matte` 请求串行执行，多个生成任务同时进行时会排队，不会抢内存。若生图 Key 缺失，接口直接返回 400「生成桌宠图集需要生图 Key」。
 
 `pet_tokens` 表由迁移 `012_pet_tokens.sql` 自动创建（升级时随 `docker compose up -d` 执行，无需手动步骤）；令牌无法恢复，遗失只能撤销重建。
 
@@ -220,7 +220,7 @@ docker compose up -d --force-recreate caddy   # 或 docker compose restart caddy
 
 - `deploy/fitting.env` 权限 600，且没被提交到仓库（`.gitignore` 已忽略）。
 - 上线前已换新 `RELAY_API_KEY`；服务器上没有从开发机拷来的 `.env` / `settings.local.json` 旧 Key。若管理员在网页保存过中转 Key，它会明文存在于 `DATA_DIR/fr.sqlite`（`app_settings` 表）及其备份里，按与环境文件同等的敏感级别保管。
-- `docker-compose.yml` 里 `app` 只有 `expose: 8787`，没有 `ports`；8787 只有容器网络内的 caddy 能访问。`matte` 同样只 `expose: 8790`，`rigfit` 只 `expose: 8791`，都不发布到宿主机；它们不做鉴权，绝不能直接暴露公网。
+- `docker-compose.yml` 里 `app` 只有 `expose: 8787`，没有 `ports`；8787 只有容器网络内的 caddy 能访问。`matte` 同样只 `expose: 8790`，不发布到宿主机；它不做鉴权，绝不能直接暴露公网。
 - 桌宠个人令牌只以 SHA-256 存在于 `pet_tokens` 表，明文只在创建时显示一次；`/api/pet/*` 只认 `Authorization: Bearer`，令牌不能访问其他接口（来源列表 `GET /api/pet/sources` 仅允许网页 Cookie 会话，令牌访问返回 404）；桌宠客户端只通过 HTTPS 访问并拒绝跨源跳转。
 - `APP_ORIGIN` 与 `deploy/Caddyfile.compose` 的站点地址一致；`TRUST_PROXY=1`、`COOKIE_SECURE=1` 保持开启（未备案 IP + HTTPS 过渡期也是 1）。
 - 定时备份已配置，并且实际恢复演练过一次。
