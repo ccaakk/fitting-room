@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { AppConfig } from '../src/config.ts';
 import type { OotdIdentityReference } from '../src/ootd.ts';
+import { atlasAction } from '../src/pet/atlas/layout.ts';
 import {
   buildAtlasBasePrompt,
   buildAtlasBaseRequest,
@@ -86,6 +87,30 @@ test('动作行提示词按动作收敛语义：挥手只用手臂，跳跃只�
   assert.match(buildAtlasRowPrompt('failed'), /disappointed, sad and tired/i);
 });
 
+test('跑步行八格明确交替领先腿与对侧摆臂，忙碌行不加强制跑步约束', () => {
+  const right = buildAtlasRowPrompt('running-right');
+  assert.match(right, /two clearly alternating strides across the eight cells/i);
+  assert.match(right, /cells 1–4 lead with the leg nearer the viewer/i);
+  assert.match(right, /cells 5–8 lead with the leg farther from the viewer/i);
+  assert.match(right, /swing the arm opposite to the leading leg/i);
+  assert.match(right, /never repeat the same leading-leg pose throughout the row/i);
+  assert.doesNotMatch(right, /same direction/i);
+  assert.equal(atlasAction('running-left').mirrorOf, 'running-right');
+
+  const frames = atlasAction('running-right').frames;
+  for (const frame of frames.slice(0, 4)) assert.match(frame, /near leg/i);
+  for (const frame of frames.slice(4)) assert.match(frame, /far leg/i);
+  assert.match(frames[0]!, /near leg reaches forward.*far leg trailing/i);
+  assert.match(frames[0]!, /far arm forward and near arm back/i);
+  assert.match(frames[4]!, /far leg reaches forward.*near leg trailing/i);
+  assert.match(frames[4]!, /near arm forward and far arm back/i);
+  assert.match(frames[7]!, /ready to loop into cell 1/i);
+
+  const busy = buildAtlasRowPrompt('running');
+  assert.doesNotMatch(busy, /Running stride rule/i);
+  assert.match(busy, /not literal running/i);
+});
+
 test('动作行重试提示词带上上一轮失败原因并要求加大格内安全边距', () => {
   const prompt = buildAtlasRowPrompt('running-right', {
     retry: 1,
@@ -120,6 +145,11 @@ test('忙碌行重试过滤字面跑步误判，真实缺陷与向右跑要求�
   );
   const runRight = buildAtlasRowPrompt('running-right', { retry: 1, problems: [falseRejection] });
   assert.match(runRight, /no clear alternating running strides or arm swings/i);
+  const repeatedLeadingLeg = 'running-right cells 1–8 repeat a similar leading-leg pose without a clearly alternating running stride or opposite arm swing.';
+  assert.match(
+    buildAtlasRowPrompt('running-right', { retry: 1, problems: [repeatedLeadingLeg] }),
+    /repeat a similar leading-leg pose without a clearly alternating running stride or opposite arm swing/,
+  );
 });
 
 test('请求尺寸：底图 2K 2:3，动作行 2K 3:2 且只带底图一张参考', () => {
