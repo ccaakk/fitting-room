@@ -57,7 +57,7 @@ export function buildSockGarmentPrompt(
     isTights
       ? 'Show the single pair of tights laid flat and fully extended, both legs and the waistband fully visible, from the waistband down to the closed toes. Never crop the waistband or the toes.'
       : 'Show the complete matching pair side by side, laid flat and fully extended, from the cuff or top edge down to the closed toes. Never crop the cuff or the toes.',
-    "CLOSED TOE — HIGHEST PRIORITY: every sock must end in a closed, rounded toe box made of the same sock fabric. Do not draw an open toe, a hole, split or separated toes, or a foot, toes, skin or leg shape inside or showing at the toe end. If Image 1 shows the toe end open, worn, or with bare toes or a foot inside, do not copy that: reconstruct the unseen closed toe end from the sock's own colour, knit or mesh and design.",
+    "CLOSED TOE — HIGHEST PRIORITY: every sock must end in a closed, rounded toe box made of the same sock fabric. Do not draw an open toe, a hole, split or separated toes, or a foot, toes, skin or leg shape inside or showing at the toe end. If Image 1 shows the toe end open, worn, or with bare toes or a foot inside, do not copy that: reconstruct the unseen closed toe end from the sock's own colour, knit or mesh and design. The toe end must be one smooth rounded fabric pouch with the toes wrapped together: do not draw individual toe outlines, separated toe bumps or toe shapes showing through the fabric.",
     ...(material ? [material] : []),
     'Keep the exact same colour, pattern, print, knit or mesh texture, seams, trims, cuff band and design details as in Image 1. Do not redesign these details.',
     ...(length ? [SOCK_PRODUCT_LENGTH_LINES[length]] : []),

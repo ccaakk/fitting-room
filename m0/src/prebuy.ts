@@ -361,19 +361,19 @@ function outfitKey(entries: PrebuyCatalogEntry[]): string {
 }
 
 function entriesValidForCandidate(
-  candidateCategory: Category,
+  candidate: CandidateGarment & { category: Category },
   entries: PrebuyCatalogEntry[],
 ): boolean {
   const itemIds = entries.map((entry) => entry.itemId);
   if (new Set(itemIds).size !== itemIds.length) return false;
   if (entries.length + 1 > MAX_TRYON_GARMENTS) return false;
-  const categories: Category[] = [candidateCategory, ...entries.map((entry) => entry.category)];
+  const categories: Category[] = [candidate.category, ...entries.map((entry) => entry.category)];
   try {
-    validateTryonCategories(categories);
+    validateTryonCategories(categories, [candidate, ...entries].map((item) => ({ subcategory: item.subcategory })));
   } catch {
     return false;
   }
-  return isCompleteOutfit(candidateCategory, categories);
+  return isCompleteOutfit(candidate.category, categories);
 }
 
 function entryLabel(entry: PrebuyCatalogEntry): string {
@@ -442,7 +442,7 @@ export function composeFallbackProposals(
 
   const consider = (entries: PrebuyCatalogEntry[]): void => {
     if (proposals.length >= limit) return;
-    if (!entriesValidForCandidate(candidate.category as Category, entries)) return;
+    if (!entriesValidForCandidate(candidate, entries)) return;
     const key = outfitKey(entries);
     if (seen.has(key)) return;
     seen.add(key);
@@ -545,7 +545,7 @@ export function buildProposalPrompt(
     '- Include the candidate garment plus 1 to 8 catalog items (candidate + items total at most 9).',
     '- A complete outfit is: a costume alone (only bags, glasses or a wig may be added), OR a dress with shoes (only accessories, shoes or a wig may be added), OR a top/outerwear with bottoms and shoes. A wig may accompany any of these: it replaces the hairstyle and may be used at most once per outfit.',
     '- If the candidate is outerwear, also include a top as the inner layer.',
-    '- At most 2 socks. Do not mix a dress with tops/bottoms/outerwear.',
+    '- At most 2 socks, and at most 1 of them may be tights or waist-length socks (never two pairs of tights). Do not mix a dress with tops/bottoms/outerwear.',
     ...(modelGender === 'male'
       ? ['- The selected model is male; the catalog already excludes dresses, skirts, high heels, stockings, tights and hair accessories. Never mention or suggest them.']
       : []),
@@ -595,7 +595,7 @@ export function validateProposalText(
       entries.push(entry);
     }
     if (!valid || entries.length === 0) continue;
-    if (!entriesValidForCandidate(candidate.category as Category, entries)) continue;
+    if (!entriesValidForCandidate(candidate, entries)) continue;
     const key = outfitKey(entries);
     if (seen.has(key)) continue;
     seen.add(key);

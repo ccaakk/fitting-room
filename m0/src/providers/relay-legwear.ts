@@ -67,17 +67,17 @@ function isSheer(garment: GarmentImageSpec): boolean {
  */
 function footCoverageLine(garment: GarmentImageSpec): string {
   if (isFishnet(garment)) {
-    return 'The sock covers the whole foot — heel, instep, every toe and each toe tip — inside its closed toe end: the open diamond mesh continues over and around the toes and closes at the toe tip, with every toe inside the mesh. Do not leave bare toes, separate toe shapes or an open toe outside the mesh, and do not replace the mesh with solid fabric.';
+    return 'The sock covers the whole foot — heel, instep, every toe and each toe tip — inside its closed toe end: the open diamond mesh continues over and around the toes and closes at the toe tip, with every toe inside the mesh. Do not leave bare toes, separate toe shapes or an open toe outside the mesh, and do not replace the mesh with solid fabric. The mesh wraps the toes together as one closed rounded toe shape; do not draw separate bare toes or individual toe outlines under or outside the mesh.';
   }
   if (isSheer(garment)) {
-    return 'The sock covers the whole foot — heel, instep, every toe and each toe tip — inside its closed toe end: the sheer fabric continues over the toes, and skin tone may show evenly through it, but every toe stays inside the fabric. Do not leave bare toes, separate toe shapes or an open toe, and do not draw the hosiery opaque.';
+    return 'The sock covers the whole foot — heel, instep, every toe and each toe tip — inside its closed toe end: the sheer fabric continues over the toes, and skin tone may show evenly through it, but every toe stays inside the fabric. Do not leave bare toes, separate toe shapes or an open toe, and do not draw the hosiery opaque. The toe end is one smooth continuous fabric shape with the toes wrapped together; do not draw separate toes, toe outlines or bare toe detail through the fabric.';
   }
-  return 'The sock covers the whole foot — heel, instep, every toe and each toe tip — inside a closed rounded toe end made of the sock fabric. Do not leave bare toes, separate toe shapes, exposed foot skin or an open toe; no toe may sit outside the sock.';
+  return 'The sock covers the whole foot — heel, instep, every toe and each toe tip — inside a closed rounded toe end made of the sock fabric. Do not leave bare toes, separate toe shapes, exposed foot skin or an open toe; no toe may sit outside the sock. The toe end is one smooth rounded fabric shape with the toes wrapped together; do not draw individual toe outlines, separated toe bumps or toe shapes showing through the fabric.';
 }
 
 /** 试衣参考图隔离：参考图只提供袜子本身的颜色、织纹和袜口，不复制里面的脚/皮肤/开趾。 */
 function sockReferenceLine(imageNo: number): string {
-  return `Image ${imageNo} is used only for the sock's colour, pattern, knit or mesh, sheerness, seams and top-edge band. If the reference photo shows a foot, toes, leg, bare skin, a shoe or a wearer, ignore those completely and never copy bare toes, a foot shape or an open toe.`;
+  return `Image ${imageNo} is used only for the sock's colour, pattern, knit or mesh, sheerness, seams and top-edge band. If the reference photo shows a foot, toes, leg, bare skin, a shoe or a wearer, ignore those completely and never copy bare toes, a foot shape or an open toe. The closed toe end comes from the sock itself, not from any foot or toes in the reference photo; never copy toe separation, individual toes or a foot pose from it.`;
 }
 
 /** 袜类单品：按覆盖范围分为连裤袜、腿长袜、只包脚的短袜/船袜。 */
@@ -136,7 +136,7 @@ function coverageLockText(coverage: SockCoverage): string {
 }
 
 const TOE_COVERAGE_LOCK =
-  'Every toe and toe tip stays inside the closed sock end (for sheer or mesh, the fabric or mesh continues over the toes); no bare toes, separate toe shapes, exposed foot skin or open toe may show.';
+  'Every toe and toe tip stays inside one smooth, closed, rounded sock toe box (for sheer or mesh, the fabric or mesh continues over the toes as one closed toe end); the toes are wrapped together, and no bare toes, separate toe shapes, individual toe outlines, toenails, gaps between toes or open toe may show on or through the fabric — do not reproduce toe shapes from Image 1 inside or through the sock.';
 
 /**
  * 袜类锁定：单只袜子的「必须出现」、多只叠穿顺序、以及续接步骤里保护上一阶段已有的袜子。
@@ -153,7 +153,7 @@ export function legwearLockLines(input: {
   if (socks.length === 0) {
     const prior = priorLegwearLabel(priorLegwearCount);
     return [
-      `LEGWEAR KEEP LOCK — HIGHEST PRIORITY. Keep ${prior} on the person's legs and feet exactly as shown in Image 1. Do not remove, replace, recolour, shorten or redraw the legwear, and do not redraw the legs, feet or toes as bare while applying the new garments below. The legwear may be naturally hidden where a new garment covers it, but the feet and toes stay covered by it.`,
+      `LEGWEAR KEEP LOCK — HIGHEST PRIORITY. Keep ${prior} on the person's legs and feet exactly as shown in Image 1. Do not remove, replace, recolour, shorten or redraw the legwear, and do not redraw the legs, feet or toes as bare while applying the new garments below. The legwear may be naturally hidden where a new garment covers it, but the feet and toes stay covered by it. The toes stay wrapped together inside a smooth closed sock toe; do not restore bare toes, separate toe shapes or individual toe outlines from Image 1.`,
     ];
   }
   if (total === 1) {
@@ -228,8 +228,14 @@ export function feetPoseException(input: { socksSelected: boolean; barefoot: boo
     parts.push('the shoes from Image 1 are removed as described below');
   }
   if (input.socksSelected) {
-    parts.push('the feet and toes are covered by the selected legwear as described below without changing the foot pose');
+    parts.push('the feet and toes are covered by the selected legwear as described below without changing the foot pose; the toes are wrapped together inside the closed sock toe, not kept as separate toe shapes from Image 1');
   }
   if (parts.length === 0) return '';
   return `, except that ${parts.length === 2 ? `${parts[0]}, and ${parts[1]}` : parts[0]}`;
+}
+/** 最后一道场景/姿势锁的袜类例外：防止文末的「保持 Image 1 姿势」把裸趾或分趾形状带回来。 */
+export function legwearSceneException(legwearPresent: boolean, trailingException = false): string {
+  if (!legwearPresent) return '';
+  const lead = trailingException ? ', and that' : ', except that';
+  return `${lead} the feet and toes are covered by the legwear as described in the legwear lock above, with the toes wrapped together inside the closed sock toe and no bare toes or separate toe shapes copied from Image 1`;
 }

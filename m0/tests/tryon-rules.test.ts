@@ -2,9 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { TryonRuleError, validateTryonCategories } from '../src/tryon-rules.ts';
 
-function assertRuleError(categories: Parameters<typeof validateTryonCategories>[0], code: string, message: RegExp) {
+function assertRuleError(
+  categories: Parameters<typeof validateTryonCategories>[0],
+  code: string,
+  message: RegExp,
+  socks: Parameters<typeof validateTryonCategories>[1] = [],
+) {
   assert.throws(
-    () => validateTryonCategories(categories),
+    () => validateTryonCategories(categories, socks),
     (error: unknown) => error instanceof TryonRuleError && error.code === code && message.test(error.message),
   );
 }
@@ -39,6 +44,26 @@ test('validateTryonCategories enforces dress and costume exclusivity', () => {
 
 test('validateTryonCategories limits layered socks', () => {
   assertRuleError(['tops', 'bottoms', 'shoes', 'socks', 'socks', 'socks'], 'SOCKS', /袜子最多叠穿 2 件/);
+});
+
+test('validateTryonCategories allows one tights with another sock but rejects two tights', () => {
+  assert.doesNotThrow(() => validateTryonCategories(['dresses', 'socks', 'socks'], [
+    { subcategory: 'tights', attributes: { sockLength: 'waist' } },
+    { subcategory: 'socks', attributes: { sockLength: 'ankle' } },
+  ]));
+  assert.doesNotThrow(() => validateTryonCategories(['socks', 'socks'], [
+    { subcategory: 'stockings', attributes: { sockLength: 'waist' } },
+    { subcategory: 'crew-socks' },
+  ]));
+  // 连裤袜细分即使残留旧短袜筒长也仍算连裤袜。
+  assertRuleError(['socks', 'socks'], 'SOCKS', /连裤袜.*最多穿 1 件/, [
+    { subcategory: 'tights', attributes: { sockLength: 'ankle' } },
+    { subcategory: 'tights' },
+  ]);
+  assertRuleError(['dresses', 'socks', 'socks'], 'SOCKS', /连裤袜.*最多穿 1 件/, [
+    { subcategory: 'stockings', attributes: { sockLength: 'waist' } },
+    { subcategory: 'tights' },
+  ]);
 });
 
 test('validateTryonCategories allows only one wig at a time', () => {

@@ -26,6 +26,7 @@ import {
   footwearLockLines,
   footwearModeOf,
   legwearLockLines,
+  legwearSceneException,
   priorLegwearLabel,
   socksLine,
   type FootwearMode,
@@ -896,13 +897,13 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
   const faceLine = faceSuffix;
   const sceneLock = [
     'SCENE AND POSE LOCK — HIGHEST PRIORITY.',
-    `Image 1 is the only source for the background, setting, lighting, camera angle, framing, head angle, gaze, expression and pose; keep all of them exactly as in Image 1${poseAuthorityNote}.`,
+    `Image 1 is the only source for the background, setting, lighting, camera angle, framing, head angle, gaze, expression and pose; keep all of them exactly as in Image 1${poseAuthorityNote}${legwearSceneException(socksSelected)}.`,
     ...(identityImageNo
       ? [identityHeadshot
           ? `Image ${identityImageNo} supplies only facial features; never copy, blend, extend or infer its pose, head angle, gaze, expression, body, limbs, framing, lighting or background.`
           : `Image ${identityImageNo} supplies only facial identity and body proportions; never copy, blend, extend or infer its pose, head angle, gaze, expression, framing, lighting or background.`]
       : []),
-    `No other image may supply, blend or replace the background, setting or lighting. If any instruction or reference conflicts, Image 1 wins for the scene, pose, head angle, gaze, expression, framing and lighting${poseAuthorityNote}.${carryExceptions.length > 0 ? ' No other instruction, preference or reference may extend or replace that adjustment.' : ''}`,
+    `No other image may supply, blend or replace the background, setting or lighting. If any instruction or reference conflicts, Image 1 wins for the scene, pose, head angle, gaze, expression, framing and lighting${poseAuthorityNote}${legwearSceneException(socksSelected)}.${carryExceptions.length > 0 ? ' No other instruction, preference or reference may extend or replace that adjustment.' : ''}`,
   ].join(' ');
 
   return [
@@ -1248,7 +1249,7 @@ export function buildRelayContinuationPrompt(
   const preservePrompt = testCase.options?.preservePrompt?.trim() ?? '';
   return [
     introLine,
-    `KEEP THE EXISTING OUTFIT. Keep the person, face, body, pose, hands, feet, framing and every garment already worn in Image 1 exactly as they are${wigSelected ? ', except the hairstyle, which the wig line below replaces completely' : ''}.${socksSelected || continuation.priorLegwearCount > 0 ? ' The feet and toes remain covered by the selected legwear as described below, without changing the foot pose.' : ''} Do not remove, replace, recolor, restyle or regenerate existing clothing except where a new garment line below explicitly says it ${barefoot ? 'replaces or removes' : 'replaces'} that item. Apply only the new garments described below.${barefoot ? ' The shoes from Image 1 are removed as described in the legwear line below.' : ''}`,
+    `KEEP THE EXISTING OUTFIT. Keep the person, face, body, pose, hands, feet, framing and every garment already worn in Image 1 exactly as they are${wigSelected ? ', except the hairstyle, which the wig line below replaces completely' : ''}.${socksSelected || continuation.priorLegwearCount > 0 ? ' The feet and toes remain covered by the selected legwear as described below, without changing the foot pose; the toes are wrapped together inside the closed sock toe, not kept as separate toe shapes from Image 1.' : ''} Do not remove, replace, recolor, restyle or regenerate existing clothing except where a new garment line below explicitly says it ${barefoot ? 'replaces or removes' : 'replaces'} that item. Apply only the new garments described below.${barefoot ? ' The shoes from Image 1 are removed as described in the legwear line below.' : ''}`,
     ...(wigSelected
       ? [TRYON_EDIT_SCOPE_WIG_LINE, WIG_HAIR_PRIORITY_LINE]
       : costumeSelected ? [TRYON_EDIT_SCOPE_COSTUME_LINE] : [TRYON_EDIT_SCOPE_LINE]),
@@ -1282,13 +1283,13 @@ export function buildRelayContinuationPrompt(
     faceLine,
     [
       'SCENE, POSE AND EXISTING OUTFIT LOCK — HIGHEST PRIORITY.',
-      `Image 1 is the only source for the background, setting, lighting, camera angle, framing, head angle, gaze, expression, pose and clothing already worn; keep all of them exactly as in Image 1${poseAuthorityNote}${barefoot ? ', except that the shoes from Image 1 are removed as described above' : ''}.`,
+      `Image 1 is the only source for the background, setting, lighting, camera angle, framing, head angle, gaze, expression, pose and clothing already worn; keep all of them exactly as in Image 1${poseAuthorityNote}${barefoot ? ', except that the shoes from Image 1 are removed as described above' : ''}${legwearSceneException(socksSelected || continuation.priorLegwearCount > 0, barefoot)}.`,
       ...(identityImageNo
         ? [identityHeadshot
             ? `Image ${identityImageNo} supplies only facial features; never copy, blend, extend or infer its pose, head angle, gaze, expression, body, limbs, framing, lighting or background.`
             : `Image ${identityImageNo} supplies only facial identity and body proportions; never copy, blend, extend or infer its pose, head angle, gaze, expression, framing, lighting or background.`]
         : []),
-      `No other image may supply, blend or replace the background, setting, lighting or existing outfit. If any instruction or reference conflicts, Image 1 wins for the scene, pose, head angle, gaze, expression, framing, lighting and existing clothing${poseAuthorityNote}.`,
+      `No other image may supply, blend or replace the background, setting, lighting or existing outfit. If any instruction or reference conflicts, Image 1 wins for the scene, pose, head angle, gaze, expression, framing, lighting and existing clothing${poseAuthorityNote}${legwearSceneException(socksSelected || continuation.priorLegwearCount > 0)}.`,
     ].join(' '),
   ].join('\n');
 }

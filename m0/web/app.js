@@ -1811,6 +1811,7 @@
   const layerPlanner = window.FittingRoomLayerPlan;
   const SOCKS_LAYERING_LIMIT = 2;
   const SOCKS_LAYERING_LIMIT_MESSAGE = `袜子最多叠穿 ${SOCKS_LAYERING_LIMIT} 件，请先取消一件`;
+  const TIGHTS_LAYERING_LIMIT_MESSAGE = '连裤袜（连体袜）最多穿 1 件，请先取消一件';
 
   /** 整套造型已经包含衣服、鞋袜、帽子、首饰、围巾、领带和假发；包、眼镜和假发可以另搭（假发会替换自带发型）。 */
   function isCostumeCompanionCategory(category) {
@@ -2039,6 +2040,10 @@
         (entry) => entry.category === 'socks' && !(exclude && exclude(entry)),
       );
       if (existingSocks.length >= SOCKS_LAYERING_LIMIT) return { victims: [], blocked: 'socks-limit' };
+      const defaults = state.sockLayering?.defaultLengths ?? {};
+      const sub = options.subcategory ?? (incomingKey.startsWith('wardrobe:') ? state.wardrobeIndex.get(incomingKey.slice(9))?.subcategory : undefined);
+      const incomingTights = sub === 'tights' || (attributes?.sockLength ?? defaults[sub]) === 'waist';
+      if (incomingTights && existingSocks.some((entry) => entry.subcategory === 'tights' || (entry.attributes?.sockLength ?? defaults[entry.subcategory]) === 'waist')) return { victims: [], blocked: 'tights-limit' };
     }
     const baseVictims = baseConflictEntries(category, exclude);
     let plannedDropped = [];
@@ -2073,7 +2078,7 @@
   }
 
   /** 统一的选择切换逻辑：连衣裙/整套造型/槽位互斥、上装自动编排、受 maxGarments 上限约束。 */
-  function toggleSelection(kind, id, category, attributes) {
+  function toggleSelection(kind, id, category, attributes, subcategory) {
     if (wardrobeLocked()) return false;
     const set = kind === 'builtin' ? state.garmentIds : state.wardrobeIds;
     if (set.has(id)) {
@@ -2087,13 +2092,13 @@
       return true;
     }
     const incomingKey = `${kind}:${id}`;
-    const plan = planSelectionAddition(category, attributes, incomingKey);
+    const plan = planSelectionAddition(category, attributes, incomingKey, { subcategory });
     if (!plan) {
       showError('无法安排这件衣服的穿着层次');
       return false;
     }
-    if (plan.blocked === 'socks-limit') {
-      showError(SOCKS_LAYERING_LIMIT_MESSAGE);
+    if (plan.blocked === 'socks-limit' || plan.blocked === 'tights-limit') {
+      showError(plan.blocked === 'tights-limit' ? TIGHTS_LAYERING_LIMIT_MESSAGE : SOCKS_LAYERING_LIMIT_MESSAGE);
       return false;
     }
     if (totalGarments() - plan.victims.length >= state.maxGarments) {
@@ -2114,7 +2119,7 @@
     if (!state.wardrobeIds.has(id)) return;
     const entry = selectionEntries().find((item) => item.kind === 'wardrobe' && item.id === id);
     if (!entry) return;
-    const options = { excludeKey: entry.key };
+    const options = { excludeKey: entry.key, subcategory: entry.subcategory };
     if (isUpperBodyCategory(entry.category)) {
       const fixed = state.layerOverrides.get(entry.key);
       const previous = state.resolvedLayers.get(entry.key);
@@ -2139,10 +2144,10 @@
     if (!item || state.wardrobeIds.has(item.id)) return true;
     const category = categoryOfWardrobeItem(item);
     const key = `wardrobe:${item.id}`;
-    const plan = planSelectionAddition(category, item.garmentAttributes, key);
+    const plan = planSelectionAddition(category, item.garmentAttributes, key, { subcategory: item.subcategory });
     if (!plan) return false;
-    if (plan.blocked === 'socks-limit') {
-      showError(SOCKS_LAYERING_LIMIT_MESSAGE);
+    if (plan.blocked === 'socks-limit' || plan.blocked === 'tights-limit') {
+      showError(plan.blocked === 'tights-limit' ? TIGHTS_LAYERING_LIMIT_MESSAGE : SOCKS_LAYERING_LIMIT_MESSAGE);
       return false;
     }
     if (totalGarments() - plan.victims.length >= state.maxGarments) {
@@ -2180,7 +2185,7 @@
       card.classList.toggle('selected', selected);
       card.setAttribute('aria-pressed', String(selected));
       card.addEventListener('click', () => {
-        if (!toggleSelection('builtin', garment.id, garment.category, garment.garmentAttributes)) return;
+        if (!toggleSelection('builtin', garment.id, garment.category, garment.garmentAttributes, garment.subcategory)) return;
         renderGarments();
         renderWardrobe();
         renderCombo();
@@ -2713,7 +2718,7 @@
       imageWrap.append(selectBtn);
       const activate = () => {
         state.wardrobeVariantChoice.set(item.id, shown.id);
-        if (!toggleSelection('wardrobe', item.id, categoryOfWardrobeItem(item), item.garmentAttributes)) return;
+        if (!toggleSelection('wardrobe', item.id, categoryOfWardrobeItem(item), item.garmentAttributes, item.subcategory)) return;
         renderGarments();
         renderWardrobe();
         renderCombo();
@@ -3028,14 +3033,14 @@
     const isReplacing = Boolean(state.upload);
     // 替换上传位时，旧上传图要被新图替代，既不占名额也不参与冲突。
     const plan = planSelectionAddition(sub.category, undefined, 'upload', {
-      excludeKey: isReplacing ? 'upload' : undefined,
+      excludeKey: isReplacing ? 'upload' : undefined, subcategory: sub.id,
     });
     if (!plan) {
       showError('无法安排这件衣服的穿着层次');
       return false;
     }
-    if (plan.blocked === 'socks-limit') {
-      showError(SOCKS_LAYERING_LIMIT_MESSAGE);
+    if (plan.blocked === 'socks-limit' || plan.blocked === 'tights-limit') {
+      showError(plan.blocked === 'tights-limit' ? TIGHTS_LAYERING_LIMIT_MESSAGE : SOCKS_LAYERING_LIMIT_MESSAGE);
       return false;
     }
     const remaining = totalGarments() - (isReplacing ? 1 : 0) - plan.victims.length;

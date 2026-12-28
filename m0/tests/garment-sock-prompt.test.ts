@@ -10,6 +10,7 @@ test('socks use a dedicated product prompt with a closed toe and no feet or skin
   assert.match(prompt, /CLOSED TOE — HIGHEST PRIORITY: every sock must end in a closed, rounded toe box made of the same sock fabric\./);
   assert.match(prompt, /Do not draw an open toe, a hole, split or separated toes, or a foot, toes, skin or leg shape inside or showing at the toe end\./);
   assert.match(prompt, /If Image 1 shows the toe end open, worn, or with bare toes or a foot inside, do not copy that: reconstruct the unseen closed toe end/);
+  assert.match(prompt, /The toe end must be one smooth rounded fabric pouch with the toes wrapped together: do not draw individual toe outlines, separated toe bumps or toe shapes showing through the fabric\./);
   assert.match(prompt, /No text, no logo, no watermark, no props, no extra items, no people, no feet, no toes, no legs, no skin\./);
   assert.match(prompt, /These are ankle-length socks/);
   assert.doesNotMatch(prompt, /flat-laid or naturally standing upright/);

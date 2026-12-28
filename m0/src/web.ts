@@ -628,8 +628,16 @@ export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, mod
     ...wardrobeIds.map((id) => wardrobe!.get(id)!.category),
     ...(upload ? [categoryOfSubcategory(upload.subcategory)] : []),
   ];
+  const socks = [
+    ...garmentIds.map((id) => ({ subcategory: WEB_GARMENTS.find((garment) => garment.id === id)!.subcategory })),
+    ...wardrobeIds.map((id) => wardrobe!.get(id)!).map((item) => ({
+      subcategory: item.subcategory,
+      attributes: item.garmentAttributes,
+    })),
+    ...(upload ? [{ subcategory: upload.subcategory }] : []),
+  ];
   try {
-    validateTryonCategories(categories);
+    validateTryonCategories(categories, socks);
   } catch (error) {
     if (error instanceof TryonRuleError) throw new WebError(error.message);
     throw error;
@@ -4974,9 +4982,14 @@ async function handlePrebuyRender(
         set.candidate.category as Category,
         ...proposal.items.map((entry) => wardrobe.get(entry.itemId)!.category),
       ];
+      const socks = [
+        { subcategory: set.candidate.subcategory },
+        ...proposal.items.map((entry) => wardrobe.get(entry.itemId)!)
+          .map((item) => ({ subcategory: item.subcategory, attributes: item.garmentAttributes })),
+      ];
       let rulesOk = true;
       try {
-        validateTryonCategories(categories);
+        validateTryonCategories(categories, socks);
       } catch {
         rulesOk = false;
       }

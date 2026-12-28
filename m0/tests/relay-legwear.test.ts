@@ -76,6 +76,11 @@ test('single sock gets a must-appear lock, toe coverage and reference-photo isol
   assert.match(prompt, /the feet and toes are covered by the selected legwear as described below without changing the foot pose/);
   assert.match(prompt, /Remove the shoes from Image 1: the person wears only these socks on the feet, with no shoes\./);
   assert.doesNotMatch(prompt, /on bare feet/);
+  assert.match(prompt, /one smooth rounded fabric shape with the toes wrapped together/);
+  assert.match(prompt, /individual toe outlines, separated toe bumps or toe shapes showing through the fabric/);
+  assert.match(prompt, /toes are wrapped together inside the closed sock toe, not kept as separate toe shapes from Image 1/);
+  assert.match(prompt, /with the toes wrapped together inside the closed sock toe and no bare toes or separate toe shapes copied from Image 1/);
+  assert.doesNotMatch(prompt, /Image 1 wins for the scene[^.]*without the legwear exception/);
 });
 
 test('sock subcategories without explicit attributes use their default length and shape requirement', () => {
@@ -93,6 +98,7 @@ test('sock subcategories without explicit attributes use their default length an
   assert.match(fishnet, /Put this legwear on the person's legs and feet/);
   assert.match(fishnet, /The sock top must end above the knee/);
   assert.match(fishnet, /the open diamond mesh continues over and around the toes and closes at the toe tip/);
+  assert.match(fishnet, /The mesh wraps the toes together as one closed rounded toe shape/);
   assert.doesNotMatch(fishnet, /opaque, not see-through|do not draw the hosiery opaque/);
 });
 
@@ -108,6 +114,7 @@ test('sheer tights keep translucency while forbidding bare or separated toes', (
   assert.match(prompt, /skin tone may show evenly through it, but every toe stays inside the fabric/);
   assert.match(prompt, /Do not leave bare toes, separate toe shapes or an open toe, and do not draw the hosiery opaque\./);
   assert.match(prompt, /The tights must cover the legs from the waist down to the toes\./);
+  assert.match(prompt, /one smooth continuous fabric shape with the toes wrapped together/);
 });
 
 test('short and no-show socks keep the lower legs uncovered and never reference a shoe', () => {
@@ -163,6 +170,8 @@ test('continuation keeps prior legwear and locks single or layered new socks', (
   );
   assert.match(keep, /LEGWEAR KEEP LOCK — HIGHEST PRIORITY\. Keep the legwear already worn in Image 1 on the person's legs and feet exactly as shown in Image 1/);
   assert.match(keep, /The feet and toes remain covered by the selected legwear as described below/);
+  assert.match(keep, /The toes stay wrapped together inside a smooth closed sock toe/);
+  assert.match(keep, /except that the feet and toes are covered by the legwear as described in the legwear lock above/);
 
   const dressAfterSocks = buildRelayContinuationPrompt(
     makeCase([garment('dresses', 'a navy dress')]),
@@ -190,5 +199,5 @@ test('continuation keeps prior legwear and locks single or layered new socks', (
   );
   assert.match(layered, /LEGWEAR LAYERING LOCK — HIGHEST PRIORITY\. Wear all 2 legwear items together, from inner to outer: the legwear already worn in Image 1 \(inner\) → Image 2 \(outer\)\./);
   assert.match(layered, /Keep the legwear already worn in Image 1 on underneath; every new legwear item in this step is worn over them\./);
-  assert.match(layered, /Every toe and toe tip stays inside the closed sock end/);
+  assert.match(layered, /Every toe and toe tip stays inside one smooth, closed, rounded sock toe box/);
 });

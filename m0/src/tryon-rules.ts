@@ -1,3 +1,5 @@
+import type { GarmentAttributes } from './garment-attributes.ts';
+import { sockCoverageOf } from './sock-profile.ts';
 import type { Category } from './types.ts';
 import { isCostumeCompanionCategory, isDressCompanionCategory } from './wardrobe.ts';
 
@@ -5,6 +7,8 @@ import { isCostumeCompanionCategory, isDressCompanionCategory } from './wardrobe
 export const MAX_TRYON_GARMENTS = 9;
 /** 袜子叠穿最多 2 件（例如连裤丝袜 + 短袜），按筒长自动决定内外层。 */
 export const MAX_LAYERED_SOCKS = 2;
+/** 连裤袜/连体袜（含 waist 筒长）同时只能穿 1 件，另一件只能是短袜等外层。 */
+export const MAX_LAYERED_TIGHTS = 1;
 
 export type TryonRuleCode = 'EMPTY' | 'TOO_MANY' | 'COSTUME' | 'DRESS' | 'WIG' | 'SOCKS';
 
@@ -22,9 +26,12 @@ export class TryonRuleError extends Error {
 /**
  * 校验一组单品的品类组合是否可试衣。
  * 规则与页面提示一致：整套造型只能加包/眼镜/假发；连衣裙只能加配饰/鞋；
- * 假发同时只能选 1 件；袜子最多叠穿 2 件；总数 1–9 件。
+ * 假发同时只能选 1 件；袜子最多叠穿 2 件且连裤袜只能 1 件；总数 1–9 件。
  */
-export function validateTryonCategories(categories: Category[]): void {
+export function validateTryonCategories(
+  categories: Category[],
+  socks: Array<{ subcategory?: string; attributes?: GarmentAttributes }> = [],
+): void {
   if (categories.length === 0) {
     throw new TryonRuleError('EMPTY', '请至少选择或上传 1 件衣服');
   }
@@ -60,5 +67,12 @@ export function validateTryonCategories(categories: Category[]): void {
   const sockCount = categories.filter((category) => category === 'socks').length;
   if (sockCount > MAX_LAYERED_SOCKS) {
     throw new TryonRuleError('SOCKS', `袜子最多叠穿 ${MAX_LAYERED_SOCKS} 件`);
+  }
+
+  const tightsCount = socks.filter(
+    (sock) => sockCoverageOf(sock.subcategory, sock.attributes) === 'tights',
+  ).length;
+  if (tightsCount > MAX_LAYERED_TIGHTS) {
+    throw new TryonRuleError('SOCKS', `连裤袜（连体袜）最多穿 ${MAX_LAYERED_TIGHTS} 件，不能再叠穿另一件`);
   }
 }
