@@ -6,6 +6,7 @@ import type {
   TieWearStyle,
 } from './garment-attributes.ts';
 import type { ImageSize } from './sizes.ts';
+import type { FitAdjustment } from './garment-fit-adjust.ts';
 
 export type ProviderName = 'bailian' | 'aidge' | 'relay';
 
@@ -71,6 +72,8 @@ export interface GarmentImageSpec {
   scarfWear?: ScarfWearStyle;
   /** 本次试衣的领带系法；只对 ties 单品有效。 */
   tieWear?: TieWearStyle;
+  /** 衣柜没有对应版型属性时的本次相对版型微调，提示词据此覆盖参考图比例。 */
+  fitAdjustmentOverrides?: FitAdjustment;
 }
 
 export interface CaseOptions {
@@ -128,8 +131,8 @@ export type StoredRunRecord = Omit<RunRecord, 'kind' | 'status'> & {
   status: StoredRunStatus;
 };
 
-/** 一次付费调用的类型：试衣、姿势生成、照片视觉解析、单品图重生成、OOTD 多拍、OOTD 精灵动图。 */
-export type RunKind = 'tryon' | 'pose' | 'vision' | 'garment' | 'shot' | 'sprite';
+/** 一次付费调用的类型：试衣、姿势生成、照片视觉解析、单品图重生成、OOTD 多拍、OOTD 精灵动图、手动版型核对修正。 */
+export type RunKind = 'tryon' | 'pose' | 'vision' | 'garment' | 'shot' | 'sprite' | 'shape';
 
 export interface ProviderRunResult {
   status: RunStatus;
@@ -303,6 +306,26 @@ export interface WardrobeRunRecord {
   subcategory?: string;
   color?: string;
   blueprintUsed?: boolean;
+  shapeCheck?: ShapeCheckSummary;
+  shapeRepair?: ShapeRepairSummary;
+}
+
+/** 手动“核对并修正版型”一次尝试的记录；额外费用记在本记录上，不重复计入源试衣记录。 */
+export interface ShapeRunRecord {
+  kind: 'shape';
+  runId: string;
+  sourceRunId: string;
+  provider: 'relay';
+  model: string;
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  status: RunStatus;
+  estimatedCostCny: number;
+  /** 视觉核对 + 修补实际扣费（元）；没有时由 estimatedCostCny 兜底。 */
+  actualCostCny?: number;
+  error?: string;
+  estimatedSummary: string;
   shapeCheck?: ShapeCheckSummary;
   shapeRepair?: ShapeRepairSummary;
 }

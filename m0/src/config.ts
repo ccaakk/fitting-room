@@ -74,7 +74,7 @@ export interface RelayConfig {
   visionBaseUrl?: string;
   /** 视觉解析单次预估费用（元），未设置时用默认值。 */
   visionUnitCostCny?: number;
-  /** 生成后用视觉模型核对版型、必要时修补一次；默认开启，设为 false 关闭。 */
+  /** 生成后用视觉模型核对版型、必要时修补一次；默认关闭，开启后额外计费。 */
   shapeCheck?: boolean;
   /** 网页试衣的出图尺寸目录与默认值（一套多拍固定 2K · 2:3，不使用该目录）；缺省时使用内置 1K/2K/4K × 常用画幅、默认 2K + 2:3。 */
   imageSize?: ImageSizeCatalog;

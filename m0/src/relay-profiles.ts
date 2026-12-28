@@ -42,6 +42,8 @@ export interface RelayProfileInput {
   visionProtocol: VisionProtocol;
   visionModels: VisionModelOption[];
   visionBaseUrl: string;
+  /** 生成后核对版型并自动修补（每次额外 1 次视觉 + 至多 1 次生图）；旧配置缺省按关闭。 */
+  shapeCheck: boolean;
 }
 
 export interface RelayProfileRecord extends RelayProfileInput {
@@ -66,6 +68,7 @@ export interface RelayProfilePayload {
   visionProtocol: VisionProtocol;
   visionModels: VisionModelOption[];
   visionBaseUrl: string;
+  shapeCheck: boolean;
   keyConfigured: boolean;
   keyHint?: string;
   visionKeyConfigured: boolean;
@@ -184,6 +187,11 @@ export function parseRelayProfileInput(root: unknown): RelayProfileInput {
     if (raw.visionBaseUrl.trim()) visionBaseUrl = normalizeRelayBaseUrl(raw.visionBaseUrl, '视觉模型地址');
   }
 
+  if (raw.shapeCheck !== undefined && typeof raw.shapeCheck !== 'boolean') {
+    throw new RelaySettingsError('shapeCheck 必须是 true 或 false');
+  }
+  const shapeCheck = raw.shapeCheck === true;
+
   const input: RelayProfileInput = {
     name,
     baseUrl,
@@ -194,6 +202,7 @@ export function parseRelayProfileInput(root: unknown): RelayProfileInput {
     visionProtocol,
     visionModels: visionModels.map((entry) => ({ ...entry })),
     visionBaseUrl,
+    shapeCheck,
   };
   if (version) input.version = version;
   return input;
@@ -225,6 +234,7 @@ function cloneProfileInput(input: RelayProfileInput): RelayProfileInput {
     visionProtocol: input.visionProtocol,
     visionModels: input.visionModels.map((entry) => ({ ...entry })),
     visionBaseUrl: input.visionBaseUrl,
+    shapeCheck: input.shapeCheck,
   };
   if (input.version) copy.version = input.version;
   return copy;
@@ -318,6 +328,7 @@ export function relayProfilePayload(record: RelayProfileRecord): RelayProfilePay
     visionProtocol: record.visionProtocol,
     visionModels: record.visionModels.map((entry) => ({ ...entry })),
     visionBaseUrl: record.visionBaseUrl,
+    shapeCheck: record.shapeCheck,
     keyConfigured: Boolean(record.apiKey),
     visionKeyConfigured: Boolean(record.visionApiKey),
     createdAt: record.createdAt,

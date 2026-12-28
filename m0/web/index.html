@@ -43,6 +43,7 @@
     <a id="nav-wardrobe" class="view-nav-item" href="#/wardrobe" data-view="wardrobe">衣柜</a>
     <a id="nav-works" class="view-nav-item" href="#/works" data-view="works">作品</a>
     <a id="nav-prebuy" class="view-nav-item" href="#/prebuy" data-view="prebuy">买前试搭</a>
+    <a id="nav-pet" class="view-nav-item" href="#/pet" data-view="pet">桌宠</a>
   </nav>
   </div>
 
@@ -186,6 +187,12 @@
             <div id="upper-layer-list"></div>
           </div>
 
+          <div class="outerwear-wear" id="fit-adjust" hidden>
+            <span class="outerwear-wear-title">本次版型微调</span>
+            <div id="fit-adjust-list"></div>
+            <span class="muted fit-adjust-hint">不改衣柜，只对本次试衣生效；没有版型属性的单品按参考图相对调整。</span>
+          </div>
+
           <div class="outerwear-wear" id="outerwear-wear" hidden>
             <span class="outerwear-wear-title">外套穿着方式</span>
             <div id="outerwear-wear-list"></div>
@@ -235,6 +242,8 @@
         <div class="result-actions">
           <a id="result-download" class="download-link" download hidden>下载原图</a>
           <button type="button" id="result-ootd" class="ghost small" hidden>一套多拍</button>
+          <button type="button" id="result-shape-repair" class="ghost small" hidden title="额外调用 1 次视觉模型核对版型，必要时再调用 1 次生图修补；费用计入本月额度">核对并修正版型</button>
+          <span id="result-shape-message" class="hint result-shape-message" aria-live="polite" hidden></span>
         </div>
         <div class="result-meta" id="result-meta"></div>
       </div>
@@ -419,6 +428,68 @@
               <div id="prebuy-looks" class="prebuy-looks"></div>
             </section>
           </div>
+        </section>
+      </div>
+    </section>
+
+    <section id="view-pet" class="view" data-view="pet" aria-label="桌宠" tabindex="-1" hidden>
+      <div class="view-inner view-inner-narrow pet-view">
+        <div class="view-head">
+          <h2>桌宠</h2>
+        </div>
+        <p class="hint">用已完成的「一套多拍」造型图生成一张 4 列 × 4 行动作表（待机、挥手、跳跃、等待共 16 帧），每次生成只消耗 1 次生图；抠图在本站服务器本地完成。生成后在 momoyu 桌宠设置里填下面的服务器地址和个人令牌，刷新列表即可下载并换装。桌宠播放动画、拖拽和换装都不消耗请求。</p>
+
+        <section class="panel" aria-labelledby="pet-access-title">
+          <div class="section-head">
+            <h2 id="pet-access-title"><span class="step-no">01</span>接入信息</h2>
+          </div>
+          <p class="hint" id="pet-hosted-note" hidden>个人令牌只在多用户托管服务模式下可用；当前是本地预览模式，桌宠无法用令牌接入。</p>
+          <div id="pet-access" class="pet-access">
+            <label class="pet-field">服务器地址
+              <input id="pet-server-url" type="text" readonly aria-readonly="true" />
+            </label>
+            <div class="pet-token-create">
+              <label class="pet-field">令牌名称
+                <input id="pet-token-name" type="text" maxlength="60" placeholder="例如 我的桌宠" autocomplete="off" />
+              </label>
+              <button type="button" id="pet-token-create" class="primary small">生成个人令牌</button>
+            </div>
+            <div id="pet-token-reveal" class="pet-token-reveal" hidden>
+              <p class="hint">令牌只显示这一次，复制后填到 momoyu 设置里的「试衣间桌宠」。</p>
+              <div class="pet-token-row">
+                <code id="pet-token-value"></code>
+                <button type="button" id="pet-token-copy" class="ghost small">复制令牌</button>
+              </div>
+            </div>
+            <ul id="pet-tokens" class="pet-tokens" aria-label="已生成的个人令牌"></ul>
+          </div>
+        </section>
+
+        <section class="panel" aria-labelledby="pet-generate-title">
+          <div class="section-head">
+            <h2 id="pet-generate-title"><span class="step-no">02</span>生成桌宠动作表</h2>
+            <button type="button" id="pet-shots-reload" class="ghost small">刷新作品</button>
+          </div>
+          <p class="hint">选一张已完成的造型图：生成 1 张 4×4 动作表并自动抠图打包，预估 1 次生图（<span id="pet-unit-cost">—</span>）。</p>
+          <div id="pet-shots" class="pet-shots" role="radiogroup" aria-label="选择造型图"></div>
+          <div id="pet-shots-empty" class="hint" hidden>还没有已完成的造型图。先到「试衣」生成结果图，点「一套多拍」生成造型图，再回到这里。</div>
+          <div class="pet-generate-row">
+            <label class="pet-field">皮肤名称
+              <input id="pet-display-name" type="text" maxlength="60" placeholder="例如 街拍桌宠" autocomplete="off" />
+            </label>
+            <button type="button" id="pet-generate" class="primary small" disabled>生成动作表</button>
+          </div>
+          <p class="muted" id="pet-generate-status" role="status" aria-live="polite"></p>
+        </section>
+
+        <section class="panel" aria-labelledby="pet-skins-title">
+          <div class="section-head">
+            <h2 id="pet-skins-title"><span class="step-no">03</span>我的桌宠皮肤</h2>
+            <button type="button" id="pet-skins-refresh" class="ghost small">刷新</button>
+          </div>
+          <div id="pet-error" class="error" role="alert" hidden></div>
+          <div id="pet-skins" class="pet-skins"></div>
+          <div id="pet-skins-empty" class="hint" hidden>还没有生成过桌宠皮肤。</div>
         </section>
       </div>
     </section>
@@ -878,6 +949,13 @@
               <span class="settings-field-hint" id="relay-settings-vision-model-hint">用于衣柜“从照片导入”识别照片里的单品，以及导入模特、导入姿势照片前的主体人物全身入镜校验；全站共享、仅管理员可改。选择“关闭视觉（不使用）”后这些功能都不可用。</span>
             </div>
             <div class="relay-field">
+              <label class="settings-check" for="relay-settings-shape-check">
+                <input type="checkbox" id="relay-settings-shape-check" aria-describedby="relay-settings-shape-check-hint" />
+                <span><strong>试衣后核对版型，必要时自动修补一次</strong></span>
+              </label>
+              <span class="settings-field-hint" id="relay-settings-shape-check-hint">默认关闭；开启后每次试衣会在生成结果上额外调用 1 次视觉模型核对版型，发现不一致时最多再调用 1 次生图修补，额外费用计入本次试衣并纳入月度额度，仅在最后结果上执行。未配置或关闭视觉模型时不会执行；结果页也提供手动“核对并修正版型”。</span>
+            </div>
+            <div class="relay-field">
               <label for="relay-settings-vision-protocol">视觉接口协议</label>
               <select id="relay-settings-vision-protocol" aria-describedby="relay-settings-vision-protocol-hint">
                 <option value="openai-chat">OpenAI Chat 接口（/v1/chat/completions，Bearer 鉴权）</option>
@@ -1000,6 +1078,7 @@
           <option value="sprite">精灵图</option>
           <option value="vision">视觉识别</option>
           <option value="garment">单品图</option>
+          <option value="shape">版型核对</option>
         </select>
         <select id="admin-runs-status" aria-label="状态">
           <option value="">全部状态</option>

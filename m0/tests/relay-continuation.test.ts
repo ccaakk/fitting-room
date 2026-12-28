@@ -34,6 +34,25 @@ function makeCase(garments: TestCase['garmentImages'], identity = true, socksWit
   };
 }
 
+test('continuation prompt places relative fit overrides in the shape requirements block', () => {
+  const testCase = makeCase([{
+    asset: { url: 'https://example.com/tops.jpg' },
+    categories: ['tops'],
+    detail: 'a black T-shirt',
+    fitAdjustmentOverrides: { fit: 1, sleeve: -1 },
+  }]);
+  const prompt = buildRelayContinuationPrompt(testCase, undefined, {
+    priorGarmentCount: 1,
+    priorUpperCount: 1,
+    priorLegwearCount: 0,
+    priorShoeCount: 0,
+    priorCategories: ['tops'],
+  });
+  assert.match(prompt, /GARMENT FIT AND SHAPE — HIGHEST PRIORITY FOR THE NEW GARMENTS/);
+  assert.match(prompt, /intentional fit adjustment requested by the user/);
+  assert.match(prompt, /sleeves one step shorter/);
+});
+
 test('prepareRelayStageShape renders exactly the planned blueprints without truncating', async () => {
   const testCase = makeCase(
     Array.from({ length: 7 }, (_, index) => garment('tops', `top ${index + 1}`)),

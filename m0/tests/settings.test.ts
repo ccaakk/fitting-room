@@ -357,6 +357,37 @@ test('mergeRelaySettings keeps untouched fields and removes empty overrides', ()
   assert.equal(resolveRelayConfig(DEFAULTS, cleared).apiKey, undefined);
 });
 
+test('shapeCheck override resolves, removes back to .env default and round-trips', () => {
+  const envOn = { ...DEFAULTS, shapeCheck: true };
+  assert.equal(resolveRelayConfig(DEFAULTS, {}).shapeCheck, undefined);
+  assert.equal(resolveRelayConfig(envOn, {}).shapeCheck, true);
+  assert.equal(resolveRelayConfig(envOn, { shapeCheck: false }).shapeCheck, false);
+  assert.equal(resolveRelayConfig(DEFAULTS, { shapeCheck: true }).shapeCheck, true);
+
+  const enabled = mergeRelaySettings({}, { shapeCheck: true });
+  assert.deepEqual(enabled, { shapeCheck: true });
+  const disabled = mergeRelaySettings(enabled, { shapeCheck: false });
+  assert.deepEqual(disabled, { shapeCheck: false });
+  const cleared = mergeRelaySettings(disabled, { shapeCheck: null });
+  assert.deepEqual(cleared, {});
+  assert.equal(resolveRelayConfig(envOn, cleared).shapeCheck, true);
+  assert.equal(resolveRelayConfig(DEFAULTS, cleared).shapeCheck, undefined);
+
+  const { dir, file } = tempFile();
+  try {
+    const store = new RelaySettingsStore(file, DEFAULTS);
+    assert.equal(store.update({ shapeCheck: true }).shapeCheck, true);
+    assert.equal(store.load().shapeCheck, true);
+    assert.equal(store.update({ shapeCheck: null }).shapeCheck, undefined);
+    assert.equal('shapeCheck' in store.load(), false);
+
+    writeFileSync(file, JSON.stringify({ relay: { shapeCheck: 'yes' } }), 'utf8');
+    assert.throws(() => store.load(), /relay\.shapeCheck/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('RelaySettingsStore persists overrides and clears back to .env defaults', () => {
   const { dir, file } = tempFile();
   try {

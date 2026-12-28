@@ -1,4 +1,4 @@
-# 试衣间网页端 Docker Compose 编排：app（Node 服务）+ caddy（HTTPS 反代）。
+# 试衣间网页端 Docker Compose 编排：app（Node 服务）+ caddy（HTTPS 反代）+ matte（内部抠图服务）。
 # 使用前：
 #   1. cp deploy/fitting.env.example deploy/fitting.env 并填 APP_ORIGIN / RELAY_API_KEY；
 #   2. 把 deploy/Caddyfile.compose 的域名改成与 APP_ORIGIN 一致；
@@ -15,10 +15,23 @@ services:
       HOST: 0.0.0.0
       COOKIE_SECURE: "1"
       TRUST_PROXY: "1"
+      # 桌宠皮肤生成用的内部抠图服务（rembg 本地推理，不产生外部请求）
+      MATTE_URL: http://matte:8790
+    depends_on:
+      - matte
     volumes:
       - fitting-data:/data
     expose:
       - "8787"
+
+  # 内部抠图服务：只暴露在 compose 网络里，不发布到宿主机；模型缓存在 matte-models 卷。
+  matte:
+    build: ./deploy/matte
+    restart: unless-stopped
+    volumes:
+      - matte-models:/models
+    expose:
+      - "8790"
 
   caddy:
     # 2.10+ 才能给裸 IP 申请 Let's Encrypt 证书（见 deploy/Caddyfile.compose）
@@ -38,3 +51,4 @@ volumes:
   fitting-data:
   caddy-data:
   caddy-config:
+  matte-models:

@@ -4091,3 +4091,155 @@ test('hosted OOTD shot sprites are isolated per user, recorded as sprite runs an
     await ctx.close();
   }
 });
+
+test('hosted manual shape repair is owner-scoped, respects the monthly cap and updates the source run row', async () => {
+  const base = makeConfig();
+  let visionCalls = 0;
+  let repairCalls = 0;
+  const repairedBytes = await sharp({ create: { width: 24, height: 36, channels: 3, background: '#774444' } }).jpeg().toBuffer();
+  const ctx = await startHosted({
+    config: {
+      ...base,
+      relay: {
+        ...base.relay,
+        visionModel: 'vision-model',
+        visionUnitCostCny: 0.01,
+        shapeCheck: true,
+      },
+    },
+    extraDeps: {
+      shapeVisionExecute: async () => {
+        visionCalls += 1;
+        return {
+          status: 'succeeded',
+          totalLatencyMs: 1,
+          usage: { cost: 0.01 },
+          content: JSON.stringify({
+            fields: {
+              fit: { visible: true, value: 'slim' },
+              hemLandmark: { visible: true, value: 'knee' },
+              sleeveLength: { visible: true, value: 'long' },
+            },
+          }),
+        };
+      },
+      shapeRepairExecute: async () => {
+        repairCalls += 1;
+        return {
+          status: 'succeeded',
+          resultUrl: `data:image/jpeg;base64,${repairedBytes.toString('base64')}`,
+          usage: { cost: 0.03 },
+          totalLatencyMs: 1,
+        };
+      },
+    },
+  });
+  try {
+    const sourceRunId = 'shape-hosted-src';
+    const runDir = join(ctx.dir, 'users', String(ctx.aliceId), 'runs', sourceRunId);
+    mkdirSync(runDir, { recursive: true });
+    const original = await sharp({ create: { width: 24, height: 36, channels: 3, background: '#445566' } }).jpeg().toBuffer();
+    const resultPath = join(runDir, 'result.jpg');
+    writeFileSync(resultPath, original);
+    writeFileSync(join(runDir, 'case.json'), JSON.stringify({
+      id: 'shape-hosted-case',
+      provider: 'relay',
+      mode: 'single',
+      person: { url: 'https://example.com/person.jpg' },
+      garmentImages: [{
+        asset: { url: 'https://example.com/top.jpg' },
+        categories: ['tops'],
+        detail: 'beige knit top',
+        garmentAttributes: { fit: 'loose', hemLandmark: 'knee', sleeveLength: 'long' },
+      }],
+      options: { relayAspectRatio: '2:3', relayResolution: '2K' },
+    }), 'utf8');
+    const startedAt = new Date().toISOString();
+    const resultFile = relative(ROOT, resultPath).replaceAll('\\', '/');
+    reserveRun(ctx.db, {
+      runId: sourceRunId,
+      userId: ctx.aliceId,
+      kind: 'tryon',
+      provider: 'relay',
+      unitCostCny: 0.05,
+      estimatedCostCny: 0.05,
+      startedAt,
+      monthlyCapCny: null,
+    });
+    settleRun(ctx.db, {
+      kind: 'tryon',
+      runId: sourceRunId,
+      caseId: 'shape-hosted-case',
+      provider: 'relay',
+      mode: 'single',
+      startedAt,
+      finishedAt: startedAt,
+      durationMs: 10,
+      status: 'succeeded',
+      estimatedCostCny: 0.05,
+      actualCostCny: 0.04,
+      resultFile,
+      estimatedSummary: '源试衣结果',
+    });
+
+    const adminCookie = await login(ctx.port, 'admin', 'admin-password-1');
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
+
+    // 他用户看不到、也不能修正别人的结果。
+    assert.equal((await call(ctx.port, 'POST', `/api/history/${sourceRunId}/shape-repair`, { cookie: bobCookie })).status, 404);
+
+    // 月度额度不足：调用前就被拒，不产生视觉/生图调用，也不落 shape 记录。
+    assert.equal((await call(ctx.port, 'PATCH', `/api/admin/users/${ctx.aliceId}`, {
+      cookie: adminCookie,
+      body: { monthlyCapCny: 0.01 },
+    })).status, 200);
+    const overCap = await call(ctx.port, 'POST', `/api/history/${sourceRunId}/shape-repair`, { cookie: aliceCookie });
+    assert.equal(overCap.status, 403, JSON.stringify(overCap.json));
+    assert.match(overCap.json.error, /本月额度不足/);
+    assert.equal(visionCalls, 0);
+    assert.equal(repairCalls, 0);
+    assert.equal(
+      (ctx.db.prepare("SELECT COUNT(*) AS count FROM runs WHERE user_id = ? AND kind = 'shape'").get(ctx.aliceId) as { count: number }).count,
+      0,
+    );
+
+    assert.equal((await call(ctx.port, 'PATCH', `/api/admin/users/${ctx.aliceId}`, {
+      cookie: adminCookie,
+      body: { monthlyCapCny: null },
+    })).status, 200);
+    const repaired = await call(ctx.port, 'POST', `/api/history/${sourceRunId}/shape-repair`, { cookie: aliceCookie });
+    assert.equal(repaired.status, 200, JSON.stringify(repaired.json));
+    assert.equal(repaired.json.repaired, true);
+    assert.equal(visionCalls, 1);
+    assert.equal(repairCalls, 1);
+    assert.equal(repaired.json.budget.reservedCny, 0.04 + 0.04);
+    assert.match(repaired.json.record.runId, /^shape-/);
+    assert.equal(repaired.json.record.kind, 'shape');
+    assert.equal(repaired.json.record.sourceRunId, sourceRunId);
+
+    // 源记录摘要已回写；新增一条独立的 shape 记录；历史列表仍只显示试衣结果。
+    const updatedSource = getRunById(ctx.db, ctx.aliceId, sourceRunId);
+    assert.equal(updatedSource?.kind, 'tryon');
+    assert.equal(updatedSource?.shapeCheck?.status, 'mismatch');
+    assert.equal(updatedSource?.shapeRepair?.status, 'succeeded');
+    const shapeRows = ctx.db
+      .prepare("SELECT run_id, status, actual_cost_cny, summary_json FROM runs WHERE user_id = ? AND kind = 'shape'")
+      .all(ctx.aliceId) as Array<{ run_id: string; status: string; actual_cost_cny: number; summary_json: string }>;
+    assert.equal(shapeRows.length, 1);
+    assert.equal(shapeRows[0]!.status, 'succeeded');
+    assert.equal(shapeRows[0]!.actual_cost_cny, 0.04);
+    assert.equal((JSON.parse(shapeRows[0]!.summary_json) as { sourceRunId: string }).sourceRunId, sourceRunId);
+    assert.ok(Math.abs(monthlySpendCny(ctx.db, ctx.aliceId) - 0.08) < 1e-6);
+    assert.deepEqual(readFileSync(join(runDir, 'result-before-shape-repair.jpg')), original);
+    assert.notDeepEqual(readFileSync(resultPath), original);
+
+    const history = await call(ctx.port, 'GET', '/api/history', { cookie: aliceCookie });
+    assert.deepEqual(history.json.items.map((item: any) => item.runId), [sourceRunId]);
+    const bobHistory = await call(ctx.port, 'GET', '/api/history', { cookie: bobCookie });
+    assert.deepEqual(bobHistory.json.items, []);
+    assert.equal((await call(ctx.port, 'GET', `/media/run/${sourceRunId}/result`, { cookie: bobCookie })).status, 404);
+  } finally {
+    await ctx.close();
+  }
+});

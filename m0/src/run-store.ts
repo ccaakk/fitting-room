@@ -1,13 +1,14 @@
 import type { Db } from './db.ts';
 import { transaction } from './db.ts';
-import type { OotdSpriteRunRecord, PoseRunRecord, RunKind, RunRecord, ShotRunRecord, StoredRunRecord, StoredRunStatus, WardrobeRunRecord } from './types.ts';
+import type { OotdSpriteRunRecord, PoseRunRecord, RunKind, RunRecord, ShapeRunRecord, ShotRunRecord, StoredRunRecord, StoredRunStatus, WardrobeRunRecord } from './types.ts';
 
 type SettledRunRecord =
   | RunRecord
   | PoseRunRecord
   | WardrobeRunRecord
   | ShotRunRecord
-  | OotdSpriteRunRecord;
+  | OotdSpriteRunRecord
+  | ShapeRunRecord;
 
 /** 超过月度额度时抛出；status 映射为 HTTP 403。 */
 export class QuotaExceededError extends Error {
@@ -185,7 +186,9 @@ export interface KeysetCursor {
 
 /** runs 表的 kind 列 → 已知调用类型；未知值按试衣处理（兼容旧记录）。 */
 function rowKind(kind: string): RunKind {
-  if (kind === 'pose' || kind === 'vision' || kind === 'garment' || kind === 'shot' || kind === 'sprite') return kind;
+  if (kind === 'pose' || kind === 'vision' || kind === 'garment' || kind === 'shot' || kind === 'sprite' || kind === 'shape') {
+    return kind;
+  }
   return 'tryon';
 }
 
@@ -386,6 +389,14 @@ export function getRunById(db: Db, userId: number, runId: string): StoredRunReco
     .prepare(`SELECT ${RUN_COLUMNS} FROM runs WHERE run_id = ? AND user_id = ?`)
     .get(runId, userId) as unknown as RunRow | undefined;
   return row ? mapRunRow(row) : undefined;
+}
+
+/** 只更新某用户一条记录的 summary_json（手动版型修正后回写源记录，不改费用与状态列）。 */
+export function updateRunSummary(db: Db, userId: number, record: StoredRunRecord): boolean {
+  const result = db
+    .prepare('UPDATE runs SET summary_json = ? WHERE run_id = ? AND user_id = ?')
+    .run(JSON.stringify(record), record.runId, userId);
+  return Number(result.changes) > 0;
 }
 
 /** 派生费用查询每批 IN 的源 runId 上限，远低于 SQLite 变量数上限。 */

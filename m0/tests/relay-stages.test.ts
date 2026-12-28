@@ -59,6 +59,22 @@ test('hasRelayBlueprint is true for shoes with shoe attributes and false otherwi
   );
 });
 
+test('unanchored fit overrides suppress the blueprint and keep stage image counts aligned', () => {
+  const override = {
+    ...garment('tops', true),
+    fitAdjustmentOverrides: { fit: 1 as const },
+  };
+  assert.equal(hasRelayBlueprint(override), false);
+  const testCase: TestCase = {
+    ...makeCase([{ category: 'tops', blueprint: true }], false),
+    garmentImages: [override],
+  };
+  const chain = planRelayStages(testCase);
+  assert.equal(chain.blueprintCount, 0);
+  assert.equal(chain.stages[0]?.blueprintIndexes.length, 0);
+  assert.equal(chain.stages[0]?.imageCount, 2);
+});
+
 test('relay stage planner keeps one stage when the full reference set fits in 16 images', () => {
   const testCase = makeCase([
     ...Array.from({ length: 5 }, () => ({ category: 'tops' as const, blueprint: true })),

@@ -14,7 +14,7 @@ import type { CasePlan, TryonChainPlan } from '../src/plan.ts';
 import { RunBlockedError } from '../src/run-service.ts';
 import { RelaySettingsStore } from '../src/settings.ts';
 import { FileRelayProfileStore } from '../src/relay-profiles.ts';
-import type { AssetMap, OotdSpriteRunRecord, PoseRunRecord, RunRecord, ShotRunRecord, StoredRunRecord, WardrobeRunRecord } from '../src/types.ts';
+import type { AssetMap, OotdSpriteRunRecord, PoseRunRecord, RunRecord, ShapeRunRecord, ShotRunRecord, StoredRunRecord, WardrobeRunRecord } from '../src/types.ts';
 import { LookSetStore, type OotdPlanShot } from '../src/looksets.ts';
 import { PrebuyFeasibilityError, type ProposalGenerationInput } from '../src/prebuy.ts';
 import type { VisionStreamEvent } from '../src/wardrobe-vision-stream.ts';
@@ -432,6 +432,120 @@ test('tryon selection validates per-tryon outerwear wear styles', async () => {
     assert.match(coat?.label ?? '', /半开/);
   } finally {
     if (uploadFile) rmSync(uploadFile, { force: true });
+  }
+});
+
+test('tryon selection validates per-tryon fit adjustments and applies them to a copy', async () => {
+  const upload = (subcategory: string) => ({ dataUrl: 'data:image/jpeg;base64,AAAA', subcategory });
+  const parsed = parseTryonSelection({
+    personId: 'modelFemale',
+    garmentIds: ['topTee'],
+    fitAdjustments: [{ source: 'builtin', id: 'topTee', fit: 2, length: -1, sleeve: 1 }],
+  });
+  assert.deepEqual(parsed.fitAdjustments, [{ source: 'builtin', id: 'topTee', fit: 2, length: -1, sleeve: 1 }]);
+
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      upload: upload('sneakers'),
+      fitAdjustments: [{ source: 'upload', fit: 1 }],
+    }),
+    /只有上装/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['bottomJeans'],
+      fitAdjustments: [{ source: 'builtin', id: 'bottomJeans', sleeve: 1 }],
+    }),
+    /不支持/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      fitAdjustments: [{ source: 'builtin', id: 'topTee', fit: 3 }],
+    }),
+    /范围内/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      fitAdjustments: [{ source: 'builtin', id: 'topTee', fit: 0 }],
+    }),
+    /至少一项非零/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      fitAdjustments: [
+        { source: 'builtin', id: 'topTee', fit: 1 },
+        { source: 'builtin', id: 'topTee', length: 1 },
+      ],
+    }),
+    /只能设置一组/,
+  );
+  assert.throws(
+    () => parseTryonSelection({
+      personId: 'modelFemale',
+      garmentIds: ['topTee'],
+      fitAdjustments: [{ source: 'builtin', id: 'dress', fit: 1 }],
+    }),
+    /不在本次选择中/,
+  );
+
+  // 内置样图没有版型属性锚点：调整以相对指令透传，不改属性。
+  const builtin = await buildTryonCase(parsed, ASSETS);
+  const builtinTop = builtin.testCase.garmentImages[0]!;
+  assert.equal(builtinTop.garmentAttributes, undefined);
+  assert.deepEqual(builtinTop.fitAdjustmentOverrides, { fit: 2, length: -1, sleeve: 1 });
+  assert.match(builtinTop.label ?? '', /更宽松（两档）/);
+
+  // 衣柜条目有锚点：只改本次用例副本，蓝图/提示词读到的属性同步变化，衣柜原数据不动。
+  const dir = mkdtempSync(join(ROOT, '.tmp-fit-adjust-'));
+  const uploadsDir = mkdtempSync(join(tmpdir(), 'm0-fit-adjust-uploads-'));
+  try {
+    writeFileSync(join(dir, 'front.jpg'), await tinyJpeg());
+    const storedAttributes = {
+      fit: 'regular',
+      silhouette: 'fitted',
+      hemLandmark: 'hip',
+      hemShape: 'high-low',
+      backHemLandmark: 'upper-thigh',
+      sleeveLength: 'long',
+      cuffLandmark: 'wrist',
+    };
+    writeFileSync(join(dir, 'items.json'), JSON.stringify([{
+      id: 'wd-dress',
+      category: 'dresses',
+      subcategory: 'dress',
+      garmentAttributes: storedAttributes,
+      images: { front: `${basename(dir)}/front.jpg` },
+      createdAt: '2026-01-01T00:00:00.000Z',
+    }]), 'utf8');
+    const store = new WardrobeStore(dir);
+    const selection = parseTryonSelection({
+      personId: 'modelFemale',
+      wardrobeIds: ['wd-dress'],
+      fitAdjustments: [{ source: 'wardrobe', id: 'wd-dress', fit: 1, length: 1, sleeve: -1 }],
+    }, store);
+    const built = await buildTryonCase(selection, ASSETS, store, undefined, uploadsDir);
+    const top = built.testCase.garmentImages[0]!;
+    assert.deepEqual(top.garmentAttributes, {
+      fit: 'loose',
+      hemLandmark: 'upper-thigh',
+      hemShape: 'high-low',
+      backHemLandmark: 'knee',
+      sleeveLength: 'three-quarter',
+    });
+    assert.equal(top.fitAdjustmentOverrides, undefined);
+    assert.match(top.label ?? '', /更宽松.*下摆加长.*袖长缩短/);
+    assert.deepEqual(store.get('wd-dress')?.garmentAttributes, storedAttributes);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(uploadsDir, { recursive: true, force: true });
   }
 });
 
@@ -8498,6 +8612,225 @@ test('OOTD shot sprite is opt-in per shot, validates, serves and downloads, and 
         ['sprite', 'failed', 0.05],
       ],
     );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('manual shape repair endpoint fixes a local result once, updates its summary, and guards concurrency', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fr-shape-repair-'));
+  const runsDir = join(dir, 'runs');
+  const sourceRunId = 'shape-source';
+  const sourceDir = join(runsDir, sourceRunId);
+  mkdirSync(sourceDir, { recursive: true });
+  const original = await sharp({ create: { width: 24, height: 36, channels: 3, background: '#445566' } }).jpeg().toBuffer();
+  const repairedBytes = await sharp({ create: { width: 24, height: 36, channels: 3, background: '#774444' } }).jpeg().toBuffer();
+  const resultPath = join(sourceDir, 'result.jpg');
+  writeFileSync(resultPath, original);
+  const caseJson = {
+    id: 'shape-endpoint-case',
+    provider: 'relay',
+    mode: 'single',
+    person: { url: 'https://example.com/person.jpg' },
+    garmentImages: [{
+      asset: { url: 'https://example.com/top.jpg' },
+      categories: ['tops'],
+      detail: 'beige knit top',
+      garmentAttributes: { fit: 'loose', hemLandmark: 'knee', sleeveLength: 'long' },
+    }],
+    options: { relayAspectRatio: '2:3', relayResolution: '2K' },
+  };
+  writeFileSync(join(sourceDir, 'case.json'), JSON.stringify(caseJson), 'utf8');
+  const sourceRecord: RunRecord = {
+    kind: 'tryon',
+    runId: sourceRunId,
+    caseId: 'shape-endpoint-case',
+    provider: 'relay',
+    mode: 'single',
+    startedAt: '2026-12-28T00:00:00.000Z',
+    finishedAt: '2026-12-28T00:00:10.000Z',
+    durationMs: 10_000,
+    status: 'succeeded',
+    estimatedCostCny: 0.1,
+    actualCostCny: 0.09,
+    resultFile: resultPath,
+    estimatedSummary: '源试衣结果',
+  };
+  writeFileSync(join(sourceDir, 'summary.json'), JSON.stringify(sourceRecord), 'utf8');
+  const records: StoredRunRecord[] = [sourceRecord];
+
+  // 缺 case.json 的源记录，用于 409。
+  const noCaseDir = join(runsDir, 'shape-no-case');
+  mkdirSync(noCaseDir, { recursive: true });
+  writeFileSync(join(noCaseDir, 'result.jpg'), original);
+  records.push({ ...sourceRecord, runId: 'shape-no-case', resultFile: join(noCaseDir, 'result.jpg') });
+  // 非 tryon 记录，用于 404。
+  records.push({ ...sourceRecord, runId: 'shape-shot', kind: 'shot' } as unknown as StoredRunRecord);
+
+  const reservations: unknown[] = [];
+  const settled: ShapeRunRecord[] = [];
+  let refreshCount = 0;
+  let mode: 'mismatch' | 'pass' | 'hold' = 'mismatch';
+  let releaseHold: (() => void) | undefined;
+  let markHoldStarted: (() => void) | undefined;
+  const hold = new Promise<void>((resolve) => { releaseHold = resolve; });
+  const holdStarted = new Promise<void>((resolve) => { markHoldStarted = resolve; });
+  const observation = (fit: string) => ({
+    status: 'succeeded' as const,
+    totalLatencyMs: 1,
+    usage: { cost: 0.03 },
+    content: JSON.stringify({
+      fields: {
+        fit: { visible: true, value: fit },
+        hemLandmark: { visible: true, value: 'knee' },
+        sleeveLength: { visible: true, value: 'long' },
+      },
+    }),
+  });
+
+  const shapeConfigBase = makeConfig();
+  const server = createPreviewServer({
+    config: {
+      ...shapeConfigBase,
+      relay: {
+        ...shapeConfigBase.relay,
+        visionModel: 'vision-1',
+        visionUnitCostCny: 0.02,
+        shapeCheck: true,
+      },
+    },
+    assets: ASSETS,
+    runsDir,
+    listRuns: () => records,
+    refreshReport: () => { refreshCount += 1; },
+    budget: () => ({ reservedCny: 0.12 }),
+    recorder: {
+      reserve: (input) => { reservations.push(input); },
+      settle: (record) => { settled.push(record as ShapeRunRecord); },
+    },
+    shapeVisionExecute: async () => {
+      if (mode === 'hold') {
+        markHoldStarted?.();
+        await hold;
+      }
+      return observation(mode === 'pass' ? 'loose' : 'slim');
+    },
+    shapeRepairExecute: async () => ({
+      status: 'succeeded',
+      resultUrl: `data:image/jpeg;base64,${repairedBytes.toString('base64')}`,
+      usage: { cost: 0.04 },
+      totalLatencyMs: 1,
+    }),
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const boot = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.equal(boot.json.shapeCheck.available, true);
+
+    // 发现差异：修补一次、备份原图、覆盖结果、回写源摘要、只记一条 shape 记录。
+    const repaired = await jsonRequest(port, 'POST', `/api/history/${sourceRunId}/shape-repair`);
+    assert.equal(repaired.status, 200, JSON.stringify(repaired.json));
+    assert.equal(repaired.json.ok, true);
+    assert.equal(repaired.json.repaired, true);
+    assert.equal(repaired.json.shapeCheck.status, 'mismatch');
+    assert.equal(repaired.json.shapeRepair.status, 'succeeded');
+    assert.equal(repaired.json.item.shapeCheck.status, 'mismatch');
+    assert.equal(repaired.json.item.shapeRepair.status, 'succeeded');
+    assert.equal(repaired.json.record.kind, 'shape');
+    assert.deepEqual(repaired.json.budget, { reservedCny: 0.12 });
+    assert.equal(refreshCount, 1);
+    assert.equal(reservations.length, 1);
+    assert.equal(settled.length, 1);
+    assert.equal(settled[0]!.estimatedCostCny, 0.07);
+    assert.equal(settled[0]!.actualCostCny, 0.07);
+    assert.ok(existsSync(join(runsDir, settled[0]!.runId, 'summary.json')));
+
+    const backupPath = join(sourceDir, 'result-before-shape-repair.jpg');
+    assert.deepEqual(readFileSync(backupPath), original);
+    assert.notDeepEqual(readFileSync(resultPath), original);
+    const sourceSummary = JSON.parse(readFileSync(join(sourceDir, 'summary.json'), 'utf8')) as RunRecord;
+    assert.equal(sourceSummary.kind, 'tryon');
+    assert.equal(sourceSummary.shapeCheck?.status, 'mismatch');
+    assert.equal(sourceSummary.shapeRepair?.status, 'succeeded');
+
+    // 核对通过：不改图、不新增修补，并清掉旧的 shapeRepair。
+    const repairedBytesAfterFirst = readFileSync(resultPath);
+    mode = 'pass';
+    const passed = await jsonRequest(port, 'POST', `/api/history/${sourceRunId}/shape-repair`);
+    assert.equal(passed.status, 200, JSON.stringify(passed.json));
+    assert.equal(passed.json.repaired, false);
+    assert.equal(passed.json.shapeCheck.status, 'pass');
+    assert.equal(passed.json.item.shapeRepair, undefined);
+    assert.deepEqual(readFileSync(resultPath), repairedBytesAfterFirst);
+    assert.deepEqual(readFileSync(backupPath), original);
+    const summaryAfterPass = JSON.parse(readFileSync(join(sourceDir, 'summary.json'), 'utf8')) as RunRecord;
+    assert.equal(summaryAfterPass.shapeCheck?.status, 'pass');
+    assert.equal(Object.hasOwn(summaryAfterPass, 'shapeRepair'), false);
+    assert.equal(settled.length, 2);
+
+    // 不存在 / 非 tryon / 缺少 case.json 的边界。
+    assert.equal((await jsonRequest(port, 'POST', '/api/history/shape-missing/shape-repair')).status, 404);
+    assert.equal((await jsonRequest(port, 'POST', '/api/history/shape-shot/shape-repair')).status, 404);
+    assert.equal((await jsonRequest(port, 'POST', '/api/history/shape-no-case/shape-repair')).status, 409);
+
+    // 并发请求在第一次核对进行中返回 409，完成后不再锁住。
+    mode = 'hold';
+    const first = jsonRequest(port, 'POST', `/api/history/${sourceRunId}/shape-repair`);
+    await holdStarted;
+    const second = await jsonRequest(port, 'POST', `/api/history/${sourceRunId}/shape-repair`);
+    assert.equal(second.status, 409);
+    releaseHold?.();
+    const firstResult = await first;
+    assert.equal(firstResult.status, 200, JSON.stringify(firstResult.json));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('manual shape repair endpoint returns 503 when shape check is disabled', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fr-shape-repair-off-'));
+  const runsDir = join(dir, 'runs');
+  const sourceDir = join(runsDir, 'shape-off');
+  mkdirSync(sourceDir, { recursive: true });
+  const original = await sharp({ create: { width: 8, height: 8, channels: 3, background: '#445566' } }).jpeg().toBuffer();
+  const resultPath = join(sourceDir, 'result.jpg');
+  writeFileSync(resultPath, original);
+  const record: RunRecord = {
+    kind: 'tryon',
+    runId: 'shape-off',
+    caseId: 'shape-off',
+    provider: 'relay',
+    mode: 'single',
+    startedAt: '2026-12-28T00:00:00.000Z',
+    finishedAt: '2026-12-28T00:00:10.000Z',
+    durationMs: 10_000,
+    status: 'succeeded',
+    estimatedCostCny: 0.05,
+    resultFile: resultPath,
+    estimatedSummary: '源试衣结果',
+  };
+  const base = makeConfig();
+  const server = createPreviewServer({
+    config: {
+      ...base,
+      relay: { ...base.relay, visionModel: 'vision-1', shapeCheck: false },
+    },
+    assets: ASSETS,
+    runsDir,
+    listRuns: () => [record],
+    refreshReport: () => undefined,
+  });
+  await new Promise<void>((resolve) => server.listen(0, WEB_HOST, resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const boot = await jsonRequest(port, 'GET', '/api/bootstrap');
+    assert.equal(boot.json.shapeCheck.available, false);
+    const denied = await jsonRequest(port, 'POST', '/api/history/shape-off/shape-repair');
+    assert.equal(denied.status, 503);
+    assert.deepEqual(readFileSync(resultPath), original);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });

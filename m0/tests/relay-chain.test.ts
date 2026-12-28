@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { AppConfig } from '../src/config.ts';
-import { planTryonChain } from '../src/plan.ts';
+import { planCase, planTryonChain } from '../src/plan.ts';
 import { executeTryonChain } from '../src/relay-chain.ts';
-import { AssetUrlResolver, executeRelayStage } from '../src/runner.ts';
+import { AssetUrlResolver, executeRelayStage, relayStageActualCostCny } from '../src/runner.ts';
 import type { RunRecorder } from '../src/run-store.ts';
 import type { RunRecord, TestCase } from '../src/types.ts';
 
@@ -68,6 +68,10 @@ function makeRecorder(): { recorder: RunRecorder; reservations: unknown[]; settl
       settle: (record) => { settled.push(record as RunRecord); },
     },
   };
+}
+
+function approx(actual: number | undefined, expected: number): void {
+  assert.ok(actual !== undefined && Math.abs(actual - expected) < 1e-9, `${actual} != ~${expected}`);
 }
 
 test('multi-stage chain keeps intermediate images in memory and settles one combined record', async () => {
@@ -192,4 +196,100 @@ test('a later stage failure fails the whole chain without exposing the intermedi
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('shape review cost is estimated only on the final chain stage', () => {
+  const base = makeConfig();
+  const config: AppConfig = {
+    ...base,
+    relay: {
+      ...base.relay,
+      visionModel: 'vision-1',
+      visionUnitCostCny: 0.02,
+      shapeCheck: true,
+    },
+  };
+  const testCase = makeSplitCase();
+  // 让最后一步也有带版型属性的衣服，核对才会落在最后一步。
+  testCase.garmentImages[8]!.garmentAttributes = { fit: 'regular' };
+
+  const chain = planTryonChain(testCase, {}, config);
+  assert.equal(chain.stages.length, 2);
+  approx(chain.stages[0]!.plan.estimatedCostCny, 0.05);
+  approx(chain.stages[1]!.plan.estimatedCostCny, 0.05 + 0.02 + 0.05);
+  approx(chain.totalEstimatedCostCny, 0.05 + 0.12);
+
+  // 单步 planCase 默认同样计入核对与修补的最坏估算。
+  const single = planCase(
+    {
+      id: 'single-shape',
+      provider: 'relay',
+      mode: 'single',
+      person: { url: 'https://example.com/person.jpg' },
+      garmentImages: [{
+        asset: { url: 'https://example.com/top.jpg' },
+        categories: ['tops'],
+        garmentAttributes: { fit: 'loose' },
+      }],
+    },
+    {},
+    config,
+  );
+  approx(single.estimatedCostCny, 0.05 + 0.02 + 0.05);
+});
+
+test('relay stage actual cost includes shape check and repair with estimate fallback', () => {
+  const base = makeConfig();
+  const config: AppConfig = {
+    ...base,
+    relay: {
+      ...base.relay,
+      visionModel: 'vision-1',
+      visionUnitCostCny: 0.02,
+      shapeCheck: true,
+    },
+  };
+  const check = (costCny?: number) => ({
+    status: 'mismatch' as const,
+    checkedFields: ['fit'],
+    mismatches: [{ field: 'fit', expected: 'loose', observed: 'slim' }],
+    ...(costCny !== undefined ? { costCny } : {}),
+  });
+
+  // 没有核对/修补：只记录中转实际扣费。
+  approx(relayStageActualCostCny({ cost: 0.04 }, undefined, undefined, config), 0.04);
+  // 中转拿不到实际扣费：整步回退预估，不叠加核对费用。
+  assert.equal(relayStageActualCostCny({ tokens: 10 }, check(0.03), undefined, config), undefined);
+  assert.equal(relayStageActualCostCny(undefined, check(0.03), undefined, config), undefined);
+  // 核对有实际费用；修补成功有实际费用。
+  approx(relayStageActualCostCny({ cost: 0.04 }, check(0.03), undefined, config), 0.07);
+  approx(
+    relayStageActualCostCny(
+      { cost: 0.04 },
+      check(0.03),
+      { attempted: true, status: 'succeeded', fields: ['fit'], costCny: 0.06 },
+      config,
+    ),
+    0.13,
+  );
+  // 没有实际费用时按预估兜底（视觉 0.02、生图 0.05）；没尝试修补不叠加。
+  approx(relayStageActualCostCny({ cost: 0.04 }, check(), undefined, config), 0.06);
+  approx(
+    relayStageActualCostCny(
+      { cost: 0.04 },
+      check(),
+      { attempted: false, status: 'skipped', fields: [] },
+      config,
+    ),
+    0.06,
+  );
+  approx(
+    relayStageActualCostCny(
+      { cost: 0.04 },
+      check(0.03),
+      { attempted: true, status: 'failed', fields: ['fit'], error: 'boom' },
+      config,
+    ),
+    0.12,
+  );
 });

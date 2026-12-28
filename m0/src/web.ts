@@ -93,6 +93,17 @@ import {
 } from './garment-attributes.ts';
 import { isGarmentLayer, solveUpperLayerPlacement } from './tryon-layers.ts';
 import {
+  applicableFitAdjustmentFields,
+  applyFitAdjustment,
+  describeFitAdjustmentLabelZh,
+  FIT_ADJUSTMENT_SOURCES,
+  isValidFitAdjustment,
+  normalizeFitAdjustment,
+  type FitAdjustment,
+  type FitAdjustmentSelection,
+  type FitAdjustmentSource,
+} from './garment-fit-adjust.ts';
+import {
   runGarmentImageGeneration,
   type GarmentGenerationOutcome,
 } from './garment-gen.ts';
@@ -138,12 +149,19 @@ import {
   listSpriteRunsBySourceRunIds,
   monthlySpendCny,
   QuotaExceededError,
+  updateRunSummary,
   type AdminRunFilter,
   type CountRunsOptions,
   type KeysetCursor,
   type ListRunsOptions,
   type RunRecorder,
 } from './run-store.ts';
+import {
+  runShapeRepairAction,
+  shapeRepairAvailable,
+  ShapeActionError,
+} from './shape-action.ts';
+import type { ShapeRepairExecutor, ShapeVisionExecutor } from './shape-check.ts';
 import {
   TryonJobConflictError,
   TryonJobNotFoundError,
@@ -260,6 +278,27 @@ import {
   type OotdShotInput,
   type OotdShotOutcome,
 } from './ootd.ts';
+import {
+  assertPetActionSheetReady,
+  runPetActionSheet,
+  type PetActionSheetInput,
+  type PetActionSheetOutcome,
+} from './pet-action-sheet.ts';
+import {
+  completePetSkin,
+  createPetSkin,
+  deletePetSkin,
+  failPetSkin,
+  getPetSkin,
+  isPetSkinId,
+  listPetSkins,
+  newPetSkinId,
+  normalizePetSkinDisplayName,
+  petSkinBundlePath,
+  petSkinMediaPath,
+  type PetSkinRecord,
+} from './pet-skins.ts';
+import { createPetToken, getPetTokenUser, listPetTokens, revokePetToken } from './pet-tokens.ts';
 import { startDailySchedule } from './retention.ts';
 import {
   createUserModelStore,
@@ -414,6 +453,8 @@ export interface TieWearSelection {
   style: TieWearStyle;
 }
 
+export interface FitAdjustmentEntry extends FitAdjustmentSelection {}
+
 export interface LayerAssignment {
   source: 'builtin' | 'wardrobe' | 'upload';
   id?: string;
@@ -438,6 +479,8 @@ export interface TryonSelection {
   bagCarry?: BagCarrySelection[];
   scarfWear?: ScarfWearSelection[];
   tieWear?: TieWearSelection[];
+  /** 本次试衣的版型微调；只对本次生效，不写回衣柜。 */
+  fitAdjustments?: FitAdjustmentEntry[];
   /** 本次试衣的出图尺寸；缺省时用配置里的默认尺寸。 */
   imageSize?: ImageSize;
 }
@@ -878,6 +921,60 @@ export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, mod
     }
   }
 
+  const fitAdjustments: FitAdjustmentEntry[] = [];
+  if (root.fitAdjustments !== undefined && root.fitAdjustments !== null) {
+    if (!Array.isArray(root.fitAdjustments)) throw new WebError('fitAdjustments 必须是数组');
+    const seen = new Set<string>();
+    for (const rawEntry of root.fitAdjustments) {
+      const entry = asObject(rawEntry);
+      if (!isValidFitAdjustment(entry)) {
+        throw new WebError('版型微调必须是范围内且至少一项非零的整数步进');
+      }
+      const source = entry.source;
+      if (typeof source !== 'string' || !(FIT_ADJUSTMENT_SOURCES as readonly string[]).includes(source)) {
+        throw new WebError('版型微调的来源不合法');
+      }
+      let id: string | undefined;
+      let category: Category | undefined;
+      let key: string;
+      if (source === 'upload') {
+        if (!upload) throw new WebError('版型微调对应的单品不在本次选择中');
+        category = categoryOfSubcategory(upload.subcategory);
+        key = 'upload';
+      } else {
+        if (typeof entry.id !== 'string' || !entry.id) throw new WebError('版型微调缺少单品 id');
+        id = entry.id;
+        if (source === 'builtin') {
+          if (!garmentIds.includes(id)) throw new WebError('版型微调对应的单品不在本次选择中');
+          category = WEB_GARMENTS.find((garment) => garment.id === id)?.category;
+        } else {
+          if (!wardrobeIds.includes(id)) throw new WebError('版型微调对应的单品不在本次选择中');
+          category = wardrobe!.get(id)?.category;
+        }
+        key = `${source}:${id}`;
+      }
+      const allowed = applicableFitAdjustmentFields(category);
+      if (allowed.length === 0) throw new WebError('只有上装、外套、下装和连衣裙可以微调版型');
+      const adjustment = normalizeFitAdjustment({
+        ...(typeof entry.fit === 'number' ? { fit: entry.fit } : {}),
+        ...(typeof entry.length === 'number' ? { length: entry.length } : {}),
+        ...(typeof entry.sleeve === 'number' ? { sleeve: entry.sleeve } : {}),
+      })!;
+      for (const axis of ['fit', 'length', 'sleeve'] as const) {
+        if (adjustment[axis] !== undefined && !allowed.includes(axis)) {
+          throw new WebError('这件衣服不支持所选的版型微调');
+        }
+      }
+      if (seen.has(key)) throw new WebError('同一件单品只能设置一组版型微调');
+      seen.add(key);
+      fitAdjustments.push({
+        source: source as FitAdjustmentSource,
+        ...(id !== undefined ? { id } : {}),
+        ...adjustment,
+      });
+    }
+  }
+
   let imageSize: ImageSize | undefined;
   if (root.imageSize !== undefined && root.imageSize !== null) {
     try {
@@ -900,6 +997,7 @@ export function parseTryonSelection(body: unknown, wardrobe?: WardrobeStore, mod
     bagCarry,
     scarfWear,
     tieWear,
+    fitAdjustments,
     ...(imageSize ? { imageSize } : {}),
   };
 }
@@ -1013,17 +1111,36 @@ function tieWearStyleOf(
   )?.style;
 }
 
-/** 本次试衣给某件单品设置的穿法 / 携带方式中文标签；没有设置时返回空串。 */
+/** 查找某件选中单品的本次版型微调；未设置时返回 undefined。 */
+function fitAdjustmentOf(
+  selection: TryonSelection,
+  source: FitAdjustmentSource,
+  id?: string,
+): FitAdjustment | undefined {
+  const entry = (selection.fitAdjustments ?? []).find(
+    (item) => item.source === source && (source === 'upload' || item.id === id),
+  );
+  return normalizeFitAdjustment(entry);
+}
+
+function hasFitAdjustment(adjustment: FitAdjustment | undefined): adjustment is FitAdjustment {
+  return normalizeFitAdjustment(adjustment) !== undefined;
+}
+
+/** 本次试衣给某件单品设置的穿法 / 携带方式 / 版型微调中文标签；没有设置时返回空串。 */
 function styleLabelOf(selection: TryonSelection, source: 'builtin' | 'wardrobe' | 'upload', id?: string): string {
   const wearStyle = outerwearWearStyleOf(selection, source, id);
-  if (wearStyle) return OUTERWEAR_WEAR_LABELS[wearStyle];
   const carryStyle = bagCarryStyleOf(selection, source, id);
-  if (carryStyle) return BAG_CARRY_LABELS[carryStyle];
   const scarfWear = scarfWearStyleOf(selection, source, id);
-  if (scarfWear) return SCARF_WEAR_LABELS[scarfWear];
   const tieWear = tieWearStyleOf(selection, source, id);
-  if (tieWear) return TIE_WEAR_LABELS[tieWear];
-  return '';
+  const labels: string[] = [];
+  if (wearStyle) labels.push(OUTERWEAR_WEAR_LABELS[wearStyle]);
+  else if (carryStyle) labels.push(BAG_CARRY_LABELS[carryStyle]);
+  else if (scarfWear) labels.push(SCARF_WEAR_LABELS[scarfWear]);
+  else if (tieWear) labels.push(TIE_WEAR_LABELS[tieWear]);
+  const fitLabel = describeFitAdjustmentLabelZh(fitAdjustmentOf(selection, source, id));
+  if (fitLabel) labels.push(fitLabel);
+  return labels.join(' · ');
 }
 
 /**
@@ -1053,6 +1170,11 @@ export async function buildTryonCase(
     const scarfWear = scarfWearStyleOf(selection, 'builtin', id);
     const tieWear = tieWearStyleOf(selection, 'builtin', id);
     const styleLabel = styleLabelOf(selection, 'builtin', id);
+    const adjusted = applyFitAdjustment(
+      undefined,
+      garment.category,
+      fitAdjustmentOf(selection, 'builtin', id),
+    );
     const garmentIndex = garments.length;
     garments.push({
       asset: id,
@@ -1064,6 +1186,7 @@ export async function buildTryonCase(
       ...(carryStyle ? { carryStyle } : {}),
       ...(scarfWear ? { scarfWear } : {}),
       ...(tieWear ? { tieWear } : {}),
+      ...(hasFitAdjustment(adjusted.unanchored) ? { fitAdjustmentOverrides: adjusted.unanchored } : {}),
     });
     const profile = resolveLayerProfile(undefined, garment.category);
     if (profile) upperSlots.push({ index: garmentIndex, key: `builtin:${id}`, profile });
@@ -1102,7 +1225,14 @@ export async function buildTryonCase(
     const colorway = wardrobeVariantLabel(variant, item.variants.indexOf(variant));
     // 只按当前品类适用的字段使用版型属性：旧数据里整套造型可能残留单件版型字段，
     // 不能让它进入描述或触发身材/形状约束。
-    const attributes = filterGarmentAttributesByCategory(item.garmentAttributes, item.category);
+    const filteredAttributes = filterGarmentAttributesByCategory(item.garmentAttributes, item.category);
+    // 本次版型微调只作用于副本：蓝图、提示词和版型核对目标都读调整后的属性，衣柜原数据不变。
+    const adjusted = applyFitAdjustment(
+      filteredAttributes,
+      item.category,
+      fitAdjustmentOf(selection, 'wardrobe', id),
+    );
+    const attributes = adjusted.attributes;
     garments.push({
       asset: assetId,
       categories: [item.category],
@@ -1114,6 +1244,7 @@ export async function buildTryonCase(
       ...(carryStyle ? { carryStyle } : {}),
       ...(scarfWear ? { scarfWear } : {}),
       ...(tieWear ? { tieWear } : {}),
+      ...(hasFitAdjustment(adjusted.unanchored) ? { fitAdjustmentOverrides: adjusted.unanchored } : {}),
     });
     const profile = resolveLayerProfile(attributes, item.category);
     if (profile) upperSlots.push({ index: garmentIndex, key: `wardrobe:${id}`, profile });
@@ -1173,6 +1304,11 @@ export async function buildTryonCase(
     const scarfWear = scarfWearStyleOf(selection, 'upload');
     const tieWear = tieWearStyleOf(selection, 'upload');
     const styleLabel = styleLabelOf(selection, 'upload');
+    const adjusted = applyFitAdjustment(
+      undefined,
+      subcategory.category,
+      fitAdjustmentOf(selection, 'upload'),
+    );
     const garmentIndex = garments.length;
     garments.push({
       asset: assetId,
@@ -1184,6 +1320,7 @@ export async function buildTryonCase(
       ...(carryStyle ? { carryStyle } : {}),
       ...(scarfWear ? { scarfWear } : {}),
       ...(tieWear ? { tieWear } : {}),
+      ...(hasFitAdjustment(adjusted.unanchored) ? { fitAdjustmentOverrides: adjusted.unanchored } : {}),
     });
     const profile = resolveLayerProfile(undefined, subcategory.category);
     if (profile) upperSlots.push({ index: garmentIndex, key: 'upload', profile });
@@ -1370,6 +1507,8 @@ interface ServerDeps {
   countRuns?: (query?: CountRunsOptions) => { total: number; succeeded: number; failed: number };
   /** 按 runId 直查一条记录（取结果图用，不受列表分页限制）；托管模式按用户隔离。 */
   getRun?: (runId: string) => StoredRunRecord | undefined;
+  /** 回写一条已存在的运行记录摘要（手动版型修正后更新源记录）；本地缺省写 summary.json。 */
+  updateRun?: (record: StoredRunRecord) => void;
   /** 一套多拍的派生付费记录（方案分析 + 所有多拍尝试 + 精灵动图尝试）；本地缺省读 runs/<runId>/summary.json，托管按用户查数据库。 */
   listDerivedRuns?: (query: { sourceRunIds: string[]; planRunIds: string[] }) => {
     shots: ShotRunRecord[];
@@ -1428,10 +1567,15 @@ interface ServerDeps {
   generateOotdShot?: (input: OotdShotInput) => Promise<OotdShotOutcome>;
   /** 测试时注入假精灵动图生成函数，默认走真实中转调用。 */
   generateOotdShotSprite?: (input: OotdShotSpriteInput) => Promise<OotdShotSpriteOutcome>;
+  /** 测试时注入假桌宠动作表生成函数，默认走真实中转 + 内部抠图服务。 */
+  generatePetActionSheet?: (input: PetActionSheetInput) => Promise<PetActionSheetOutcome>;
   /** 测试时注入假 OOTD 拍摄方案生成函数，默认走真实视觉模型调用。 */
   generateOotdPlan?: (input: OotdPlanInput) => Promise<OotdPlanOutcome>;
   /** 测试时注入假候选识别函数，默认走真实视觉模型调用。 */
   recognizeCandidate?: (input: CandidateRecognitionInput) => Promise<CandidateRecognitionOutcome>;
+  /** 测试时注入假版型核对/修补执行函数，默认走真实中转调用。 */
+  shapeVisionExecute?: ShapeVisionExecutor;
+  shapeRepairExecute?: ShapeRepairExecutor;
   /** 测试时注入假搭配建议函数，默认走真实文本模型 + 规则兜底。 */
   proposePrebuy?: (input: ProposalGenerationInput) => Promise<ProposalGenerationOutcome>;
   /** 测试时注入空实现，避免改写真实 runs/report.md。 */
@@ -1444,6 +1588,8 @@ interface ServerDeps {
   currentUser?: SessionUser;
   uploadsDir?: string;
   runsDir?: string;
+  /** 当前用户的桌宠皮肤目录（DATA_DIR/users/<id>/pets）。 */
+  petsDir?: string;
   /** 允许资源表引用的绝对路径根目录（该用户的 DATA_DIR 子目录）。 */
   allowedRoots?: string[];
   budget?: () => { reservedCny: number };
@@ -1559,7 +1705,14 @@ function relayPayload(deps: ServerDeps): Record<string, unknown> {
     visionConfigured: Boolean(relay.visionModel && resolveVisionApiKey(relay)),
     imageSize: imageSizeCatalogPayload(relay),
     imageSizeOverride: Boolean(override.imageSize),
+    shapeCheck: Boolean(relay.shapeCheck),
+    shapeCheckOverride: typeof override.shapeCheck === 'boolean',
   };
+}
+
+/** 生成后版型核对/手动修正的可用性（所有用户可见）：开关开启且视觉模型可用。 */
+function shapeCheckPayload(deps: ServerDeps): Record<string, unknown> {
+  return { available: shapeRepairAvailable(deps.config) };
 }
 
 /** 照片解析功能的可用性（所有用户可见，不含 Key / 地址）。 */
@@ -2153,6 +2306,73 @@ function handleHistoryGet(res: ServerResponse, runId: string, deps: ServerDeps):
   sendJson(res, 200, { item: historyItem(record, derived) });
 }
 
+/** 正在手动核对/修正的源记录，防止同一结果并发提交重复计费。 */
+const shapeRepairLocks = new Set<string>();
+
+/** 手动核对并修正某条试衣结果的版型：核对通过不改图，发现差异时最多修补一次并覆盖原结果。 */
+async function handleShapeRepair(res: ServerResponse, runId: string, deps: ServerDeps): Promise<void> {
+  if (!shapeRepairAvailable(deps.config)) {
+    throw new WebError('版型核对未开启或视觉模型未配置，无法核对修正', 503);
+  }
+  const record = findRunRecord(deps, runId);
+  if (!record || (record.kind && record.kind !== 'tryon')) {
+    throw new WebError('历史里没有这条记录', 404);
+  }
+  if (record.status !== 'succeeded' || !record.resultFile) {
+    throw new WebError('这条记录没有可修正的试衣结果', 409);
+  }
+  const runsRoot = deps.runsDir ?? RUNS_DIR;
+  const resultPath = safeRunFile(resolve(ROOT, record.resultFile), runsRoot);
+  if (!resultPath || !existsSync(resultPath)) {
+    throw new WebError('结果图文件不存在', 410);
+  }
+  const lockKey = `${resolve(runsRoot)}:${ownerKeyOf(deps)}:${runId}`;
+  if (shapeRepairLocks.has(lockKey)) {
+    throw new WebError('这条结果正在核对修正，请稍候再试', 409);
+  }
+  shapeRepairLocks.add(lockKey);
+  try {
+    const outcome = await runShapeRepairAction({
+      sourceRunId: runId,
+      sourceRunDir: dirname(resultPath),
+      sourceResultPath: resultPath,
+      config: deps.config,
+      ...(deps.runsDir ? { runsDir: deps.runsDir } : {}),
+      ...(deps.recorder ? { recorder: deps.recorder } : {}),
+      ...(deps.shapeVisionExecute ? { visionExecute: deps.shapeVisionExecute } : {}),
+      ...(deps.shapeRepairExecute ? { repairExecute: deps.shapeRepairExecute } : {}),
+    });
+    const updatedSource: StoredRunRecord = {
+      ...record,
+      kind: 'tryon',
+      shapeCheck: outcome.updatedSource.shapeCheck,
+    };
+    if (outcome.updatedSource.shapeRepair) {
+      updatedSource.shapeRepair = outcome.updatedSource.shapeRepair;
+    } else {
+      delete updatedSource.shapeRepair;
+    }
+    if (deps.updateRun) {
+      deps.updateRun(updatedSource);
+    } else {
+      const summaryPath = join(dirname(resultPath), 'summary.json');
+      writeFileSync(summaryPath, `${JSON.stringify(updatedSource, null, 2)}\n`, 'utf8');
+    }
+    (deps.refreshReport ?? writeReport)();
+    sendJson(res, 200, {
+      ok: true,
+      repaired: outcome.repaired,
+      shapeCheck: outcome.updatedSource.shapeCheck,
+      ...(outcome.updatedSource.shapeRepair ? { shapeRepair: outcome.updatedSource.shapeRepair } : {}),
+      record: outcome.record,
+      item: historyItem(updatedSource),
+      budget: budgetOf(deps),
+    });
+  } finally {
+    shapeRepairLocks.delete(lockKey);
+  }
+}
+
 const HISTORY_BATCH_DELETE_MAX = 500;
 
 /** 批量删除历史的请求体：{ ids: string[] }。仿衣柜批量删除：非空、去重、上限 500。 */
@@ -2202,6 +2422,7 @@ function bootstrap(deps: ServerDeps): Record<string, unknown> {
     ),
     relay: deps.currentUser && !deps.currentUser.isAdmin ? relayPublicPayload(deps) : relayPayload(deps),
     vision: visionPayload(deps),
+    shapeCheck: shapeCheckPayload(deps),
     budget: budgetOf(deps),
     history: history.items,
     historyHasMore: history.hasMore,
@@ -5609,6 +5830,11 @@ async function handleRelaySettingsSave(req: IncomingMessage, res: ServerResponse
     }
     patch.imageSize = root.imageSize === null ? null : (root.imageSize as ImageSizeCatalog);
   }
+  if (root.shapeCheck !== undefined) {
+    if (root.shapeCheck === null) patch.shapeCheck = null;
+    else if (typeof root.shapeCheck !== 'boolean') throw new WebError('shapeCheck 必须是布尔值或 null');
+    else patch.shapeCheck = root.shapeCheck;
+  }
   if (root.models !== undefined) {
     if (!Array.isArray(root.models)) throw new WebError('models 必须是数组');
     for (const item of root.models) {
@@ -5788,6 +6014,7 @@ function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
     lookSets,
     uploadsDir: paths.uploadsDir,
     runsDir: paths.runsDir,
+    petsDir: paths.petsDir,
     allowedRoots,
     currentUser: user,
     recorder,
@@ -5812,6 +6039,9 @@ function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
         to: query?.to,
       }),
     getRun: (runId) => getRunById(hosted.db, user.id, runId),
+    updateRun: (record) => {
+      updateRunSummary(hosted.db, user.id, record);
+    },
     listDerivedRuns: (query) => ({
       shots: listShotRunsBySourceRunIds(hosted.db, user.id, query.sourceRunIds),
       sprites: listSpriteRunsBySourceRunIds(hosted.db, user.id, query.sourceRunIds),
@@ -6049,9 +6279,10 @@ function parseAdminRunsFilter(url: URL): AdminRunFilter {
     kindRaw !== 'vision' &&
     kindRaw !== 'garment' &&
     kindRaw !== 'shot' &&
-    kindRaw !== 'sprite'
+    kindRaw !== 'sprite' &&
+    kindRaw !== 'shape'
   ) {
-    throw new WebError('kind 只允许 tryon、pose、vision、garment、shot 或 sprite');
+    throw new WebError('kind 只允许 tryon、pose、vision、garment、shot、sprite 或 shape');
   }
   const statusRaw = (params.get('status') ?? '').trim();
   if (statusRaw && statusRaw !== 'succeeded' && statusRaw !== 'failed' && statusRaw !== 'reserved') {
@@ -6062,7 +6293,15 @@ function parseAdminRunsFilter(url: URL): AdminRunFilter {
     maxLimit: ADMIN_RUNS_MAX_LIMIT,
   });
   const filter: AdminRunFilter = { q, limit };
-  if (kindRaw === 'tryon' || kindRaw === 'pose' || kindRaw === 'vision' || kindRaw === 'garment' || kindRaw === 'shot') {
+  if (
+    kindRaw === 'tryon' ||
+    kindRaw === 'pose' ||
+    kindRaw === 'vision' ||
+    kindRaw === 'garment' ||
+    kindRaw === 'shot' ||
+    kindRaw === 'sprite' ||
+    kindRaw === 'shape'
+  ) {
     filter.kind = kindRaw;
   }
   if (statusRaw === 'succeeded' || statusRaw === 'failed' || statusRaw === 'reserved') filter.status = statusRaw;
@@ -6183,6 +6422,279 @@ async function serveAdminRunResult(res: ServerResponse, runId: string, hosted: H
   });
 }
 
+/** 桌宠皮肤的本地默认目录（托管模式用 DATA_DIR/users/<id>/pets）。 */
+function petSkinsDirOf(deps: ServerDeps): string {
+  return deps.petsDir ?? join(RUNS_DIR, 'pets');
+}
+
+/** 桌宠生成任务在共享任务表里的 owner 命名空间，避免和搭配集任务冲突。 */
+function petJobOwner(deps: ServerDeps): string {
+  return `${ownerKeyOf(deps)}:pet`;
+}
+
+function petSkinPayload(record: PetSkinRecord): Record<string, unknown> {
+  const base: Record<string, unknown> = {
+    id: record.id,
+    displayName: record.displayName,
+    status: record.status,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    setId: record.setId,
+    slot: record.slot,
+    slotLabel: record.slotLabel,
+    sourceRunId: record.sourceRunId,
+    frameKeys: record.frameKeys,
+    idleCycle: record.idleCycle,
+    actions: record.actions,
+    actionStepsMs: record.actionStepsMs,
+  };
+  if (record.finishedAt) base.finishedAt = record.finishedAt;
+  if (record.error) base.error = record.error;
+  if (record.runId) base.runId = record.runId;
+  if (record.estimatedCostCny !== undefined) base.estimatedCostCny = record.estimatedCostCny;
+  if (record.actualCostCny !== undefined) base.actualCostCny = record.actualCostCny;
+  if (record.bundleBytes !== undefined) base.bundleBytes = record.bundleBytes;
+  if (record.status === 'succeeded') {
+    base.frameUrls = Object.fromEntries(
+      record.frameKeys.map((key) => [key, `/media/pet/${record.id}/${encodeURIComponent(key)}`]),
+    );
+    base.sourceUrl = `/media/pet/${record.id}/source`;
+    base.bundleUrl = `/api/pet/skins/${record.id}/bundle`;
+  }
+  return base;
+}
+
+/** 托管网页端的个人令牌管理：仅在登录 Cookie 分支调用，依赖数据库。 */
+async function handlePetTokens(
+  req: IncomingMessage,
+  res: ServerResponse,
+  path: string,
+  hosted: HostedConfig,
+  user: SessionUser,
+): Promise<void> {
+  const method = req.method ?? 'GET';
+  if (path === '/api/pet-tokens') {
+    if (method === 'GET') {
+      sendJson(res, 200, {
+        tokens: listPetTokens(hosted.db, user.id),
+        serverUrl: hosted.appOrigin ?? '',
+      });
+      return;
+    }
+    if (method === 'POST') {
+      const raw = await readBody(req);
+      const body = asObject(raw);
+      const created = createPetToken(hosted.db, user.id, body.name);
+      sendJson(res, 200, {
+        token: created.token,
+        summary: created.summary,
+        tokens: listPetTokens(hosted.db, user.id),
+        serverUrl: hosted.appOrigin ?? '',
+      });
+      return;
+    }
+    sendJson(res, 405, { error: '不支持的请求方法' });
+    return;
+  }
+  const match = /^\/api\/pet-tokens\/([^/]+)$/.exec(path);
+  if (match && method === 'DELETE') {
+    let id: string;
+    try {
+      id = decodeURIComponent(match[1]!);
+    } catch {
+      throw new WebError('令牌不存在', 404);
+    }
+    if (!revokePetToken(hosted.db, user.id, id)) throw new WebError('令牌不存在或已撤销', 404);
+    sendJson(res, 200, { tokens: listPetTokens(hosted.db, user.id) });
+    return;
+  }
+  sendJson(res, 405, { error: '不支持的请求方法' });
+}
+
+/** 从一张已完成的多拍造型图启动桌宠动作表任务：1 次生图，后台抠图并打包。 */
+async function handlePetSkinCreate(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: ServerDeps,
+  petsDir: string,
+): Promise<void> {
+  const body = asObject(await readBody(req));
+  const setId = typeof body.setId === 'string' ? body.setId.trim() : '';
+  const slotRaw = typeof body.slot === 'string' ? body.slot.trim() : '';
+  if (!setId || !isLookSetId(setId)) throw new WebError('请选择一套搭配造型');
+  if (!slotRaw || !isShotSlot(slotRaw)) throw new WebError('造型图不存在', 404);
+  const store = lookSetsOf(deps);
+  const set = store.get(setId);
+  if (!set || set.kind !== 'ootd') throw new WebError('搭配集不存在', 404);
+  const shot = set.shots.find((item) => item.slot === slotRaw);
+  if (!shot) throw new WebError('造型图不存在', 404);
+  if (shot.status !== 'succeeded' || !store.hasSlot(set.id, shot.slot)) {
+    throw new WebError('请先完成这张造型图', 409);
+  }
+  const needsMatte = !deps.generatePetActionSheet;
+  assertPetActionSheetReady(deps.config, { matte: needsMatte });
+  assertLookSetQuota(deps, 1);
+  const shotBytes = readFileSync(store.slotPath(set.id, shot.slot));
+  const shotLabel = ootdShotLabel(set, shot).title;
+  const identity = await resolveOotdIdentityReference(deps, set);
+  const id = newPetSkinId();
+  const displayName = normalizePetSkinDisplayName(body.displayName, `${shotLabel} 桌宠`);
+  const record = createPetSkin(petsDir, {
+    id,
+    displayName,
+    setId: set.id,
+    slot: shot.slot,
+    slotLabel: shotLabel,
+    sourceRunId: set.sourceRunId,
+  });
+
+  const runner = async (): Promise<{ runId: string }> => {
+    try {
+      const generate = deps.generatePetActionSheet ?? runPetActionSheet;
+      const outcome = await generate({
+        sourceRunId: set.sourceRunId,
+        setId: set.id,
+        slot: shot.slot,
+        slotLabel: shotLabel,
+        shot: { bytes: shotBytes, mime: 'image/jpeg' },
+        ...(identity ? { identity } : {}),
+        config: deps.config,
+        skinId: id,
+        displayName,
+        ...(deps.runsDir ? { runsDir: deps.runsDir } : {}),
+        ...(deps.recorder ? { recorder: deps.recorder } : {}),
+      });
+      if (outcome.record.status !== 'succeeded' || !outcome.skin) {
+        const message = outcome.record.error || '桌宠动作表生成失败';
+        failPetSkin(petsDir, id, message);
+        throw new Error(message);
+      }
+      completePetSkin(petsDir, id, {
+        manifest: outcome.skin.manifest,
+        files: outcome.skin.files,
+        ...(outcome.sheetPng ? { sourceSheetPng: outcome.sheetPng } : {}),
+        runId: outcome.record.runId,
+        estimatedCostCny: outcome.record.estimatedCostCny,
+        actualCostCny: outcome.record.actualCostCny,
+      });
+      return { runId: outcome.record.runId };
+    } catch (error) {
+      failPetSkin(petsDir, id, describeError(error));
+      throw error;
+    }
+  };
+
+  try {
+    looksetJobsOf(deps).start(petJobOwner(deps), id, 'sprite', [shot.slot], runner, { concurrency: 1 });
+  } catch (error) {
+    if (error instanceof LookSetJobConflictError) {
+      failPetSkin(petsDir, id, '任务启动冲突，请重试');
+      throw new WebError(error.message, 409);
+    }
+    throw error;
+  }
+  sendJson(res, 200, {
+    skin: petSkinPayload(getPetSkin(petsDir, id) ?? record),
+    budget: budgetOf(deps),
+  });
+}
+
+/**
+ * 桌宠皮肤接口：Cookie 网页端可用全部方法；Bearer 令牌端（routePet）只允许查询和下载。
+ */
+async function handlePetSkinsApi(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: ServerDeps,
+  options: { allowMutations: boolean },
+): Promise<void> {
+  const method = req.method ?? 'GET';
+  const path = new URL(req.url ?? '/', `http://${WEB_HOST}`).pathname;
+  const petsDir = petSkinsDirOf(deps);
+
+  if (path === '/api/pet/skins') {
+    if (method === 'GET' || method === 'HEAD') {
+      sendJson(res, 200, {
+        skins: listPetSkins(petsDir).map(petSkinPayload),
+        budget: budgetOf(deps),
+      });
+      return;
+    }
+    if (method === 'POST' && options.allowMutations) {
+      await handlePetSkinCreate(req, res, deps, petsDir);
+      return;
+    }
+    sendJson(res, method === 'POST' ? 403 : 405, { error: '不支持的请求方法' });
+    return;
+  }
+
+  const bundleMatch = /^\/api\/pet\/skins\/([^/]+)\/bundle$/.exec(path);
+  if (bundleMatch && (method === 'GET' || method === 'HEAD')) {
+    let id: string;
+    try {
+      id = decodeURIComponent(bundleMatch[1]!);
+    } catch {
+      throw new WebError('桌宠皮肤不存在', 404);
+    }
+    const bundlePath = petSkinBundlePath(petsDir, id);
+    if (!bundlePath) throw new WebError('桌宠皮肤还没生成好或不存在', 404);
+    res.writeHead(200, {
+      'Content-Type': 'application/zip',
+      'Content-Length': statSync(bundlePath).size,
+      'Content-Disposition': `attachment; filename="fitting-${id}.zip"`,
+      'Cache-Control': 'no-store',
+      ...securityHeaders(),
+    });
+    res.end(readFileSync(bundlePath));
+    return;
+  }
+
+  const itemMatch = /^\/api\/pet\/skins\/([^/]+)$/.exec(path);
+  if (!itemMatch) {
+    sendJson(res, 404, { error: '没有这个接口' });
+    return;
+  }
+  let id: string;
+  try {
+    id = decodeURIComponent(itemMatch[1]!);
+  } catch {
+    throw new WebError('桌宠皮肤不存在', 404);
+  }
+  if (method === 'GET' || method === 'HEAD') {
+    const record = getPetSkin(petsDir, id);
+    if (!record) throw new WebError('桌宠皮肤不存在', 404);
+    sendJson(res, 200, { skin: petSkinPayload(record), budget: budgetOf(deps) });
+    return;
+  }
+  if (method === 'DELETE' && options.allowMutations) {
+    if (!isPetSkinId(id)) throw new WebError('桌宠皮肤不存在', 404);
+    if (looksetJobsOf(deps).isActive(petJobOwner(deps), id)) {
+      throw new WebError('这个桌宠皮肤正在生成，等它完成后再删', 409);
+    }
+    if (!deletePetSkin(petsDir, id)) throw new WebError('桌宠皮肤不存在', 404);
+    sendJson(res, 200, {
+      skins: listPetSkins(petsDir).map(petSkinPayload),
+      budget: budgetOf(deps),
+    });
+    return;
+  }
+  sendJson(res, method === 'DELETE' ? 403 : 405, { error: '不支持的请求方法' });
+}
+
+/** 桌宠个人令牌专用路由：只开放 /api/pet/skins*（列表、详情、bundle 下载；写入类方法一律 403）。 */
+async function routePet(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: ServerDeps,
+  url: URL,
+): Promise<void> {
+  if (url.pathname === '/api/pet/skins' || url.pathname.startsWith('/api/pet/skins/')) {
+    await handlePetSkinsApi(req, res, deps, { allowMutations: false });
+    return;
+  }
+  sendJson(res, 404, { error: '没有这个接口' });
+}
+
 /** 本地模式与托管模式共用的路由表；deps 在托管模式下已经是当前用户的作用域。 */
 async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps, url: URL): Promise<void> {
   const path = url.pathname;
@@ -6247,6 +6759,30 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
       return;
     }
     servePhotoImportAsset(res, match[1]!, match[2]!, deps);
+    return;
+  }
+  if (req.method === 'GET' && path.startsWith('/media/pet/')) {
+    const rest = path.slice('/media/pet/'.length);
+    const match = /^([^/]+)\/([^/]+)$/.exec(rest);
+    if (!match) {
+      sendText(res, 404, '没有这个资源');
+      return;
+    }
+    let petId: string;
+    let petKey: string;
+    try {
+      petId = decodeURIComponent(match[1]!);
+      petKey = decodeURIComponent(match[2]!);
+    } catch {
+      sendText(res, 404, '没有这个资源');
+      return;
+    }
+    const mediaPath = petSkinMediaPath(petSkinsDirOf(deps), petId, petKey);
+    if (!mediaPath) {
+      sendText(res, 404, '没有这个资源');
+      return;
+    }
+    sendFile(res, mediaPath, { noStore: true });
     return;
   }
   if (req.method === 'POST' && path === '/api/models') {
@@ -6436,6 +6972,11 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
     await handleHistoryBatchDelete(req, res, url, deps);
     return;
   }
+  const shapeRepairMatch = /^\/api\/history\/([^/]+)\/shape-repair$/.exec(path);
+  if (shapeRepairMatch && req.method === 'POST') {
+    await handleShapeRepair(res, decodeURIComponent(shapeRepairMatch[1]!), deps);
+    return;
+  }
   const historyDeleteMatch = /^\/api\/history\/([^/]+)$/.exec(path);
   if (historyDeleteMatch && req.method === 'DELETE') {
     handleHistoryDelete(res, decodeURIComponent(historyDeleteMatch[1]!), url, deps);
@@ -6542,6 +7083,10 @@ async function route(req: IncomingMessage, res: ServerResponse, deps: ServerDeps
     await handleTryon(req, res, deps);
     return;
   }
+  if (path === '/api/pet/skins' || path.startsWith('/api/pet/skins/')) {
+    await handlePetSkinsApi(req, res, deps, { allowMutations: true });
+    return;
+  }
   sendText(res, 404, '没有这个页面');
 }
 
@@ -6568,6 +7113,18 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, deps: Se
   const hosted = deps.hosted;
   if (!hosted) {
     await route(req, res, deps, url);
+    return;
+  }
+
+  // 桌宠个人令牌（Authorization: Bearer）：只开放 /api/pet/*，不要求 Cookie，也不走浏览器
+  // Origin / X-FR-Client 校验；令牌不能访问其他接口。
+  if (path.startsWith('/api/pet/') && req.headers.authorization) {
+    const petUser = getPetTokenUser(hosted.db, req.headers.authorization);
+    if (!petUser) {
+      sendJson(res, 401, { error: '桌宠令牌无效或已撤销' });
+      return;
+    }
+    await routePet(req, res, scopedDeps(deps, petUser), url);
     return;
   }
 
@@ -6610,6 +7167,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, deps: Se
   }
   if (user.mustChangePassword) {
     sendJson(res, 403, { error: '首次登录请先修改密码', code: 'password_change_required' });
+    return;
+  }
+  if (path === '/api/pet-tokens' || path.startsWith('/api/pet-tokens/')) {
+    await handlePetTokens(req, res, path, hosted, user);
     return;
   }
   if (path === '/api/me/model') {
@@ -6673,7 +7234,8 @@ function sendError(res: ServerResponse, error: unknown): void {
     error instanceof UserError ||
     error instanceof QuotaExceededError ||
     error instanceof LookSetJobConflictError ||
-    error instanceof PhotoImportJobError
+    error instanceof PhotoImportJobError ||
+    error instanceof ShapeActionError
       ? error.status
       : 500;
   const message = error instanceof Error ? error.message : String(error);

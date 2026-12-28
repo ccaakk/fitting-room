@@ -1,4 +1,5 @@
 import { buildShapeBlueprintSvg } from '../garment-shape-spec.ts';
+import { normalizeFitAdjustment } from '../garment-fit-adjust.ts';
 import type { Category, TestCase } from '../types.ts';
 
 /** 服务商单次请求最多 16 张参考图（人物 + 单品照 + 版型蓝图 + 身份原图）。 */
@@ -36,8 +37,9 @@ export interface RelayContinuationContext {
 
 type Garment = TestCase['garmentImages'][number];
 
-/** 和实际渲染共用同一个判定：有版型属性且品类支持蓝图。 */
+/** 和实际渲染共用同一个判定：有版型属性且品类支持蓝图；无属性锚点的相对版型微调只走文字，不送蓝图。 */
 export function hasRelayBlueprint(garment: Garment): boolean {
+  if (normalizeFitAdjustment(garment.fitAdjustmentOverrides)) return false;
   return buildShapeBlueprintSvg({
     categories: garment.categories,
     attributes: garment.garmentAttributes,

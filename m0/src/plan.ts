@@ -11,6 +11,7 @@ import {
   type RelayStageChain,
   type RelayStagePlan,
 } from './providers/relay-stages.ts';
+import { estimateShapeReviewCostCny } from './shape-check.ts';
 import type { AssetMap, TestCase } from './types.ts';
 
 export interface CasePlan {
@@ -20,11 +21,17 @@ export interface CasePlan {
   errors: string[];
 }
 
+export interface PlanCaseOptions {
+  /** 多步试衣只有最后一步会执行生成后版型核对；中间步骤传 false。 */
+  includeShapeReview?: boolean;
+}
+
 export function planCase(
   testCase: TestCase,
   assets: AssetMap,
   config: AppConfig,
   assetOptions: AssetSourceOptions = {},
+  options: PlanCaseOptions = {},
 ): CasePlan {
   const errors = preflightAssets(testCase, assets, assetOptions);
   let estimatedCostCny = 0;
@@ -44,6 +51,9 @@ export function planCase(
     } else if (testCase.provider === 'relay') {
       const plan = planRelay(testCase);
       estimatedCostCny = estimateRelayCost(config);
+      if (options.includeShapeReview !== false) {
+        estimatedCostCny += estimateShapeReviewCostCny(testCase, config);
+      }
       const labels = testCase.garmentImages.map((garment) => garment.label ?? garment.categories.join('+'));
       summary = `中转 ${testCase.mode} · ${plan.imageCount} 张图（人物+${plan.imageCount - 1} 件）· ${labels.join(' / ')} · ${plan.aspectRatio} ${plan.resolution}`;
     } else {
@@ -86,7 +96,9 @@ export function planTryonChain(
   const chain = planRelayStages(testCase);
   const stages = chain.stages.map((stage, index): TryonChainStagePlan => {
     const stageCase = buildStageCase(testCase, stage);
-    const plan = planCase(stageCase, assets, config, assetOptions);
+    const plan = planCase(stageCase, assets, config, assetOptions, {
+      includeShapeReview: index === chain.stages.length - 1,
+    });
     try {
       buildRelayImageLayout(stageCase, stage.blueprintIndexes);
     } catch (error) {

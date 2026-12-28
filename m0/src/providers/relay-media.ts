@@ -13,6 +13,7 @@ import {
   type ScarfWearStyle,
   type TieWearStyle,
 } from '../garment-attributes.ts';
+import { describeFitAdjustmentOverrideEn, normalizeFitAdjustment } from '../garment-fit-adjust.ts';
 import { asRecord, describeError, errorSnippet, HttpError, requestJson, sleep } from '../http.ts';
 import type { Category, ProviderRunResult, TestCase } from '../types.ts';
 import { buildShapeBlueprint, buildShapeBlueprintSheet } from '../garment-shape-spec.ts';
@@ -148,6 +149,7 @@ export async function prepareRelayStageShape(
 export async function prepareRelayShape(testCase: TestCase): Promise<RelayShapePreparation> {
   const candidates: Array<{ garmentIndex: number; signature: string; png: Buffer }> = [];
   for (const [index, garment] of testCase.garmentImages.entries()) {
+    if (normalizeFitAdjustment(garment.fitAdjustmentOverrides)) continue;
     const blueprint = await buildShapeBlueprint({
       categories: garment.categories,
       attributes: garment.garmentAttributes,
@@ -850,13 +852,15 @@ export function buildRelayPrompt(testCase: TestCase, shape?: RelayShapeContext):
   const shapeEntries = testCase.garmentImages.flatMap((garment, index) => {
     const shapeAttributes = garmentShapeAttributes(garment);
     const instructions = describeGarmentShapeInstructionsEn(shapeAttributes);
-    if (instructions.length === 0) return [];
+    const adjustment = describeFitAdjustmentOverrideEn(garment.fitAdjustmentOverrides);
+    if (instructions.length === 0 && !adjustment) return [];
     const detail = garment.detail?.trim() || 'this garment';
     const override = describeSilhouetteOverrideEn(shapeAttributes);
+    const parts = [...instructions, ...(override ? [override] : []), ...(adjustment ? [adjustment] : [])];
     return [
       {
         garmentIndex: index,
-        line: `- Image ${index + 2} (${detail}): ${[...instructions, ...(override ? [override] : [])].join(' ')}`,
+        line: `- Image ${index + 2} (${detail}): ${parts.join(' ')}`,
       },
     ];
   });
@@ -1162,13 +1166,14 @@ function continuationShapeBlock(
   testCase: TestCase,
   shape?: RelayShapeContext,
 ): string[] {
-  const shapeLines = testCase.garmentImages.flatMap((garment, index) => {
+  const shapeEntries = testCase.garmentImages.flatMap((garment, index) => {
     const shapeAttributes = garmentShapeAttributes(garment);
     const instructions = describeGarmentShapeInstructionsEn(shapeAttributes);
-    if (instructions.length === 0) return [];
+    const adjustment = describeFitAdjustmentOverrideEn(garment.fitAdjustmentOverrides);
+    if (instructions.length === 0 && !adjustment) return [];
     const detail = garment.detail?.trim() || 'this garment';
-    const override = describeSilhouetteOverrideEn(shapeAttributes);
-    return [`- Image ${index + 2} (${detail}): ${[...instructions, ...(override ? [override] : [])].join(' ')}`];
+    const parts = [...instructions, ...(adjustment ? [adjustment] : [])];
+    return [{ garmentIndex: index, line: `- Image ${index + 2} (${detail}): ${parts.join(' ')}` }];
   });
 
   const blueprintBlock = shape && shape.panels.length > 0
@@ -1193,21 +1198,35 @@ function continuationShapeBlock(
       })()
     : [];
 
+  const blueprintIndexes = new Set(shape?.panels.map((panel) => panel.garmentIndex) ?? []);
+  const blueprintShapeLines = shapeEntries
+    .filter((entry) => blueprintIndexes.has(entry.garmentIndex))
+    .map((entry) => entry.line);
+  const textOnlyShapeLines = shapeEntries
+    .filter((entry) => !blueprintIndexes.has(entry.garmentIndex))
+    .map((entry) => entry.line);
+
   if (blueprintBlock.length > 0) {
     return [
       ...blueprintBlock,
-      ...(shapeLines.length > 0
+      ...(blueprintShapeLines.length > 0
         ? [
             'GARMENT SHAPE AND DRAPE — the same attributes drawn in the blueprint, spelled out:',
-            ...shapeLines,
+            ...blueprintShapeLines,
+          ]
+        : []),
+      ...(textOnlyShapeLines.length > 0
+        ? [
+            'ADDITIONAL SHAPE REQUIREMENTS — text-only, for new items without a blueprint. These override the width, length and proportions visible in their reference photos:',
+            ...textOnlyShapeLines,
           ]
         : []),
     ];
   }
-  if (shapeLines.length > 0) {
+  if (shapeEntries.length > 0) {
     return [
       'GARMENT FIT AND SHAPE — HIGHEST PRIORITY FOR THE NEW GARMENTS. These requirements override the width, cut and length visible in the new garment reference photos:',
-      ...shapeLines,
+      ...shapeEntries.map((entry) => entry.line),
     ];
   }
   return [];

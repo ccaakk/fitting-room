@@ -1,5 +1,10 @@
 import type { AppConfig, RelayConfig } from './config.ts';
-import { relayVersionParam } from './config.ts';
+import {
+  relayEstimateCostCny,
+  relayVersionParam,
+  resolveVisionApiKey,
+  visionEstimateCostCny,
+} from './config.ts';
 import {
   GARMENT_BOOT_SHAFT_VALUES,
   GARMENT_CUFF_LANDMARK_VALUES,
@@ -32,7 +37,8 @@ import {
   runChatCompletion,
   type ChatCompletionResult,
 } from './providers/relay-vision.ts';
-import type { Category, ShapeCheckSummary, ShapeRepairSummary } from './types.ts';
+import type { Category, ShapeCheckSummary, ShapeRepairSummary, TestCase } from './types.ts';
+import { hasRelayBlueprint } from './providers/relay-stages.ts';
 import { downloadGenerated } from './pose-gen.ts';
 import { normalizeUploadImage } from './image-prep.ts';
 import { describeError } from './http.ts';
@@ -495,6 +501,22 @@ export interface ShapeReviewOutcome {
 
 const SKIP_REASONS = new Set(['vision-not-configured', 'shape-check-disabled', 'no-shape-targets']);
 
+/**
+ * 生成后自动核对/修补的最坏情况预估：1 次视觉核对 + 至多 1 次生图修补。
+ * 只在真正会执行时计入（开关未关闭、视觉可用、至少一件有蓝图且有可核对目标）。
+ */
+export function estimateShapeReviewCostCny(testCase: Pick<TestCase, 'garmentImages'>, config: AppConfig): number {
+  if (config.relay.shapeCheck === false) return 0;
+  if (!config.relay.visionModel?.trim() || !resolveVisionApiKey(config.relay)) return 0;
+  const hasTargets = testCase.garmentImages.some(
+    (garment) =>
+      hasRelayBlueprint(garment) &&
+      targetShapeFields(garment.categories, garment.garmentAttributes).length > 0,
+  );
+  if (!hasTargets) return 0;
+  return visionEstimateCostCny(config.relay) + relayEstimateCostCny(config.relay);
+}
+
 /** 核对被跳过（开关关闭/没配视觉模型/没有可查字段）时不算失败，也不该写记录。 */
 export function isShapeCheckSkipReason(reason: string | undefined): boolean {
   return reason !== undefined && SKIP_REASONS.has(reason);
@@ -528,7 +550,8 @@ export async function reviewShape(input: ShapeReviewInput): Promise<ShapeReviewO
     checkedFields: [...result.checkedFields],
     ...(result.unverifiableFields.length > 0 ? { unverifiableFields: [...result.unverifiableFields] } : {}),
     mismatches: result.mismatches.map((mismatch) => ({ ...mismatch })),
-    ...(result.costCny ? { costCny: result.costCny } : {}),
+    ...(result.reason ? { reason: result.reason } : {}),
+    ...(result.costCny !== undefined ? { costCny: result.costCny } : {}),
   };
 
   if (status !== 'mismatch' || !input.blueprint) return { check, repaired: false };

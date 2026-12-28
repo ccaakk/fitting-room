@@ -84,6 +84,8 @@
     scarfWear: new Map(),
     /** 本次试衣的领带系法：单品身份 → classic | loose；未记录按标准系法。 */
     tieWear: new Map(),
+    /** 本次试衣的版型微调：单品身份 → { fit?, length?, sleeve? }；只影响本单，不写回衣柜。 */
+    fitAdjustments: new Map(),
     /** 本次试衣/多拍手选的出图尺寸 { resolution, aspectRatio }；undefined 表示跟随配置默认。 */
     imageSizeChoice: undefined,
     /** 已选文件但还没选品类时暂存，选完品类自动读取，避免丢文件。 */
@@ -93,6 +95,8 @@
     relay: undefined,
     /** 照片解析功能可用性（来自 bootstrap.vision，所有用户可见）。 */
     vision: { available: false },
+    /** 版型核对/手动修正可用性（来自 bootstrap.shapeCheck，所有用户可见）。 */
+    shapeCheck: { available: false },
     /** 当前从照片导入的服务端任务快照；刷新/重新点按钮后从这里恢复。 */
     photoImport: undefined,
     /** 已填入姿势弹窗的动作副本 { label, prompt, props, referenceImage? }，与照片导入任务分开。 */
@@ -178,7 +182,13 @@
   const resultLink = $('result-link');
   const resultDownload = $('result-download');
   const resultOotd = $('result-ootd');
+  const resultShapeRepair = $('result-shape-repair');
+  const resultShapeMessageEl = $('result-shape-message');
   const resultMeta = $('result-meta');
+  let resultShapeRunId;
+  let resultShapeBusy = false;
+  let resultShapeMessage = '';
+  let resultShapeMessageError = false;
   /** 结果区当前显示的消费节点（多拍结束后按源 runId 定位刷新）。 */
   let resultCostEl = null;
   const historyEl = $('history');
@@ -295,6 +305,19 @@
     const queryIndex = base.indexOf('?');
     const params = new URLSearchParams(queryIndex >= 0 ? base.slice(queryIndex + 1) : '');
     params.set('w', String(width));
+    return `${queryIndex >= 0 ? base.slice(0, queryIndex) : base}?${params}${hash}`;
+  }
+
+  /** 给媒体 URL 追加缓存失效参数（保留已有查询参数与 w= 缩略图参数）。 */
+  function withCacheBust(url, token) {
+    if (!url) return url;
+    if (!/^(?:https?:)?\//.test(url)) return url;
+    const hashIndex = url.indexOf('#');
+    const hash = hashIndex >= 0 ? url.slice(hashIndex) : '';
+    const base = hashIndex >= 0 ? url.slice(0, hashIndex) : url;
+    const queryIndex = base.indexOf('?');
+    const params = new URLSearchParams(queryIndex >= 0 ? base.slice(queryIndex + 1) : '');
+    params.set('v', String(token));
     return `${queryIndex >= 0 ? base.slice(0, queryIndex) : base}?${params}${hash}`;
   }
 
@@ -1982,6 +2005,7 @@
       }
       state.resolvedLayers.delete(entry.key);
       state.layerOverrides.delete(entry.key);
+      state.fitAdjustments.delete(entry.key);
     }
     if (uploadDropped) {
       renderUpload();
@@ -3407,6 +3431,64 @@
     return `上传图（${subcategoryOf(state.upload?.subcategory)?.name ?? '单品'}）`;
   }
 
+  // 本次版型微调的轴和上下限；与服务端 garment-fit-adjust.ts 保持一致。
+  const FIT_ADJUSTMENT_AXES = [
+    { axis: 'fit', label: '版型', negative: '更修身', positive: '更宽松', max: 2 },
+    { axis: 'length', label: '下摆', negative: '短一点', positive: '长一点', max: 1 },
+    { axis: 'sleeve', label: '袖长', negative: '短一点', positive: '长一点', max: 1 },
+  ];
+
+  function fitAdjustmentAxesForCategory(category) {
+    if (category === 'tops' || category === 'outwear' || category === 'dresses') {
+      return ['fit', 'length', 'sleeve'];
+    }
+    if (category === 'bottoms') return ['fit', 'length'];
+    return [];
+  }
+
+  function fitAdjustmentOf(entry) {
+    return state.fitAdjustments.get(selectionEntryKey(entry)) ?? {};
+  }
+
+  function fitAdjustmentValueLabel(axis, value) {
+    const spec = FIT_ADJUSTMENT_AXES.find((item) => item.axis === axis);
+    if (!spec || !value) return '原样';
+    const name = value > 0 ? spec.positive : spec.negative;
+    return Math.abs(value) > 1 ? `${name} ×${Math.abs(value)}` : name;
+  }
+
+  function setFitAdjustmentAxis(entry, axis, nextValue) {
+    const key = selectionEntryKey(entry);
+    const spec = FIT_ADJUSTMENT_AXES.find((item) => item.axis === axis);
+    if (!spec) return;
+    const current = { ...(fitAdjustmentOf(entry)) };
+    const clamped = Math.max(-spec.max, Math.min(spec.max, nextValue));
+    if (clamped === 0) delete current[axis];
+    else current[axis] = clamped;
+    if (Object.keys(current).length === 0) state.fitAdjustments.delete(key);
+    else state.fitAdjustments.set(key, current);
+    persistSelectionSnapshot();
+    renderFitAdjust();
+  }
+
+  /** 选中的可调单品 → 本次版型微调；没有调整的条目不上送。 */
+  function selectedFitAdjustments() {
+    return selectionEntries()
+      .filter((entry) => fitAdjustmentAxesForCategory(entry.category).length > 0)
+      .map((entry) => {
+        const adjustment = fitAdjustmentOf(entry);
+        if (!FIT_ADJUSTMENT_AXES.some((spec) => typeof adjustment[spec.axis] === 'number' && adjustment[spec.axis] !== 0)) {
+          return undefined;
+        }
+        return {
+          source: entry.kind,
+          ...(entry.kind === 'upload' ? {} : { id: entry.id }),
+          ...adjustment,
+        };
+      })
+      .filter(Boolean);
+  }
+
   /** 选中的外套 → 本次试衣临时穿着方式；未选择时返回空数组。 */
   function selectedOuterwearWear() {
     return selectionEntries()
@@ -3573,6 +3655,88 @@
         options.append(button);
       }
       row.append(options);
+      list.append(row);
+    }
+  }
+
+  /** 本次版型微调：只看上装/外套、下装、连衣裙；不改衣柜，只改本次请求。 */
+  function renderFitAdjust() {
+    const wrap = $('fit-adjust');
+    const list = $('fit-adjust-list');
+    if (!wrap || !list) return;
+    const eligible = selectionEntries().filter(
+      (entry) => fitAdjustmentAxesForCategory(entry.category).length > 0,
+    );
+    const activeKeys = new Set(eligible.map(selectionEntryKey));
+    for (const key of [...state.fitAdjustments.keys()]) {
+      if (!activeKeys.has(key)) state.fitAdjustments.delete(key);
+    }
+    // 衣柜里改了品类后，只保留当前品类支持的调整轴。
+    for (const entry of eligible) {
+      const key = selectionEntryKey(entry);
+      const current = state.fitAdjustments.get(key);
+      if (!current) continue;
+      const allowed = fitAdjustmentAxesForCategory(entry.category);
+      const next = { ...current };
+      let changed = false;
+      for (const axis of Object.keys(next)) {
+        if (!allowed.includes(axis)) {
+          delete next[axis];
+          changed = true;
+        }
+      }
+      if (Object.keys(next).length === 0) state.fitAdjustments.delete(key);
+      else if (changed) state.fitAdjustments.set(key, next);
+    }
+    list.textContent = '';
+    wrap.hidden = eligible.length === 0;
+    if (wrap.hidden) return;
+
+    for (const entry of eligible) {
+      const key = selectionEntryKey(entry);
+      const current = fitAdjustmentOf(entry);
+      const row = el('div', 'fit-adjust-row');
+      const head = el('div', 'fit-adjust-head');
+      head.append(el('span', 'outerwear-wear-name', selectionEntryLabel(entry)));
+      if (Object.keys(current).length > 0) {
+        const reset = el('button', 'ghost small fit-adjust-reset', '恢复原样');
+        reset.type = 'button';
+        reset.disabled = wardrobeLocked();
+        reset.addEventListener('click', () => {
+          state.fitAdjustments.delete(key);
+          persistSelectionSnapshot();
+          renderFitAdjust();
+        });
+        head.append(reset);
+      }
+      row.append(head);
+      const controls = el('div', 'fit-adjust-controls');
+      for (const axis of fitAdjustmentAxesForCategory(entry.category)) {
+        const spec = FIT_ADJUSTMENT_AXES.find((item) => item.axis === axis);
+        if (!spec) continue;
+        const value = typeof current[axis] === 'number' ? current[axis] : 0;
+        const control = el('div', 'fit-adjust-control');
+        control.append(el('span', 'fit-adjust-axis-label', spec.label));
+        const stepper = el('div', 'fit-adjust-stepper');
+        const minus = el('button', 'fit-adjust-step', '−');
+        minus.type = 'button';
+        minus.disabled = wardrobeLocked() || value <= -spec.max;
+        minus.title = `${spec.label}${spec.negative}`;
+        minus.setAttribute('aria-label', `${selectionEntryLabel(entry)} ${spec.label}${spec.negative}`);
+        minus.addEventListener('click', () => setFitAdjustmentAxis(entry, axis, value - 1));
+        const display = el('span', 'fit-adjust-value', fitAdjustmentValueLabel(axis, value));
+        display.setAttribute('aria-live', 'polite');
+        const plus = el('button', 'fit-adjust-step', '+');
+        plus.type = 'button';
+        plus.disabled = wardrobeLocked() || value >= spec.max;
+        plus.title = `${spec.label}${spec.positive}`;
+        plus.setAttribute('aria-label', `${selectionEntryLabel(entry)} ${spec.label}${spec.positive}`);
+        plus.addEventListener('click', () => setFitAdjustmentAxis(entry, axis, value + 1));
+        stepper.append(minus, display, plus);
+        control.append(stepper);
+        controls.append(control);
+      }
+      row.append(controls);
       list.append(row);
     }
   }
@@ -3945,6 +4109,7 @@
   const COMBO_OPTION_GROUPS = [
     'combo-variants',
     'upper-layer',
+    'fit-adjust',
     'outerwear-wear',
     'scarf-wear',
     'tie-wear',
@@ -4138,6 +4303,7 @@
     updateTryonSelectionCounts();
     renderComboVariants();
     renderUpperLayers();
+    renderFitAdjust();
     renderOuterwearWear();
     renderScarfWear();
     renderTieWear();
@@ -7550,6 +7716,7 @@
     const bagCarry = selectedBagCarry();
     const scarfWear = selectedScarfWear();
     const tieWear = selectedTieWear();
+    const fitAdjustments = selectedFitAdjustments();
     const layerAssignments = selectedLayerAssignments();
     const wardrobeSelections = [...state.wardrobeIds]
       .map((id) => {
@@ -7568,6 +7735,7 @@
       ...(bagCarry.length > 0 ? { bagCarry } : {}),
       ...(scarfWear.length > 0 ? { scarfWear } : {}),
       ...(tieWear.length > 0 ? { tieWear } : {}),
+      ...(fitAdjustments.length > 0 ? { fitAdjustments } : {}),
       ...(explicitImageSizePayload() ? { imageSize: explicitImageSizePayload() } : {}),
     };
 
@@ -7644,14 +7812,125 @@
     }
   });
 
+  function shapeResultLabel(check, repair) {
+    if (!check) return '';
+    if (check.status === 'mismatch') {
+      if (repair?.status === 'succeeded') return '版型已校正';
+      if (repair?.status === 'failed') return '版型校验有差异，修补未成功';
+      return '版型校验有差异';
+    }
+    if (check.status === 'pass') return '版型已验证';
+    return '版型未能核对';
+  }
+
+  function shapeFieldLabel(field) {
+    const spec = GARMENT_ATTRIBUTE_FIELDS.find((entry) => entry.key === field);
+    return spec?.label ?? String(field);
+  }
+
+  function shapeValueLabel(field, value) {
+    const spec = GARMENT_ATTRIBUTE_FIELDS.find((entry) => entry.key === field);
+    const label = spec ? garmentAttributeOptionLabel(spec, value) : '';
+    return label || String(value);
+  }
+
+  function appendShapeCheckMeta(container, record) {
+    const check = record.shapeCheck;
+    if (!check) return;
+    const block = el('div', 'shape-check');
+    block.append(el('div', 'hint', shapeResultLabel(check, record.shapeRepair)));
+    if (Array.isArray(check.mismatches) && check.mismatches.length > 0) {
+      const list = el('ul', 'shape-mismatch-list');
+      for (const mismatch of check.mismatches) {
+        const subject = mismatch.label ? `${mismatch.label} · ` : '';
+        list.append(el('li', null,
+          `${subject}${shapeFieldLabel(mismatch.field)}：期望「${shapeValueLabel(mismatch.field, mismatch.expected)}」，实际「${shapeValueLabel(mismatch.field, mismatch.observed)}」`));
+      }
+      block.append(list);
+    }
+    if (check.status === 'unverifiable' && check.reason === 'no-visible-fields') {
+      block.append(el('div', 'hint', '画面里看不清可核对的版型部位。'));
+    }
+    container.append(block);
+  }
+
+  function renderResultShapeAction() {
+    const visible = Boolean(resultShapeRunId);
+    resultShapeRepair.hidden = !visible;
+    if (!visible) {
+      resultShapeRepair.disabled = false;
+      resultShapeRepair.textContent = '核对并修正版型';
+      resultShapeMessageEl.hidden = true;
+      resultShapeMessageEl.textContent = '';
+      resultShapeMessageEl.classList.remove('is-error');
+      return;
+    }
+    resultShapeRepair.disabled = resultShapeBusy;
+    resultShapeRepair.textContent = resultShapeBusy ? '正在核对修正…' : '核对并修正版型';
+    resultShapeMessageEl.hidden = !resultShapeMessage;
+    resultShapeMessageEl.textContent = resultShapeMessage;
+    resultShapeMessageEl.classList.toggle('is-error', resultShapeMessageError);
+  }
+
+  async function repairResultShape() {
+    const runId = resultShapeRunId;
+    if (!runId || resultShapeBusy) return;
+    resultShapeBusy = true;
+    resultShapeMessage = '';
+    resultShapeMessageError = false;
+    renderResultShapeAction();
+    try {
+      const response = await apiFetch(`/api/history/${encodeURIComponent(runId)}/shape-repair`, { method: 'POST' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `核对失败 HTTP ${response.status}`);
+      if (data.budget) {
+        state.budget = data.budget;
+        renderHeader();
+      }
+      let item = data.item;
+      try {
+        const fresh = await apiFetch(`/api/history/${encodeURIComponent(runId)}`);
+        if (fresh.ok) {
+          const freshData = await fresh.json().catch(() => ({}));
+          if (freshData.item) item = freshData.item;
+        }
+      } catch {
+        // 返回体里已有更新后的记录，重新拉取失败时继续使用它。
+      }
+      if (!item || item.runId !== runId) throw new Error('没有取到更新后的结果记录');
+      const index = state.history.findIndex((entry) => entry.runId === runId);
+      if (index >= 0) state.history[index] = item;
+      const repaired = Boolean(data.repaired);
+      const check = item.shapeCheck ?? data.shapeCheck;
+      const repair = item.shapeRepair ?? data.shapeRepair;
+      resultShapeBusy = false;
+      showResult(
+        { record: item, resultUrl: item.resultUrl, downloadUrl: item.downloadUrl },
+        repaired ? { version: Date.now() } : {},
+      );
+      resultShapeMessage = repaired
+        ? '已按核对结果修正版型'
+        : shapeResultLabel(check, repair) || '版型核对完成';
+      resultShapeMessageError = false;
+      renderResultShapeAction();
+    } catch (error) {
+      resultShapeBusy = false;
+      resultShapeMessage = error instanceof Error ? error.message : String(error);
+      resultShapeMessageError = true;
+      renderResultShapeAction();
+    }
+  }
+
   function showResult(data, options = {}) {
     resultViewSeq += 1;
     const record = data.record;
     if (data.resultUrl) {
+      const displayUrl = options.version !== undefined ? withCacheBust(data.resultUrl, options.version) : data.resultUrl;
       // 刷新恢复只加载 640 缩略图；点图灯箱会再请求 1024，原图仍留给链接与下载。
-      resultImg.src = options.thumbnail ? withImageWidth(data.resultUrl, 640) : data.resultUrl;
-      resultLink.href = data.resultUrl;
-      resultDownload.href = data.downloadUrl ?? `${data.resultUrl}?download=1`;
+      resultImg.src = options.thumbnail ? withImageWidth(displayUrl, 640) : displayUrl;
+      resultLink.href = displayUrl;
+      const downloadBase = data.downloadUrl ?? `${data.resultUrl}?download=1`;
+      resultDownload.href = options.version !== undefined ? withCacheBust(downloadBase, options.version) : downloadBase;
       resultDownload.hidden = false;
       resultEl.hidden = false;
     } else {
@@ -7669,12 +7948,7 @@
       const costLine = costNode(record, `成功 · ${(record.durationMs / 1000).toFixed(1)} 秒${stageLabel} · `);
       resultMeta.append(costLine);
       resultCostEl = { runId: record.runId, el: costLine.lastElementChild };
-      if (record.shapeCheck) {
-        const shapeLabel = record.shapeCheck.status === 'mismatch'
-          ? (record.shapeRepair?.status === 'succeeded' ? '版型已校正' : record.shapeRepair?.status === 'failed' ? '版型校验有差异，修补未成功' : '版型校验有差异')
-          : record.shapeCheck.status === 'pass' ? '版型已验证' : null;
-        if (shapeLabel) resultMeta.append(el('div', 'hint', shapeLabel));
-      }
+      appendShapeCheckMeta(resultMeta, record);
       resultMeta.append(el('div', null, '运行目录：'));
       resultMeta.append(el('code', null, `runs/${record.runId}/`));
     } else {
@@ -7686,6 +7960,13 @@
     }
     state.resultRunId = data.resultUrl && record.status === 'succeeded' ? record.runId : undefined;
     resultOotd.hidden = !state.resultRunId;
+    resultShapeBusy = false;
+    resultShapeMessage = '';
+    resultShapeMessageError = false;
+    resultShapeRunId = state.resultRunId && record.provider === 'relay' && state.shapeCheck?.available
+      ? record.runId
+      : undefined;
+    renderResultShapeAction();
   }
 
   resultImg.addEventListener('click', (event) => {
@@ -8384,6 +8665,12 @@
   if (resultOotd) {
     resultOotd.addEventListener('click', () => {
       void openOotdForRun(state.resultRunId);
+    });
+  }
+
+  if (resultShapeRepair) {
+    resultShapeRepair.addEventListener('click', () => {
+      void repairResultShape();
     });
   }
 
@@ -10701,6 +10988,7 @@
     applyVisionModelEditorState(profile.visionModels, visionModel, visionProtocol ?? 'openai-chat');
     $('relay-settings-vision-base-url').value =
       typeof profile.visionBaseUrl === 'string' ? profile.visionBaseUrl : '';
+    $('relay-settings-shape-check').checked = Boolean(profile.shapeCheck);
   }
 
   async function loadSelectedRelayProfile() {
@@ -10779,6 +11067,7 @@
       visionProtocol: readVisionProtocolSelect(),
       visionModels: cloneRelayModelEntries(relayVisionModelEditor.entries),
       visionBaseUrl: $('relay-settings-vision-base-url').value.trim(),
+      shapeCheck: $('relay-settings-shape-check').checked,
     };
     const apiKey = $('relay-settings-key').value.trim();
     if (apiKey) payload.apiKey = apiKey;
@@ -10871,6 +11160,9 @@
     // 管理员/本机模式的 relay 载荷带 visionConfigured；普通用户的公开载荷不含，沿用 bootstrap.vision。
     if (typeof relay.visionConfigured === 'boolean') {
       state.vision = { available: relay.visionConfigured, model: relay.visionModel || undefined };
+    }
+    if (typeof relay.shapeCheck === 'boolean') {
+      state.shapeCheck = { available: relay.shapeCheck && Boolean(relay.visionConfigured) };
     }
     renderHeader();
   }
@@ -11030,6 +11322,7 @@
     const visionModel = typeof relay?.visionModel === 'string' ? relay.visionModel : '';
     applyVisionModelEditorState(relay?.visionModels, visionModel, visionProtocol, { resetOriginal: true });
     $('relay-settings-vision-base-url').value = relay?.visionBaseUrl ?? '';
+    $('relay-settings-shape-check').checked = Boolean(relay?.shapeCheck);
     initRelaySizeEditor(relay);
     renderRelayProfiles('');
     showRelaySettingsError('');
@@ -11178,6 +11471,7 @@
       visionProtocol: readVisionProtocolSelect(),
       // 留空表示视觉请求沿用当前中转地址。
       visionBaseUrl: $('relay-settings-vision-base-url').value.trim(),
+      shapeCheck: $('relay-settings-shape-check').checked,
     };
     // 只有改动过 AI 模型列表才提交 models，避免仅改其他字段时写入多余的覆盖。
     if (relayModelsChanged()) payload.models = cloneRelayModelEntries(relayImageModelEditor.entries);
@@ -11392,6 +11686,7 @@
     if (kind === 'garment') return '单品图';
     if (kind === 'shot') return '多拍';
     if (kind === 'sprite') return '精灵图';
+    if (kind === 'shape') return '版型核对';
     return '试衣';
   }
 
@@ -11926,6 +12221,7 @@
         bagCarry: Object.fromEntries(state.bagCarry),
         scarfWear: Object.fromEntries(state.scarfWear),
         tieWear: Object.fromEntries(state.tieWear),
+        fitAdjustments: Object.fromEntries(state.fitAdjustments),
         resolvedLayers: Object.fromEntries(state.resolvedLayers),
         imageSize: state.imageSizeChoice ?? null,
       };
@@ -12076,6 +12372,15 @@
       const savedTieWear = isPlainRecord(saved.tieWear) ? saved.tieWear : {};
       for (const [key, style] of Object.entries(savedTieWear)) {
         if (typeof style === 'string' && allowedTieWear.has(style)) state.tieWear.set(key, style);
+      }
+      const savedFitAdjustments = isPlainRecord(saved.fitAdjustments) ? saved.fitAdjustments : {};
+      for (const [key, raw] of Object.entries(savedFitAdjustments)) {
+        if (!isPlainRecord(raw)) continue;
+        const adjustment = {};
+        if (Number.isInteger(raw.fit) && raw.fit !== 0 && Math.abs(raw.fit) <= 2) adjustment.fit = raw.fit;
+        if (Number.isInteger(raw.length) && raw.length !== 0 && Math.abs(raw.length) <= 1) adjustment.length = raw.length;
+        if (Number.isInteger(raw.sleeve) && raw.sleeve !== 0 && Math.abs(raw.sleeve) <= 1) adjustment.sleeve = raw.sleeve;
+        if (Object.keys(adjustment).length > 0) state.fitAdjustments.set(key, adjustment);
       }
 
       cleanupLayerState();
@@ -12282,9 +12587,539 @@
     });
   }
 
-  // ---------- 视图路由：试衣 / 衣柜 / 作品 / 买前试搭 ----------
+// ---------- 桌宠：个人令牌、动作表生成与皮肤下载 ----------
 
-  const VIEWS = ['tryon', 'wardrobe', 'works', 'prebuy'];
+  const PET_ACTION_LABELS = { idle: '待机', waving: '挥手', jumping: '跳跃', waiting: '等待' };
+  const PET_IDLE_STEP_MS = 360;
+
+  const petState = {
+    tokens: [],
+    shots: [],
+    selectedShot: undefined,
+    skins: [],
+    skinsLoaded: false,
+    generating: false,
+  };
+
+  const petPlayers = new Set();
+  let petPollTimer = 0;
+
+  /** 停表、停动画：切走「桌宠」视图时调用，避免隐藏页签里持续跑定时器。 */
+  function stopPetViewWork() {
+    if (petPollTimer) {
+      window.clearTimeout(petPollTimer);
+      petPollTimer = 0;
+    }
+    for (const player of [...petPlayers]) player.destroy();
+    petPlayers.clear();
+  }
+
+  function petErrorMessage(error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+
+  function petActionLabel(name) {
+    return PET_ACTION_LABELS[name] || name;
+  }
+
+  function petStatusLabel(status) {
+    if (status === 'running') return '生成中…';
+    if (status === 'failed') return '生成失败';
+    if (status === 'succeeded') return '已完成';
+    return status || '';
+  }
+
+  function schedulePetPoll() {
+    if (petPollTimer) {
+      window.clearTimeout(petPollTimer);
+      petPollTimer = 0;
+    }
+    if (activeView !== 'pet') return;
+    if (!petState.skins.some((skin) => skin.status === 'running')) return;
+    petPollTimer = window.setTimeout(async () => {
+      petPollTimer = 0;
+      if (activeView !== 'pet') return;
+      await loadPetSkins({ silent: true });
+    }, 1500);
+  }
+
+  function syncPetGenerateButton() {
+    const button = $('pet-generate');
+    if (!button) return;
+    button.disabled = petState.generating || !petState.selectedShot;
+    button.textContent = petState.generating ? '提交中…' : '生成动作表';
+    const unit = Number(state.relay?.unitCostCny);
+    const costEl = $('pet-unit-cost');
+    if (costEl) costEl.textContent = Number.isFinite(unit) && unit > 0 ? `约 ${moneyFine(unit)}` : '—';
+  }
+
+  function renderPetTokens() {
+    const list = $('pet-tokens');
+    if (!list) return;
+    list.textContent = '';
+    for (const token of petState.tokens) {
+      const item = el('li', 'pet-token-item');
+      const main = el('div', 'pet-token-main');
+      main.append(
+        el('strong', null, token.name),
+        el('code', null, `${token.prefix}…`),
+        el('span', 'muted', `创建 ${formatDateTime(token.createdAt)}${token.lastUsedAt ? ` · 最近使用 ${formatDateTime(token.lastUsedAt)}` : ' · 尚未使用'}`),
+      );
+      const revoke = el('button', 'ghost small danger', '撤销');
+      revoke.type = 'button';
+      revoke.addEventListener('click', () => void revokePetToken(token));
+      item.append(main, revoke);
+      list.append(item);
+    }
+    list.hidden = petState.tokens.length === 0;
+  }
+
+  async function loadPetTokens() {
+    const access = $('pet-access');
+    const note = $('pet-hosted-note');
+    const serverInput = $('pet-server-url');
+    if (!state.hosted) {
+      if (access) access.hidden = true;
+      if (note) note.hidden = false;
+      const reveal = $('pet-token-reveal');
+      if (reveal) reveal.hidden = true;
+      return;
+    }
+    if (access) access.hidden = false;
+    if (note) note.hidden = true;
+    if (serverInput && !serverInput.value) serverInput.value = window.location.origin;
+    try {
+      const response = await apiFetch('/api/pet-tokens');
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      petState.tokens = Array.isArray(data.tokens) ? data.tokens : [];
+      if (serverInput) serverInput.value = data.serverUrl || window.location.origin;
+      renderPetTokens();
+    } catch (error) {
+      setFormError('pet-error', `读取个人令牌失败：${petErrorMessage(error)}`);
+    }
+  }
+
+  async function createPetToken() {
+    const button = $('pet-token-create');
+    if (!button || button.disabled) return;
+    button.disabled = true;
+    setFormError('pet-error', '');
+    try {
+      const response = await apiFetch('/api/pet-tokens', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: $('pet-token-name').value.trim() }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      petState.tokens = Array.isArray(data.tokens) ? data.tokens : petState.tokens;
+      $('pet-token-name').value = '';
+      const valueEl = $('pet-token-value');
+      const reveal = $('pet-token-reveal');
+      if (valueEl) valueEl.textContent = data.token || '';
+      if (reveal) reveal.hidden = !data.token;
+      const serverInput = $('pet-server-url');
+      if (serverInput && data.serverUrl) serverInput.value = data.serverUrl;
+      renderPetTokens();
+    } catch (error) {
+      setFormError('pet-error', `生成个人令牌失败：${petErrorMessage(error)}`);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function copyPetToken() {
+    const valueEl = $('pet-token-value');
+    const button = $('pet-token-copy');
+    if (!valueEl || !button) return;
+    const value = valueEl.textContent || '';
+    if (!value) return;
+    let copied = false;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(value);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) {
+      // 非安全上下文或剪贴板被拒绝：选中令牌文本，让用户手动复制。
+      const range = document.createRange();
+      range.selectNodeContents(valueEl);
+      const selection = window.getSelection();
+      if (selection) {
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+      try {
+        copied = document.execCommand('copy');
+      } catch {
+        copied = false;
+      }
+    }
+    button.textContent = copied ? '已复制' : '已选中，请手动复制';
+    window.setTimeout(() => {
+      const current = $('pet-token-copy');
+      if (current) current.textContent = '复制令牌';
+    }, 1800);
+  }
+
+  async function revokePetToken(token) {
+    if (!window.confirm(`撤销令牌“${token.name}”？使用这个令牌的桌宠会立即无法刷新和下载皮肤。`)) return;
+    setFormError('pet-error', '');
+    try {
+      const response = await apiFetch(`/api/pet-tokens/${encodeURIComponent(token.id)}`, { method: 'DELETE' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      petState.tokens = Array.isArray(data.tokens) ? data.tokens : petState.tokens.filter((item) => item.id !== token.id);
+      renderPetTokens();
+    } catch (error) {
+      setFormError('pet-error', `撤销令牌失败：${petErrorMessage(error)}`);
+    }
+  }
+
+  function renderPetShots() {
+    const list = $('pet-shots');
+    const empty = $('pet-shots-empty');
+    if (!list) return;
+    list.textContent = '';
+    for (const shot of petState.shots) {
+      const selected = petState.selectedShot?.key === shot.key;
+      const card = el('button', `pet-shot${selected ? ' is-selected' : ''}`);
+      card.type = 'button';
+      card.setAttribute('role', 'radio');
+      card.setAttribute('aria-checked', selected ? 'true' : 'false');
+      const img = el('img');
+      img.src = thumbUrl(shot.url);
+      img.alt = shot.title;
+      img.loading = 'lazy';
+      card.append(img, el('span', 'pet-shot-title', shot.title));
+      card.addEventListener('click', () => {
+        petState.selectedShot = { key: shot.key, setId: shot.setId, slot: shot.slot, title: shot.title };
+        renderPetShots();
+      });
+      list.append(card);
+    }
+    if (empty) empty.hidden = petState.shots.length > 0;
+    syncPetGenerateButton();
+  }
+
+  async function loadPetShots() {
+    try {
+      const response = await apiFetch('/api/looksets?kind=ootd');
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      if (data.budget) {
+        state.budget = data.budget;
+        renderHeader();
+      }
+      const shots = [];
+      for (const set of Array.isArray(data.sets) ? data.sets : []) {
+        for (const shot of Array.isArray(set.shots) ? set.shots : []) {
+          if (shot.status !== 'succeeded' || !shot.url) continue;
+          const title = shot.title || shot.labelEn || shot.slot;
+          shots.push({
+            key: `${set.id}:${shot.slot}`,
+            setId: set.id,
+            slot: shot.slot,
+            title: set.personName ? `${set.personName} · ${title}` : title,
+            url: shot.url,
+          });
+        }
+      }
+      petState.shots = shots;
+      if (petState.selectedShot && !shots.some((item) => item.key === petState.selectedShot.key)) {
+        petState.selectedShot = undefined;
+      }
+      renderPetShots();
+    } catch (error) {
+      setFormError('pet-error', `读取造型图失败：${petErrorMessage(error)}`);
+    }
+  }
+
+  function upsertPetSkin(skin) {
+    const index = petState.skins.findIndex((item) => item.id === skin.id);
+    if (index >= 0) petState.skins[index] = skin;
+    else petState.skins.unshift(skin);
+    petState.skinsLoaded = true;
+    renderPetSkins();
+  }
+
+  async function loadPetSkins(options = {}) {
+    try {
+      const response = await apiFetch('/api/pet/skins');
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      if (data.budget) {
+        state.budget = data.budget;
+        renderHeader();
+      }
+      const next = Array.isArray(data.skins) ? data.skins : [];
+      const changed = !petState.skinsLoaded || JSON.stringify(next) !== JSON.stringify(petState.skins);
+      petState.skins = next;
+      if (changed) {
+        petState.skinsLoaded = true;
+        renderPetSkins();
+      }
+      if (!options.silent) setFormError('pet-error', '');
+    } catch (error) {
+      if (!options.silent) setFormError('pet-error', `读取桌宠皮肤失败：${petErrorMessage(error)}`);
+    } finally {
+      schedulePetPoll();
+    }
+  }
+
+  async function generatePetSkin() {
+    const selected = petState.selectedShot;
+    if (!selected || petState.generating) return;
+    petState.generating = true;
+    setFormError('pet-error', '');
+    syncPetGenerateButton();
+    const statusEl = $('pet-generate-status');
+    statusEl.textContent = '正在提交生成任务…';
+    try {
+      const response = await apiFetch('/api/pet/skins', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          setId: selected.setId,
+          slot: selected.slot,
+          displayName: $('pet-display-name').value.trim(),
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      if (data.budget) {
+        state.budget = data.budget;
+        renderHeader();
+      }
+      $('pet-display-name').value = '';
+      statusEl.textContent = '已提交：正在生成 4×4 动作表并在服务器本地抠图打包，完成后会出现在下面的皮肤列表。';
+      if (data.skin) upsertPetSkin(data.skin);
+      schedulePetPoll();
+    } catch (error) {
+      statusEl.textContent = '';
+      setFormError('pet-error', `提交生成失败：${petErrorMessage(error)}`);
+    } finally {
+      petState.generating = false;
+      syncPetGenerateButton();
+    }
+  }
+
+  async function deletePetSkin(skin) {
+    if (!window.confirm(`删除桌宠皮肤“${skin.displayName || skin.id}”？动作帧和 zip 会从服务器删除，已下载到桌宠的皮肤不受影响。`)) return;
+    setFormError('pet-error', '');
+    try {
+      const response = await apiFetch(`/api/pet/skins/${encodeURIComponent(skin.id)}`, { method: 'DELETE' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      if (data.budget) {
+        state.budget = data.budget;
+        renderHeader();
+      }
+      petState.skins = Array.isArray(data.skins) ? data.skins : petState.skins.filter((item) => item.id !== skin.id);
+      petState.skinsLoaded = true;
+      renderPetSkins();
+      schedulePetPoll();
+    } catch (error) {
+      setFormError('pet-error', `删除桌宠皮肤失败：${petErrorMessage(error)}`);
+    }
+  }
+
+  /** 把皮肤记录拆成可预览的动作行：待机循环 + 挥手/跳跃/等待等 actions。 */
+  function petSkinRows(skin) {
+    const rows = [];
+    const idleKeys = Array.isArray(skin.idleCycle) ? skin.idleCycle : [];
+    if (idleKeys.length) {
+      rows.push({ key: 'idle', label: petActionLabel('idle'), keys: idleKeys, stepMs: PET_IDLE_STEP_MS });
+    }
+    for (const [name, keys] of Object.entries(skin.actions || {})) {
+      if (!Array.isArray(keys) || !keys.length) continue;
+      const step = Number(skin.actionStepsMs?.[name]);
+      rows.push({ key: name, label: petActionLabel(name), keys, stepMs: Number.isFinite(step) && step > 0 ? step : 140 });
+    }
+    return rows;
+  }
+
+  /** 每张皮肤一个小播放器：左边舞台逐帧播放，右边按动作切换；帧图只加载当前行。 */
+  function buildPetPreview(skin) {
+    const rows = petSkinRows(skin);
+    const frameUrls = skin.frameUrls || {};
+    if (!rows.length || Object.keys(frameUrls).length === 0) return undefined;
+    const wrap = el('div', 'pet-preview');
+    const stage = el('div', 'pet-preview-stage');
+    const controls = el('div', 'pet-preview-rows');
+    const rowButtons = new Map();
+    const built = new Map();
+    let current;
+    let frameIndex = 0;
+    let timer = 0;
+    let alive = true;
+
+    const player = {
+      destroy() {
+        alive = false;
+        if (timer) window.clearTimeout(timer);
+        timer = 0;
+        petPlayers.delete(player);
+      },
+    };
+    petPlayers.add(player);
+
+    const showFrame = () => {
+      if (!current) return;
+      const active = current.imgs[frameIndex % current.imgs.length];
+      for (const entry of built.values()) {
+        for (const img of entry.imgs) img.hidden = img !== active;
+      }
+    };
+
+    const tick = () => {
+      timer = 0;
+      if (!alive || !current) return;
+      frameIndex = (frameIndex + 1) % current.imgs.length;
+      showFrame();
+      timer = window.setTimeout(tick, Math.max(40, current.stepMs));
+    };
+
+    const buildRow = (row) => {
+      const existing = built.get(row.key);
+      if (existing) return existing;
+      const imgs = [];
+      for (const key of row.keys) {
+        const url = frameUrls[key];
+        if (!url) continue;
+        const img = el('img', 'pet-preview-frame');
+        img.alt = `${skin.displayName || '桌宠'} ${row.label}`;
+        img.hidden = true;
+        img.src = url;
+        stage.append(img);
+        imgs.push(img);
+      }
+      const entry = { ...row, imgs };
+      built.set(row.key, entry);
+      return entry;
+    };
+
+    const selectRow = (row) => {
+      const entry = buildRow(row);
+      if (!entry.imgs.length) return;
+      current = entry;
+      frameIndex = 0;
+      showFrame();
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(tick, Math.max(40, current.stepMs));
+      for (const [key, button] of rowButtons) {
+        button.classList.toggle('is-active', key === row.key);
+      }
+    };
+
+    for (const row of rows) {
+      const button = el('button', 'pet-preview-row');
+      button.type = 'button';
+      button.title = `播放「${row.label}」动作`;
+      button.append(
+        el('span', 'pet-preview-label', row.label),
+        el('span', 'pet-preview-frames', `${row.keys.length} 帧`),
+      );
+      button.addEventListener('click', () => selectRow(row));
+      rowButtons.set(row.key, button);
+      controls.append(button);
+    }
+    wrap.append(stage, controls);
+    selectRow(rows[0]);
+    return wrap;
+  }
+
+  function buildPetSkinCard(skin) {
+    const card = el('div', 'pet-skin-card');
+    const head = el('div', 'pet-skin-head');
+    const title = el('div', 'pet-skin-title');
+    title.append(
+      el('strong', null, skin.displayName || skin.id),
+      el('span', `pet-skin-status is-${skin.status}`, petStatusLabel(skin.status)),
+    );
+    head.append(title);
+
+    const actions = el('div', 'pet-skin-actions');
+    if (skin.status === 'succeeded' && skin.sourceUrl) {
+      const sheet = el('button', 'ghost small', '原始动作表');
+      sheet.type = 'button';
+      sheet.addEventListener('click', () => openLightbox(skin.sourceUrl));
+      actions.append(sheet);
+    }
+    if (skin.status === 'succeeded' && skin.bundleUrl) {
+      const download = el('a', 'ghost small', '下载 zip');
+      download.href = skin.bundleUrl;
+      download.setAttribute('download', `fitting-${skin.id}.zip`);
+      actions.append(download);
+    }
+    const remove = el('button', 'ghost small danger', '删除');
+    remove.type = 'button';
+    remove.addEventListener('click', () => void deletePetSkin(skin));
+    actions.append(remove);
+    head.append(actions);
+    card.append(head);
+
+    const metaParts = [];
+    if (skin.slotLabel) metaParts.push(`来源：${skin.slotLabel}`);
+    if (skin.status === 'succeeded') {
+      const rows = petSkinRows(skin);
+      if (rows.length) metaParts.push(`动作：${rows.map((row) => `${row.label} ${row.keys.length} 帧`).join(' / ')}`);
+      if (typeof skin.estimatedCostCny === 'number' || typeof skin.actualCostCny === 'number') {
+        metaParts.push(`费用：${costLabel(skin.estimatedCostCny, skin.actualCostCny)}`);
+      }
+      if (skin.bundleBytes) metaParts.push(`包体：${(skin.bundleBytes / 1024 / 1024).toFixed(1)}MB`);
+    }
+    metaParts.push(`更新：${formatDateTime(skin.updatedAt || skin.createdAt)}`);
+    card.append(el('p', 'pet-skin-meta', metaParts.join(' · ')));
+
+    if (skin.status === 'failed') {
+      card.append(el('p', 'error', `生成失败：${skin.error || '未知错误'}`));
+      return card;
+    }
+    if (skin.status === 'succeeded') {
+      const preview = buildPetPreview(skin);
+      if (preview) card.append(preview);
+      return card;
+    }
+    card.append(el('p', 'muted', '正在生成 4×4 动作表并本地抠图打包，通常需要 1 分钟左右…'));
+    return card;
+  }
+
+  function renderPetSkins() {
+    const container = $('pet-skins');
+    if (!container) return;
+    for (const player of [...petPlayers]) player.destroy();
+    petPlayers.clear();
+    container.textContent = '';
+    for (const skin of petState.skins) {
+      container.append(buildPetSkinCard(skin));
+    }
+    const empty = $('pet-skins-empty');
+    if (empty) empty.hidden = petState.skins.length > 0;
+  }
+
+  function enterPetView() {
+    setFormError('pet-error', '');
+    $('pet-generate-status').textContent = '';
+    syncPetGenerateButton();
+    void loadPetTokens();
+    void loadPetShots();
+    void loadPetSkins();
+  }
+
+  $('pet-token-create').addEventListener('click', () => void createPetToken());
+  $('pet-token-copy').addEventListener('click', () => void copyPetToken());
+  $('pet-shots-reload').addEventListener('click', () => void loadPetShots());
+  $('pet-skins-refresh').addEventListener('click', () => void loadPetSkins());
+  $('pet-generate').addEventListener('click', () => void generatePetSkin());
+
+  // ---------- 视图路由：试衣 / 衣柜 / 作品 / 买前试搭 / 桌宠 ----------
+
+  const VIEWS = ['tryon', 'wardrobe', 'works', 'prebuy', 'pet'];
   const VIEW_DEFAULT = 'tryon';
   const viewSections = new Map(VIEWS.map((view) => [view, $(`view-${view}`)]));
   const viewNavItems = new Map(VIEWS.map((view) => [view, $(`nav-${view}`)]));
@@ -12362,6 +13197,10 @@
     }
     if (view === 'prebuy') {
       if (appReady) void openPrebuyView();
+      return;
+    }
+    if (view === 'pet') {
+      if (appReady) enterPetView();
     }
   }
 
@@ -12373,6 +13212,7 @@
     const overlayOpen = isAnyOverlayOpen();
     if (previous && !overlayOpen) savedViewScroll.set(previous, window.scrollY);
     if (previous === 'tryon') closeComboPopovers();
+    if (previous === 'pet') stopPetViewWork();
     if (previous === 'wardrobe' && state.batchMode) {
       state.batchMode = false;
       state.batchIds.clear();
@@ -12461,6 +13301,9 @@
       state.relay = data.relay;
       state.vision = data.vision && typeof data.vision === 'object'
         ? { available: Boolean(data.vision.available), model: data.vision.model || undefined }
+        : { available: false };
+      state.shapeCheck = data.shapeCheck && typeof data.shapeCheck === 'object'
+        ? { available: Boolean(data.shapeCheck.available) }
         : { available: false };
       state.budget = data.budget;
       applyPoseJobs(data.poseJobs ?? []);

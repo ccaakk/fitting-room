@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { extname, join, relative } from 'node:path';
 import { caseAssetRefs, loadAssetBytes, resolveAssetSource } from './assets.ts';
 import type { AppConfig } from './config.ts';
-import { ROOT } from './config.ts';
+import { ROOT, relayEstimateCostCny, visionEstimateCostCny } from './config.ts';
 import { DashScopeTempStore } from './dashscope-temp.ts';
 import { describeError, redactUrlsDeep, redactUrlsInText } from './http.ts';
 import { downloadImage } from './image-download.ts';
@@ -32,7 +32,13 @@ import {
 } from './providers/relay-media.ts';
 import { hasRelayBlueprint, type RelayContinuationContext } from './providers/relay-stages.ts';
 import type { AssetMap, AssetRef, ProviderName, ProviderRunResult, RunRecord, TestCase } from './types.ts';
-import { reviewShape, targetShapeFields, type ShapeRepairExecutor, type ShapeVisionExecutor } from './shape-check.ts';
+import {
+  estimateShapeReviewCostCny,
+  reviewShape,
+  targetShapeFields,
+  type ShapeRepairExecutor,
+  type ShapeVisionExecutor,
+} from './shape-check.ts';
 
 export interface AssetTarget {
   provider: ProviderName;
@@ -210,13 +216,32 @@ function allRelayBlueprintIndexes(testCase: TestCase): number[] {
 }
 
 /**
+ * 一步 relay 的实际费用：中转返回的实际扣费 + 版型核对/修补费用（拿不到实际值时按预估兜底）。
+ * 中转本身拿不到实际扣费时整步返回 undefined，由调用方回退到预估（不额外叠加核对费用）。
+ */
+export function relayStageActualCostCny(
+  usage: unknown,
+  shapeCheck: RunRecord['shapeCheck'],
+  shapeRepair: RunRecord['shapeRepair'],
+  config: AppConfig,
+): number | undefined {
+  let total = actualRelayCost(usage);
+  if (total === undefined) return undefined;
+  if (shapeCheck) total += shapeCheck.costCny ?? visionEstimateCostCny(config.relay);
+  if (shapeRepair?.attempted) total += shapeRepair.costCny ?? relayEstimateCostCny(config.relay);
+  return total;
+}
+
+/**
  * 执行一步 relay 试衣：结果只保存在内存，不写结果图。
  * 只有传入 artifactDir 时才写蓝图、请求/响应快照和版型核对记录。
  */
 export async function executeRelayStage(input: RelayStageExecutionInput): Promise<RelayStageExecutionResult> {
   const startedAtMs = Date.now();
   const { testCase, config, resolver } = input;
-  const estimatedCostCny = estimateCaseCost(testCase, config);
+  const estimatedCostCny =
+    estimateCaseCost(testCase, config) +
+    (input.artifactDir ? estimateShapeReviewCostCny(testCase, config) : 0);
   let result: ProviderRunResult = { status: 'failed', totalLatencyMs: 0, error: '未执行' };
   let relayShape: RelayShapeContext | undefined;
   let blueprintSkipped: string | undefined;
@@ -341,11 +366,12 @@ export async function executeRelayStage(input: RelayStageExecutionInput): Promis
       rawFinal: result.rawFinal,
     }));
   }
+  const actualCostCny = relayStageActualCostCny(result.usage, shapeCheck, shapeRepair, config);
   return {
     status: result.status,
     image,
     estimatedCostCny,
-    actualCostCny: actualRelayCost(result.usage),
+    actualCostCny,
     durationMs: Date.now() - startedAtMs,
     providerTaskId: result.providerTaskId,
     error,
@@ -381,7 +407,9 @@ export async function executeCase(
   const runId = makeRunId(testCase.id);
   const startedAtMs = Date.now();
   const startedAt = new Date(startedAtMs).toISOString();
-  const estimatedCostCny = estimateCaseCost(testCase, config);
+  const estimatedCostCny =
+    estimateCaseCost(testCase, config) +
+    (testCase.provider === 'relay' ? estimateShapeReviewCostCny(testCase, config) : 0);
 
   // 付费前预留额度：超限时在这里抛出，厂商调用不会发生，也不建运行目录。
   options.recorder?.reserve({

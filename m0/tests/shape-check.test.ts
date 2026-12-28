@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { AppConfig } from '../src/config.ts';
+import type { TestCase } from '../src/types.ts';
 import {
   buildShapeEditRequest,
   buildShapeRepairPrompt,
   checkGeneratedShape,
   checkGeneratedShapes,
+  estimateShapeReviewCostCny,
   targetShapeFields,
   type ShapeTarget,
 } from '../src/shape-check.ts';
@@ -411,4 +413,35 @@ test('shape repair instructions explain dependent back-hem and slit-landmark fie
   });
   assert.match(prompt, /back panel.*ankle/i);
   assert.match(prompt, /open slit.*upper thigh/i);
+});
+
+test('estimateShapeReviewCostCny counts vision check plus at most one repair only when check would run', () => {
+  const garment = (withAttributes: boolean) => ({
+    asset: { url: 'https://example.com/top.jpg' },
+    categories: ['tops' as const],
+    ...(withAttributes ? { garmentAttributes: { fit: 'loose' as const } } : {}),
+  });
+  const testCase = { garmentImages: [garment(true)] } as Pick<TestCase, 'garmentImages'>;
+
+  // 默认配置没有 visionModel：不会核对，不额外计费。
+  assert.equal(estimateShapeReviewCostCny(testCase, makeConfig(undefined)), 0);
+  // 关闭开关：不计费。
+  const disabled = makeConfig('vision-1');
+  disabled.relay.shapeCheck = false;
+  assert.equal(estimateShapeReviewCostCny(testCase, disabled), 0);
+  // 没有属性锚点或蓝图：没有可核对目标，不计费。
+  assert.equal(
+    estimateShapeReviewCostCny({ garmentImages: [garment(false)] }, makeConfig('vision-1')),
+    0,
+  );
+  const noKey = makeConfig('vision-1');
+  delete noKey.relay.apiKey;
+  assert.equal(estimateShapeReviewCostCny(testCase, noKey), 0);
+
+  // 开启核对且有目标：1 次视觉 + 1 次修补（最坏情况）。
+  assert.equal(estimateShapeReviewCostCny(testCase, makeConfig('vision-1')), 0.05 + 0.05);
+  const custom = makeConfig('vision-1');
+  custom.relay.visionUnitCostCny = 0.12;
+  custom.relay.unitCostCny = 0.3;
+  assert.ok(Math.abs(estimateShapeReviewCostCny(testCase, custom) - 0.42) < 1e-9);
 });

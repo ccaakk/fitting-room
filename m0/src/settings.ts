@@ -76,6 +76,8 @@ export interface RelaySettings {
   visionBaseUrl?: string;
   /** 网页试衣的出图尺寸目录与默认值（一套多拍固定 2K · 2:3，不使用该目录）；未设置时回退 .env / 内置目录。 */
   imageSize?: ImageSizeCatalog;
+  /** 生成后用视觉模型核对版型、必要时修补一次；未设置时回退 .env，默认关闭。 */
+  shapeCheck?: boolean;
 }
 
 /** 网页保存时的增量修改：undefined 表示保持不变。 */
@@ -104,6 +106,8 @@ export interface RelaySettingsPatch {
   visionBaseUrl?: string;
   /** undefined = 保持；null = 移除覆盖（回退 .env / 内置目录）；对象 = 规范化后设置。 */
   imageSize?: ImageSizeCatalog | null;
+  /** undefined = 保持；null = 移除覆盖（回退 .env，默认关闭）；布尔值 = 显式设置。 */
+  shapeCheck?: boolean | null;
 }
 
 /** 中转根地址：只接受 http(s)，去掉尾部斜杠以及误粘的 /v1 及之后任何接口路径。 */
@@ -284,6 +288,9 @@ export function resolveRelayConfig(defaults: RelayConfig, override: RelaySetting
   const imageSize = override.imageSize ?? defaults.imageSize;
   if (imageSize) resolved.imageSize = imageSize;
   else delete resolved.imageSize;
+  const shapeCheck = override.shapeCheck ?? defaults.shapeCheck;
+  if (shapeCheck !== undefined) resolved.shapeCheck = shapeCheck;
+  else delete resolved.shapeCheck;
   return resolved;
 }
 
@@ -398,6 +405,12 @@ function parseOverride(label: string, parsed: unknown): RelaySettings {
       // Ignore malformed stored image size catalog.
     }
   }
+  if (raw.shapeCheck !== undefined) {
+    if (typeof raw.shapeCheck !== 'boolean') {
+      throw new RelaySettingsError(`${name} 里的 relay.shapeCheck 必须是 true 或 false`);
+    }
+    override.shapeCheck = raw.shapeCheck;
+  }
   return override;
 }
 
@@ -484,6 +497,11 @@ export function mergeRelaySettings(current: RelaySettings, patch: RelaySettingsP
         throw error;
       }
     }
+  }
+
+  if (patch.shapeCheck !== undefined) {
+    if (patch.shapeCheck === null) delete next.shapeCheck;
+    else next.shapeCheck = patch.shapeCheck;
   }
 
   return next;
@@ -626,7 +644,7 @@ export class DbRelaySettingsStore implements RelaySettingsStoreLike {
 /** 用解析后的配置替换运行中的 relay 配置，并清掉已移除的可选覆盖字段。 */
 export function replaceRelayConfig(target: RelayConfig, next: RelayConfig): void {
   const mutable = target as unknown as Record<string, unknown>;
-  for (const key of ['apiKey', 'visionModel', 'visionProtocol', 'visionApiKey', 'visionBaseUrl', 'imageSize'] as const) {
+  for (const key of ['apiKey', 'visionModel', 'visionProtocol', 'visionApiKey', 'visionBaseUrl', 'imageSize', 'shapeCheck'] as const) {
     if (next[key] === undefined) delete mutable[key];
   }
   Object.assign(target, next);

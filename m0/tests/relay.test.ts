@@ -63,6 +63,36 @@ const IMAGES = [
   { label: 'top', mime: 'image/jpeg', bytes: Buffer.from('top-bytes') },
 ];
 
+test('fit adjustment overrides appear in the highest-priority shape block', () => {
+  const plain = makeCase({
+    garmentImages: [{
+      asset: { url: 'https://example.com/top.jpg' },
+      categories: ['tops'],
+      detail: 'a black T-shirt',
+      garmentAttributes: { fit: 'regular' },
+    }],
+  });
+  assert.doesNotMatch(buildRelayPrompt(plain), /intentional fit adjustment requested by the user/);
+
+  const adjusted = makeCase({
+    garmentImages: [{
+      asset: { url: 'https://example.com/top.jpg' },
+      categories: ['tops'],
+      detail: 'a black T-shirt',
+      fitAdjustmentOverrides: { fit: 1, length: -1 },
+    }],
+  });
+  const prompt = buildRelayPrompt(adjusted);
+  const marker = 'GARMENT FIT AND SHAPE — HIGHEST PRIORITY.';
+  assert.ok(prompt.includes(marker));
+  const shapeSection = prompt.slice(prompt.indexOf(marker), prompt.indexOf('UPPER-BODY LAYERING LOCK') >= 0
+    ? prompt.indexOf('UPPER-BODY LAYERING LOCK')
+    : prompt.indexOf('SCENE AND POSE LOCK'));
+  assert.match(shapeSection, /Image 2 \(a black T-shirt\): This is an intentional fit adjustment/);
+  assert.match(shapeSection, /one step looser/);
+  assert.match(shapeSection, /hem one body-landmark step shorter/);
+});
+
 test('relay prompt keeps the person and targets the right garment', () => {
   const topPrompt = buildRelayPrompt(makeCase());
   assert.match(topPrompt, /Image 1 is the person/);

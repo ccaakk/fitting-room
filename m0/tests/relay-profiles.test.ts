@@ -44,6 +44,7 @@ function sampleInput(overrides: Partial<RelayProfileInput> = {}): RelayProfileIn
     visionProtocol: 'openai-chat',
     visionModels: [{ model: 'gemini-2.5-flash', protocol: 'openai-chat' }],
     visionBaseUrl: 'https://vision.example',
+    shapeCheck: false,
     ...overrides,
   };
 }
@@ -79,6 +80,7 @@ test('parseRelayProfileInput normalizes fields and resolves a concrete model cat
     visionProtocol: 'openai-chat',
     visionModels: [{ model: 'gemini-2.5-flash', protocol: 'openai-chat' }],
     visionBaseUrl: 'https://vision.example',
+    shapeCheck: false,
   });
   assert.equal('version' in input, false);
 
@@ -118,6 +120,18 @@ test('parseRelayProfileInput normalizes fields and resolves a concrete model cat
       visionBaseUrl: 'ftp://vision.example',
     }),
     /视觉模型地址/,
+  );
+  assert.throws(
+    () => parseRelayProfileInput({ name: 'x', model: 'tt-image-3', protocol: 'media', shapeCheck: 'yes' }),
+    /shapeCheck/,
+  );
+  assert.equal(
+    parseRelayProfileInput({ name: 'x', model: 'tt-image-3', protocol: 'media' }).shapeCheck,
+    false,
+  );
+  assert.equal(
+    parseRelayProfileInput({ name: 'x', model: 'tt-image-3', protocol: 'media', shapeCheck: true }).shapeCheck,
+    true,
   );
 });
 
