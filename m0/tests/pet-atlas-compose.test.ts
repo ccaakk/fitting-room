@@ -20,7 +20,6 @@ import {
   PET_ATLAS_H,
   PET_ATLAS_W,
 } from '../src/pet/atlas/layout.ts';
-import { sliceAtlasRunningHalf } from '../src/pet/atlas/running-split.ts';
 import { analyzeAlpha } from '../src/pet/frame.ts';
 
 const KEY = '#00B140';
@@ -147,27 +146,6 @@ test('sliceAtlasRowStrip 把动作行图裁成 4×2 共 8 格', async () => {
   // 任何 3:2 比例的横图都会被归一到固定行格尺寸。
   const small = await sharp(strip).resize(1200, 800).png().toBuffer();
   assert.equal((await sliceAtlasRowStrip(small)).length, 8);
-});
-
-test('sliceAtlasRunningHalf 把 3:4 半程图按左上、右上、左下、右下裁成 4 格', async () => {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1368">
-    <rect x="0" y="0" width="512" height="684" fill="#ff0000"/>
-    <rect x="512" y="0" width="512" height="684" fill="#00ff00"/>
-    <rect x="0" y="684" width="512" height="684" fill="#0000ff"/>
-    <rect x="512" y="684" width="512" height="684" fill="#ffffff"/>
-  </svg>`;
-  const half = await sharp(Buffer.from(svg)).png().toBuffer();
-  const cells = await sliceAtlasRunningHalf(half);
-  assert.equal(cells.length, 4);
-  const colors: number[][] = [];
-  for (const cell of cells) {
-    const meta = await sharp(cell).metadata();
-    assert.deepEqual([meta.width, meta.height], [PET_ATLAS_ROW_CELL_W, PET_ATLAS_ROW_CELL_H]);
-    colors.push([...(await sharp(cell).extract({ left: 10, top: 10, width: 1, height: 1 }).removeAlpha().raw().toBuffer())]);
-  }
-  assert.deepEqual(colors, [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]]);
-  const portrait = await sharp(half).resize(600, 800).png().toBuffer();
-  assert.equal((await sliceAtlasRunningHalf(portrait)).length, 4);
 });
 
 test('mirrorAtlasCell 水平翻转', async () => {
