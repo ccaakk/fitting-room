@@ -7,7 +7,8 @@ import { downloadGenerated } from '../../pose-gen.ts';
 import { actualRelayCost, sanitizeRelayRequest } from '../../providers/relay-media.ts';
 import type { ProviderRunResult } from '../../types.ts';
 import { cutoutAtlasCell, sliceAtlasRowStrip } from './chroma.ts';
-import { buildAtlasBaseRequest, buildAtlasRowRequest } from './prompt.ts';
+import { buildAtlasBaseRequest, buildAtlasRowRequest, buildAtlasRunningHalfRequest } from './prompt.ts';
+import { sliceAtlasRunningHalf } from './running-split.ts';
 import { PET_ATLAS_MAX_BASE_RETRIES, PET_ATLAS_MAX_ROW_RETRIES } from './plan.ts';
 
 export type PetAtlasExecutor = (config: AppConfig, body: Record<string, unknown>) => Promise<ProviderRunResult>;
@@ -171,6 +172,34 @@ function rowPromptOptions(
   };
 }
 
+interface ImageRequestResult {
+  bytes?: Buffer;
+  problem?: string;
+}
+
+/** 写请求/响应、执行并下载结果图到指定目录；不抛错，失败原因放进 problem。 */
+async function requestImage(
+  task: AtlasRowTask,
+  dir: string,
+  body: Record<string, unknown>,
+): Promise<ImageRequestResult> {
+  mkdirSync(dir, { recursive: true });
+  writeJson(join(dir, 'request.json'), sanitizeRelayRequest(body));
+  const result = await executeSafely(task.execute, task.config, body);
+  task.costs.add(result.usage);
+  writeResponseJson(join(dir, 'response.json'), result);
+  if (result.status !== 'succeeded' || !result.resultUrl) {
+    return { problem: result.status !== 'succeeded' ? (result.error ?? '生图失败') : '中转返回成功但没有结果图片地址' };
+  }
+  try {
+    const bytes = await downloadGenerated(result.resultUrl);
+    writeFileSync(join(dir, 'result.png'), bytes);
+    return { bytes };
+  } catch (error) {
+    return { problem: `download failed: ${describeError(error)}` };
+  }
+}
+
 async function cutoutAndCheck(
   cells: readonly Buffer[],
   matte: PetMatteFn,
@@ -203,20 +232,47 @@ export async function generateAtlasActionRow(task: AtlasRowTask): Promise<AtlasR
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const options = rowPromptOptions(attempt, task.initialProblems, lastProblems);
-    const body = buildAtlasRowRequest(action, task.base, config.relay, options);
-    writeJson(join(dir, 'request.json'), sanitizeRelayRequest(body));
-    const result = await executeSafely(task.execute, config, body);
-    task.costs.add(result.usage);
-    writeResponseJson(join(dir, 'response.json'), result);
-    if (result.status !== 'succeeded' || !result.resultUrl) {
-      const reason = result.status !== 'succeeded' ? (result.error ?? '生图失败') : '中转返回成功但没有结果图片地址';
-      lastProblems = [`generation failed: ${reason}`];
-      continue;
-    }
     try {
-      const strip = await downloadGenerated(result.resultUrl);
-      writeFileSync(join(dir, 'result.png'), strip);
-      const cells = await sliceAtlasRowStrip(strip);
+      let cells: Buffer[];
+      if (action === 'running-right') {
+        const first = await requestImage(
+          task,
+          join(dir, 'first'),
+          buildAtlasRunningHalfRequest(action, 'first', task.base, undefined, config.relay, options),
+        );
+        if (!first.bytes) {
+          lastProblems = [`generation failed: ${first.problem ?? '第一半程生图失败'}`];
+          continue;
+        }
+        const second = await requestImage(
+          task,
+          join(dir, 'second'),
+          buildAtlasRunningHalfRequest(
+            action,
+            'second',
+            task.base,
+            { bytes: first.bytes, mime: 'image/png' },
+            config.relay,
+            options,
+          ),
+        );
+        if (!second.bytes) {
+          lastProblems = [`generation failed: ${second.problem ?? '第二半程生图失败'}`];
+          continue;
+        }
+        cells = [...(await sliceAtlasRunningHalf(first.bytes)), ...(await sliceAtlasRunningHalf(second.bytes))];
+      } else {
+        const whole = await requestImage(
+          task,
+          dir,
+          buildAtlasRowRequest(action, task.base, config.relay, options),
+        );
+        if (!whole.bytes) {
+          lastProblems = [`generation failed: ${whole.problem ?? '生图失败'}`];
+          continue;
+        }
+        cells = await sliceAtlasRowStrip(whole.bytes);
+      }
       const { frames, problems } = await cutoutAndCheck(cells, task.matte);
       if (problems.length === 0 && frames.length === cells.length) {
         return { action, frames, attempts: attempt + 1 };

@@ -8,6 +8,8 @@ import {
   buildAtlasBaseRequest,
   buildAtlasRowPrompt,
   buildAtlasRowRequest,
+  buildAtlasRunningHalfPrompt,
+  buildAtlasRunningHalfRequest,
   PET_ATLAS_KEY_COLOR,
   retryProblemsForAction,
 } from '../src/pet/atlas/prompt.ts';
@@ -122,6 +124,48 @@ test('跑步行八格明确交替领先腿与对侧摆臂，忙碌行不加强�
   assert.doesNotMatch(busy, /Running stride rule/i);
   assert.doesNotMatch(busy, /Final check before drawing cells 5–8/i);
   assert.match(busy, /not literal running/i);
+});
+
+test('跑步前后半程分开生成：第二张以第一张为参考并要求交换腿和手臂', () => {
+  const first = buildAtlasRunningHalfPrompt('running-right', 'first');
+  assert.match(first, /exactly four photographs arranged in 2 equal-width columns and 2 equal-height rows/i);
+  assert.match(first, /whole 3:4 portrait image/i);
+  assert.match(first, /only cells 1–4, the first stride/i);
+  assert.match(first, /right leg \(the near leg\) leads.*left arm \(the far arm\) forward/i);
+  assert.match(first, /Cell 1 \(top row, column 1\)/);
+  assert.match(first, /Cell 4 \(bottom row, column 2\)/);
+  assert.doesNotMatch(first, /Cell 5 \(/);
+  assert.doesNotMatch(first, /Image 2/);
+
+  const second = buildAtlasRunningHalfPrompt('running-right', 'second');
+  assert.match(second, /only cells 5–8, the second stride/i);
+  assert.match(second, /swap both limbs from the first half/i);
+  assert.match(second, /Image 2 is the already-generated first half/i);
+  assert.match(second, /swap the leading leg and the forward arm so the left leg leads and the right arm swings forward/i);
+  assert.match(second, /Cell 5 \(top row, column 1\)/);
+  assert.match(second, /Cell 8 \(bottom row, column 2\)/);
+  assert.doesNotMatch(second, /Cell 1 \(/);
+
+  const relay = makeRelay();
+  const base = { bytes: Buffer.from('base-bytes'), mime: 'image/png' };
+  const firstRequest = buildAtlasRunningHalfRequest('running-right', 'first', base, undefined, relay);
+  const firstParams = firstRequest.params as { images: string[]; aspect_ratio: string; resolution: string };
+  assert.equal(firstParams.images.length, 1);
+  assert.equal(firstParams.aspect_ratio, '3:4');
+  assert.equal(firstParams.resolution, '2K');
+
+  const halfImage = { bytes: Buffer.from('first-half-bytes'), mime: 'image/png' };
+  const secondRequest = buildAtlasRunningHalfRequest('running-right', 'second', base, halfImage, relay);
+  const secondParams = secondRequest.params as { images: string[]; aspect_ratio: string; resolution: string };
+  assert.equal(secondParams.images.length, 2);
+  assert.equal(secondParams.images[0], firstParams.images[0]);
+  assert.equal(secondParams.images[1], `data:image/png;base64,${halfImage.bytes.toString('base64')}`);
+  assert.equal(secondParams.aspect_ratio, '3:4');
+  assert.throws(
+    () => buildAtlasRunningHalfRequest('running-right', 'second', base, undefined, relay),
+    /第一半程成品/,
+  );
+  assert.throws(() => buildAtlasRunningHalfPrompt('running-left', 'first'), /不支持分半生成/);
 });
 
 test('动作行重试提示词带上上一轮失败原因并要求加大格内安全边距', () => {
