@@ -5972,6 +5972,24 @@ html.overlay-open body {
   white-space: nowrap;
 }
 
+.pet-shot-badge {
+  align-self: flex-start;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.pet-shot-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 11px;
+}
+
 .pet-generate-row {
   display: flex;
   align-items: flex-end;

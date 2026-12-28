@@ -8,6 +8,9 @@ import { validatePetSkinSlug } from './pet-skin-export.ts';
 /** 桌宠皮肤在 DATA_DIR/users/<uid>/pets/<skinId>/ 下的持久化元数据。 */
 export type PetSkinStatus = 'running' | 'succeeded' | 'failed';
 
+/** 桌宠来源图：试衣历史结果，或一套多拍的某张已完成造型图。 */
+export type PetSkinSourceKind = 'history' | 'lookset-shot';
+
 export interface PetSkinRecord {
   id: string;
   displayName: string;
@@ -16,15 +19,18 @@ export interface PetSkinRecord {
   updatedAt: string;
   finishedAt?: string;
   error?: string;
-  setId: string;
-  slot: string;
-  slotLabel: string;
+  setId?: string;
+  slot?: string;
+  slotLabel?: string;
+  /** 旧记录没有该字段，按 lookset-shot 处理。 */
+  sourceKind?: PetSkinSourceKind;
+  sourceLabel?: string;
   sourceRunId: string;
   runId?: string;
-  /** 16 帧的键，按行优先（行=动作，列=帧）。 */
+  /** 40 帧的键，按行优先（行内按动作块顺序）。 */
   frameKeys: string[];
   idleCycle: string[];
-  /** 不含 idle 的动作组：waving / jumping / waiting。 */
+  /** 不含 idle 的动作组：waving / jumping / run_left / run_right / running / waiting / review / failed。 */
   actions: Record<string, string[]>;
   actionStepsMs: Record<string, number>;
   estimatedCostCny?: number;
@@ -136,10 +142,14 @@ export function getPetSkin(petsDir: string, id: string): PetSkinRecord | undefin
 export interface CreatePetSkinInput {
   id: string;
   displayName: string;
-  setId: string;
-  slot: string;
-  slotLabel: string;
+  /** 历史结果来源时是历史 runId；一套多拍来源时是搭配集的原始试衣 runId。 */
   sourceRunId: string;
+  sourceKind?: PetSkinSourceKind;
+  /** 来源展示名：历史结果用「试衣结果」，一套多拍用造型图标题。 */
+  sourceLabel?: string;
+  setId?: string;
+  slot?: string;
+  slotLabel?: string;
 }
 
 export function createPetSkin(petsDir: string, input: CreatePetSkinInput): PetSkinRecord {
@@ -148,15 +158,18 @@ export function createPetSkin(petsDir: string, input: CreatePetSkinInput): PetSk
   const dir = petSkinDir(petsDir, input.id);
   mkdirSync(dir, { recursive: true });
   const now = new Date().toISOString();
+  const sourceLabel = input.sourceLabel ?? input.slotLabel ?? input.slot ?? '桌宠';
   const record: PetSkinRecord = {
     id: input.id,
     displayName: input.displayName,
     status: 'running',
     createdAt: now,
     updatedAt: now,
-    setId: input.setId,
-    slot: input.slot,
-    slotLabel: input.slotLabel,
+    ...(input.setId ? { setId: input.setId } : {}),
+    ...(input.slot ? { slot: input.slot } : {}),
+    ...(input.slotLabel ? { slotLabel: input.slotLabel } : {}),
+    sourceKind: input.sourceKind ?? 'lookset-shot',
+    sourceLabel,
     sourceRunId: input.sourceRunId,
     frameKeys: [],
     idleCycle: [],

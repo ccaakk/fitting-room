@@ -244,3 +244,37 @@ test('pet skin store: create, stale recovery, complete with zip bundle, media lo
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('pet skin store: history source records omit lookset fields; legacy input defaults to lookset-shot', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fitting-pet-skins-'));
+  const petsDir = join(dir, 'pets');
+  try {
+    const history = createPetSkin(petsDir, {
+      id: 'pet-hist-a1b2c3',
+      displayName: '历史桌宠',
+      sourceRunId: 'run-hist',
+      sourceKind: 'history',
+      sourceLabel: '试衣结果',
+    });
+    assert.equal(history.sourceKind, 'history');
+    assert.equal(history.sourceLabel, '试衣结果');
+    assert.equal(history.sourceRunId, 'run-hist');
+    assert.equal('setId' in history, false);
+    assert.equal('slot' in history, false);
+
+    const lookset = createPetSkin(petsDir, {
+      id: 'pet-look-a1b2c3',
+      displayName: '一套多拍桌宠',
+      sourceRunId: 'run-look',
+      setId: 'lookset-abc123',
+      slot: 'shot-1',
+      slotLabel: '街拍',
+    });
+    assert.equal(lookset.sourceKind, 'lookset-shot');
+    assert.equal(lookset.sourceLabel, '街拍');
+    assert.equal(lookset.setId, 'lookset-abc123');
+    assert.equal(lookset.slot, 'shot-1');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

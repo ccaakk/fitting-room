@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { request, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -17,6 +17,8 @@ import type { OotdPlanShot } from '../src/looksets.ts';
 import type { OotdShotInput } from '../src/ootd.ts';
 import type { PetActionSheetInput } from '../src/pet-action-sheet.ts';
 import {
+  PET_ACTION_CELL_H,
+  PET_ACTION_CELL_W,
   PET_ACTION_SHEET_H,
   PET_ACTION_SHEET_W,
   runPetActionSheet,
@@ -204,6 +206,45 @@ async function seedHostedTryonResult(ctx: HostedCtx, userId: number, runId: stri
   });
 }
 
+function seedHostedTryonState(
+  ctx: HostedCtx,
+  userId: number,
+  runId: string,
+  options: {
+    status?: 'succeeded' | 'failed';
+    resultFile?: string;
+    startedAt?: string;
+    reserveOnly?: boolean;
+  } = {},
+): void {
+  const startedAt = options.startedAt ?? new Date().toISOString();
+  reserveRun(ctx.db, {
+    runId,
+    userId,
+    kind: 'tryon',
+    provider: 'relay',
+    unitCostCny: 0.05,
+    estimatedCostCny: 0.05,
+    startedAt,
+    monthlyCapCny: null,
+  });
+  if (options.reserveOnly) return;
+  settleRun(ctx.db, {
+    kind: 'tryon',
+    runId,
+    caseId: 'hosted-pet-source',
+    provider: 'relay',
+    mode: 'single',
+    startedAt,
+    finishedAt: startedAt,
+    durationMs: 10,
+    status: options.status ?? 'succeeded',
+    estimatedCostCny: 0.05,
+    estimatedSummary: 'hosted pet source',
+    ...(options.resultFile ? { resultFile: options.resultFile } : {}),
+  });
+}
+
 const PLAN_LIST: OotdPlanShot[] = [1, 2, 3, 4].map((index) => ({
   id: `plan-${index}`,
   slot: `shot-${index}` as OotdPlanShot['slot'],
@@ -259,7 +300,7 @@ function ootdDeps(): Record<string, unknown> {
 
 async function waitFor<T>(
   fn: () => Promise<T | undefined>,
-  timeoutMs = 5000,
+  timeoutMs = 20000,
 ): Promise<T> {
   const startedAt = Date.now();
   for (;;) {
@@ -296,10 +337,12 @@ async function createCompletedOotdSet(ctx: HostedCtx, cookie: string, sourceRunI
 
 async function sheetPng(): Promise<Buffer> {
   const colors = ['#f8f8f8', '#eeeeee', '#e4e4e4', '#dadada', '#d0d0d0', '#c6c6c6', '#bcbcbc', '#b2b2b2'];
-  const rects = Array.from({ length: 16 }, (_, index) => {
-    const col = index % 4;
-    const row = Math.floor(index / 4);
-    return `<rect x="${col * 340}" y="${row * 510}" width="340" height="510" fill="${colors[(row + col) % colors.length]}"/>`;
+  const cols = 8;
+  const rows = 5;
+  const rects = Array.from({ length: cols * rows }, (_, index) => {
+    const col = index % cols;
+    const row = Math.floor(index / cols);
+    return `<rect x="${col * PET_ACTION_CELL_W}" y="${row * PET_ACTION_CELL_H}" width="${PET_ACTION_CELL_W}" height="${PET_ACTION_CELL_H}" fill="${colors[(row + col) % colors.length]}"/>`;
   }).join('');
   return sharp(
     Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${PET_ACTION_SHEET_W}" height="${PET_ACTION_SHEET_H}">${rects}</svg>`),
@@ -311,7 +354,7 @@ async function sheetPng(): Promise<Buffer> {
 async function mattedCell(): Promise<Buffer> {
   return sharp(
     Buffer.from(
-      `<svg xmlns="http://www.w3.org/2000/svg" width="340" height="510"><rect x="140" y="70" width="70" height="390" rx="10" fill="#c0504d"/></svg>`,
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${PET_ACTION_CELL_W}" height="${PET_ACTION_CELL_H}"><rect x="95" y="45" width="60" height="320" rx="10" fill="#c0504d"/></svg>`,
     ),
   )
     .png()
@@ -324,7 +367,7 @@ function petSheetGenerator(mode: 'ok' | 'fail' = 'ok') {
     calls,
     generate: async (input: PetActionSheetInput) => {
       calls.push(input);
-      const sheet = mode === 'ok' ? await sheetPng() : await sharp({ create: { width: 1200, height: 1200, channels: 3, background: '#ccc' } }).png().toBuffer();
+      const sheet = mode === 'ok' ? await sheetPng() : await sharp({ create: { width: 1200, height: 1600, channels: 3, background: '#ccc' } }).png().toBuffer();
       return runPetActionSheet({
         ...input,
         execute: async () => ({
@@ -464,10 +507,20 @@ test('hosted pet skins: generate from a completed shot, preview, bundle with coo
     assert.equal(done.status, 'succeeded', JSON.stringify(done));
     assert.equal(done.error, undefined);
     assert.deepEqual(done.idleCycle, ['idle_0', 'idle_1', 'idle_2', 'idle_3']);
-    assert.deepEqual(Object.keys(done.actions).sort(), ['jumping', 'waiting', 'waving']);
+    assert.deepEqual(Object.keys(done.actions).sort(), [
+      'failed',
+      'jumping',
+      'review',
+      'run_left',
+      'run_right',
+      'running',
+      'waiting',
+      'waving',
+    ]);
     assert.equal(done.actionStepsMs.jumping, 110);
-    assert.equal(done.frameKeys.length, 16);
-    assert.equal(Object.keys(done.frameUrls).length, 16);
+    assert.equal(done.actionStepsMs.failed, 160);
+    assert.equal(done.frameKeys.length, 40);
+    assert.equal(Object.keys(done.frameUrls).length, 40);
     assert.equal(done.frameUrls.idle_0, `/media/pet/${skinId}/idle_0`);
     assert.equal(done.sourceUrl, `/media/pet/${skinId}/source`);
     assert.equal(done.bundleUrl, `/api/pet/skins/${skinId}/bundle`);
@@ -498,18 +551,26 @@ test('hosted pet skins: generate from a completed shot, preview, bundle with coo
     assert.match(String(cookieBundle.headers['content-disposition'] ?? ''), new RegExp(`fitting-${skinId}\\.zip`));
     const entries = unzipSync(new Uint8Array(cookieBundle.buffer));
     const names = Object.keys(entries).sort();
-    assert.equal(names.length, 18, '16 帧 + mini + pet.json');
+    assert.equal(names.length, 42, '40 帧 + mini + pet.json');
     assert.ok(names.includes('pet.json'));
     assert.ok(names.includes('mini.png'));
     assert.ok(names.includes('idle_0.png'));
     assert.ok(names.includes('waiting_3.png'));
+    assert.ok(names.includes('review_0.png'));
+    assert.ok(names.includes('failed_7.png'));
     assert.equal(names.some((name) => name.includes('source') || name.includes('skin.json')), false);
     const manifest = JSON.parse(Buffer.from(entries['pet.json']!).toString('utf8'));
     assert.equal(manifest.id, skinId);
     assert.equal(manifest.display_name, '街拍桌宠');
     assert.equal(manifest.source.provider, 'fitting-room');
     assert.equal(manifest.actions.waving.length, 4);
+    assert.equal(manifest.actions.run_left.length, 4);
+    assert.equal(manifest.actions.run_right.length, 4);
+    assert.equal(manifest.actions.running.length, 4);
+    assert.equal(manifest.actions.review.length, 4);
+    assert.equal(manifest.actions.failed.length, 8);
     assert.equal(manifest.action_steps_ms.waiting, 180);
+    assert.equal(manifest.action_steps_ms.review, 180);
 
     const tokenRes = await call(ctx.port, 'POST', '/api/pet-tokens', { cookie: aliceCookie, body: { name: '桌宠' } });
     assert.equal(tokenRes.status, 200);
@@ -520,7 +581,7 @@ test('hosted pet skins: generate from a completed shot, preview, bundle with coo
     assert.equal(petList.json.skins[0].status, 'succeeded');
     const petOne = await call(ctx.port, 'GET', `/api/pet/skins/${skinId}`, { headers: aliceBearer });
     assert.equal(petOne.status, 200);
-    assert.equal(petOne.json.skin.frameKeys.length, 16);
+    assert.equal(petOne.json.skin.frameKeys.length, 40);
     const bearerBundle = await call(ctx.port, 'GET', `/api/pet/skins/${skinId}/bundle`, { headers: aliceBearer });
     assert.equal(bearerBundle.status, 200);
     assert.equal(bearerBundle.buffer.length, cookieBundle.buffer.length);
@@ -588,7 +649,7 @@ test('hosted pet skins: missing matte config is rejected before creating a skin;
       return res.json.skin.status === 'running' ? undefined : res.json.skin;
     });
     assert.equal(failed.status, 'failed');
-    assert.match(failed.error ?? '', /处理失败|2:3/);
+    assert.match(failed.error ?? '', /处理失败|1:1/);
     assert.equal('bundleUrl' in failed, false);
     assert.equal((await call(ctx2.port, 'GET', `/api/pet/skins/${skinId}/bundle`, { cookie })).status, 404);
     const list = (await call(ctx2.port, 'GET', '/api/pet/skins', { cookie })).json.skins;
@@ -598,3 +659,165 @@ test('hosted pet skins: missing matte config is rejected before creating a skin;
     await ctx2.close();
   }
 });
+test('pet sources: lists all succeeded history results and completed ootd shots per user', async () => {
+  const ctx = await startHosted(ootdDeps());
+  try {
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
+    await seedHostedTryonResult(ctx, ctx.aliceId, 'run-alice-1');
+    await seedHostedTryonResult(ctx, ctx.aliceId, 'run-alice-2');
+    await seedHostedTryonResult(ctx, ctx.bobId, 'run-bob-1');
+    seedHostedTryonState(ctx, ctx.aliceId, 'run-alice-failed', { status: 'failed' });
+    seedHostedTryonState(ctx, ctx.aliceId, 'run-alice-nofile', { status: 'succeeded' });
+    seedHostedTryonState(ctx, ctx.aliceId, 'run-alice-reserved', { reserveOnly: true });
+
+    const outsidePath = join(ctx.dir, 'outside.jpg');
+    writeFileSync(outsidePath, await jpegBytes());
+    seedHostedTryonState(ctx, ctx.aliceId, 'run-alice-outside', {
+      status: 'succeeded',
+      resultFile: outsidePath,
+    });
+    await seedHostedTryonResult(ctx, ctx.aliceId, 'run-alice-deleted');
+    rmSync(join(ctx.dir, 'users', String(ctx.aliceId), 'runs', 'run-alice-deleted', 'result.jpg'));
+
+    const setId = await createCompletedOotdSet(ctx, aliceCookie, 'run-alice-1');
+
+    const res = await call(ctx.port, 'GET', '/api/pet/sources', { cookie: aliceCookie });
+    assert.equal(res.status, 200, JSON.stringify(res.json));
+    const sources: any[] = res.json.sources;
+    const historyIds = sources.filter((item) => item.kind === 'history').map((item) => item.runId).sort();
+    assert.deepEqual(historyIds, ['run-alice-1', 'run-alice-2']);
+    const shots = sources.filter((item) => item.kind === 'lookset-shot');
+    assert.equal(shots.length, 2);
+    for (const shot of shots) {
+      assert.equal(shot.setId, setId);
+      assert.match(shot.slot, /^shot-[12]$/);
+      assert.equal(shot.url, `/media/lookset/${setId}/${shot.slot}`);
+      assert.equal(shot.sourceRunId, 'run-alice-1');
+      assert.ok(shot.slotLabel);
+    }
+    for (const source of sources) {
+      assert.ok(source.key);
+      assert.ok(source.title);
+      assert.ok(source.createdAt);
+      const media = await call(ctx.port, 'GET', source.url, { cookie: aliceCookie });
+      assert.equal(media.status, 200, `${source.kind} ${source.url}`);
+    }
+    assert.equal(sources.some((item) => item.runId === 'hosted-shot-plan-1'), false, '多拍派生记录不算历史结果');
+
+    assert.equal((await call(ctx.port, 'GET', '/api/pet/sources')).status, 401);
+
+    const token = await call(ctx.port, 'POST', '/api/pet-tokens', { cookie: aliceCookie, body: { name: '桌宠' } });
+    const bearer = { Authorization: `Bearer ${token.json.token}` };
+    assert.equal((await call(ctx.port, 'GET', '/api/pet/sources', { headers: bearer })).status, 404);
+
+    const bobRes = await call(ctx.port, 'GET', '/api/pet/sources', { cookie: bobCookie });
+    assert.equal(bobRes.status, 200, JSON.stringify(bobRes.json));
+    assert.deepEqual(
+      bobRes.json.sources.filter((item: any) => item.kind === 'history').map((item: any) => item.runId),
+      ['run-bob-1'],
+    );
+    assert.equal(bobRes.json.sources.some((item: any) => item.kind === 'lookset-shot'), false);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('pet sources: returns all history results beyond the default run list limit', async () => {
+  const ctx = await startHosted();
+  try {
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const bytes = await jpegBytes();
+    const base = Date.parse('2026-12-01T00:00:00.000Z');
+    for (let index = 0; index < 65; index += 1) {
+      const runId = `run-bulk-${String(index).padStart(2, '0')}`;
+      const dir = join(ctx.dir, 'users', String(ctx.aliceId), 'runs', runId);
+      mkdirSync(dir, { recursive: true });
+      const resultPath = join(dir, 'result.jpg');
+      writeFileSync(resultPath, bytes);
+      seedHostedTryonState(ctx, ctx.aliceId, runId, {
+        status: 'succeeded',
+        resultFile: resultPath,
+        startedAt: new Date(base + index * 1000).toISOString(),
+      });
+    }
+    const res = await call(ctx.port, 'GET', '/api/pet/sources', { cookie: aliceCookie });
+    assert.equal(res.status, 200, JSON.stringify(res.json));
+    const ids = res.json.sources.filter((item: any) => item.kind === 'history').map((item: any) => item.runId);
+    assert.equal(ids.length, 65);
+    assert.ok(ids.includes('run-bulk-00'));
+    assert.ok(ids.includes('run-bulk-64'));
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('pet skins: generate from a history result and reject unusable run ids', async () => {
+  const gen = petSheetGenerator('ok');
+  const ctx = await startHosted({ ...ootdDeps(), generatePetActionSheet: gen.generate });
+  try {
+    const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
+    await seedHostedTryonResult(ctx, ctx.aliceId, 'run-alice-history');
+    const sourcePath = join(ctx.dir, 'users', String(ctx.aliceId), 'runs', 'run-alice-history', 'result.jpg');
+    const sourceBytes = readFileSync(sourcePath);
+    seedHostedTryonState(ctx, ctx.aliceId, 'run-alice-failed', { status: 'failed' });
+    seedHostedTryonState(ctx, ctx.aliceId, 'run-alice-nofile', { status: 'succeeded' });
+    const outsidePath = join(ctx.dir, 'outside-history.jpg');
+    writeFileSync(outsidePath, await jpegBytes());
+    seedHostedTryonState(ctx, ctx.aliceId, 'run-alice-outside', {
+      status: 'succeeded',
+      resultFile: outsidePath,
+    });
+    await seedHostedTryonResult(ctx, ctx.aliceId, 'run-alice-deleted');
+    rmSync(join(ctx.dir, 'users', String(ctx.aliceId), 'runs', 'run-alice-deleted', 'result.jpg'));
+    const setId = await createCompletedOotdSet(ctx, aliceCookie, 'run-alice-history');
+
+    const started = await call(ctx.port, 'POST', '/api/pet/skins', {
+      cookie: aliceCookie,
+      body: { runId: 'run-alice-history', displayName: '历史桌宠' },
+    });
+    assert.equal(started.status, 200, JSON.stringify(started.json));
+    const skinId: string = started.json.skin.id;
+    assert.equal(gen.calls.length, 1);
+    assert.deepEqual(gen.calls[0]!.shot.bytes, sourceBytes);
+    assert.equal(gen.calls[0]!.shot.mime, 'image/jpeg');
+    assert.equal(gen.calls[0]!.sourceRunId, 'run-alice-history');
+    assert.equal(gen.calls[0]!.setId, undefined);
+    assert.equal(gen.calls[0]!.slot, 'history');
+    assert.ok(gen.calls[0]!.slotLabel);
+
+    const done = await waitFor(async () => {
+      const res = await call(ctx.port, 'GET', `/api/pet/skins/${skinId}`, { cookie: aliceCookie });
+      assert.equal(res.status, 200);
+      return res.json.skin.status === 'running' ? undefined : res.json.skin;
+    });
+    assert.equal(done.status, 'succeeded', JSON.stringify(done));
+    assert.equal(done.sourceKind, 'history');
+    assert.ok(done.sourceLabel);
+    assert.equal('setId' in done, false);
+    assert.equal('slot' in done, false);
+    assert.equal((await call(ctx.port, 'GET', done.bundleUrl, { cookie: aliceCookie })).status, 200);
+
+    const cases: Array<[string, Record<string, unknown>, number]> = [
+      ['failed run', { runId: 'run-alice-failed' }, 409],
+      ['run without result file', { runId: 'run-alice-nofile' }, 409],
+      ['run with outside result path', { runId: 'run-alice-outside' }, 409],
+      ['deleted result file', { runId: 'run-alice-deleted' }, 409],
+      ['missing run', { runId: 'run-missing' }, 404],
+      ['non-tryon run', { runId: 'hosted-shot-plan-1' }, 404],
+      ['mixed source fields', { runId: 'run-alice-history', setId, slot: 'shot-1' }, 400],
+    ];
+    for (const [label, body, status] of cases) {
+      const res = await call(ctx.port, 'POST', '/api/pet/skins', { cookie: aliceCookie, body });
+      assert.equal(res.status, status, `${label}: ${JSON.stringify(res.json)}`);
+    }
+    const crossUser = await call(ctx.port, 'POST', '/api/pet/skins', {
+      cookie: bobCookie,
+      body: { runId: 'run-alice-history' },
+    });
+    assert.equal(crossUser.status, 404);
+  } finally {
+    await ctx.close();
+  }
+}); 

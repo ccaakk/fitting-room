@@ -128,7 +128,7 @@ curl -s -o /dev/null -w '%{http_code}\n' --max-time 3 http://服务器公网IP:8
 
 ### 桌宠皮肤与内部抠图服务（可选）
 
-网页新增「桌宠」Tab：选一张已成功的 OOTD 造型 → 生成 4×4 多动作动作表（1 次生图请求，整表在服务器本地由 `matte` 服务抠图，不产生额外外部请求）→ 打包成 momoyu 皮肤（`DATA_DIR/users/<uid>/pets/<skinId>/` + `bundle.zip`）。验证：
+网页新增「桌宠」Tab：从该用户全部可用的历史结果（试衣结果图）和已完成的一套多拍造型图中选一张 → 生成 8×5 多动作动作表（40 格：待机 4 帧 + 挥手/跳跃/向左跑/向右跑/忙碌/等待/张望/沮丧，1 次生图请求，整表在服务器本地由 `matte` 服务抠图，不产生额外外部请求）→ 打包成 momoyu 皮肤（`DATA_DIR/users/<uid>/pets/<skinId>/` + `bundle.zip`）。验证：
 
 ```bash
 # matte 只在内部网络：宿主机直连应失败（预期）
@@ -145,7 +145,7 @@ curl -s -o /dev/null -w '%{http_code}\n' https://你的域名/api/pet/skins
 浏览器登录后在「桌宠」Tab：
 
 1. 「接入信息」里生成个人令牌（明文只显示一次，站内只保存 SHA-256 哈希；撤销后立即 401）。
-2. 「生成动作表」选一张成功造型 → 生成：约 1 分钟（生图 + 16 格逐格抠图 + 打包）；完成后列表出现皮肤，并按行预览 16 帧动画。
+2. 「生成动作表」选一张历史结果或一套多拍造型图 → 生成：约 2–3 分钟（生图 + 40 格逐格抠图 + 打包）；完成后列表出现皮肤，并按行预览 40 帧动画。
 3. 「下载 zip」可拿到 `bundle.zip`；桌宠端（momoyu 设置 →「试衣间桌宠（可选）」）填服务器地址 + 个人令牌 →「测试连接」→「刷新皮肤列表」→「下载并换装」。
 4. 确认账本只增加 1 次生图费用；刷新列表 / 下载皮肤 / 桌宠离线播放动画不产生 AI 或生图请求。
 5. 若生成报「抠图服务未配置」或 502：检查 `docker-compose.yml` 里 `app` 的 `MATTE_URL: http://matte:8790`、`matte` 是否 healthy（`docker compose logs matte`）；`MATTE_URL` 由 compose 固定写入，不需要在 `fitting.env` 里重复。`matte` 请求串行执行，多个生成任务同时进行时会排队，不会抢内存。
@@ -212,7 +212,7 @@ docker compose up -d --force-recreate caddy   # 或 docker compose restart caddy
 - `deploy/fitting.env` 权限 600，且没被提交到仓库（`.gitignore` 已忽略）。
 - 上线前已换新 `RELAY_API_KEY`；服务器上没有从开发机拷来的 `.env` / `settings.local.json` 旧 Key。若管理员在网页保存过中转 Key，它会明文存在于 `DATA_DIR/fr.sqlite`（`app_settings` 表）及其备份里，按与环境文件同等的敏感级别保管。
 - `docker-compose.yml` 里 `app` 只有 `expose: 8787`，没有 `ports`；8787 只有容器网络内的 caddy 能访问。`matte` 同样只 `expose: 8790`，不发布到宿主机；它不做鉴权，绝不能直接暴露公网。
-- 桌宠个人令牌只以 SHA-256 存在于 `pet_tokens` 表，明文只在创建时显示一次；`/api/pet/*` 只认 `Authorization: Bearer`，令牌不能访问其他接口；桌宠客户端只通过 HTTPS 访问并拒绝跨源跳转。
+- 桌宠个人令牌只以 SHA-256 存在于 `pet_tokens` 表，明文只在创建时显示一次；`/api/pet/*` 只认 `Authorization: Bearer`，令牌不能访问其他接口（来源列表 `GET /api/pet/sources` 仅允许网页 Cookie 会话，令牌访问返回 404）；桌宠客户端只通过 HTTPS 访问并拒绝跨源跳转。
 - `APP_ORIGIN` 与 `deploy/Caddyfile.compose` 的站点地址一致；`TRUST_PROXY=1`、`COOKIE_SECURE=1` 保持开启（未备案 IP + HTTPS 过渡期也是 1）。
 - 定时备份已配置，并且实际恢复演练过一次。
 - 镜像里不含 `.env`、`settings.local.json`、本机数据（`.dockerignore` 已排除）。

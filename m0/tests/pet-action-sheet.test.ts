@@ -10,6 +10,9 @@ import {
   buildPetActionSheetRequest,
   composePetActionSkin,
   normalizePetActionSheet,
+  PET_ACTION_CELL_H,
+  PET_ACTION_CELL_PLAN,
+  PET_ACTION_CELL_W,
   PET_ACTION_COLS,
   PET_ACTION_ROWS,
   PET_ACTION_SHEET_H,
@@ -53,9 +56,9 @@ function bodyFor(lift = 0, arm = 0): string {
   const color = '#c0504d';
   const armRect =
     arm > 0
-      ? `<rect x="210" y="${130 - lift}" width="${arm}" height="26" fill="${color}"/>`
+      ? `<rect x="150" y="${105 - lift}" width="${arm}" height="20" fill="${color}"/>`
       : '';
-  return `<rect x="140" y="${70 - lift}" width="70" height="390" rx="10" fill="${color}"/>${armRect}`;
+  return `<rect x="95" y="${45 - lift}" width="60" height="320" rx="10" fill="${color}"/>${armRect}`;
 }
 
 async function svgPng(width: number, height: number, body: string, background?: string): Promise<Buffer> {
@@ -66,13 +69,12 @@ async function svgPng(width: number, height: number, body: string, background?: 
 }
 
 async function cell(index: number): Promise<Buffer> {
-  const row = Math.floor(index / PET_ACTION_COLS);
-  const col = index % PET_ACTION_COLS;
+  const plan = PET_ACTION_CELL_PLAN[index]!;
   let lift = 0;
   let arm = 0;
-  if (row === 1 && (col === 1 || col === 2)) arm = 60;
-  if (row === 2) lift = [0, 40, 120, 40][col]!;
-  return svgPng(340, 510, bodyFor(lift, arm));
+  if (plan.name === 'waving' && (plan.frame === 1 || plan.frame === 2)) arm = 60;
+  if (plan.name === 'jumping') lift = [0, 40, 120, 40][plan.frame]!;
+  return svgPng(PET_ACTION_CELL_W, PET_ACTION_CELL_H, bodyFor(lift, arm));
 }
 
 async function cells(): Promise<Buffer[]> {
@@ -95,7 +97,7 @@ async function sheetPng(): Promise<Buffer> {
   const rects = Array.from({ length: PET_ACTION_COLS * PET_ACTION_ROWS }, (_, index) => {
     const col = index % PET_ACTION_COLS;
     const row = Math.floor(index / PET_ACTION_COLS);
-    return `<rect x="${col * 340}" y="${row * 510}" width="340" height="510" fill="${colors[(row + col) % colors.length]}"/>`;
+    return `<rect x="${col * PET_ACTION_CELL_W}" y="${row * PET_ACTION_CELL_H}" width="${PET_ACTION_CELL_W}" height="${PET_ACTION_CELL_H}" fill="${colors[(row + col) % colors.length]}"/>`;
   }).join('');
   return sharp(
     Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${PET_ACTION_SHEET_W}" height="${PET_ACTION_SHEET_H}">${rects}</svg>`),
@@ -104,21 +106,27 @@ async function sheetPng(): Promise<Buffer> {
     .toBuffer();
 }
 
-test('buildPetActionSheetPrompt asks for a 4x4 sixteen-cell sheet with four actions', () => {
+test('buildPetActionSheetPrompt asks for an 8x5 forty-cell sheet with nine momoyu actions', () => {
   const prompt = buildPetActionSheetPrompt();
-  assert.match(prompt, /4 equal-width columns and 4 equal-height rows/);
-  assert.match(prompt, /exactly sixteen photographs/);
-  assert.match(prompt, /vertical 2:3/);
-  assert.match(prompt, /Row 1 \(cells 1-4\) = IDLE/);
-  assert.match(prompt, /Row 2 \(cells 5-8\) = WAVING/);
-  assert.match(prompt, /Row 3 \(cells 9-12\) = JUMPING/);
-  assert.match(prompt, /Row 4 \(cells 13-16\) = WAITING/);
-  assert.match(prompt, /cell 16:/);
+  assert.match(prompt, /8 equal-width columns and 5 equal-height rows/);
+  assert.match(prompt, /exactly forty photographs/);
+  assert.match(prompt, /square 1:1 image/);
+  assert.match(prompt, /Row 1 \(cells 1-8\): left half \(cells 1-4\) = IDLE/);
+  assert.match(prompt, /right half \(cells 5-8\) = WAVING/);
+  assert.match(prompt, /Row 2 \(cells 9-16\): left half \(cells 9-12\) = JUMPING/);
+  assert.match(prompt, /right half \(cells 13-16\) = RUN_LEFT/);
+  assert.match(prompt, /Row 3 \(cells 17-24\): left half \(cells 17-20\) = RUN_RIGHT/);
+  assert.match(prompt, /right half \(cells 21-24\) = RUNNING/);
+  assert.match(prompt, /Row 4 \(cells 25-32\): left half \(cells 25-28\) = WAITING/);
+  assert.match(prompt, /right half \(cells 29-32\) = REVIEW/);
+  assert.match(prompt, /Row 5 \(cells 33-40\) = FAILED/);
+  assert.match(prompt, /cell 40:/);
+  assert.match(prompt, /stays in place and centred in its own cell/);
   assert.match(prompt, /no borders, no grid lines, no gutters, no numbers and no text/i);
   assert.match(prompt, /exact same outfit: keep the hairstyle, hair colour, face, body proportions, clothing, shoes, accessories/i);
   assert.match(prompt, /seamless studio backdrop/);
   assert.doesNotMatch(prompt, /Image 2/);
-  assert.match(prompt.split('\n').at(-1)!, /4-column × 4-row grid/);
+  assert.match(prompt.split('\n').at(-1)!, /8-column × 5-row grid/);
 });
 
 test('buildPetActionSheetPrompt uses Image 2 only for facial features', () => {
@@ -130,7 +138,7 @@ test('buildPetActionSheetPrompt uses Image 2 only for facial features', () => {
   assert.match(prompt.split('\n').at(-1)!, /must match Image 2/);
 });
 
-test('buildPetActionSheetRequest sends scene as Image 1, optional identity as Image 2, at 2K 2:3', () => {
+test('buildPetActionSheetRequest sends scene as Image 1, optional identity as Image 2, at 2K 1:1', () => {
   const shot = { bytes: Buffer.from('scene-bytes'), mime: 'image/jpeg' };
   const media = buildPetActionSheetRequest(shot, makeConfig().relay, IDENTITY);
   const params = media.params as { images: string[]; aspect_ratio: string; resolution: string };
@@ -138,7 +146,7 @@ test('buildPetActionSheetRequest sends scene as Image 1, optional identity as Im
     `data:image/jpeg;base64,${shot.bytes.toString('base64')}`,
     `data:image/jpeg;base64,${IDENTITY.bytes.toString('base64')}`,
   ]);
-  assert.equal(params.aspect_ratio, '2:3');
+  assert.equal(params.aspect_ratio, '1:1');
   assert.equal(params.resolution, '2K');
 
   const plain = buildPetActionSheetRequest(shot, makeConfig().relay);
@@ -147,12 +155,12 @@ test('buildPetActionSheetRequest sends scene as Image 1, optional identity as Im
 
   const gemini = buildPetActionSheetRequest(shot, makeConfig({ protocol: 'gemini', model: 'banana-3' }).relay);
   const config = gemini.generationConfig as { imageConfig: { aspectRatio: string; imageSize: string } };
-  assert.equal(config.imageConfig.aspectRatio, '2:3');
+  assert.equal(config.imageConfig.aspectRatio, '1:1');
   assert.equal(config.imageConfig.imageSize, '2K');
 });
 
-test('normalizePetActionSheet requires 2:3 and resizes to 1360x2040; slicing yields 16 cells', async () => {
-  const input = await svgPng(1024, 1536, '', '#cccccc');
+test('normalizePetActionSheet requires 1:1 and resizes to 2000x2000; slicing yields 40 cells', async () => {
+  const input = await svgPng(1024, 1024, '', '#cccccc');
   const normalized = await normalizePetActionSheet(input);
   assert.equal(normalized.width, PET_ACTION_SHEET_W);
   assert.equal(normalized.height, PET_ACTION_SHEET_H);
@@ -162,34 +170,63 @@ test('normalizePetActionSheet requires 2:3 and resizes to 1360x2040; slicing yie
   assert.equal(meta.format, 'png');
 
   const cellsOut = await slicePetActionSheet(normalized.png);
-  assert.equal(cellsOut.length, 16);
+  assert.equal(cellsOut.length, 40);
   const cellMeta = await sharp(cellsOut[0]!).metadata();
-  assert.deepEqual([cellMeta.width, cellMeta.height], [340, 510]);
+  assert.deepEqual([cellMeta.width, cellMeta.height], [PET_ACTION_CELL_W, PET_ACTION_CELL_H]);
+  assert.deepEqual([PET_ACTION_CELL_W, PET_ACTION_CELL_H], [250, 400]);
 
-  const square = await svgPng(1200, 1200, '', '#cccccc');
-  await assert.rejects(() => normalizePetActionSheet(square), /2:3/);
-  const tiny = await svgPng(512, 768, '', '#cccccc');
+  const portrait = await svgPng(1024, 1536, '', '#cccccc');
+  await assert.rejects(() => normalizePetActionSheet(portrait), /1:1/);
+  const tiny = await svgPng(512, 512, '', '#cccccc');
   await assert.rejects(() => normalizePetActionSheet(tiny), /分辨率过低/);
   await assert.rejects(() => normalizePetActionSheet(Buffer.from('not-an-image')), /无法解码/);
 });
 
-test('composePetActionSkin builds 16 frames + mini, idle_cycle and actions, with shared baseline', async () => {
+test('composePetActionSkin builds 40 frames + mini for idle and all momoyu actions, with shared baseline', async () => {
   const result = await composePetActionSkin({
     cells: await cells(),
     slug: 'pet-demo',
     displayName: '测试桌宠',
   });
   const { manifest, files } = result;
-  assert.equal(Object.keys(manifest.frames).length, 16);
-  assert.equal(files.size, 17, '16 帧 + mini');
+  assert.equal(Object.keys(manifest.frames).length, 40);
+  assert.equal(files.size, 41, '40 帧 + mini');
   assert.deepEqual(manifest.idle_cycle, ['idle_0', 'idle_1', 'idle_2', 'idle_3']);
-  assert.deepEqual(Object.keys(manifest.actions).sort(), ['jumping', 'waiting', 'waving']);
+  assert.deepEqual(Object.keys(manifest.actions).sort(), [
+    'failed',
+    'jumping',
+    'review',
+    'run_left',
+    'run_right',
+    'running',
+    'waiting',
+    'waving',
+  ]);
   assert.deepEqual(manifest.actions.waving, ['waving_0', 'waving_1', 'waving_2', 'waving_3']);
   assert.deepEqual(manifest.actions.jumping, ['jumping_0', 'jumping_1', 'jumping_2', 'jumping_3']);
+  assert.deepEqual(manifest.actions.run_left, ['run_left_0', 'run_left_1', 'run_left_2', 'run_left_3']);
+  assert.deepEqual(manifest.actions.run_right, ['run_right_0', 'run_right_1', 'run_right_2', 'run_right_3']);
+  assert.deepEqual(manifest.actions.running, ['running_0', 'running_1', 'running_2', 'running_3']);
   assert.deepEqual(manifest.actions.waiting, ['waiting_0', 'waiting_1', 'waiting_2', 'waiting_3']);
+  assert.deepEqual(manifest.actions.review, ['review_0', 'review_1', 'review_2', 'review_3']);
+  assert.deepEqual(manifest.actions.failed, [
+    'failed_0',
+    'failed_1',
+    'failed_2',
+    'failed_3',
+    'failed_4',
+    'failed_5',
+    'failed_6',
+    'failed_7',
+  ]);
   assert.equal(manifest.action_steps_ms.waving, 150);
   assert.equal(manifest.action_steps_ms.jumping, 110);
+  assert.equal(manifest.action_steps_ms.run_left, 90);
+  assert.equal(manifest.action_steps_ms.run_right, 90);
+  assert.equal(manifest.action_steps_ms.running, 90);
   assert.equal(manifest.action_steps_ms.waiting, 180);
+  assert.equal(manifest.action_steps_ms.review, 180);
+  assert.equal(manifest.action_steps_ms.failed, 160);
   assert.equal(manifest.source.provider, 'fitting-room');
   assert.equal(manifest.source.slug, 'pet-demo');
   assert.equal(manifest.outline.grow, 0);
@@ -215,17 +252,17 @@ test('composePetActionSkin builds 16 frames + mini, idle_cycle and actions, with
 test('composePetActionSkin rejects wrong cell count, opaque cells and size mismatch', async () => {
   const good = await cells();
   await assert.rejects(
-    () => composePetActionSkin({ cells: good.slice(0, 15), slug: 'pet-demo', displayName: 'x' }),
-    /16 格/,
+    () => composePetActionSkin({ cells: good.slice(0, 39), slug: 'pet-demo', displayName: 'x' }),
+    /40 格/,
   );
-  const opaque = await svgPng(340, 510, bodyFor(), '#ffffff');
+  const opaque = await svgPng(PET_ACTION_CELL_W, PET_ACTION_CELL_H, bodyFor(), '#ffffff');
   const opaqueCells = [...good];
   opaqueCells[3] = opaque;
   await assert.rejects(
     () => composePetActionSkin({ cells: opaqueCells, slug: 'pet-demo', displayName: 'x' }),
     /透明背景/,
   );
-  const wrongSize = await svgPng(300, 450, bodyFor());
+  const wrongSize = await svgPng(200, 320, bodyFor());
   const mixed = [...good];
   mixed[5] = wrongSize;
   await assert.rejects(
@@ -263,7 +300,7 @@ test('runPetActionSheet succeeds with mocked relay and matte, records sprite run
         };
       },
       matte: async (input) => {
-        assert.equal((await sharp(input).metadata()).width, 340);
+        assert.equal((await sharp(input).metadata()).width, PET_ACTION_CELL_W);
         matteCalls += 1;
         return cell(matteCalls - 1);
       },
@@ -283,20 +320,21 @@ test('runPetActionSheet succeeds with mocked relay and matte, records sprite run
     assert.equal(outcome.record.height, PET_ACTION_SHEET_H);
     assert.equal(outcome.record.actualCostCny, 0.31);
     assert.match(outcome.record.estimatedSummary ?? '', /桌宠动作表/);
-    assert.equal(matteCalls, 16);
+    assert.equal(matteCalls, 40);
     assert.equal(reserved.length, 1);
     assert.equal(reserved[0]!.kind, 'sprite');
     assert.equal(settled.length, 1);
     assert.equal(outcome.skin?.manifest.actions.jumping?.length, 4);
-    assert.equal(outcome.skin?.files.size, 17);
+    assert.equal(outcome.skin?.manifest.actions.failed?.length, 8);
+    assert.equal(outcome.skin?.files.size, 41);
     assert.ok(outcome.sheetPng && outcome.sheetPng.length > 0);
     assert.ok(outcome.record.resultFile && existsSync(outcome.record.resultFile));
     assert.equal(bodies.length, 1);
-    assert.equal((bodies[0]!.params as { aspect_ratio: string }).aspect_ratio, '2:3');
+    assert.equal((bodies[0]!.params as { aspect_ratio: string }).aspect_ratio, '1:1');
     const request = JSON.parse(readFileSync(join(root, outcome.record.runId, 'request.json'), 'utf8')) as {
       params: { aspect_ratio: string; resolution: string; images: string[] };
     };
-    assert.equal(request.params.aspect_ratio, '2:3');
+    assert.equal(request.params.aspect_ratio, '1:1');
     assert.equal(request.params.resolution, '2K');
     assert.equal(request.params.images.length, 2);
     assert.ok(existsSync(join(root, outcome.record.runId, 'summary.json')));
@@ -309,7 +347,7 @@ test('runPetActionSheet fails (and still settles) on bad aspect ratio or matte e
   const root1 = mkdtempSync(join(tmpdir(), 'fitting-pet-sheet-bad-'));
   const root2 = mkdtempSync(join(tmpdir(), 'fitting-pet-sheet-matte-'));
   try {
-    const square = await svgPng(1200, 1200, '', '#cccccc');
+    const portrait = await svgPng(1024, 1536, '', '#cccccc');
     const ledger1: OotdSpriteRunRecord[] = [];
     const bad = await runPetActionSheet({
       sourceRunId: 'run-source',
@@ -323,7 +361,7 @@ test('runPetActionSheet fails (and still settles) on bad aspect ratio or matte e
       runsDir: root1,
       execute: async () => ({
         status: 'succeeded',
-        resultUrl: `data:image/png;base64,${square.toString('base64')}`,
+        resultUrl: `data:image/png;base64,${portrait.toString('base64')}`,
         totalLatencyMs: 5,
       }),
       matte: async () => cell(0),
@@ -364,5 +402,42 @@ test('runPetActionSheet fails (and still settles) on bad aspect ratio or matte e
   } finally {
     rmSync(root1, { recursive: true, force: true });
     rmSync(root2, { recursive: true, force: true });
+  }
+});
+
+test('runPetActionSheet accepts history source without a lookset set id', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'fitting-pet-sheet-'));
+  try {
+    const sheet = await sheetPng();
+    let matteCalls = 0;
+    const outcome = await runPetActionSheet({
+      sourceRunId: 'run-history',
+      slot: 'history',
+      slotLabel: '试衣结果',
+      shot: { bytes: Buffer.from('scene'), mime: 'image/jpeg' },
+      config: makeConfig(),
+      skinId: 'pet-history',
+      displayName: '历史桌宠',
+      runsDir: root,
+      execute: async () => ({
+        status: 'succeeded',
+        resultUrl: `data:image/png;base64,${sheet.toString('base64')}`,
+        totalLatencyMs: 5,
+      }),
+      matte: async () => {
+        matteCalls += 1;
+        return cell(matteCalls - 1);
+      },
+      recordLedger: () => {},
+    });
+    assert.equal(outcome.record.status, 'succeeded');
+    assert.equal(outcome.record.sourceRunId, 'run-history');
+    assert.equal(outcome.record.slot, 'history');
+    assert.equal(outcome.record.setId, undefined);
+    assert.equal('setId' in outcome.record, false);
+    assert.match(outcome.record.runId, /^petsheet-history-/);
+    assert.equal(matteCalls, 40);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

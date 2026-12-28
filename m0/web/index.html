@@ -437,7 +437,7 @@
         <div class="view-head">
           <h2>桌宠</h2>
         </div>
-        <p class="hint">用已完成的「一套多拍」造型图生成一张 4 列 × 4 行动作表（待机、挥手、跳跃、等待共 16 帧），每次生成只消耗 1 次生图；抠图在本站服务器本地完成。生成后在 momoyu 桌宠设置里填下面的服务器地址和个人令牌，刷新列表即可下载并换装。桌宠播放动画、拖拽和换装都不消耗请求。</p>
+        <p class="hint">从「作品 → 历史结果」的试衣结果或已完成的「一套多拍」造型图中选一张生成一张 8 列 × 5 行动作表（待机 4 帧，挥手、跳跃、向左跑、向右跑、忙碌、等待、张望、沮丧 8 个动作共 36 帧，合计 40 帧），每次生成只消耗 1 次生图；抠图在本站服务器本地完成。生成后在 momoyu 桌宠设置里填下面的服务器地址和个人令牌，刷新列表即可下载并换装。桌宠播放动画、拖拽和换装都不消耗请求。</p>
 
         <section class="panel" aria-labelledby="pet-access-title">
           <div class="section-head">
@@ -468,11 +468,11 @@
         <section class="panel" aria-labelledby="pet-generate-title">
           <div class="section-head">
             <h2 id="pet-generate-title"><span class="step-no">02</span>生成桌宠动作表</h2>
-            <button type="button" id="pet-shots-reload" class="ghost small">刷新作品</button>
+            <button type="button" id="pet-shots-reload" class="ghost small">刷新图片</button>
           </div>
-          <p class="hint">选一张已完成的造型图：生成 1 张 4×4 动作表并自动抠图打包，预估 1 次生图（<span id="pet-unit-cost">—</span>）。</p>
-          <div id="pet-shots" class="pet-shots" role="radiogroup" aria-label="选择造型图"></div>
-          <div id="pet-shots-empty" class="hint" hidden>还没有已完成的造型图。先到「试衣」生成结果图，点「一套多拍」生成造型图，再回到这里。</div>
+          <p class="hint">选一张历史结果或一套多拍造型图：生成 1 张 8×5 动作表（40 帧）并自动抠图打包，预估 1 次生图（<span id="pet-unit-cost">—</span>）。</p>
+          <div id="pet-shots" class="pet-shots" role="radiogroup" aria-label="选择来源图片"></div>
+          <div id="pet-shots-empty" class="hint" hidden>还没有可用的图片。先到「试衣」生成结果图（会自动出现在这里），或点「一套多拍」生成造型图，再回到这里。</div>
           <div class="pet-generate-row">
             <label class="pet-field">皮肤名称
               <input id="pet-display-name" type="text" maxlength="60" placeholder="例如 街拍桌宠" autocomplete="off" />

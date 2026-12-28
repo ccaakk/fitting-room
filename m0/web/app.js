@@ -12589,7 +12589,17 @@
 
 // ---------- 桌宠：个人令牌、动作表生成与皮肤下载 ----------
 
-  const PET_ACTION_LABELS = { idle: '待机', waving: '挥手', jumping: '跳跃', waiting: '等待' };
+  const PET_ACTION_LABELS = {
+    idle: '待机',
+    waving: '挥手',
+    jumping: '跳跃',
+    run_left: '向左跑',
+    run_right: '向右跑',
+    running: '忙碌',
+    waiting: '等待',
+    review: '张望',
+    failed: '沮丧',
+  };
   const PET_IDLE_STEP_MS = 360;
 
   const petState = {
@@ -12795,9 +12805,11 @@
       img.src = thumbUrl(shot.url);
       img.alt = shot.title;
       img.loading = 'lazy';
-      card.append(img, el('span', 'pet-shot-title', shot.title));
+      const badge = el('span', 'pet-shot-badge', shot.kind === 'history' ? '历史结果' : '一套多拍');
+      const meta = el('span', 'pet-shot-meta', formatDateTime(shot.createdAt));
+      card.append(img, badge, el('span', 'pet-shot-title', shot.title), meta);
       card.addEventListener('click', () => {
-        petState.selectedShot = { key: shot.key, setId: shot.setId, slot: shot.slot, title: shot.title };
+        petState.selectedShot = { ...shot };
         renderPetShots();
       });
       list.append(card);
@@ -12808,34 +12820,28 @@
 
   async function loadPetShots() {
     try {
-      const response = await apiFetch('/api/looksets?kind=ootd');
+      const response = await apiFetch('/api/pet/sources');
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-      if (data.budget) {
-        state.budget = data.budget;
-        renderHeader();
-      }
-      const shots = [];
-      for (const set of Array.isArray(data.sets) ? data.sets : []) {
-        for (const shot of Array.isArray(set.shots) ? set.shots : []) {
-          if (shot.status !== 'succeeded' || !shot.url) continue;
-          const title = shot.title || shot.labelEn || shot.slot;
-          shots.push({
-            key: `${set.id}:${shot.slot}`,
-            setId: set.id,
-            slot: shot.slot,
-            title: set.personName ? `${set.personName} · ${title}` : title,
-            url: shot.url,
-          });
-        }
-      }
+      const shots = (Array.isArray(data.sources) ? data.sources : [])
+        .filter((item) => item && item.kind && item.key && item.url)
+        .map((item) => ({
+          kind: item.kind,
+          key: item.key,
+          url: item.url,
+          title: item.title || (item.kind === 'history' ? '试衣结果' : item.slotLabel || '一套多拍'),
+          createdAt: item.createdAt || '',
+          ...(item.runId ? { runId: item.runId } : {}),
+          ...(item.setId ? { setId: item.setId } : {}),
+          ...(item.slot ? { slot: item.slot } : {}),
+        }));
       petState.shots = shots;
       if (petState.selectedShot && !shots.some((item) => item.key === petState.selectedShot.key)) {
         petState.selectedShot = undefined;
       }
       renderPetShots();
     } catch (error) {
-      setFormError('pet-error', `读取造型图失败：${petErrorMessage(error)}`);
+      setFormError('pet-error', `读取可用图片失败：${petErrorMessage(error)}`);
     }
   }
 
@@ -12880,14 +12886,13 @@
     const statusEl = $('pet-generate-status');
     statusEl.textContent = '正在提交生成任务…';
     try {
+      const body = selected.kind === 'history'
+        ? { runId: selected.runId, displayName: $('pet-display-name').value.trim() }
+        : { setId: selected.setId, slot: selected.slot, displayName: $('pet-display-name').value.trim() };
       const response = await apiFetch('/api/pet/skins', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          setId: selected.setId,
-          slot: selected.slot,
-          displayName: $('pet-display-name').value.trim(),
-        }),
+        body: JSON.stringify(body),
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
@@ -12896,7 +12901,7 @@
         renderHeader();
       }
       $('pet-display-name').value = '';
-      statusEl.textContent = '已提交：正在生成 4×4 动作表并在服务器本地抠图打包，完成后会出现在下面的皮肤列表。';
+      statusEl.textContent = '已提交：正在生成 8×5 动作表（40 帧）并在服务器本地抠图打包，完成后会出现在下面的皮肤列表。';
       if (data.skin) upsertPetSkin(data.skin);
       schedulePetPoll();
     } catch (error) {
@@ -12928,7 +12933,7 @@
     }
   }
 
-  /** 把皮肤记录拆成可预览的动作行：待机循环 + 挥手/跳跃/等待等 actions。 */
+  /** 把皮肤记录拆成可预览的动作行：待机循环 + 挥手/跳跃/向左跑/向右跑 等 actions。 */
   function petSkinRows(skin) {
     const rows = [];
     const idleKeys = Array.isArray(skin.idleCycle) ? skin.idleCycle : [];
@@ -13085,7 +13090,7 @@
       if (preview) card.append(preview);
       return card;
     }
-    card.append(el('p', 'muted', '正在生成 4×4 动作表并本地抠图打包，通常需要 1 分钟左右…'));
+    card.append(el('p', 'muted', '正在生成 8×5 动作表并本地抠图打包，通常需要 2–3 分钟左右…'));
     return card;
   }
 

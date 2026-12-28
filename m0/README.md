@@ -207,7 +207,7 @@ npm run pet-skin -- <精灵图.png> --slug my-look --out ./pet-skins/my-look --p
 
 ## 在线生成桌宠动作表（托管版）
 
-托管版网页新增「桌宠」Tab：选一张已成功的 OOTD 造型 → 生成 4 列×4 行的多动作动作表（待机 / 挥手 / 跳跃 / 等待各 4 帧，1 次生图请求）→ 服务器本地 `matte` 服务抠图并打包成 momoyu 皮肤 zip（`DATA_DIR/users/<uid>/pets/<skinId>/` + `bundle.zip`）。桌宠端在 momoyu 设置里填服务器地址和个人令牌（`/api/pet-tokens` 生成，明文只显示一次）后，可刷新列表、下载并换装；刷新/下载/离线播放不调用生图或视觉接口。
+托管版网页新增「桌宠」Tab：从该用户全部可用的历史结果（试衣结果图）和已完成的一套多拍造型图中选一张 → 生成 8 列×5 行的多动作动作表（待机 4 帧 + 挥手 / 跳跃 / 向左跑 / 向右跑 / 忙碌 / 等待 / 张望 / 沮丧 8 个 momoyu 标准动作共 36 帧，合计 40 帧，1 次生图请求）→ 服务器本地 `matte` 服务抠图并打包成 momoyu 皮肤 zip（`DATA_DIR/users/<uid>/pets/<skinId>/` + `bundle.zip`）。桌宠端在 momoyu 设置里填服务器地址和个人令牌（`/api/pet-tokens` 生成，明文只显示一次）后，可刷新列表、下载并换装；刷新/下载/离线播放不调用生图或视觉接口。
 
 - 服务端需要内部 `matte` 服务（`deploy/matte/`，compose 里只暴露 8790，不发布到宿主机），`app` 通过 `MATTE_URL=http://matte:8790` 调用；未配置时生成接口明确报错，不产出坏皮肤。
 - 部署与验证步骤见 [deploy/DEPLOY.md](deploy/DEPLOY.md)「桌宠皮肤与内部抠图服务（可选）」。
