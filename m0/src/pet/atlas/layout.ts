@@ -55,14 +55,14 @@ export const PET_ATLAS_ACTIONS: readonly PetAtlasAction[] = [
     stepMs: 90,
     loop: true,
     frames: [
-      "near leg reaches forward for the first stride, far leg trailing behind, far arm forward and near arm back, facing and moving toward the viewer's right",
-      'near leg plants forward with a bent knee, far leg still behind, far arm forward and near arm back, running toward the right',
-      'near leg supports the body at mid-stance, far leg bent and trailing behind, far arm forward and near arm back, moving right',
-      'near leg pushes off behind as the far knee drives forward past it, near arm swings forward and far arm back, completing the near-leg stride toward the right',
-      'far leg reaches forward for the second stride, near leg trailing behind, near arm forward and far arm back, facing and moving right',
-      'far leg plants forward with a bent knee, near leg still behind, near arm forward and far arm back, running toward the right',
-      'far leg supports the body at mid-stance, near leg bent and trailing behind, near arm forward and far arm back, moving right',
-      'far leg pushes off behind as the near knee drives forward past it, far arm swings forward and near arm back, completing the far-leg stride and ready to loop into cell 1 toward the right',
+      "first stride: the character's right leg (the near leg) reaches forward, left leg trailing behind, left arm (the far arm) swung forward and right arm swung back, facing and moving toward the viewer's right",
+      'first stride: the right leg plants forward with a bent knee, the left leg still behind, left arm forward and right arm back, running toward the right',
+      'first stride: the right leg supports the body at mid-stance, left leg bent and trailing behind, left arm forward and right arm back, moving right',
+      'first stride push-off: the right leg pushes off behind while the left leg starts forward but is still behind, left arm forward and right arm back, moving right',
+      "second stride, the opposite of cell 1: the character's left leg (the far leg) reaches forward, right leg trailing behind, right arm (the near arm) swung forward and left arm swung back, facing and moving toward the viewer's right",
+      'second stride: the left leg plants forward with a bent knee, the right leg still behind, right arm forward and left arm back, running toward the right',
+      'second stride: the left leg supports the body at mid-stance, right leg bent and trailing behind, right arm forward and left arm back, moving right',
+      'second stride push-off: the left leg pushes off behind while the right leg starts forward but is still behind, right arm forward and left arm back, completing the opposite stride and ready to loop into cell 1 toward the right',
     ],
   },
   {
@@ -72,14 +72,14 @@ export const PET_ATLAS_ACTIONS: readonly PetAtlasAction[] = [
     loop: true,
     mirrorOf: 'running-right',
     frames: [
-      "near leg reaches forward for the first stride, far leg trailing behind, far arm forward and near arm back, facing and moving toward the viewer's left",
-      'near leg plants forward with a bent knee, far leg still behind, far arm forward and near arm back, running toward the left',
-      'near leg supports the body at mid-stance, far leg bent and trailing behind, far arm forward and near arm back, moving left',
-      'near leg pushes off behind as the far knee drives forward past it, near arm swings forward and far arm back, completing the near-leg stride toward the left',
-      'far leg reaches forward for the second stride, near leg trailing behind, near arm forward and far arm back, facing and moving left',
-      'far leg plants forward with a bent knee, near leg still behind, near arm forward and far arm back, running toward the left',
-      'far leg supports the body at mid-stance, near leg bent and trailing behind, near arm forward and far arm back, moving left',
-      'far leg pushes off behind as the near knee drives forward past it, far arm swings forward and near arm back, completing the far-leg stride and ready to loop into cell 1 toward the left',
+      "first stride: the character's left leg (the near leg) reaches forward, right leg trailing behind, right arm (the far arm) swung forward and left arm swung back, facing and moving toward the viewer's left",
+      'first stride: the left leg plants forward with a bent knee, the right leg still behind, right arm forward and left arm back, running toward the left',
+      'first stride: the left leg supports the body at mid-stance, right leg bent and trailing behind, right arm forward and left arm back, moving left',
+      'first stride push-off: the left leg pushes off behind while the right leg starts forward but is still behind, right arm forward and left arm back, moving left',
+      "second stride, the opposite of cell 1: the character's right leg (the far leg) reaches forward, left leg trailing behind, left arm (the near arm) swung forward and right arm swung back, facing and moving toward the viewer's left",
+      'second stride: the right leg plants forward with a bent knee, the left leg still behind, left arm forward and right arm back, running toward the left',
+      'second stride: the right leg supports the body at mid-stance, left leg bent and trailing behind, left arm forward and right arm back, moving left',
+      'second stride push-off: the right leg pushes off behind while the left leg starts forward but is still behind, left arm forward and right arm back, completing the opposite stride and ready to loop into cell 1 toward the left',
     ],
   },
   {
@@ -199,9 +199,9 @@ export function atlasActionSemantics(name: string): string {
     case 'jumping':
       return 'show vertical motion through body position only, with no shadow, dust or ground effects';
     case 'running-right':
-      return "the character must face and travel toward the viewer's right, with two clearly alternating strides across the eight cells — the near leg leading in cells 1–4 and the far leg leading in cells 5–8, the opposite arm swinging forward each time, bent knees and no repeated leading-leg pose throughout the row, while keeping the stride compact inside the cell";
+      return "the character must face and travel toward the viewer's right, with two clearly alternating strides across the eight cells: in cells 1–4 the character's right leg (the near leg) leads with the left arm (the far arm) swung forward, and in cells 5–8 the character's left leg (the far leg) leads with the right arm (the near arm) swung forward. The leading leg and forward arm must both swap halfway through the row — cells 5–8 must not repeat cells 1–4's leading leg or forward arm — with bent knees and the stride kept compact inside the cell";
     case 'running-left':
-      return "the character must face and travel toward the viewer's left, with two clearly alternating strides across the eight cells — the near leg leading in cells 1–4 and the far leg leading in cells 5–8, the opposite arm swinging forward each time, bent knees and no repeated leading-leg pose throughout the row, while keeping the stride compact inside the cell";
+      return "the character must face and travel toward the viewer's left, with two clearly alternating strides across the eight cells: in cells 1–4 the character's left leg (the near leg) leads with the right arm (the far arm) swung forward, and in cells 5–8 the character's right leg (the far leg) leads with the left arm (the near arm) swung forward. The leading leg and forward arm must both swap halfway through the row — cells 5–8 must not repeat cells 1–4's leading leg or forward arm — with bent knees and the stride kept compact inside the cell";
     case 'running':
       return 'this is not literal running, show active task work, processing, thinking, scanning or busy focused effort, with quick small steps in place and busy hands at chest height; legs mostly straight and close together, with no large running stride or arm swing, are expected and acceptable';
     case 'review':
