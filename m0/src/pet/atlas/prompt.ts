@@ -50,6 +50,8 @@ const ROW_FRAMING_LINES = [
   'Effects are strictly limited: no shadows, no glow, no motion lines, no afterimages, no speed lines, no blur, no dust, no sparks, no floating icons or symbols, no speech bubbles, no props that are not part of the character.',
 ];
 
+const LITERAL_RUNNING_STRIDE_LINE = 'Running stride rule: the eight cells must show two different strides, not one repeated pose. Cells 1–4 lead with the leg nearer the viewer (near leg forward, far arm forward, near arm back); cells 5–8 lead with the leg farther from the viewer (far leg forward, near arm forward, far arm back). Keep clear space between the legs in every cell, always swing the arm opposite to the leading leg, never repeat the same leading-leg pose throughout the row, and let cell 8 flow back into cell 1 with the leading leg swapping.';
+
 function actionSummary(action: PetAtlasAction): string {
   const tail = action.loop
     ? 'The eight poses must progress smoothly and the last pose should lead naturally back to the first for a clean loop.'
@@ -106,6 +108,7 @@ export function buildAtlasRowPrompt(actionName: string, options: AtlasRowPromptO
   const lines = [
     ...ROW_FRAMING_LINES,
     actionSummary(action),
+    ...(action.name === 'running-right' ? [LITERAL_RUNNING_STRIDE_LINE] : []),
     ...cellLines(action),
     'Within one action only the pose, hands, head angle and a slight natural change of expression may change between cells; the identity, outfit, scale and background must stay identical.',
     ...REAL_PHOTO_LINES,

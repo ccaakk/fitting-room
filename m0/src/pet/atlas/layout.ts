@@ -55,14 +55,14 @@ export const PET_ATLAS_ACTIONS: readonly PetAtlasAction[] = [
     stepMs: 90,
     loop: true,
     frames: [
-      "leans and turns toward the viewer's right, one knee lifting forward and arms bending into a running posture, facing and moving right",
-      "pushes off running right, the lifted foot coming down while the other leg starts to trail behind",
-      "mid-stride running toward the viewer's right, one leg driving forward and the opposite arm swinging forward",
-      "body rises slightly on the push-off, trailing leg extending behind, arms swinging in opposition",
-      'lands on the front foot running right, knees bent and arms swinging, torso leaning into the run',
-      "back leg swings forward past the body, arms reversing, still facing and moving to the viewer's right",
-      'drives off again toward the right, front leg lifting, lively arm swing in the same direction',
-      'continues the running cycle toward the viewer\'s right, ready to repeat the stride',
+      "near leg reaches forward for the first stride, far leg trailing behind, far arm forward and near arm back, facing and moving toward the viewer's right",
+      'near leg plants forward with a bent knee, far leg still behind, far arm forward and near arm back, running toward the right',
+      'near leg supports the body at mid-stance, far leg bent and trailing behind, far arm forward and near arm back, moving right',
+      'near leg pushes off behind as the far knee drives forward past it, near arm swings forward and far arm back, completing the near-leg stride toward the right',
+      'far leg reaches forward for the second stride, near leg trailing behind, near arm forward and far arm back, facing and moving right',
+      'far leg plants forward with a bent knee, near leg still behind, near arm forward and far arm back, running toward the right',
+      'far leg supports the body at mid-stance, near leg bent and trailing behind, near arm forward and far arm back, moving right',
+      'far leg pushes off behind as the near knee drives forward past it, far arm swings forward and near arm back, completing the far-leg stride and ready to loop into cell 1 toward the right',
     ],
   },
   {
@@ -72,14 +72,14 @@ export const PET_ATLAS_ACTIONS: readonly PetAtlasAction[] = [
     loop: true,
     mirrorOf: 'running-right',
     frames: [
-      "leans and turns toward the viewer's left, one knee lifting forward and arms bending into a running posture, facing and moving left",
-      "pushes off running left, the lifted foot coming down while the other leg starts to trail behind",
-      "mid-stride running toward the viewer's left, one leg driving forward and the opposite arm swinging forward",
-      "body rises slightly on the push-off, trailing leg extending behind, arms swinging in opposition",
-      'lands on the front foot running left, knees bent and arms swinging, torso leaning into the run',
-      "back leg swings forward past the body, arms reversing, still facing and moving to the viewer's left",
-      'drives off again toward the left, front leg lifting, lively arm swing in the same direction',
-      'continues the running cycle toward the viewer\'s left, ready to repeat the stride',
+      "near leg reaches forward for the first stride, far leg trailing behind, far arm forward and near arm back, facing and moving toward the viewer's left",
+      'near leg plants forward with a bent knee, far leg still behind, far arm forward and near arm back, running toward the left',
+      'near leg supports the body at mid-stance, far leg bent and trailing behind, far arm forward and near arm back, moving left',
+      'near leg pushes off behind as the far knee drives forward past it, near arm swings forward and far arm back, completing the near-leg stride toward the left',
+      'far leg reaches forward for the second stride, near leg trailing behind, near arm forward and far arm back, facing and moving left',
+      'far leg plants forward with a bent knee, near leg still behind, near arm forward and far arm back, running toward the left',
+      'far leg supports the body at mid-stance, near leg bent and trailing behind, near arm forward and far arm back, moving left',
+      'far leg pushes off behind as the near knee drives forward past it, far arm swings forward and near arm back, completing the far-leg stride and ready to loop into cell 1 toward the left',
     ],
   },
   {
@@ -199,9 +199,9 @@ export function atlasActionSemantics(name: string): string {
     case 'jumping':
       return 'show vertical motion through body position only, with no shadow, dust or ground effects';
     case 'running-right':
-      return "the character must face and travel toward the viewer's right, with a clearly alternating running stride, opposite arm swing and bent knees while keeping the stride compact inside the cell";
+      return "the character must face and travel toward the viewer's right, with two clearly alternating strides across the eight cells — the near leg leading in cells 1–4 and the far leg leading in cells 5–8, the opposite arm swinging forward each time, bent knees and no repeated leading-leg pose throughout the row, while keeping the stride compact inside the cell";
     case 'running-left':
-      return "the character must face and travel toward the viewer's left, with a clearly alternating running stride, opposite arm swing and bent knees while keeping the stride compact inside the cell";
+      return "the character must face and travel toward the viewer's left, with two clearly alternating strides across the eight cells — the near leg leading in cells 1–4 and the far leg leading in cells 5–8, the opposite arm swinging forward each time, bent knees and no repeated leading-leg pose throughout the row, while keeping the stride compact inside the cell";
     case 'running':
       return 'this is not literal running, show active task work, processing, thinking, scanning or busy focused effort, with quick small steps in place and busy hands at chest height; legs mostly straight and close together, with no large running stride or arm swing, are expected and acceptable';
     case 'review':
