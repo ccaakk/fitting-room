@@ -342,14 +342,18 @@ export async function atlasBasePng(): Promise<Buffer> {
   )).png().toBuffer();
 }
 
-export async function atlasStripPng(action: string): Promise<Buffer> {
+export async function atlasStripPng(action: string, bad = false): Promise<Buffer> {
   const parts: string[] = [];
   for (let index = 0; index < 8; index += 1) {
     const left = (index % 4) * ATLAS_STRIP_CELL_W;
     const top = Math.floor(index / 4) * ATLAS_STRIP_CELL_H;
     parts.push(`<rect x="${left}" y="${top}" width="${ATLAS_STRIP_CELL_W}" height="${ATLAS_STRIP_CELL_H}" fill="${PET_ATLAS_KEY_COLOR}"/>`);
     const lift = action === 'jumping' && (index === 3 || index === 4) ? 80 : 0;
-    parts.push(`<rect x="${left + 200}" y="${top + 100 - lift}" width="100" height="${520 - lift}" rx="12" fill="#c0504d"/>`);
+    if (bad && index === 0) {
+      parts.push(`<rect x="${left + 200}" y="${top}" width="100" height="620" fill="#c0504d"/>`);
+    } else {
+      parts.push(`<rect x="${left + 200}" y="${top + 100 - lift}" width="100" height="${520 - lift}" rx="12" fill="#c0504d"/>`);
+    }
   }
   return sharp(Buffer.from(
     `<svg xmlns="http://www.w3.org/2000/svg" width="2048" height="1368">${parts.join('')}</svg>`,
@@ -364,20 +368,42 @@ export function atlasActionFromPrompt(prompt: string): string {
   throw new Error(`无法识别动作行：${prompt.slice(0, 80)}`);
 }
 
-export function petAtlasGenerator(mode: 'ok' | 'fail' = 'ok') {
+export interface PetAtlasGeneratorOptions {
+  mode?: 'ok' | 'fail';
+  failActions?: string[];
+  delayMs?: number;
+}
+
+export function petAtlasGenerator(options: 'ok' | 'fail' | PetAtlasGeneratorOptions = 'ok') {
+  const initial: PetAtlasGeneratorOptions = typeof options === 'string' ? { mode: options } : options;
+  const state = {
+    mode: initial.mode ?? 'ok',
+    failActions: new Set(initial.failActions ?? []),
+    delayMs: initial.delayMs ?? 0,
+  };
   const calls: PetAtlasInput[] = [];
+  const executeActions: string[] = [];
   return {
     calls,
+    executeActions,
+    setFailActions(actions: string[]) {
+      state.failActions = new Set(actions);
+    },
+    setMode(mode: 'ok' | 'fail') {
+      state.mode = mode;
+    },
     generate: async (input: PetAtlasInput) => {
       calls.push(input);
+      if (state.delayMs > 0) await new Promise((resolve) => setTimeout(resolve, state.delayMs));
       return runPetAtlas({
         ...input,
         execute: async (_config, body) => {
-          if (mode === 'fail') {
+          const action = atlasActionFromPrompt(String(body.prompt));
+          executeActions.push(action);
+          if (state.mode === 'fail') {
             return { status: 'failed', totalLatencyMs: 5, error: '模拟图集失败' };
           }
-          const action = atlasActionFromPrompt(String(body.prompt));
-          const png = action === 'base' ? await atlasBasePng() : await atlasStripPng(action);
+          const png = action === 'base' ? await atlasBasePng() : await atlasStripPng(action, state.failActions.has(action));
           return {
             status: 'succeeded',
             resultUrl: `data:image/png;base64,${png.toString('base64')}`,

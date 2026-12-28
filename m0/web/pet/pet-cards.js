@@ -14,6 +14,8 @@
     var petStatusLabel = deps.petStatusLabel;
     var players = deps.players;
     var onDelete = deps.onDelete;
+    var onRetry = deps.onRetry;
+    var isRetrying = deps.isRetrying;
     var petIdleStepMs = deps.petIdleStepMs || 360;
     var atlasPreview = root.FittingRoomAtlasPreview && typeof root.FittingRoomAtlasPreview.create === 'function'
       ? root.FittingRoomAtlasPreview.create({ el: el, players: players })
@@ -177,7 +179,20 @@
       card.append(el('p', 'pet-skin-meta', metaParts.join(' · ')));
 
       if (skin.status === 'failed') {
+        if (Array.isArray(skin.failedActions) && skin.failedActions.length) {
+          card.append(el('p', 'muted', '缺失动作：' + skin.failedActions.map(petActionLabel).join('、')));
+        }
         card.append(el('p', 'error', '生成失败：' + (skin.error || '未知错误')));
+        if (skin.retryable) {
+          var retrying = typeof isRetrying === 'function' && isRetrying(skin.id);
+          var retry = el('button', 'ghost small', retrying ? '重试中…' : '重试失败动作');
+          retry.type = 'button';
+          retry.disabled = retrying;
+          retry.addEventListener('click', function () { if (typeof onRetry === 'function') onRetry(skin); });
+          var retryRow = el('div', 'pet-skin-actions');
+          retryRow.append(retry);
+          card.append(retryRow);
+        }
         return card;
       }
       if (skin.status === 'succeeded') {

@@ -1,3 +1,5 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import sharp from 'sharp';
 import { extractJsonRecord, wantsJsonModeRetry } from '../../chat-json.ts';
 import { resolveVisionApiKey, visionEstimateCostCny, type AppConfig } from '../../config.ts';
@@ -8,7 +10,7 @@ import {
   runChatCompletion,
   type ChatCompletionResult,
 } from '../../providers/relay-vision.ts';
-import { PET_ATLAS_ACTIONS } from './layout.ts';
+import { ATLAS_GENERATED_ACTIONS, PET_ATLAS_ACTIONS } from './layout.ts';
 
 const VALID_ACTIONS = new Set(PET_ATLAS_ACTIONS.map((action) => action.name));
 
@@ -115,4 +117,58 @@ export function asAtlasVisionOutcome(
     return { skipped: false, verdict: raw as AtlasQaVerdict };
   }
   return raw as PetAtlasVisionQaOutcome;
+}
+
+export type PetAtlasVisionFn = (
+  config: AppConfig,
+  contactSheetPng: Buffer,
+) => Promise<AtlasQaVerdict | PetAtlasVisionQaOutcome>;
+
+export interface QaReport {
+  skipped: boolean;
+  verdict?: AtlasQaVerdict;
+  error?: string;
+  reason?: string;
+}
+
+export function repairActions(verdict: AtlasQaVerdict): string[] {
+  const actions = new Set<string>();
+  for (const name of verdict.repairRows) {
+    if (name === 'running-left') actions.add('running-right');
+    else if (ATLAS_GENERATED_ACTIONS.includes(name)) actions.add(name);
+  }
+  return [...actions];
+}
+
+/** 拼 contact sheet 并调视觉模型复核，报告写入 runDir/qa/report.json；步骤出错记录为 error 不抛出。 */
+export async function evaluateAtlasQa(
+  visionFn: PetAtlasVisionFn | false | undefined,
+  config: AppConfig,
+  atlasPng: Buffer,
+  runDir: string,
+): Promise<QaReport> {
+  const qaDir = join(runDir, 'qa');
+  mkdirSync(qaDir, { recursive: true });
+  if (visionFn === false) {
+    const report: QaReport = { skipped: true, reason: '已禁用图集视觉质检' };
+    writeFileSync(join(qaDir, 'report.json'), `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+    return report;
+  }
+  const contactSheet = await buildAtlasContactSheet(atlasPng);
+  writeFileSync(join(qaDir, 'contact-sheet.png'), contactSheet);
+  let raw: AtlasQaVerdict | PetAtlasVisionQaOutcome;
+  try {
+    raw = await (visionFn ?? runAtlasVisionQa)(config, contactSheet);
+  } catch (error) {
+    raw = { skipped: false, error: describeError(error) };
+  }
+  const outcome = asAtlasVisionOutcome(raw);
+  const report: QaReport = {
+    skipped: outcome.skipped,
+    ...(outcome.verdict ? { verdict: outcome.verdict } : {}),
+    ...(outcome.error ? { error: outcome.error } : {}),
+    ...(outcome.reason ? { reason: outcome.reason } : {}),
+  };
+  writeFileSync(join(qaDir, 'report.json'), `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+  return report;
 }

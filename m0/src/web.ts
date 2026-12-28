@@ -6481,8 +6481,6 @@ function petServicePort(deps: ServerDeps): PetServicePort {
     safeRunFile,
     getRunRecord: (runId) => findRunRecord(deps, runId),
     lookSets: () => lookSetsOf(deps),
-    looksetJobs: () => looksetJobsOf(deps),
-    jobOwner: `${ownerKeyOf(deps)}:pet`,
     budget: () => budgetOf(deps),
     assertQuota: (count) => assertLookSetQuota(deps, count),
     shotTitle: (set, shot) => ootdShotLabel(set, shot).title,

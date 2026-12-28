@@ -42,6 +42,10 @@ export interface PetSkinRecord {
   renderKind?: PetSkinRenderKind;
   /** 图集皮肤成功后的渲染描述（清单/图集文件与轨道表），用于媒体解析和接口输出。 */
   render?: PetAtlasRenderDescriptor;
+  /** 生成失败时缺失的动作行（用于网页端提示重试范围）。 */
+  failedActions?: string[];
+  /** 失败后保留 work 进度，可调用重试接口只补跑缺失动作行。 */
+  retryable?: boolean;
   estimatedCostCny?: number;
   actualCostCny?: number;
   bundleBytes?: number;
@@ -81,12 +85,14 @@ function initPetSkins(petsDir: string): void {
     if (!isPetSkinId(id)) continue;
     const record = readPetSkinRecord(petsDir, id);
     if (record?.status === 'running') {
+      const retryable = existsSync(join(petSkinDir(petsDir, id), 'work'));
       updatePetSkinRecord(petsDir, id, (current) => ({
         ...current,
         status: 'failed',
-        error: '生成被中断（服务重启或任务丢失），请重新生成',
+        error: '生成被中断（服务重启或任务丢失），请重新生成或重试',
         updatedAt: new Date().toISOString(),
         finishedAt: new Date().toISOString(),
+        ...(retryable ? { retryable: true } : {}),
       }));
     }
   }
@@ -176,12 +182,43 @@ export function createPetSkin(petsDir: string, input: CreatePetSkinInput): PetSk
   return record;
 }
 
-export function failPetSkin(petsDir: string, id: string, error: string): PetSkinRecord | undefined {
+export interface FailPetSkinOptions {
+  failedActions?: string[];
+  retryable?: boolean;
+}
+
+export function failPetSkin(
+  petsDir: string,
+  id: string,
+  error: string,
+  options: FailPetSkinOptions = {},
+): PetSkinRecord | undefined {
   return updatePetSkinRecord(petsDir, id, (current) => {
     if (current.status !== 'running') return current;
     const now = new Date().toISOString();
-    return { ...current, status: 'failed', error, updatedAt: now, finishedAt: now };
+    return {
+      ...current,
+      status: 'failed',
+      error,
+      updatedAt: now,
+      finishedAt: now,
+      ...(options.failedActions !== undefined ? { failedActions: options.failedActions } : {}),
+      ...(options.retryable !== undefined ? { retryable: options.retryable } : {}),
+    };
   });
+}
+
+/** 重试失败皮肤前把状态切回 running 并清掉上一次失败信息。 */
+export function markPetSkinRunning(petsDir: string, id: string): PetSkinRecord | undefined {
+  return updatePetSkinRecord(petsDir, id, (current) => ({
+    ...current,
+    status: 'running',
+    updatedAt: new Date().toISOString(),
+    finishedAt: undefined,
+    error: undefined,
+    failedActions: undefined,
+    retryable: undefined,
+  }));
 }
 
 export interface CompletePetSkinInput {
@@ -228,6 +265,8 @@ export function completePetSkin(petsDir: string, id: string, input: CompletePetS
       updatedAt: now,
       finishedAt: now,
       error: undefined,
+      failedActions: undefined,
+      retryable: undefined,
       ...(input.runId ? { runId: input.runId } : {}),
       frameKeys,
       idleCycle: [...manifest.idle_cycle],

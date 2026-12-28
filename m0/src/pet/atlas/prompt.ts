@@ -34,9 +34,10 @@ export function buildAtlasBasePrompt(identity?: OotdIdentityReference): string {
 }
 
 const ROW_FRAMING_LINES = [
-  'Edit Image 1. Turn Image 1 into ONE single photographic action strip of exactly eight photographs arranged in 4 equal-width columns and 2 equal-height rows, filling the whole 3:2 landscape image edge to edge with no outer margin. Each cell is a vertical portrait photograph, and the eight cells sit directly next to each other. Read the cells left to right, top row first, then the bottom row.',
+  'Edit Image 1. Turn Image 1 into ONE single photographic action strip of exactly eight photographs arranged in 4 equal-width columns and 2 equal-height rows; the grid fills the whole 3:2 landscape image edge to edge with no outer margin. Each cell is a vertical portrait photograph, and the eight cells sit directly next to each other. Read the cells left to right, top row first, then the bottom row.',
   'All eight cells show the exact same person and the exact same outfit as Image 1: keep the hairstyle, hair colour, face, body proportions, clothing, shoes, accessories, layering, colours, patterns, logos and fabric details exactly unchanged. Do not add, remove, replace, recolour or restyle anything.',
-  'All eight cells use the same camera position, lens, distance, lighting and scale as Image 1. Keep the subject centred and the complete figure from head to toe inside every cell at the same scale and on the same foot line, fully visible in each cell.',
+  'All eight cells use the same camera position, lens, distance, lighting and scale as Image 1. Keep the subject centred and the complete figure from head to toe inside every cell at the same scale and on the same foot line, fully visible in each cell. If needed, draw each figure slightly smaller than in Image 1 so the whole action stays comfortably inside its cell.',
+  'Inside every cell keep a generous, completely empty chroma-green safety margin on all four sides: the figure should occupy roughly 70–75% of the cell height and stay inside the central 80% of the cell, with clear green space above the hair, below the feet and on both sides. Hair, hands, elbows, knees, feet, shoes and clothing must never touch, cross or approach any cell border, even in leaning, waving, running or review poses.',
   'Every cell uses a solid flat chroma-key background of exact colour ' + PET_ATLAS_KEY_COLOR + ', identical to Image 1, with no gradient, no floor line, no shadow cast on the background, no props and no scenery.',
   'There must be no borders, no frames, no gutters, no grid lines, no divider lines, no text, no numbers, no labels, no logos and no watermarks anywhere in the image.',
   'Each figure must stay entirely inside its own cell: no body part may touch or cross a cell border, no figure is cropped by a cell edge, and nothing from one cell may appear in a neighbouring cell.',
@@ -47,15 +48,15 @@ const ROW_FRAMING_LINES = [
 function actionSemantics(name: string): string {
   switch (name) {
     case 'waving':
-      return 'show the wave through the arm and hand pose only, with no wave lines or motion marks';
+      return 'show the wave through the arm and hand pose only, keeping the raised hand no wider than the head and well away from cell borders, with no wave lines or motion marks';
     case 'jumping':
       return 'show vertical motion through body position only, with no shadow, dust or ground effects';
     case 'running-right':
-      return "the character must face and travel toward the viewer's right, with a clearly alternating running stride and opposite arm swing";
+      return "the character must face and travel toward the viewer's right, with a clearly alternating running stride and opposite arm swing while keeping the stride compact inside the cell";
     case 'running':
       return 'this is not literal running, show active task work, processing, thinking, scanning or busy focused effort';
     case 'review':
-      return 'show a curious and watchful look through leaning, head tilt, gaze and one hand near the brow; do not add props';
+      return 'show a curious and watchful look through gentle head turns, gaze and one compact hand held close to the brow with the elbow tucked near the body, keeping the whole pose well inside the cell; do not add props';
     case 'failed':
       return 'show a disappointed, sad and tired expression through posture, lowered head and shoulders; do not add floating symbols';
     case 'waiting':
@@ -102,6 +103,7 @@ export function buildAtlasRowPrompt(actionName: string, options: AtlasRowPromptO
   ];
   if (options.retry && options.retry > 0 && options.problems && options.problems.length > 0) {
     lines.push(
+      'Leave a wider empty green margin around every figure; redraw any cell where hair, hands, feet, clothing or other body parts touched or came close to a cell border, keeping the full figure smaller and centred inside its cell with clear green space on all four sides.',
       `The previous attempt was rejected: ${options.problems.join('; ')}. Fix these problems in this attempt.`,
     );
   }

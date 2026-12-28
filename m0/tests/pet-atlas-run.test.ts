@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -9,6 +9,16 @@ import { ATLAS_GENERATED_ACTIONS } from '../src/pet/atlas/layout.ts';
 import { buildPetAtlasPlan, petAtlasPlanInfo } from '../src/pet/atlas/plan.ts';
 import { parseAtlasQaVerdict, ATLAS_QA_PROMPT } from '../src/pet/atlas/qa.ts';
 import { runPetAtlas } from '../src/pet/atlas/run.ts';
+import {
+  hasAtlasWork,
+  loadAtlasBase,
+  loadAtlasRow,
+  loadAtlasRowProblems,
+  removeAtlasWork,
+  saveAtlasBase,
+  saveAtlasRow,
+  saveAtlasRowProblems,
+} from '../src/pet/atlas/work.ts';
 import type { OotdSpriteRunRecord } from '../src/types.ts';
 
 const KEY = '#00B140';
@@ -80,11 +90,18 @@ function dataUrl(png: Buffer): string {
 
 test('图集计划：1 底图 + 8 行 = 9 次生图，含重试与视觉 QA 费用', () => {
   const plan = buildPetAtlasPlan(makeConfig().relay);
+  assert.equal(plan.baseCalls, 1);
+  assert.equal(plan.maxBaseCalls, 2);
+  assert.equal(plan.maxBaseRetries, 1);
   assert.equal(plan.imageCalls, 9);
-  assert.equal(plan.maxImageCalls, 17);
+  assert.equal(plan.maxImageCalls, 18);
   assert.equal(plan.visionCalls, 1);
   assert.equal(plan.maxRowRetries, 1);
   assert.ok(Math.abs(plan.estimatedCostCny - (9 * 0.3 + 1 * 0.02)) < 1e-6);
+  const resume = buildPetAtlasPlan(makeConfig().relay, { baseCalls: 0, rowCalls: 1 });
+  assert.equal(resume.imageCalls, 1);
+  assert.equal(resume.maxImageCalls, 2);
+  assert.ok(Math.abs(resume.estimatedCostCny - (1 * 0.3 + 1 * 0.02)) < 1e-6);
   const info = petAtlasPlanInfo(makeConfig().relay);
   assert.equal(info.available, true);
   const noKey = petAtlasPlanInfo(makeConfig({ apiKey: '' }).relay);
@@ -271,6 +288,153 @@ test('runPetAtlas 重试耗尽后失败、按失败结算且不产出皮肤', as
     assert.match(outcome.record.error ?? '', /质检/);
     assert.equal(ledger.length, 1);
     assert.equal(ledger[0]!.status, 'failed');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('runPetAtlas 底图首次失败只重试底图，随后成功', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'fitting-pet-atlas-base-retry-'));
+  try {
+    let baseCalls = 0;
+    let rowCalls = 0;
+    const outcome = await runPetAtlas({
+      sourceRunId: 'run-source',
+      slot: 'history',
+      slotLabel: '试衣结果',
+      shot: { bytes: Buffer.from('scene'), mime: 'image/jpeg' },
+      config: makeConfig(),
+      skinId: 'pet-atlas-base-retry',
+      displayName: '底图重试',
+      runsDir: root,
+      execute: async (_config, body) => {
+        const action = actionFromPrompt(String(body.prompt))!;
+        if (action === 'base') {
+          baseCalls += 1;
+          if (baseCalls === 1) {
+            return { status: 'failed', totalLatencyMs: 5, error: '瞬时底图失败' };
+          }
+        } else {
+          rowCalls += 1;
+        }
+        const png = action === 'base' ? await basePng() : await stripPng(action);
+        return { status: 'succeeded', resultUrl: dataUrl(png), totalLatencyMs: 5, usage: { cost: 0.3 } };
+      },
+      matte: async () => stripPng('idle'),
+      vision: false,
+      recordLedger: () => {},
+    });
+    assert.equal(outcome.record.status, 'succeeded');
+    assert.equal(baseCalls, 2);
+    assert.equal(rowCalls, 8);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('runPetAtlas 失败保留 workDir 进度，重试只补跑失败动作行', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'fitting-pet-atlas-resume-'));
+  try {
+    const workDir = join(root, 'work');
+    const firstPrompts: string[] = [];
+    const first = await runPetAtlas({
+      sourceRunId: 'run-source',
+      slot: 'shot-1',
+      slotLabel: '街拍',
+      shot: { bytes: Buffer.from('scene'), mime: 'image/jpeg' },
+      config: makeConfig(),
+      skinId: 'pet-atlas-resume',
+      displayName: '续跑桌宠',
+      runsDir: root,
+      workDir,
+      execute: async (_config, body) => {
+        const prompt = String(body.prompt);
+        firstPrompts.push(prompt);
+        const action = actionFromPrompt(prompt)!;
+        const png = action === 'base' ? await basePng() : await stripPng(action, action === 'waving');
+        return { status: 'succeeded', resultUrl: dataUrl(png), totalLatencyMs: 5, usage: { cost: 0.3 } };
+      },
+      matte: async () => stripPng('idle'),
+      vision: false,
+      recordLedger: () => {},
+    });
+    assert.equal(first.record.status, 'failed');
+    assert.deepEqual(first.failedActions, ['waving']);
+    assert.equal(existsSync(join(workDir, 'base.png')), true);
+    for (const action of ATLAS_GENERATED_ACTIONS) {
+      const exists = existsSync(join(workDir, 'rows', action, '0.png'));
+      assert.equal(exists, action !== 'waving', `${action} 进度落盘状态`);
+    }
+    const savedProblems = loadAtlasRowProblems(workDir, 'waving');
+    assert.ok(savedProblems && savedProblems.some((item) => item.includes('cell 1')));
+    assert.equal(firstPrompts.filter((prompt) => prompt.includes('\nWAVING:')).length, 2);
+
+    const secondPrompts: string[] = [];
+    const second = await runPetAtlas({
+      sourceRunId: 'run-source',
+      slot: 'shot-1',
+      slotLabel: '街拍',
+      shot: { bytes: Buffer.from('scene'), mime: 'image/jpeg' },
+      config: makeConfig(),
+      skinId: 'pet-atlas-resume',
+      displayName: '续跑桌宠',
+      runsDir: root,
+      workDir,
+      execute: async (_config, body) => {
+        const prompt = String(body.prompt);
+        secondPrompts.push(prompt);
+        const action = actionFromPrompt(prompt)!;
+        assert.equal(action, 'waving', '重试只应调用失败的动作行');
+        const png = await stripPng(action);
+        return { status: 'succeeded', resultUrl: dataUrl(png), totalLatencyMs: 5, usage: { cost: 0.3 } };
+      },
+      matte: async () => stripPng('idle'),
+      vision: false,
+      recordLedger: () => {},
+    });
+    assert.equal(second.record.status, 'succeeded');
+    assert.equal(second.failedActions, undefined);
+    assert.equal(secondPrompts.length, 1);
+    assert.match(secondPrompts[0]!, /previous attempt was rejected/);
+    assert.match(secondPrompts[0]!, /cell 1/);
+    assert.ok(Math.abs((second.record.estimatedCostCny ?? 0) - (0.3 + 0.02)) < 1e-6);
+    assert.equal(loadAtlasRowProblems(workDir, 'waving'), undefined);
+    assert.equal(second.skin?.files.size, 75);
+    removeAtlasWork(workDir);
+    assert.equal(hasAtlasWork(workDir), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('atlas work: 保存与校验底图、动作行帧与失败原因', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'fitting-pet-atlas-work-'));
+  try {
+    const workDir = join(root, 'work');
+    saveAtlasBase(workDir, Buffer.from('base-bytes'));
+    assert.equal(loadAtlasBase(workDir)?.toString(), 'base-bytes');
+    assert.equal(hasAtlasWork(workDir), true);
+
+    const frame = await sharp(Buffer.from(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="140"><rect x="30" y="20" width="40" height="100" fill="#c0504d"/></svg>',
+    )).png().toBuffer();
+    const frames = Array.from({ length: 8 }, () => frame);
+    saveAtlasRow(workDir, 'idle', frames);
+    const loaded = await loadAtlasRow(workDir, 'idle');
+    assert.equal(loaded?.length, 8);
+
+    saveAtlasRowProblems(workDir, 'waving', ['cell 1: 人物触到格子边缘']);
+    assert.deepEqual(loadAtlasRowProblems(workDir, 'waving'), ['cell 1: 人物触到格子边缘']);
+    saveAtlasRowProblems(workDir, 'waving', []);
+    assert.equal(loadAtlasRowProblems(workDir, 'waving'), undefined);
+
+    rmSync(join(workDir, 'rows', 'idle', '3.png'));
+    assert.equal(await loadAtlasRow(workDir, 'idle'), undefined);
+    writeFileSync(join(workDir, 'rows', 'idle', '3.png'), 'not-a-png');
+    assert.equal(await loadAtlasRow(workDir, 'idle'), undefined);
+
+    removeAtlasWork(workDir);
+    assert.equal(hasAtlasWork(workDir), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
