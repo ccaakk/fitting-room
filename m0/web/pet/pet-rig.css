@@ -1,0 +1,85 @@
+/* ---------- 桌宠 2.5D 骨骼模式 ---------- */
+
+.pet-skin-kind {
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: var(--paper-deep);
+  color: var(--ink-soft);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.pet-rig-hint {
+  margin: 8px 0 0;
+}
+
+.pet-rig-preview {
+  grid-template-columns: minmax(150px, 210px) minmax(0, 1fr);
+}
+
+.pet-rig-stage canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.pet-rig-error {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 3px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.pet-rig-controls {
+  display: grid;
+  gap: 10px;
+  align-content: start;
+}
+
+.pet-rig-subtitle {
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  color: var(--muted);
+}
+
+.pet-rig-expressions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pet-rig-expression {
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--card);
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.pet-rig-expression:hover {
+  border-color: var(--line-strong);
+}
+
+.pet-rig-expression.is-active {
+  border-color: var(--accent);
+  color: var(--ink);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+@media (max-width: 640px) {
+  .pet-rig-preview {
+    grid-template-columns: 1fr;
+  }
+}

@@ -1,0 +1,68 @@
+{
+  "_comment": "TS（src/pet/rig/types.ts + package.ts）和 Python（deploy/rigfit/worker.py）共用的 rigfit worker 请求/响应契约夹具。response.template 在测试里从 deploy/rigfit/rigfit/template.json 读取后补上，避免重复 1k 行模板。",
+  "request": {
+    "v": 1,
+    "skin": { "id": "pet-rig-a1b2c3", "name": "测试 2.5D" },
+    "canvas": { "w": 480, "h": 640, "baseline_y": 600 },
+    "window": { "w": 240, "h": 320 },
+    "rigPlatePngBase64": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAGCAIAAABrW6giAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEElEQVQImWM4ERAARwyUcgAwGSHBoik+oQAAAABJRU5ErkJggg==",
+    "geometry": {
+      "garmentType": "dress",
+      "bodyBox": { "left": 0.22, "top": 0.04, "right": 0.78, "bottom": 0.96 },
+      "headBox": { "left": 0.36, "top": 0.04, "right": 0.64, "bottom": 0.24 },
+      "faceBox": { "left": 0.41, "top": 0.09, "right": 0.59, "bottom": 0.21 },
+      "legsBox": { "left": 0.38, "top": 0.74, "right": 0.62, "bottom": 0.96 },
+      "eyeLeft": { "x": 0.46, "y": 0.14, "r": 0.02 },
+      "eyeRight": { "x": 0.54, "y": 0.14, "r": 0.02 },
+      "neck": [0.5, 0.25],
+      "shoulderL": [0.36, 0.29],
+      "shoulderR": [0.64, 0.29],
+      "elbowL": [0.3, 0.42],
+      "elbowR": [0.7, 0.42],
+      "wristL": [0.27, 0.55],
+      "wristR": [0.73, 0.55],
+      "hipL": [0.34, 0.56],
+      "hipR": [0.66, 0.56],
+      "waist": [0.5, 0.4],
+      "hemL": [0.3, 0.72],
+      "hemR": [0.7, 0.72],
+      "_fallbacks": []
+    },
+    "expressions": [
+      {
+        "name": "smile",
+        "pngBase64": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAGCAIAAABrW6giAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEElEQVQImWM4ERAARwyUcgAwGSHBoik+oQAAAABJRU5ErkJggg=="
+      }
+    ]
+  },
+  "response": {
+    "v": 1,
+    "template_name": "front-fullbody-v1",
+    "rig": {
+      "textures": { "body": "body.png", "head": "head.png", "eye_l": "eye_l.png", "eye_r": "eye_r.png" },
+      "pivots": { "root": [240, 600], "head": [240, 180] },
+      "face": {
+        "eye_left": { "center": [0.48, 0.14], "gaze_max": [2.2, 1.2], "blink_scale": 0.1 },
+        "eye_right": { "center": [0.52, 0.14], "gaze_max": [2.2, 1.2], "blink_scale": 0.1 }
+      },
+      "expressions": {
+        "smile": {
+          "textures": { "head": "expr_smile_head.png", "eye_l": "expr_smile_eye_l.png", "eye_r": "expr_smile_eye_r.png" }
+        }
+      }
+    },
+    "files": {
+      "body.png": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAGCAIAAABrW6giAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEElEQVQImWM4ERAARwyUcgAwGSHBoik+oQAAAABJRU5ErkJggg==",
+      "head.png": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAGCAIAAABrW6giAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEElEQVQImWM4ERAARwyUcgAwGSHBoik+oQAAAABJRU5ErkJggg==",
+      "eye_l.png": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAGCAIAAABrW6giAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEElEQVQImWM4ERAARwyUcgAwGSHBoik+oQAAAABJRU5ErkJggg==",
+      "eye_r.png": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAGCAIAAABrW6giAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEElEQVQImWM4ERAARwyUcgAwGSHBoik+oQAAAABJRU5ErkJggg==",
+      "expr_smile_head.png": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAGCAIAAABrW6giAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEElEQVQImWM4ERAARwyUcgAwGSHBoik+oQAAAABJRU5ErkJggg==",
+      "expr_smile_eye_l.png": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAGCAIAAABrW6giAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEElEQVQImWM4ERAARwyUcgAwGSHBoik+oQAAAABJRU5ErkJggg==",
+      "expr_smile_eye_r.png": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAGCAIAAABrW6giAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEElEQVQImWM4ERAARwyUcgAwGSHBoik+oQAAAABJRU5ErkJggg==",
+      "idle_0.png": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAGCAIAAABrW6giAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEElEQVQImWM4ERAARwyUcgAwGSHBoik+oQAAAABJRU5ErkJggg==",
+      "mini.png": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAGCAIAAABrW6giAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAEElEQVQImWM4ERAARwyUcgAwGSHBoik+oQAAAABJRU5ErkJggg=="
+    },
+    "layout": { "head_box": [72, 25, 134, 102], "mouth_point": [120, 78] },
+    "report": { "garmentType": "dress" }
+  }
+}

@@ -25,6 +25,7 @@
       idle: '待机',
       waving: '挥手',
       jumping: '跳跃',
+      click: '点击',
       run_left: '向左跑',
       run_right: '向右跑',
       running: '忙碌',
@@ -53,6 +54,28 @@
     let petPollTimer = 0;
     let petSourcesSearchTimer = 0;
     let active = false;
+
+    let petRig;
+    const petCards = root.FittingRoomPetCards.create({
+      el,
+      openLightbox,
+      costLabel,
+      formatDateTime,
+      petActionLabel,
+      petStatusLabel,
+      players: petPlayers,
+      petIdleStepMs: PET_IDLE_STEP_MS,
+      onDelete: (skin) => void deletePetSkin(skin),
+      buildRigPreview: (skin) => (petRig ? petRig.buildRigPreview(skin, petPlayers) : undefined),
+    });
+    petRig = root.FittingRoomPetRig.create({
+      $,
+      el,
+      moneyFine,
+      state,
+      petActionLabel,
+      petExpressionLabel: petCards.petExpressionLabel,
+    });
 
     /** 停表、停动画：切走「桌宠」视图时调用，避免隐藏页签里持续跑定时器。 */
     function stopPetViewWork() {
@@ -100,11 +123,11 @@
     function syncPetGenerateButton() {
       const button = $('pet-generate');
       if (!button) return;
-      button.disabled = petState.generating || !petState.selectedShot;
-      button.textContent = petState.generating ? '提交中…' : '生成动作表';
-      const unit = Number(state.relay?.unitCostCny);
+      petRig.refresh();
+      button.disabled = petState.generating || !petState.selectedShot || petRig.generateBlocked();
+      button.textContent = petRig.generateLabel(petState.generating);
       const costEl = $('pet-unit-cost');
-      if (costEl) costEl.textContent = Number.isFinite(unit) && unit > 0 ? `约 ${moneyFine(unit)}` : '—';
+      if (costEl) costEl.textContent = petRig.costHint();
     }
 
     function renderPetTokens() {
@@ -359,6 +382,7 @@
           state.budget = data.budget;
           renderHeader();
         }
+        if (data.rigPlan) petRig.setPlan(data.rigPlan);
         const next = Array.isArray(data.skins) ? data.skins : [];
         const changed = !petState.skinsLoaded || JSON.stringify(next) !== JSON.stringify(petState.skins);
         petState.skins = next;
@@ -366,6 +390,7 @@
           petState.skinsLoaded = true;
           renderPetSkins();
         }
+        syncPetGenerateButton();
         if (!options.silent) setFormError('pet-error', '');
       } catch (error) {
         if (!options.silent) setFormError('pet-error', `读取桌宠皮肤失败：${petErrorMessage(error)}`);
@@ -381,11 +406,13 @@
       setFormError('pet-error', '');
       syncPetGenerateButton();
       const statusEl = $('pet-generate-status');
+      const extras = petRig.requestExtras();
+      const submittedMessage = petRig.submittedMessage();
       statusEl.textContent = '正在提交生成任务…';
       try {
         const body = selected.kind === 'history'
-          ? { runId: selected.runId, displayName: $('pet-display-name').value.trim() }
-          : { setId: selected.setId, slot: selected.slot, displayName: $('pet-display-name').value.trim() };
+          ? { runId: selected.runId, displayName: $('pet-display-name').value.trim(), ...extras }
+          : { setId: selected.setId, slot: selected.slot, displayName: $('pet-display-name').value.trim(), ...extras };
         const response = await apiFetch('/api/pet/skins', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -397,8 +424,9 @@
           state.budget = data.budget;
           renderHeader();
         }
+        if (data.rigPlan) petRig.setPlan(data.rigPlan);
         $('pet-display-name').value = '';
-        statusEl.textContent = '已提交：正在生成 8×5 动作表（40 帧）并在服务器本地抠图打包，完成后会出现在下面的皮肤列表。';
+        statusEl.textContent = submittedMessage;
         if (data.skin) upsertPetSkin(data.skin);
         schedulePetPoll();
       } catch (error) {
@@ -430,167 +458,6 @@
       }
     }
 
-    /** 把皮肤记录拆成可预览的动作行：待机循环 + 挥手/跳跃/向左跑/向右跑 等 actions。 */
-    function petSkinRows(skin) {
-      const rows = [];
-      const idleKeys = Array.isArray(skin.idleCycle) ? skin.idleCycle : [];
-      if (idleKeys.length) {
-        rows.push({ key: 'idle', label: petActionLabel('idle'), keys: idleKeys, stepMs: PET_IDLE_STEP_MS });
-      }
-      for (const [name, keys] of Object.entries(skin.actions || {})) {
-        if (!Array.isArray(keys) || !keys.length) continue;
-        const step = Number(skin.actionStepsMs?.[name]);
-        rows.push({ key: name, label: petActionLabel(name), keys, stepMs: Number.isFinite(step) && step > 0 ? step : 140 });
-      }
-      return rows;
-    }
-
-    /** 每张皮肤一个小播放器：左边舞台逐帧播放，右边按动作切换；帧图只加载当前行。 */
-    function buildPetPreview(skin) {
-      const rows = petSkinRows(skin);
-      const frameUrls = skin.frameUrls || {};
-      if (!rows.length || Object.keys(frameUrls).length === 0) return undefined;
-      const wrap = el('div', 'pet-preview');
-      const stage = el('div', 'pet-preview-stage');
-      const controls = el('div', 'pet-preview-rows');
-      const rowButtons = new Map();
-      const built = new Map();
-      let current;
-      let frameIndex = 0;
-      let timer = 0;
-      let alive = true;
-
-      const player = {
-        destroy() {
-          alive = false;
-          if (timer) window.clearTimeout(timer);
-          timer = 0;
-          petPlayers.delete(player);
-        },
-      };
-      petPlayers.add(player);
-
-      const showFrame = () => {
-        if (!current) return;
-        const active = current.imgs[frameIndex % current.imgs.length];
-        for (const entry of built.values()) {
-          for (const img of entry.imgs) img.hidden = img !== active;
-        }
-      };
-
-      const tick = () => {
-        timer = 0;
-        if (!alive || !current) return;
-        frameIndex = (frameIndex + 1) % current.imgs.length;
-        showFrame();
-        timer = window.setTimeout(tick, Math.max(40, current.stepMs));
-      };
-
-      const buildRow = (row) => {
-        const existing = built.get(row.key);
-        if (existing) return existing;
-        const imgs = [];
-        for (const key of row.keys) {
-          const url = frameUrls[key];
-          if (!url) continue;
-          const img = el('img', 'pet-preview-frame');
-          img.alt = `${skin.displayName || '桌宠'} ${row.label}`;
-          img.hidden = true;
-          img.src = url;
-          stage.append(img);
-          imgs.push(img);
-        }
-        const entry = { ...row, imgs };
-        built.set(row.key, entry);
-        return entry;
-      };
-
-      const selectRow = (row) => {
-        const entry = buildRow(row);
-        if (!entry.imgs.length) return;
-        current = entry;
-        frameIndex = 0;
-        showFrame();
-        if (timer) window.clearTimeout(timer);
-        timer = window.setTimeout(tick, Math.max(40, current.stepMs));
-        for (const [key, button] of rowButtons) {
-          button.classList.toggle('is-active', key === row.key);
-        }
-      };
-
-      for (const row of rows) {
-        const button = el('button', 'pet-preview-row');
-        button.type = 'button';
-        button.title = `播放「${row.label}」动作`;
-        button.append(
-          el('span', 'pet-preview-label', row.label),
-          el('span', 'pet-preview-frames', `${row.keys.length} 帧`),
-        );
-        button.addEventListener('click', () => selectRow(row));
-        rowButtons.set(row.key, button);
-        controls.append(button);
-      }
-      wrap.append(stage, controls);
-      selectRow(rows[0]);
-      return wrap;
-    }
-
-    function buildPetSkinCard(skin) {
-      const card = el('div', 'pet-skin-card');
-      const head = el('div', 'pet-skin-head');
-      const title = el('div', 'pet-skin-title');
-      title.append(
-        el('strong', null, skin.displayName || skin.id),
-        el('span', `pet-skin-status is-${skin.status}`, petStatusLabel(skin.status)),
-      );
-      head.append(title);
-
-      const actions = el('div', 'pet-skin-actions');
-      if (skin.status === 'succeeded' && skin.sourceUrl) {
-        const sheet = el('button', 'ghost small', '原始动作表');
-        sheet.type = 'button';
-        sheet.addEventListener('click', () => openLightbox(skin.sourceUrl));
-        actions.append(sheet);
-      }
-      if (skin.status === 'succeeded' && skin.bundleUrl) {
-        const download = el('a', 'ghost small', '下载 zip');
-        download.href = skin.bundleUrl;
-        download.setAttribute('download', `fitting-${skin.id}.zip`);
-        actions.append(download);
-      }
-      const remove = el('button', 'ghost small danger', '删除');
-      remove.type = 'button';
-      remove.addEventListener('click', () => void deletePetSkin(skin));
-      actions.append(remove);
-      head.append(actions);
-      card.append(head);
-
-      const metaParts = [];
-      if (skin.slotLabel) metaParts.push(`来源：${skin.slotLabel}`);
-      if (skin.status === 'succeeded') {
-        const rows = petSkinRows(skin);
-        if (rows.length) metaParts.push(`动作：${rows.map((row) => `${row.label} ${row.keys.length} 帧`).join(' / ')}`);
-        if (typeof skin.estimatedCostCny === 'number' || typeof skin.actualCostCny === 'number') {
-          metaParts.push(`费用：${costLabel(skin.estimatedCostCny, skin.actualCostCny)}`);
-        }
-        if (skin.bundleBytes) metaParts.push(`包体：${(skin.bundleBytes / 1024 / 1024).toFixed(1)}MB`);
-      }
-      metaParts.push(`更新：${formatDateTime(skin.updatedAt || skin.createdAt)}`);
-      card.append(el('p', 'pet-skin-meta', metaParts.join(' · ')));
-
-      if (skin.status === 'failed') {
-        card.append(el('p', 'error', `生成失败：${skin.error || '未知错误'}`));
-        return card;
-      }
-      if (skin.status === 'succeeded') {
-        const preview = buildPetPreview(skin);
-        if (preview) card.append(preview);
-        return card;
-      }
-      card.append(el('p', 'muted', '正在生成 8×5 动作表并本地抠图打包，通常需要 2–3 分钟左右…'));
-      return card;
-    }
-
     function renderPetSkins() {
       const container = $('pet-skins');
       if (!container) return;
@@ -598,7 +465,7 @@
       petPlayers.clear();
       container.textContent = '';
       for (const skin of petState.skins) {
-        container.append(buildPetSkinCard(skin));
+        container.append(petCards.buildPetSkinCard(skin));
       }
       const empty = $('pet-skins-empty');
       if (empty) empty.hidden = petState.skins.length > 0;
@@ -650,6 +517,8 @@
     $('pet-shots-more').addEventListener('click', () => void loadPetShots({ append: true }));
     $('pet-skins-refresh').addEventListener('click', () => void loadPetSkins());
     $('pet-generate').addEventListener('click', () => void generatePetSkin());
+    const renderKindSelect = $('pet-render-kind');
+    if (renderKindSelect) renderKindSelect.addEventListener('change', syncPetGenerateButton);
 
     return { enter: enterPetView, leave: leavePetView };
   }
