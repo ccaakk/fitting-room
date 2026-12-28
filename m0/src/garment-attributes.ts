@@ -813,7 +813,7 @@ const DRAPE_INSTRUCTIONS: Record<GarmentDrape, string> = {
 };
 
 const SOCK_LENGTH_INSTRUCTIONS: Record<GarmentSockLength, string> = {
-  'no-show': 'The sock edge stays hidden inside the shoe, below the ankle.',
+  'no-show': 'The sock is very low-cut: its top edge sits just below the ankle, low on the foot close to the toes.',
   ankle: 'The sock top must end exactly at the ankle, not higher and not lower.',
   'mid-calf': 'The sock top must end at mid-calf, halfway between the knee and the ankle.',
   knee: 'The sock top must end exactly at the knee, not lower and not higher.',

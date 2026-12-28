@@ -499,7 +499,7 @@ test('dress with shoes and socks applies the shoes separately instead of keeping
   }));
   assert.match(
     prompt,
-    /Image 2: a navy dress\. Replace the person's entire outfit with this dress, keeping the person's legs visible and natural; the shoes are applied separately from their own reference image\./,
+    /Image 2: a navy dress\. Replace the person's entire outfit with this dress, keeping the legwear on the person's legs and feet as described in the legwear line; the shoes are applied separately from their own reference image\./,
   );
   assert.doesNotMatch(prompt, /legs and footwear visible/);
   assert.match(prompt, /Image 4: black boots\. Replace the person's footwear with these shoes/);
@@ -512,7 +512,7 @@ test('dress with shoes and socks applies the shoes separately instead of keeping
   }));
   assert.match(
     socksOnly,
-    /Remove the shoes from Image 1: the person wears only these socks on bare feet, with no shoes\./,
+    /Remove the shoes from Image 1: the person wears only these socks on the feet, with no shoes\./,
   );
   assert.match(socksOnly, /NO SHOES — HIGHEST PRIORITY\./);
   assert.doesNotMatch(socksOnly, /Keep the person's shoes and the rest of the outfit unchanged/);
@@ -564,7 +564,7 @@ test('footwear rule: socks without shoes means no shoes, otherwise keep the mode
   }));
   assert.match(
     dressAndSocks,
-    /Replace the person's entire outfit with this dress, keeping the person's legs visible and natural; the person wears no shoes\./,
+    /Replace the person's entire outfit with this dress, keeping the legwear on the person's legs and feet as described in the legwear line; the person wears no shoes\./,
   );
   assert.match(dressAndSocks, /NO SHOES — HIGHEST PRIORITY/);
 

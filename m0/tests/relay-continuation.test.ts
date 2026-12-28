@@ -144,7 +144,7 @@ test('continuation prompt applies shoes separately when a dress and shoes arrive
   );
   assert.match(
     prompt,
-    /Replace the clothing currently worn in Image 1 with this dress, keeping the person's legs visible and natural; the shoes are applied separately from their own reference image\./,
+    /Replace the clothing currently worn in Image 1 with this dress, keeping the legwear on the person's legs and feet as described in the legwear line; the shoes are applied separately from their own reference image\./,
   );
   assert.doesNotMatch(prompt, /legs and footwear visible/);
   assert.match(prompt, /Image 3: black boots\. Put these shoes on over the legwear already worn in Image 1/);
@@ -162,7 +162,7 @@ test('continuation prompt removes the shoes when socks arrive without shoes', ()
       priorCategories: ['tops'],
     },
   );
-  assert.match(prompt, /Remove the shoes from Image 1: the person wears only these socks on bare feet, with no shoes\./);
+  assert.match(prompt, /Remove the shoes from Image 1: the person wears only these socks on the feet, with no shoes\./);
   assert.match(prompt, /NO SHOES — HIGHEST PRIORITY/);
   assert.match(prompt, /replaces or removes that item/);
   assert.match(prompt, /The shoes from Image 1 are removed as described in the legwear line below\./);
