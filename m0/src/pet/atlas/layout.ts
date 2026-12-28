@@ -55,13 +55,13 @@ export const PET_ATLAS_ACTIONS: readonly PetAtlasAction[] = [
     stepMs: 90,
     loop: true,
     frames: [
-      "side-on running profile facing the viewer's right: the right leg (near leg) lifts forward with a bent knee in a short compact stride, left leg close behind, left arm (far arm) swung forward and right arm back",
-      "side-on profile facing the viewer's right: the right leg lands with a bent knee in a short compact step, left leg close behind, left arm forward and right arm back",
+      "side-on running profile facing the viewer's right, first step: the right leg (near leg) lifts forward with a bent knee in a short compact stride, left leg close behind, left arm (far arm) swung forward and right arm back",
+      "side-on profile facing the viewer's right, next step with the opposite leg: the left leg (far leg) lifts forward with a bent knee in a short compact stride, right leg close behind, right arm (near arm) swung forward and left arm back",
+      "side-on profile facing the viewer's right: the right leg reaches down to land in a short compact step, left leg close behind, left arm forward and right arm back",
+      "side-on profile facing the viewer's right: the left leg reaches down to land in a short compact step, right leg close behind, right arm forward and left arm back",
       "side-on profile facing the viewer's right: the right leg supports the body in a short compact stride, left leg bent close behind, left arm forward and right arm back",
-      "side-on profile facing the viewer's right: the right leg pushes off in a short compact stride while the left leg starts forward close to the ground, left arm forward and right arm back",
-      "still in side-on profile facing the viewer's right, second stride: the left leg (far leg) lifts forward with a bent knee in a short compact stride, right leg close behind, right arm (near arm) swung forward and left arm back",
-      "side-on profile facing the viewer's right: the left leg lands with a bent knee in a short compact step, right leg close behind, right arm forward and left arm back",
       "side-on profile facing the viewer's right: the left leg supports the body in a short compact stride, right leg bent close behind, right arm forward and left arm back",
+      "side-on profile facing the viewer's right: the right leg pushes off in a short compact stride while the left leg starts forward close to the ground, left arm forward and right arm back",
       "side-on profile facing the viewer's right: the left leg pushes off in a short compact stride while the right leg starts forward close to the ground, right arm forward and left arm back, ready to loop",
     ],
   },
@@ -72,13 +72,13 @@ export const PET_ATLAS_ACTIONS: readonly PetAtlasAction[] = [
     loop: true,
     mirrorOf: 'running-right',
     frames: [
-      "side-on running profile facing the viewer's left: the left leg (near leg) lifts forward with a bent knee in a short compact stride, right leg close behind, right arm (far arm) swung forward and left arm back",
-      "side-on profile facing the viewer's left: the left leg lands with a bent knee in a short compact step, right leg close behind, right arm forward and left arm back",
+      "side-on running profile facing the viewer's left, first step: the left leg (near leg) lifts forward with a bent knee in a short compact stride, right leg close behind, right arm (far arm) swung forward and left arm back",
+      "side-on profile facing the viewer's left, next step with the opposite leg: the right leg (far leg) lifts forward with a bent knee in a short compact stride, left leg close behind, left arm (near arm) swung forward and right arm back",
+      "side-on profile facing the viewer's left: the left leg reaches down to land in a short compact step, right leg close behind, right arm forward and left arm back",
+      "side-on profile facing the viewer's left: the right leg reaches down to land in a short compact step, left leg close behind, left arm forward and right arm back",
       "side-on profile facing the viewer's left: the left leg supports the body in a short compact stride, right leg bent close behind, right arm forward and left arm back",
-      "side-on profile facing the viewer's left: the left leg pushes off in a short compact stride while the right leg starts forward close to the ground, right arm forward and left arm back",
-      "still in side-on profile facing the viewer's left, second stride: the right leg (far leg) lifts forward with a bent knee in a short compact stride, left leg close behind, left arm (near arm) swung forward and right arm back",
-      "side-on profile facing the viewer's left: the right leg lands with a bent knee in a short compact step, left leg close behind, left arm forward and right arm back",
       "side-on profile facing the viewer's left: the right leg supports the body in a short compact stride, left leg bent close behind, left arm forward and right arm back",
+      "side-on profile facing the viewer's left: the left leg pushes off in a short compact stride while the right leg starts forward close to the ground, right arm forward and left arm back",
       "side-on profile facing the viewer's left: the right leg pushes off in a short compact stride while the left leg starts forward close to the ground, left arm forward and right arm back, ready to loop",
     ],
   },
@@ -199,9 +199,9 @@ export function atlasActionSemantics(name: string): string {
     case 'jumping':
       return 'show vertical motion through body position only, with no shadow, dust or ground effects';
     case 'running-right':
-      return "the character is shown in a side-on running profile with the whole body, chest, face and gaze turned toward the viewer's right and never facing the camera, with two alternating short, compact bent-knee strides kept small inside the cell: in cells 1–4 the character's right leg (the near leg) leads with the left arm (the far arm) forward, and in cells 5–8 the character's left leg (the far leg) leads with the right arm (the near arm) forward. Camera distance, viewing angle, figure size and foot line stay identical across all eight cells, with no long extended lunges";
+      return "the character is shown in a side-on running profile with the whole body, chest, face and gaze turned toward the viewer's right and never facing the camera, with short, compact bent-knee strides kept small inside the cell and the leading leg switching on every cell: in odd-numbered cells (1, 3, 5, 7) the character's right leg (the near leg) leads with the left arm (the far arm) forward, and in even-numbered cells (2, 4, 6, 8) the character's left leg (the far leg) leads with the right arm (the near arm) forward. The leading leg and forward arm must swap between every pair of consecutive cells. Camera distance, viewing angle, figure size and foot line stay identical across all eight cells, with no long extended lunges";
     case 'running-left':
-      return "the character is shown in a side-on running profile with the whole body, chest, face and gaze turned toward the viewer's left and never facing the camera, with two alternating short, compact bent-knee strides kept small inside the cell: in cells 1–4 the character's left leg (the near leg) leads with the right arm (the far arm) forward, and in cells 5–8 the character's right leg (the far leg) leads with the left arm (the near arm) forward. Camera distance, viewing angle, figure size and foot line stay identical across all eight cells, with no long extended lunges";
+      return "the character is shown in a side-on running profile with the whole body, chest, face and gaze turned toward the viewer's left and never facing the camera, with short, compact bent-knee strides kept small inside the cell and the leading leg switching on every cell: in odd-numbered cells (1, 3, 5, 7) the character's left leg (the near leg) leads with the right arm (the far arm) forward, and in even-numbered cells (2, 4, 6, 8) the character's right leg (the far leg) leads with the left arm (the near arm) forward. The leading leg and forward arm must swap between every pair of consecutive cells. Camera distance, viewing angle, figure size and foot line stay identical across all eight cells, with no long extended lunges";
     case 'running':
       return 'this is not literal running, show active task work, processing, thinking, scanning or busy focused effort, with quick small steps in place and busy hands at chest height; legs mostly straight and close together, with no large running stride or arm swing, are expected and acceptable';
     case 'review':

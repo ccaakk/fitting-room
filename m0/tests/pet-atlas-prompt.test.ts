@@ -96,10 +96,13 @@ test('跑步行单张八格要求侧身朝向、统一镜头比例、紧凑步�
   assert.match(right, /do not zoom in, zoom out, reframe or change angle/i);
   assert.match(right, /short, compact bent-knee strides with the feet close under the body/i);
   assert.match(right, /no long extended lunges/i);
-  assert.match(right, /Cells 1–4 are led by the character's right leg \(the near leg\), with the left arm \(the far arm\) forward/i);
-  assert.match(right, /Cells 5–8 are led by the character's left leg \(the far leg\), with the right arm \(the near arm\) forward/i);
-  assert.match(right, /leading leg and the forward arm must both swap/i);
-  assert.match(right, /Cell 5 must show the opposite leading leg and opposite forward arm from cell 1/i);
+  assert.match(right, /odd-numbered cells \(1, 3, 5, 7\) are led by the character's right leg \(the near leg\), with the left arm \(the far arm\) forward/i);
+  assert.match(right, /even-numbered cells \(2, 4, 6, 8\) are led by the character's left leg \(the far leg\), with the right arm \(the near arm\) forward/i);
+  assert.match(right, /leading leg and the forward arm must swap on every step from cell to cell/i);
+  assert.match(right, /never show the same leading leg in two consecutive cells/i);
+  assert.match(right, /cell 2 opposite cell 1, cell 3 opposite cell 2/i);
+  assert.match(right, /no green rim light, glow, reflection, spill or bright green fringe/i);
+  assert.match(right, /shoe soles, heels, hair, hands and clothing edges clean and free of green pixels/i);
   assert.doesNotMatch(right, /same direction/i);
   assert.equal(atlasAction('running-left').mirrorOf, 'running-right');
 
@@ -108,25 +111,25 @@ test('跑步行单张八格要求侧身朝向、统一镜头比例、紧凑步�
     assert.match(frame, /side-on.*profile facing the viewer's right/i);
     assert.match(frame, /short compact/i);
   }
-  for (const frame of frames.slice(0, 4)) {
-    assert.match(frame, /left arm.*forward.*right arm.*back/i);
+  for (let index = 0; index < frames.length; index += 2) {
+    assert.match(frames[index]!, /left arm.*forward.*right arm.*back/i);
   }
-  for (const frame of frames.slice(4)) {
-    assert.match(frame, /right arm.*forward.*left arm.*back/i);
+  for (let index = 1; index < frames.length; index += 2) {
+    assert.match(frames[index]!, /right arm.*forward.*left arm.*back/i);
   }
   assert.match(frames[0]!, /right leg \(near leg\) lifts forward.*short compact stride/i);
-  assert.match(frames[4]!, /left leg \(far leg\) lifts forward.*short compact stride/i);
+  assert.match(frames[1]!, /left leg \(far leg\) lifts forward.*short compact stride/i);
   assert.match(frames[7]!, /ready to loop/i);
 
   const leftFrames = atlasAction('running-left').frames;
   for (const frame of leftFrames) {
     assert.match(frame, /side-on.*profile facing the viewer's left/i);
   }
-  for (const frame of leftFrames.slice(0, 4)) {
-    assert.match(frame, /right arm.*forward.*left arm.*back/i);
+  for (let index = 0; index < leftFrames.length; index += 2) {
+    assert.match(leftFrames[index]!, /right arm.*forward.*left arm.*back/i);
   }
-  for (const frame of leftFrames.slice(4)) {
-    assert.match(frame, /left arm.*forward.*right arm.*back/i);
+  for (let index = 1; index < leftFrames.length; index += 2) {
+    assert.match(leftFrames[index]!, /left arm.*forward.*right arm.*back/i);
   }
 
   const busy = buildAtlasRowPrompt('running');
