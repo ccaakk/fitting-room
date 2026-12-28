@@ -6652,7 +6652,7 @@ function listPetSources(deps: ServerDeps): PetSourceEntry[] {
         ...(record.personName ? { personName: record.personName } : {}),
         createdAt: record.startedAt,
       },
-      searchText: [title, record.personName, record.personId, record.caseId]
+      searchText: [title, '历史结果', record.personName, record.personId, record.caseId]
         .filter(Boolean)
         .join(' ')
         .toLowerCase(),
@@ -6683,7 +6683,7 @@ function listPetSources(deps: ServerDeps): PetSourceEntry[] {
           ...(person ? { personName: person } : {}),
           createdAt: set.createdAt,
         },
-        searchText: [title, person, set.personId, shotLabel, shot.slot]
+        searchText: [title, '一套多拍', person, set.personId, shotLabel, shot.slot]
           .filter(Boolean)
           .join(' ')
           .toLowerCase(),

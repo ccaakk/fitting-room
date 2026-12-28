@@ -806,6 +806,18 @@ test('pet sources: searches model names and shot titles across both source kinds
     assert.equal(byPerson.status, 200, JSON.stringify(byPerson.json));
     assert.equal(byPerson.json.total, 1);
     assert.equal(byPerson.json.sources[0].runId, 'run-search-alice-person');
+    const trimmed = await call(ctx.port, 'GET', `/api/pet/sources?q=${encodeURIComponent('  alice  ')}`, { cookie: aliceCookie });
+    assert.equal(trimmed.status, 200);
+    assert.equal(trimmed.json.total, 1);
+
+    const byHistoryBadge = await call(ctx.port, 'GET', `/api/pet/sources?q=${encodeURIComponent('历史结果')}`, { cookie: aliceCookie });
+    assert.equal(byHistoryBadge.status, 200, JSON.stringify(byHistoryBadge.json));
+    assert.equal(byHistoryBadge.json.total, 3);
+    assert.ok(byHistoryBadge.json.sources.every((item: any) => item.kind === 'history'));
+    const byLooksetBadge = await call(ctx.port, 'GET', `/api/pet/sources?q=${encodeURIComponent('一套多拍')}`, { cookie: aliceCookie });
+    assert.equal(byLooksetBadge.status, 200, JSON.stringify(byLooksetBadge.json));
+    assert.equal(byLooksetBadge.json.total, 2);
+    assert.ok(byLooksetBadge.json.sources.every((item: any) => item.kind === 'lookset-shot'));
 
     const byTitle = await call(
       ctx.port,

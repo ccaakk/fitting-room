@@ -12869,6 +12869,7 @@
     const append = Boolean(options.append);
     const input = $('pet-sources-search');
     const query = append ? petState.sourcesQuery : (input ? input.value.trim() : '');
+    const queryChanged = !append && query !== petState.sourcesQuery;
     if (!append) petState.sourcesQuery = query;
     const offset = append ? petState.sourcesOffset : 0;
     const seq = ++petState.sourcesSeq;
@@ -12895,7 +12896,7 @@
       petState.sourcesTotal = Number.isFinite(data.total) ? Number(data.total) : shots.length;
       petState.sourcesHasMore = Boolean(data.hasMore);
       petState.sourcesLoading = false;
-      if (petState.selectedShot && !shots.some((item) => item.key === petState.selectedShot.key)) {
+      if (queryChanged && petState.selectedShot && !shots.some((item) => item.key === petState.selectedShot.key)) {
         petState.selectedShot = undefined;
       }
       setFormError('pet-error', '');
