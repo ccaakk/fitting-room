@@ -8,17 +8,22 @@ import { ATLAS_GENERATED_ACTIONS } from './layout.ts';
 
 /** 单个动作行质检不过时最多重试的次数（只重生成该行）。视觉 QA 修补也受该额度约束。 */
 export const PET_ATLAS_MAX_ROW_RETRIES = 1;
+/** 标准底图生成失败时最多自动重试的次数。 */
+export const PET_ATLAS_MAX_BASE_RETRIES = 1;
 /** 生成完成后视觉模型 contact sheet 复核次数（不含修补后的二次复核）。 */
 export const PET_ATLAS_VISION_CALLS = 1;
 
 export interface PetAtlasPlan {
-  /** 标准底图调用数（固定 1 次）。 */
+  /** 本次实际需要生成的标准底图调用数（新建为 1，续跑已有底图为 0）。 */
   baseCalls: number;
-  /** 需要单独生图的动作行数（running-left 由 running-right 镜像派生）。 */
+  maxBaseRetries: number;
+  /** 含底图重试的最坏底图调用数。 */
+  maxBaseCalls: number;
+  /** 本次需要单独生图的动作行数（running-left 由 running-right 镜像派生）。 */
   rowCalls: number;
-  /** 典型生图次数：底图 + 8 行。 */
+  /** 典型生图次数：底图 + 动作行。 */
   imageCalls: number;
-  /** 最坏生图次数：每行最多重试 maxRowRetries 次。 */
+  /** 最坏生图次数：底图与各行分别计入重试。 */
   maxImageCalls: number;
   maxRowRetries: number;
   /** 视觉模型复核次数（不算生图）。 */
@@ -32,17 +37,26 @@ export interface PetAtlasPlanInfo extends PetAtlasPlan {
   visionQa: boolean;
 }
 
-export function buildPetAtlasPlan(relay: RelayConfig): PetAtlasPlan {
-  const baseCalls = 1;
-  const rowCalls = ATLAS_GENERATED_ACTIONS.length;
+export interface PetAtlasPlanOverrides {
+  baseCalls?: number;
+  rowCalls?: number;
+}
+
+export function buildPetAtlasPlan(relay: RelayConfig, overrides: PetAtlasPlanOverrides = {}): PetAtlasPlan {
+  const baseCalls = overrides.baseCalls ?? 1;
+  const rowCalls = overrides.rowCalls ?? ATLAS_GENERATED_ACTIONS.length;
+  const maxBaseRetries = PET_ATLAS_MAX_BASE_RETRIES;
+  const maxBaseCalls = baseCalls * (1 + maxBaseRetries);
   const imageCalls = baseCalls + rowCalls;
-  const maxImageCalls = imageCalls + rowCalls * PET_ATLAS_MAX_ROW_RETRIES;
+  const maxImageCalls = maxBaseCalls + rowCalls * (1 + PET_ATLAS_MAX_ROW_RETRIES);
   const visionCalls = PET_ATLAS_VISION_CALLS;
   const estimatedCostCny = Math.round(
     (imageCalls * relayEstimateCostCny(relay) + visionCalls * visionEstimateCostCny(relay)) * 10000,
   ) / 10000;
   return {
     baseCalls,
+    maxBaseRetries,
+    maxBaseCalls,
     rowCalls,
     imageCalls,
     maxImageCalls,

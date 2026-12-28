@@ -25,6 +25,8 @@ export function petSkinPayload(record: PetSkinRecord): Record<string, unknown> {
   };
   if (record.finishedAt) base.finishedAt = record.finishedAt;
   if (record.error) base.error = record.error;
+  if (record.failedActions !== undefined) base.failedActions = record.failedActions;
+  if (record.retryable) base.retryable = true;
   if (record.runId) base.runId = record.runId;
   if (record.estimatedCostCny !== undefined) base.estimatedCostCny = record.estimatedCostCny;
   if (record.actualCostCny !== undefined) base.actualCostCny = record.actualCostCny;

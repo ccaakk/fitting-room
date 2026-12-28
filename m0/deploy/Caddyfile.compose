@@ -31,5 +31,13 @@
 	}
 	log
 	encode zstd gzip
-	reverse_proxy app:8787
+	# 桌宠动作图集是同步接口（9 次生图 + 逐行质检，通常 5–10 分钟），
+	# 显式放宽反代等待响应头/读写超时，避免长请求被中断。
+	reverse_proxy app:8787 {
+		transport http {
+			read_timeout 15m
+			write_timeout 15m
+			response_header_timeout 15m
+		}
+	}
 }

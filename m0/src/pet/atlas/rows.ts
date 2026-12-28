@@ -8,7 +8,7 @@ import { actualRelayCost, sanitizeRelayRequest } from '../../providers/relay-med
 import type { ProviderRunResult } from '../../types.ts';
 import { cutoutAtlasCell, sliceAtlasRowStrip } from './chroma.ts';
 import { buildAtlasBaseRequest, buildAtlasRowRequest } from './prompt.ts';
-import { PET_ATLAS_MAX_ROW_RETRIES } from './plan.ts';
+import { PET_ATLAS_MAX_BASE_RETRIES, PET_ATLAS_MAX_ROW_RETRIES } from './plan.ts';
 
 export type PetAtlasExecutor = (config: AppConfig, body: Record<string, unknown>) => Promise<ProviderRunResult>;
 export type PetMatteFn = (png: Buffer) => Promise<Buffer>;
@@ -97,22 +97,31 @@ export interface AtlasBaseImage {
   mime: string;
 }
 
-/** 生成并落盘标准底图（1 次生图）；失败时抛错。 */
+/** 生成并落盘标准底图；单次失败自动重试 PET_ATLAS_MAX_BASE_RETRIES 次，仍失败才抛错。 */
 export async function generateAtlasBase(input: AtlasBaseInput): Promise<AtlasBaseImage> {
   const dir = join(input.runDir, 'base');
   mkdirSync(dir, { recursive: true });
   const body = buildAtlasBaseRequest(input.shot, input.config.relay, input.identity);
   writeJson(join(dir, 'request.json'), sanitizeRelayRequest(body));
-  const result = await executeSafely(input.execute, input.config, body);
-  input.costs.add(result.usage);
-  writeResponseJson(join(dir, 'response.json'), result);
-  if (result.status !== 'succeeded' || !result.resultUrl) {
-    const reason = result.status !== 'succeeded' ? (result.error ?? '生图失败') : '中转返回成功但没有结果图片地址';
-    throw new Error(`标准底图生成失败：${reason}`);
+  const maxAttempts = 1 + PET_ATLAS_MAX_BASE_RETRIES;
+  let lastReason = '生图失败';
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const result = await executeSafely(input.execute, input.config, body);
+    input.costs.add(result.usage);
+    writeResponseJson(join(dir, 'response.json'), result);
+    if (result.status !== 'succeeded' || !result.resultUrl) {
+      lastReason = result.status !== 'succeeded' ? (result.error ?? '生图失败') : '中转返回成功但没有结果图片地址';
+      continue;
+    }
+    try {
+      const bytes = await downloadGenerated(result.resultUrl);
+      writeFileSync(join(dir, 'result.png'), bytes);
+      return { bytes, mime: 'image/png' };
+    } catch (error) {
+      lastReason = describeError(error);
+    }
   }
-  const bytes = await downloadGenerated(result.resultUrl);
-  writeFileSync(join(dir, 'result.png'), bytes);
-  return { bytes, mime: 'image/png' };
+  throw new Error(`标准底图生成失败：${lastReason}（已尝试 ${maxAttempts} 次）`);
 }
 
 export interface AtlasRowTask {
@@ -131,6 +140,19 @@ export interface AtlasRowResult {
   action: string;
   frames: Buffer[];
   attempts: number;
+}
+
+/** 动作行重试耗尽后的错误，附带最后一次质检/生成问题清单。 */
+export class AtlasRowError extends Error {
+  readonly action: string;
+  readonly problems: string[];
+
+  constructor(message: string, action: string, problems: string[]) {
+    super(message);
+    this.name = 'AtlasRowError';
+    this.action = action;
+    this.problems = [...problems];
+  }
 }
 
 function rowPromptOptions(
@@ -204,5 +226,5 @@ export async function generateAtlasActionRow(task: AtlasRowTask): Promise<AtlasR
       lastProblems = [`strip processing failed: ${describeError(error)}`];
     }
   }
-  throw new Error(`动作 ${action} 质检不通过：${lastProblems.join('；')}（已尝试 ${maxAttempts} 次）`);
+  throw new AtlasRowError(`动作 ${action} 质检不通过：${lastProblems.join('；')}（已尝试 ${maxAttempts} 次）`, action, lastProblems);
 }

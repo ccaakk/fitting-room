@@ -67,6 +67,11 @@ test('动作行提示词要求 4×2 共 8 格、身份/服装/比例锁定底图
   assert.match(prompt, /no shadows?, no glow, no motion lines, no afterimages/i);
   assert.match(prompt, /no body part may touch or cross a cell border/i);
   assert.match(prompt, /no extra limbs/i);
+  assert.match(prompt, /grid fills the whole 3:2 landscape image edge to edge/i);
+  assert.doesNotMatch(prompt, /photographs arranged[^.]*filling the whole 3:2 landscape image edge to edge/i);
+  assert.match(prompt, /generous, completely empty chroma-green safety margin on all four sides/i);
+  assert.match(prompt, /central 80% of the cell/i);
+  assert.match(prompt, /never touch, cross or approach any cell border/i);
 });
 
 test('动作行提示词按动作收敛语义：挥手只用手臂，跳跃只用身体位置，跑步有方向', () => {
@@ -78,7 +83,7 @@ test('动作行提示词按动作收敛语义：挥手只用手臂，跳跃只�
   assert.match(buildAtlasRowPrompt('failed'), /disappointed, sad and tired/i);
 });
 
-test('动作行重试提示词带上上一轮失败原因', () => {
+test('动作行重试提示词带上上一轮失败原因并要求加大格内安全边距', () => {
   const prompt = buildAtlasRowPrompt('running-right', {
     retry: 1,
     problems: ['cell 3 shows a duplicated arm', 'cell 6 crosses the cell border'],
@@ -86,6 +91,8 @@ test('动作行重试提示词带上上一轮失败原因', () => {
   assert.match(prompt, /previous attempt was rejected/i);
   assert.match(prompt, /cell 3 shows a duplicated arm/);
   assert.match(prompt, /cell 6 crosses the cell border/);
+  assert.match(prompt, /wider empty green margin around every figure/i);
+  assert.match(prompt, /touched or came close to a cell border/i);
 });
 
 test('请求尺寸：底图 2K 2:3，动作行 2K 3:2 且只带底图一张参考', () => {

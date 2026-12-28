@@ -472,7 +472,7 @@
             <h2 id="pet-generate-title"><span class="step-no">02</span>生成桌宠动作图集</h2>
             <button type="button" id="pet-shots-reload" class="ghost small">刷新图片</button>
           </div>
-          <p class="hint">选一张历史结果或一套多拍造型图：生成 8×9 动作图集（72 帧 + spritesheet.webp + atlas.json）并自动抠图质检打包，预估花费 <span id="pet-unit-cost">—</span>（底图 1 次 + 动作行 8 次生图，含 1 次视觉复核；单行失败最多重试 1 次）。</p>
+          <p class="hint">选一张历史结果或一套多拍造型图：同步生成 8×9 动作图集（72 帧 + spritesheet.webp + atlas.json，约 5–10 分钟）并自动抠图质检打包，预估花费 <span id="pet-unit-cost">—</span>（底图 1 次 + 动作行 8 次生图，含 1 次视觉复核；底图/单行失败自动重试 1 次，失败后可在卡片上只重跑缺失动作行）。</p>
           <div class="pet-sources-toolbar">
             <input type="search" id="pet-sources-search" maxlength="100" placeholder="搜索模特名或标题" autocomplete="off" aria-label="搜索历史结果和一套多拍图片" />
             <span class="muted" id="pet-sources-summary" role="status" aria-live="polite"></span>

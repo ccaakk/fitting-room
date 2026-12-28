@@ -2,30 +2,24 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AppConfig } from '../config.ts';
 import type { Db } from '../db.ts';
-import { describeError } from '../http.ts';
 import { RUNS_DIR } from '../ledger.ts';
-import { LookSetJobConflictError, type LookSetJobRegistry } from '../lookset-jobs.ts';
 import { type LookSetStore, type OotdSet } from '../looksets.ts';
 import type { OotdIdentityReference } from '../ootd.ts';
 import type { ListRunsOptions, RunRecorder } from '../run-store.ts';
 import type { StoredRunRecord } from '../types.ts';
 import { petAtlasPlanInfo } from './atlas/plan.ts';
-import {
-  assertPetAtlasReady,
-  runPetAtlas,
-  type PetAtlasInput,
-  type PetAtlasOutcome,
-} from './atlas/run.ts';
+import { assertPetAtlasReady, type PetAtlasInput, type PetAtlasOutcome } from './atlas/run.ts';
+import { hasAtlasWork } from './atlas/work.ts';
+import { petSkinWorkDir, runAtlasForSkin } from './generate.ts';
 import { PetHttpError } from './http-error.ts';
 import { isPetSkinId, newPetSkinId } from './ids.ts';
 import { petSkinPayload } from './presenter.ts';
 import {
-  completePetSkin,
   createPetSkin,
   deletePetSkin,
-  failPetSkin,
   getPetSkin,
   listPetSkins,
+  markPetSkinRunning,
   normalizePetSkinDisplayName,
   petSkinBundlePath,
   petSkinMediaPath,
@@ -57,9 +51,6 @@ export interface PetServicePort {
   safeRunFile: (filePath: string, runsRoot?: string) => string | undefined;
   getRunRecord: (runId: string) => StoredRunRecord | undefined;
   lookSets: () => LookSetStore;
-  looksetJobs: () => LookSetJobRegistry;
-  /** 桌宠生成任务在共享任务表里的 owner 命名空间，避免和搭配集任务冲突。 */
-  jobOwner: string;
   budget: () => { reservedCny: number };
   assertQuota: (count: number) => void;
   shotTitle: (set: OotdSet, shot: OotdSet['shots'][number]) => string;
@@ -120,7 +111,7 @@ export async function routePetTokens(ctx: PetHttpContext, port: PetTokenPort): P
   ctx.sendJson(405, { error: '不支持的请求方法' });
 }
 
-/** 从一张历史结果或已完成的多拍造型图启动桌宠图集任务（典型 9 次生图 + 1 次视觉复核）。 */
+/** 从一张历史结果或已完成的多拍造型图同步生成桌宠图集（典型 9 次生图 + 1 次视觉复核）。 */
 async function createPetSkinFromSource(
   ctx: PetHttpContext,
   port: PetServicePort,
@@ -134,13 +125,13 @@ async function createPetSkinFromSource(
     throw new PetHttpError('不支持的渲染类型', 400);
   }
   const source = await resolvePetSkinSource(port, body);
-  const { sourceKind, sourceRunId, sourceLabel, setIdForRecord, slot, shotBytes, shotMime, identity } = source;
+  const { sourceKind, sourceRunId, sourceLabel, setIdForRecord, slot } = source;
   const needsMatte = !port.generatePetAtlas;
   assertPetAtlasReady(port.config, { matte: needsMatte });
   port.assertQuota(1);
   const id = newPetSkinId();
   const displayName = normalizePetSkinDisplayName(body.displayName, `${sourceLabel} 桌宠`);
-  const record = createPetSkin(petsDir, {
+  createPetSkin(petsDir, {
     id,
     displayName,
     sourceRunId,
@@ -148,56 +139,52 @@ async function createPetSkinFromSource(
     sourceLabel,
     ...(setIdForRecord ? { setId: setIdForRecord, slot, slotLabel: sourceLabel } : {}),
   });
-
-  const runner = async (): Promise<{ runId: string }> => {
-    try {
-      const generate = port.generatePetAtlas ?? runPetAtlas;
-      const outcome = await generate({
-        sourceRunId,
-        ...(setIdForRecord ? { setId: setIdForRecord } : {}),
-        slot,
-        slotLabel: sourceLabel,
-        shot: { bytes: shotBytes, mime: shotMime },
-        ...(identity ? { identity } : {}),
-        config: port.config,
-        skinId: id,
-        displayName,
-        ...(port.runsDir ? { runsDir: port.runsDir } : {}),
-        ...(port.recorder ? { recorder: port.recorder } : {}),
-      });
-      if (outcome.record.status !== 'succeeded' || !outcome.skin) {
-        const message = outcome.record.error || '桌宠图集生成失败';
-        failPetSkin(petsDir, id, message);
-        throw new Error(message);
-      }
-      completePetSkin(petsDir, id, {
-        manifest: outcome.skin.manifest,
-        files: outcome.skin.files,
-        ...(outcome.atlasPng ? { sourceSheetPng: outcome.atlasPng } : {}),
-        runId: outcome.record.runId,
-        estimatedCostCny: outcome.record.estimatedCostCny,
-        actualCostCny: outcome.record.actualCostCny,
-      });
-      return { runId: outcome.record.runId };
-    } catch (error) {
-      failPetSkin(petsDir, id, describeError(error));
-      throw error;
-    }
-  };
-
-  try {
-    port.looksetJobs().start(port.jobOwner, id, 'sprite', [slot], runner, { concurrency: 1 });
-  } catch (error) {
-    if (error instanceof LookSetJobConflictError) {
-      failPetSkin(petsDir, id, '任务启动冲突，请重试');
-      throw new PetHttpError(error.message, 409);
-    }
-    throw error;
-  }
+  const finalRecord = await runAtlasForSkin({ port, petsDir, id, displayName, source });
   ctx.sendJson(200, {
-    skin: petSkinPayload(getPetSkin(petsDir, id) ?? record),
+    skin: petSkinPayload(finalRecord),
     budget: port.budget(),
     atlasPlan: petAtlasPlanInfo(port.config.relay),
+    ...(finalRecord.status === 'failed' && finalRecord.error ? { error: finalRecord.error } : {}),
+  });
+}
+
+/** 重试失败皮肤的缺失动作行：复用 work 里的底图与已完成行，只补跑缺失部分。 */
+async function retryPetSkinFromSavedWork(
+  ctx: PetHttpContext,
+  port: PetServicePort,
+  petsDir: string,
+  id: string,
+): Promise<void> {
+  const record = getPetSkin(petsDir, id);
+  if (!record) throw new PetHttpError('桌宠皮肤不存在', 404);
+  if (record.status === 'running') {
+    throw new PetHttpError('这个桌宠皮肤正在生成，等它完成后再重试', 409);
+  }
+  if (record.status === 'succeeded') {
+    throw new PetHttpError('这个桌宠皮肤已经生成成功', 409);
+  }
+  if (record.retryable !== true || !hasAtlasWork(petSkinWorkDir(petsDir, id))) {
+    throw new PetHttpError('没有可重试的生成进度，请重新生成', 409);
+  }
+  const sourceBody: Record<string, unknown> = (record.sourceKind ?? 'lookset-shot') === 'history'
+    ? { runId: record.sourceRunId }
+    : { setId: record.setId, slot: record.slot };
+  const source = await resolvePetSkinSource(port, sourceBody);
+  assertPetAtlasReady(port.config, { matte: !port.generatePetAtlas });
+  port.assertQuota(1);
+  if (!markPetSkinRunning(petsDir, id)) throw new PetHttpError('桌宠皮肤不存在', 404);
+  const finalRecord = await runAtlasForSkin({
+    port,
+    petsDir,
+    id,
+    displayName: record.displayName,
+    source,
+  });
+  ctx.sendJson(200, {
+    skin: petSkinPayload(finalRecord),
+    budget: port.budget(),
+    atlasPlan: petAtlasPlanInfo(port.config.relay),
+    ...(finalRecord.status === 'failed' && finalRecord.error ? { error: finalRecord.error } : {}),
   });
 }
 
@@ -244,6 +231,26 @@ export async function routePetSkins(
     return;
   }
 
+  const retryMatch = /^\/api\/pet\/skins\/([^/]+)\/retry$/.exec(path);
+  if (retryMatch) {
+    if (method !== 'POST') {
+      ctx.sendJson(405, { error: '不支持的请求方法' });
+      return;
+    }
+    if (!options.allowMutations) {
+      ctx.sendJson(403, { error: '桌宠令牌只能查看和下载皮肤，不能重试生成' });
+      return;
+    }
+    let id: string;
+    try {
+      id = decodeURIComponent(retryMatch[1]!);
+    } catch {
+      throw new PetHttpError('桌宠皮肤不存在', 404);
+    }
+    await retryPetSkinFromSavedWork(ctx, port, petsDir, id);
+    return;
+  }
+
   const itemMatch = /^\/api\/pet\/skins\/([^/]+)$/.exec(path);
   if (!itemMatch) {
     ctx.sendJson(404, { error: '没有这个接口' });
@@ -263,7 +270,9 @@ export async function routePetSkins(
   }
   if (method === 'DELETE' && options.allowMutations) {
     if (!isPetSkinId(id)) throw new PetHttpError('桌宠皮肤不存在', 404);
-    if (port.looksetJobs().isActive(port.jobOwner, id)) {
+    const record = getPetSkin(petsDir, id);
+    if (!record) throw new PetHttpError('桌宠皮肤不存在', 404);
+    if (record.status === 'running') {
       throw new PetHttpError('这个桌宠皮肤正在生成，等它完成后再删', 409);
     }
     if (!deletePetSkin(petsDir, id)) throw new PetHttpError('桌宠皮肤不存在', 404);

@@ -11,6 +11,7 @@ import {
   failPetSkin,
   getPetSkin,
   listPetSkins,
+  markPetSkinRunning,
   normalizePetSkinDisplayName,
   petSkinBundlePath,
   petSkinMediaPath,
@@ -293,6 +294,68 @@ test('pet skin store: atlas render packs atlas.json/spritesheet.webp and exposes
       () => completePetSkin(petsDir, missingId, { manifest, files: missingFiles }),
       /缺少皮肤文件：spritesheet\.webp/,
     );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pet skin store: failed retry metadata persists, clears on retry/complete, and stale work is retryable', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fitting-pet-skins-retry-'));
+  const petsDir = join(dir, 'pets');
+  try {
+    const staleId = 'pet-stalework-a1b2c3';
+    mkdirSync(join(petsDir, staleId, 'work'), { recursive: true });
+    writeFileSync(
+      join(petsDir, staleId, 'skin.json'),
+      JSON.stringify({
+        id: staleId,
+        displayName: '残留进度',
+        status: 'running',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        sourceRunId: 'run-old',
+        frameKeys: [],
+        idleCycle: [],
+        actions: {},
+        actionStepsMs: {},
+      }),
+    );
+    const stale = listPetSkins(petsDir).find((item) => item.id === staleId);
+    assert.equal(stale?.status, 'failed');
+    assert.equal(stale?.retryable, true, '保留 work 目录的残留任务可重试');
+    assert.match(stale?.error ?? '', /中断/);
+
+    const id = 'pet-retry-a1b2c3';
+    createPetSkin(petsDir, { id, displayName: '重试皮肤', sourceRunId: 'run-source' });
+    const failed = failPetSkin(petsDir, id, 'waving 失败', { failedActions: ['waving'], retryable: true });
+    assert.equal(failed?.status, 'failed');
+    assert.deepEqual(failed?.failedActions, ['waving']);
+    assert.equal(failed?.retryable, true);
+    const persisted = JSON.parse(readFileSync(join(petsDir, id, 'skin.json'), 'utf8'));
+    assert.deepEqual(persisted.failedActions, ['waving']);
+    assert.equal(persisted.retryable, true);
+
+    const running = markPetSkinRunning(petsDir, id);
+    assert.equal(running?.status, 'running');
+    assert.equal(running?.error, undefined);
+    assert.equal(running?.failedActions, undefined);
+    assert.equal(running?.retryable, undefined);
+    assert.equal(running?.finishedAt, undefined);
+
+    failPetSkin(petsDir, id, 'waving 再次失败', { failedActions: ['waving'], retryable: true });
+    const files = new Map<string, Buffer>([
+      ['idle_0.png', Buffer.from('idle')],
+      ['waving_0.png', Buffer.from('waving')],
+      ['mini.png', Buffer.from('mini')],
+    ]);
+    const done = completePetSkin(petsDir, id, { manifest: sampleManifest(), files });
+    assert.equal(done.status, 'succeeded');
+    assert.equal(done.error, undefined);
+    assert.equal(done.failedActions, undefined);
+    assert.equal(done.retryable, undefined);
+    const finalRecord = JSON.parse(readFileSync(join(petsDir, id, 'skin.json'), 'utf8'));
+    assert.equal('failedActions' in finalRecord, false);
+    assert.equal('retryable' in finalRecord, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
