@@ -149,9 +149,9 @@ export function buildAtlasRowPrompt(actionName: string, options: AtlasRowPromptO
 export type AtlasRunningHalf = 'first' | 'second';
 
 const FIRST_HALF_FINAL_CHECK = 'Before finishing, verify all four cells show the same first stride — the right leg leading and the left arm forward — with no cell switching to the other leg or the other arm.';
-const SECOND_HALF_FINAL_CHECK = 'Before finishing, compare every cell with the corresponding cell in Image 2. Each cell here must show the opposite leading leg (the left leg) and the opposite forward arm (the right arm) from Image 2. If any cell copies Image 2\'s right-leg lead or left-arm-forward pose, redraw that cell with both limbs swapped.';
+const SECOND_HALF_FINAL_CHECK = 'Before finishing, verify all four cells show the left leg leading — clearly ahead of the trailing right leg — and the right arm swung forward across the chest with the left arm back. If any cell shows the right leg leading or the left arm forward instead, redraw that cell with both limbs swapped.';
 
-/** 字面跑步行拆成前后两张 2×2：第一张 cells 1–4，第二张 cells 5–8 并参考第一张换腿换手。 */
+/** 字面跑步行拆成前后两张 2×2：第一张 cells 1–4，第二张 cells 5–8 独立生成并要求换到另一条腿和对侧手臂。 */
 export function buildAtlasRunningHalfPrompt(
   actionName: string,
   half: AtlasRunningHalf,
@@ -164,17 +164,10 @@ export function buildAtlasRunningHalfPrompt(
   const start = half === 'first' ? 0 : 4;
   const summary = half === 'first'
     ? "RUNNING-RIGHT — FIRST HALF: the character faces and travels toward the viewer's right. This image contains only cells 1–4, the first stride: the character's right leg (the near leg) leads in every cell, with the left arm (the far arm) forward and the right arm back."
-    : "RUNNING-RIGHT — SECOND HALF: the character faces and travels toward the viewer's right. This image contains only cells 5–8, the second stride, which must swap both limbs from the first half: the character's left leg (the far leg) leads in every cell, with the right arm (the near arm) forward and the left arm back.";
-  const referenceLines = half === 'second'
-    ? [
-        'Image 2 is the already-generated first half of this running row, showing cells 1–4 with the right leg leading and the left arm forward. Use Image 2 only to see which leg and arm were leading and to keep the same scale; do not copy its pose.',
-        'In this image, every cell 5–8 must show the opposite stride from its matching cell in Image 2: swap the leading leg and the forward arm so the left leg leads and the right arm swings forward. Cell 5 must differ from Image 2\'s cell 1, cell 6 from cell 2, cell 7 from cell 3 and cell 8 from cell 4.',
-      ]
-    : [];
+    : "RUNNING-RIGHT — SECOND HALF: the character faces and travels toward the viewer's right. This image contains only cells 5–8, the second stride: the character's left leg (the far leg) leads in every cell — clearly ahead of the right leg — with the right arm (the near arm) forward across the chest and the left arm back. Both the leading leg and the forward arm are the opposite ones from the first half.";
   const lines = [
     ...HALF_FRAMING_LINES,
     summary,
-    ...referenceLines,
     ...cellLines(action, 2, start, 4),
     half === 'first' ? FIRST_HALF_FINAL_CHECK : SECOND_HALF_FINAL_CHECK,
     'Within one action only the pose, hands, head angle and a slight natural change of expression may change between cells; the identity, outfit, scale and background must stay identical.',
@@ -216,24 +209,17 @@ export function buildAtlasRowRequest(
   );
 }
 
-/** 跑步半程请求：第一张只用底图，第二张额外带第一张成品作 Image 2；2K 3:4（2×2 四格）。 */
+/** 跑步半程请求：两张都只用标准底图独立生成，避免第二张照抄第一张姿势；2K 3:4（2×2 四格）。 */
 export function buildAtlasRunningHalfRequest(
   actionName: string,
   half: AtlasRunningHalf,
   base: { bytes: Buffer; mime: string },
-  firstHalf: { bytes: Buffer; mime: string } | undefined,
   relay: RelayConfig,
   options: AtlasRowPromptOptions = {},
 ): Record<string, unknown> {
-  if (half === 'second' && !firstHalf) {
-    throw new Error('跑步第二半程请求需要第一半程成品作为 Image 2');
-  }
   return buildPoseStyleRequest(
     buildAtlasRunningHalfPrompt(actionName, half, options),
-    [
-      { image: base, label: 'source' },
-      ...(firstHalf ? [{ image: firstHalf, label: 'pose-reference' }] : []),
-    ],
+    [{ image: base, label: 'source' }],
     relay,
     { resolution: '2K', aspectRatio: '3:4' },
   );

@@ -109,8 +109,8 @@ test('跑步行八格明确交替领先腿与对侧摆臂，忙碌行不加强�
     assert.match(frame, /right arm.*forward.*left arm.*back/i);
   }
   assert.match(frames[0]!, /right leg \(the near leg\) reaches forward.*left leg trailing/i);
-  assert.match(frames[4]!, /opposite of cell 1.*left leg \(the far leg\) reaches forward.*right leg trailing/i);
-  assert.match(frames[7]!, /ready to loop into cell 1/i);
+  assert.match(frames[4]!, /left leg \(the far leg\) reaches forward.*in front of the trailing right leg/i);
+  assert.match(frames[7]!, /for a clean loop/i);
 
   const leftFrames = atlasAction('running-left').frames;
   for (const frame of leftFrames.slice(0, 4)) {
@@ -126,7 +126,7 @@ test('跑步行八格明确交替领先腿与对侧摆臂，忙碌行不加强�
   assert.match(busy, /not literal running/i);
 });
 
-test('跑步前后半程分开生成：第二张以第一张为参考并要求交换腿和手臂', () => {
+test('跑步前后半程独立生成：第二张不带参考图，明确要求换到左腿领先和右臂前摆', () => {
   const first = buildAtlasRunningHalfPrompt('running-right', 'first');
   assert.match(first, /exactly four photographs arranged in 2 equal-width columns and 2 equal-height rows/i);
   assert.match(first, /whole 3:4 portrait image/i);
@@ -139,32 +139,29 @@ test('跑步前后半程分开生成：第二张以第一张为参考并要求�
 
   const second = buildAtlasRunningHalfPrompt('running-right', 'second');
   assert.match(second, /only cells 5–8, the second stride/i);
-  assert.match(second, /swap both limbs from the first half/i);
-  assert.match(second, /Image 2 is the already-generated first half/i);
-  assert.match(second, /swap the leading leg and the forward arm so the left leg leads and the right arm swings forward/i);
+  assert.match(second, /left leg \(the far leg\) leads in every cell — clearly ahead of the right leg/i);
+  assert.match(second, /right arm \(the near arm\) forward across the chest and the left arm back/i);
+  assert.match(second, /opposite ones from the first half/i);
+  assert.match(second, /Before finishing, verify all four cells show the left leg leading/i);
+  assert.match(second, /If any cell shows the right leg leading or the left arm forward instead, redraw that cell/i);
   assert.match(second, /Cell 5 \(top row, column 1\)/);
   assert.match(second, /Cell 8 \(bottom row, column 2\)/);
   assert.doesNotMatch(second, /Cell 1 \(/);
+  assert.doesNotMatch(second, /Image 2/);
 
   const relay = makeRelay();
   const base = { bytes: Buffer.from('base-bytes'), mime: 'image/png' };
-  const firstRequest = buildAtlasRunningHalfRequest('running-right', 'first', base, undefined, relay);
+  const firstRequest = buildAtlasRunningHalfRequest('running-right', 'first', base, relay);
   const firstParams = firstRequest.params as { images: string[]; aspect_ratio: string; resolution: string };
   assert.equal(firstParams.images.length, 1);
   assert.equal(firstParams.aspect_ratio, '3:4');
   assert.equal(firstParams.resolution, '2K');
 
-  const halfImage = { bytes: Buffer.from('first-half-bytes'), mime: 'image/png' };
-  const secondRequest = buildAtlasRunningHalfRequest('running-right', 'second', base, halfImage, relay);
+  const secondRequest = buildAtlasRunningHalfRequest('running-right', 'second', base, relay);
   const secondParams = secondRequest.params as { images: string[]; aspect_ratio: string; resolution: string };
-  assert.equal(secondParams.images.length, 2);
+  assert.equal(secondParams.images.length, 1);
   assert.equal(secondParams.images[0], firstParams.images[0]);
-  assert.equal(secondParams.images[1], `data:image/png;base64,${halfImage.bytes.toString('base64')}`);
   assert.equal(secondParams.aspect_ratio, '3:4');
-  assert.throws(
-    () => buildAtlasRunningHalfRequest('running-right', 'second', base, undefined, relay),
-    /第一半程成品/,
-  );
   assert.throws(() => buildAtlasRunningHalfPrompt('running-left', 'first'), /不支持分半生成/);
 });
 

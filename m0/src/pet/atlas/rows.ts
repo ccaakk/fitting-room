@@ -238,7 +238,7 @@ export async function generateAtlasActionRow(task: AtlasRowTask): Promise<AtlasR
         const first = await requestImage(
           task,
           join(dir, 'first'),
-          buildAtlasRunningHalfRequest(action, 'first', task.base, undefined, config.relay, options),
+          buildAtlasRunningHalfRequest(action, 'first', task.base, config.relay, options),
         );
         if (!first.bytes) {
           lastProblems = [`generation failed: ${first.problem ?? '第一半程生图失败'}`];
@@ -251,7 +251,6 @@ export async function generateAtlasActionRow(task: AtlasRowTask): Promise<AtlasR
             action,
             'second',
             task.base,
-            { bytes: first.bytes, mime: 'image/png' },
             config.relay,
             options,
           ),
