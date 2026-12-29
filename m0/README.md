@@ -215,7 +215,7 @@ npm run pet-skin -- <精灵图.png> --slug my-look --out ./pet-skins/my-look --p
 
 - 服务端需要内部 `matte` 服务（`deploy/matte/`，compose 里只暴露 8790，不发布到宿主机），`app` 通过 `MATTE_URL=http://matte:8790` 调用；未配置时生成接口明确报错，不产出坏皮肤。
 - 部署与验证步骤见 [deploy/DEPLOY.md](deploy/DEPLOY.md)「桌宠皮肤与内部抠图服务（可选）」。
-- 桌宠端用法见 momoyu 仓库 `README.md`「试衣间桌宠（可选）」。
+- 桌宠端用法见 momoyu 仓库 `README.md`「试衣间桌宠（可选）」。`GET /api/pet/skins` 的每套成品皮肤带 `previewUrl`（`/api/pet/skins/<id>/preview`，返回待机首帧 `idle_0.png` 全身图），momoyu 刷新列表时带同一个 Bearer 令牌读取并作为缩略图展示，方便换装前对照选择。
 
 ## 样图单元
 

@@ -34,6 +34,7 @@ export function petSkinPayload(record: PetSkinRecord, draft?: AtlasDraftSummary)
   if (record.bundleBytes !== undefined) base.bundleBytes = record.bundleBytes;
   if (draft) base.draft = { readyCount: draft.readyCount, totalCount: draft.totalCount, allReady: draft.allReady };
   if (record.status === 'succeeded') {
+    base.previewUrl = `/api/pet/skins/${record.id}/preview`;
     base.frameUrls = Object.fromEntries(
       record.frameKeys.map((key) => [key, `/media/pet/${record.id}/${encodeURIComponent(key)}`]),
     );

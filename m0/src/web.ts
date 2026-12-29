@@ -285,10 +285,10 @@ import {
   routePetMedia,
   routePetSkins,
   routePetSources,
-  routePetTokens,
   type PetHttpContext,
   type PetServicePort,
 } from './pet/routes.ts';
+import { routePetTokens } from './pet/token-routes.ts';
 import { getPetTokenUser } from './pet/tokens.ts';
 import { routeAdminUsers } from './admin-users.ts';
 import { canUsePet, isPetPath } from './pet/access.ts';

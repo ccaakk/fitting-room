@@ -162,7 +162,7 @@ curl -s -o /dev/null -w '%{http_code}
 
 1. 「接入信息」里生成个人令牌（明文只显示一次，站内只保存 SHA-256 哈希；撤销后立即 401）。
 2. 「生成桌宠动作图集」选一张历史结果或一套多拍造型图 → 生成：请求同步等待典型 12 次生图 + 1 次视觉复核（约 5–10 分钟，逐行生成、色键抠图质检、打包）；成功后卡片出现「动作图集（8×9）」，网页按轨道表切帧播放 9 个动作（待机/向右跑/向左跑/挥手/跳跃/沮丧/等待/忙碌/张望），`spritesheet.webp` 加载失败时回退 `idle_0.png`。若某行动作最终失败，卡片列出缺失动作并提供「重试失败动作」，只补跑缺失部分；确认反代/浏览器等待超过 5 分钟不中断（见 `Caddyfile.compose` 超时配置）。
-3. 「下载 zip」可拿到 `bundle.zip`（含 `pet.json`、72 帧 PNG、`mini.png`、`atlas.json`、`spritesheet.webp`）；桌宠端（momoyu 设置 →「试衣间桌宠（可选）」）填服务器地址 + 个人令牌 →「测试连接」→「刷新皮肤列表」→「下载并换装」。
+3. 「下载 zip」可拿到 `bundle.zip`（含 `pet.json`、72 帧 PNG、`mini.png`、`atlas.json`、`spritesheet.webp`）；桌宠端（momoyu 设置 →「试衣间桌宠（可选）」）填服务器地址 + 个人令牌 →「测试连接」→「刷新皮肤列表」→「下载并换装」。列表里的成品皮肤带 `previewUrl`（需带同一 Bearer 令牌读取，返回待机首帧全身图），momoyu 可用它在换装前展示缩略图。
 4. 确认账本按实际生图调用累加（典型 12 次）；刷新列表 / 下载皮肤 / 桌宠离线播放动画不产生 AI 或生图请求。
 5. 若生成报「抠图服务未配置」或 502：检查 `docker-compose.yml` 里 `app` 的 `MATTE_URL: http://matte:8790`、`matte` 是否 healthy（`docker compose logs matte`）；`MATTE_URL` 由 compose 固定写入，不需要在 `fitting.env` 里重复。`matte` 请求串行执行，多个生成任务同时进行时会排队，不会抢内存。若生图 Key 缺失，接口直接返回 400「生成桌宠图集需要生图 Key」。
 

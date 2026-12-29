@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AppConfig } from '../config.ts';
-import type { Db } from '../db.ts';
 import { RUNS_DIR } from '../ledger.ts';
 import { type LookSetStore, type OotdSet } from '../looksets.ts';
 import type { OotdIdentityReference } from '../ootd.ts';
@@ -28,9 +27,9 @@ import {
   petSkinBundlePath,
   petSkinMediaPath,
 } from './skins.ts';
+import { sendPetSkinPreview } from './preview-route.ts';
 import { parsePetSourcesQuery, petSourcesPage } from './sources.ts';
 import { petSourcesPortOf } from './start-source.ts';
-import { createPetToken, listPetTokens, revokePetToken } from './tokens.ts';
 
 /** 桌宠路由的传输端口：由 web.ts 绑定真实的请求/响应 helper。 */
 export interface PetHttpContext {
@@ -64,12 +63,6 @@ export interface PetServicePort {
   atlasRuntime?: PetAtlasRuntime;
 }
 
-export interface PetTokenPort {
-  db: Db;
-  userId: number;
-  appOrigin?: string;
-}
-
 /** 桌宠皮肤的本地默认目录（托管模式用 DATA_DIR/users/<id>/pets）。 */
 function petSkinsDirOf(port: Pick<PetServicePort, 'petsDir'>): string {
   return port.petsDir ?? join(RUNS_DIR, 'pets');
@@ -89,46 +82,6 @@ function decodeItemKey(raw: string): string {
   } catch {
     throw new PetHttpError('没有这个资源', 404);
   }
-}
-
-/** 托管网页端的个人令牌管理：仅在登录 Cookie 分支调用，依赖数据库。 */
-export async function routePetTokens(ctx: PetHttpContext, port: PetTokenPort): Promise<void> {
-  const method = ctx.method;
-  if (ctx.path === '/api/pet-tokens') {
-    if (method === 'GET') {
-      ctx.sendJson(200, {
-        tokens: listPetTokens(port.db, port.userId),
-        serverUrl: port.appOrigin ?? '',
-      });
-      return;
-    }
-    if (method === 'POST') {
-      const body = await ctx.readJsonObject();
-      const created = createPetToken(port.db, port.userId, body.name);
-      ctx.sendJson(200, {
-        token: created.token,
-        summary: created.summary,
-        tokens: listPetTokens(port.db, port.userId),
-        serverUrl: port.appOrigin ?? '',
-      });
-      return;
-    }
-    ctx.sendJson(405, { error: '不支持的请求方法' });
-    return;
-  }
-  const match = /^\/api\/pet-tokens\/([^/]+)$/.exec(ctx.path);
-  if (match && method === 'DELETE') {
-    let id: string;
-    try {
-      id = decodeURIComponent(match[1]!);
-    } catch {
-      throw new PetHttpError('令牌不存在', 404);
-    }
-    if (!revokePetToken(port.db, port.userId, id)) throw new PetHttpError('令牌不存在或已撤销', 404);
-    ctx.sendJson(200, { tokens: listPetTokens(port.db, port.userId) });
-    return;
-  }
-  ctx.sendJson(405, { error: '不支持的请求方法' });
 }
 
 function mutationForbidden(ctx: PetHttpContext, options: { allowMutations: boolean }): boolean {
@@ -190,6 +143,16 @@ export async function routePetSkins(
       return;
     }
     ctx.sendJson(405, { error: '不支持的请求方法' });
+    return;
+  }
+
+  const skinPreviewMatch = /^\/api\/pet\/skins\/([^/]+)\/preview$/.exec(path);
+  if (skinPreviewMatch) {
+    if (!readMethod) {
+      ctx.sendJson(405, { error: '不支持的请求方法' });
+      return;
+    }
+    sendPetSkinPreview(ctx, petsDir, decodeSkinId(skinPreviewMatch[1]!));
     return;
   }
 
