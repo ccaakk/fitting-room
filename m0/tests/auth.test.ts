@@ -45,7 +45,7 @@ function insertUser(db: ReturnType<typeof openDb>, username: string, overrides: 
 test('openDb creates the schema and records the migration version', () => {
   withTempDb((db, dir) => {
     const version = db.prepare('PRAGMA user_version').get() as { user_version: number };
-    assert.equal(version.user_version, 12);
+    assert.equal(version.user_version, 13);
     const tables = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
       .all()
@@ -58,6 +58,7 @@ test('openDb creates the schema and records the migration version', () => {
       .all()
       .map((row) => (row as { name: string }).name);
     assert.ok(userColumns.includes('preferred_model'), 'missing users.preferred_model');
+    assert.ok(userColumns.includes('can_use_pet'), 'missing users.can_use_pet');
     const modelColumns = db
       .prepare('PRAGMA table_info(models)')
       .all()
@@ -66,7 +67,7 @@ test('openDb creates the schema and records the migration version', () => {
     // 重新打开同一个文件不会再执行迁移。
     const reopened = openDb(join(dir, 'test.sqlite'));
     try {
-      assert.equal((reopened.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 12);
+      assert.equal((reopened.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 13);
     } finally {
       reopened.close();
     }

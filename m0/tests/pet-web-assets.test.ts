@@ -78,8 +78,33 @@ test('pet view assets are linked in order and pet.js loads without touching the 
   const dialogCss = readFileSync(join(webDir, 'pet', 'pet-atlas-dialog.css'), 'utf8');
   assert.match(dialogCss, /pet-atlas-dialog/);
 
+  const petAccessIndex = html.indexOf('src="/pet/pet-access.js"');
+  const adminUsersIndex = html.indexOf('src="/admin/admin-users.js"');
+  assert.ok(
+    petAccessIndex > petJsIndex && adminUsersIndex > petAccessIndex && appIndex > adminUsersIndex,
+    'pet-access.js、admin-users.js 应在 pet.js 之后、app.js 之前加载',
+  );
+  assert.match(html, /<script src="\/pet\/pet-access\.js"><\/script>/, 'pet-access.js 应为同步经典脚本');
+  assert.match(html, /<script src="\/admin\/admin-users\.js"><\/script>/, 'admin-users.js 应为同步经典脚本');
+
+  const petAccessJs = readFileSync(join(webDir, 'pet', 'pet-access.js'), 'utf8');
+  const petAccessSandbox: Record<string, unknown> = {};
+  vm.runInNewContext(petAccessJs, petAccessSandbox, { filename: 'web/pet/pet-access.js' });
+  const petAccessApi = petAccessSandbox.FittingRoomPetAccess as { create?: unknown } | undefined;
+  assert.ok(petAccessApi, 'pet-access.js 应暴露 FittingRoomPetAccess 命名空间');
+  assert.equal(typeof petAccessApi.create, 'function');
+
+  const adminUsersJs = readFileSync(join(webDir, 'admin', 'admin-users.js'), 'utf8');
+  const adminUsersSandbox: Record<string, unknown> = {};
+  vm.runInNewContext(adminUsersJs, adminUsersSandbox, { filename: 'web/admin/admin-users.js' });
+  const adminUsersApi = adminUsersSandbox.FittingRoomAdminUsers as { create?: unknown } | undefined;
+  assert.ok(adminUsersApi, 'admin-users.js 应暴露 FittingRoomAdminUsers 命名空间');
+  assert.equal(typeof adminUsersApi.create, 'function');
+
   const appJs = readFileSync(join(webDir, 'app.js'), 'utf8');
   assert.match(appJs, /globalThis\.FittingRoomPet\.create\(\{/);
   assert.match(appJs, /petView\.enter\(\)/);
   assert.match(appJs, /petView\.leave\(\)/);
+  assert.match(appJs, /globalThis\.FittingRoomPetAccess\.create\(\{/);
+  assert.match(appJs, /globalThis\.FittingRoomAdminUsers\.create\(\{/);
 });

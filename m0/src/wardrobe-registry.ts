@@ -22,6 +22,11 @@ export class WardrobeStoreRegistry {
   peek(userId: number): WardrobeStore | undefined {
     return this.stores.get(userId);
   }
+
+  /** 删除用户后丢弃缓存，避免已删用户的 Store 被复用。 */
+  evict(userId: number): void {
+    this.stores.delete(userId);
+  }
 }
 
 export interface WardrobeCleanupOptions {

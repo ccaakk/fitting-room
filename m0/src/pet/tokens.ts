@@ -27,6 +27,7 @@ interface PetTokenUserRow {
   disabled_at: string | null;
   monthly_cap_cny: number | null;
   preferred_model: string | null;
+  can_use_pet: number;
 }
 
 function hashToken(token: string): string {
@@ -94,7 +95,7 @@ export function getPetTokenUser(db: Db, authorization: string | undefined, now: 
   const row = db
     .prepare(
       `SELECT u.id, u.username, u.is_admin, u.must_change_password, u.disabled_at,
-              u.monthly_cap_cny, u.preferred_model
+              u.monthly_cap_cny, u.preferred_model, u.can_use_pet
        FROM pet_tokens t JOIN users u ON u.id = t.user_id
        WHERE t.token_hash = ? AND t.revoked_at IS NULL`,
     )
@@ -108,5 +109,6 @@ export function getPetTokenUser(db: Db, authorization: string | undefined, now: 
     mustChangePassword: false,
     monthlyCapCny: row.monthly_cap_cny,
     preferredModel: row.preferred_model ?? null,
+    canUsePet: Boolean(row.can_use_pet),
   };
 }

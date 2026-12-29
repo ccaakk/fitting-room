@@ -26,6 +26,8 @@ export interface UserRecord {
   monthlyCapCny: number | null;
   /** 普通用户选择的 AI 模型名；null 表示跟随管理员全局默认。 */
   preferredModel: string | null;
+  /** 普通用户是否开通桌宠；管理员始终可用，不依赖此标记。 */
+  canUsePet: boolean;
   createdAt: string;
 }
 
@@ -37,6 +39,7 @@ interface UserRow {
   disabled_at: string | null;
   monthly_cap_cny: number | null;
   preferred_model: string | null;
+  can_use_pet: number;
   created_at: string;
 }
 
@@ -49,6 +52,7 @@ function toRecord(row: UserRow): UserRecord {
     disabledAt: row.disabled_at,
     monthlyCapCny: row.monthly_cap_cny,
     preferredModel: row.preferred_model ?? null,
+    canUsePet: Boolean(row.can_use_pet),
     createdAt: row.created_at,
   };
 }
@@ -84,7 +88,7 @@ function requirePassword(password: unknown): string {
 function selectUser(db: Db, where: string, value: string | number): UserRecord | undefined {
   const row = db
     .prepare(
-      `SELECT id, username, is_admin, must_change_password, disabled_at, monthly_cap_cny, preferred_model, created_at
+      `SELECT id, username, is_admin, must_change_password, disabled_at, monthly_cap_cny, preferred_model, can_use_pet, created_at
        FROM users WHERE ${where} = ?`,
     )
     .get(value) as UserRow | undefined;
@@ -102,7 +106,7 @@ export function getUserByUsername(db: Db, username: string): UserRecord | undefi
 export function listUsers(db: Db): UserRecord[] {
   const rows = db
     .prepare(
-      `SELECT id, username, is_admin, must_change_password, disabled_at, monthly_cap_cny, preferred_model, created_at
+      `SELECT id, username, is_admin, must_change_password, disabled_at, monthly_cap_cny, preferred_model, can_use_pet, created_at
        FROM users ORDER BY id`,
     )
     .all() as unknown as UserRow[];
@@ -215,4 +219,16 @@ export function setUserMonthlyCap(db: Db, userId: number, cap: number | null): v
 export function setUserPreferredModel(db: Db, userId: number, model: string | null): void {
   if (!getUserById(db, userId)) throw new UserError('用户不存在', 404);
   db.prepare('UPDATE users SET preferred_model = ? WHERE id = ?').run(model, userId);
+}
+
+/** 是否允许普通用户使用桌宠；管理员始终可用，不受此标记影响。 */
+export function setUserPetAccess(db: Db, userId: number, enabled: boolean): void {
+  if (!getUserById(db, userId)) throw new UserError('用户不存在', 404);
+  db.prepare('UPDATE users SET can_use_pet = ? WHERE id = ?').run(enabled ? 1 : 0, userId);
+}
+
+/** 删除账号；会话、模特、衣柜、运行记录、桌宠令牌由外键级联删除。 */
+export function deleteUser(db: Db, userId: number): void {
+  const result = db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+  if (Number(result.changes) === 0) throw new UserError('用户不存在', 404);
 }

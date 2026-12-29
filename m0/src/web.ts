@@ -290,25 +290,23 @@ import {
   type PetServicePort,
 } from './pet/routes.ts';
 import { getPetTokenUser } from './pet/tokens.ts';
+import { routeAdminUsers } from './admin-users.ts';
+import { canUsePet, isPetPath } from './pet/access.ts';
 import { startDailySchedule } from './retention.ts';
 import {
   createUserModelStore,
   createUserWardrobeStore,
+  deleteUserData,
   userPaths,
 } from './user-data.ts';
+import { round4, userPayload } from './user-payload.ts';
 import { WardrobeStoreRegistry } from './wardrobe-registry.ts';
 import {
   authenticate,
   changePassword,
-  createUserWithTempPassword,
-  getUserById,
   listUsers,
-  resetUserPassword,
-  setUserDisabled,
-  setUserMonthlyCap,
   setUserPreferredModel,
   UserError,
-  type UserRecord,
 } from './users.ts';
 import {
   MAX_TRYON_GARMENTS,
@@ -369,6 +367,7 @@ const WEB_STATIC_FILES: Readonly<Record<string, string>> = {
   '/pet/pet.js': 'pet/pet.js', '/pet/pet.css': 'pet/pet.css', '/pet/pet-cards.js': 'pet/pet-cards.js',
   '/pet/atlas-preview.js': 'pet/atlas-preview.js', '/pet/atlas-preview.css': 'pet/atlas-preview.css',
   '/pet/pet-draft-runner.js': 'pet/pet-draft-runner.js', '/pet/pet-atlas-dialog.js': 'pet/pet-atlas-dialog.js', '/pet/pet-atlas-dialog.css': 'pet/pet-atlas-dialog.css',
+  '/pet/pet-access.js': 'pet/pet-access.js', '/admin/admin-users.js': 'admin/admin-users.js',
 };
 export const UPLOADS_DIR = join(RUNS_DIR, 'uploads');
 /** 本地模式的搭配集目录；托管模式按用户在 DATA_DIR/users/<id>/sets 下。 */
@@ -5933,42 +5932,6 @@ function handleRelaySettingsReset(res: ServerResponse, deps: ServerDeps): void {
   sendJson(res, 200, body);
 }
 
-function round4(value: number): number {
-  return Math.round(value * 10000) / 10000;
-}
-
-function totalSpendCny(db: Db, userId: number): number {
-  const row = db
-    .prepare('SELECT COALESCE(SUM(COALESCE(actual_cost_cny, estimated_cost_cny)), 0) AS total FROM runs WHERE user_id = ?')
-    .get(userId) as { total: number };
-  return row.total;
-}
-
-/** /api/me、/api/auth/login、/api/bootstrap.me 共用的身份对象。 */
-function userPayload(
-  hosted: HostedConfig,
-  user: { id: number; username: string; isAdmin: boolean; mustChangePassword: boolean; monthlyCapCny: number | null },
-): Record<string, unknown> {
-  return {
-    id: user.id,
-    username: user.username,
-    isAdmin: user.isAdmin,
-    mustChangePassword: user.mustChangePassword,
-    monthlyCapCny: user.monthlyCapCny,
-    monthlySpendCny: round4(monthlySpendCny(hosted.db, user.id)),
-  };
-}
-
-/** 管理员用户列表里的展示对象：含禁用状态与本月/累计花费。 */
-function adminUserPayload(hosted: HostedConfig, user: UserRecord): Record<string, unknown> {
-  return {
-    ...userPayload(hosted, user),
-    disabled: Boolean(user.disabledAt),
-    createdAt: user.createdAt,
-    totalSpendCny: round4(totalSpendCny(hosted.db, user.id)),
-  };
-}
-
 interface UserStores {
   models: ModelStore;
   wardrobe: WardrobeStore;
@@ -6001,6 +5964,28 @@ function userStoresFor(deps: ServerDeps, hosted: HostedConfig, userId: number): 
     byUser.set(userId, stores);
   }
   return stores;
+}
+
+/** 删除用户前的运行态检查：有进行中的任务时拒绝删除。 */
+function assertUserDeletable(deps: ServerDeps, userId: number): void {
+  const owner = `user:${userId}`;
+  const active =
+    poseJobsFor(deps).list(owner).some((job) => job.active) ||
+    looksetJobsFor(deps).list(owner).some((job) => job.active) ||
+    tryonJobsFor(deps).list(owner).some((job) => job.status === 'running') ||
+    Boolean(photoImportJobsFor(deps).current(owner)?.active);
+  if (active) throw new UserError('该用户还有进行中的任务，请稍后再删除', 409);
+}
+
+/** 数据库删除用户后清理缓存与 DATA_DIR/users/<id> 目录；目录删除失败只记日志。 */
+function removeUserFiles(deps: ServerDeps, hosted: HostedConfig, userId: number): void {
+  userStoreCache.get(deps)?.delete(userId);
+  deps.wardrobeStores?.evict(userId);
+  try {
+    deleteUserData(hosted.dataDir, userId);
+  } catch (error) {
+    console.warn(`[admin] 删除用户 ${userId} 的数据目录失败：${describeError(error)}`);
+  }
 }
 
 /**
@@ -6045,7 +6030,7 @@ function scopedDeps(deps: ServerDeps, user: SessionUser): ServerDeps {
     currentUser: user,
     recorder,
     budget: () => ({ reservedCny: round4(monthlySpendCny(hosted.db, user.id)) }),
-    me: () => userPayload(hosted, user),
+    me: () => userPayload(hosted.db, user),
     listRuns: (query) =>
       listRunsFromDb(hosted.db, user.id, {
         kind: 'tryon',
@@ -6142,7 +6127,7 @@ async function handleHostedLogin(req: IncomingMessage, res: ServerResponse, host
   cleanupExpiredSessions(hosted.db);
   const { token } = createSession(hosted.db, user.id);
   res.setHeader('Set-Cookie', sessionCookie(token, { secure: hosted.cookieSecure }));
-  sendJson(res, 200, { user: userPayload(hosted, user) });
+  sendJson(res, 200, { user: userPayload(hosted.db, user) });
 }
 
 function handleHostedLogout(req: IncomingMessage, res: ServerResponse, hosted: HostedConfig): void {
@@ -6175,48 +6160,26 @@ async function handleAdmin(
   url: URL,
   operator: SessionUser,
   hosted: HostedConfig,
+  deps: ServerDeps,
 ): Promise<void> {
   const method = req.method ?? 'GET';
   const path = url.pathname;
 
-  if (method === 'GET' && path === '/api/admin/users') {
-    sendJson(res, 200, { users: listUsers(hosted.db).map((user) => adminUserPayload(hosted, user)) });
-    return;
-  }
-  if (method === 'POST' && path === '/api/admin/users') {
-    const body = asObject(await readBody(req));
-    if (body.isAdmin !== undefined && typeof body.isAdmin !== 'boolean') {
-      throw new WebError('isAdmin 必须是布尔值');
-    }
-    const { user, tempPassword } = await createUserWithTempPassword(hosted.db, {
-      username: body.username,
-      isAdmin: body.isAdmin === true,
-    });
-    sendJson(res, 200, { user: adminUserPayload(hosted, user), tempPassword });
-    return;
-  }
-  const resetMatch = /^\/api\/admin\/users\/(\d+)\/reset-password$/.exec(path);
-  if (method === 'POST' && resetMatch) {
-    const userId = Number(resetMatch[1]);
-    const { tempPassword } = await resetUserPassword(hosted.db, userId);
-    sendJson(res, 200, { user: adminUserPayload(hosted, getUserById(hosted.db, userId)!), tempPassword });
-    return;
-  }
-  const userMatch = /^\/api\/admin\/users\/(\d+)$/.exec(path);
-  if (method === 'PATCH' && userMatch) {
-    const userId = Number(userMatch[1]);
-    const body = asObject(await readBody(req));
-    if (body.disabled !== undefined) {
-      if (typeof body.disabled !== 'boolean') throw new WebError('disabled 必须是布尔值');
-      if (userId === operator.id && body.disabled) throw new WebError('不能禁用当前登录的管理员账号');
-      setUserDisabled(hosted.db, userId, body.disabled);
-    }
-    if (body.monthlyCapCny !== undefined) {
-      setUserMonthlyCap(hosted.db, userId, body.monthlyCapCny === null ? null : Number(body.monthlyCapCny));
-    }
-    sendJson(res, 200, { user: adminUserPayload(hosted, getUserById(hosted.db, userId)!) });
-    return;
-  }
+  const handled = await routeAdminUsers(
+    {
+      method,
+      path,
+      readJsonObject: async () => asObject(await readBody(req)),
+      sendJson: (status, body) => sendJson(res, status, body),
+    },
+    {
+      db: hosted.db,
+      operatorId: operator.id,
+      assertUserDeletable: (userId) => assertUserDeletable(deps, userId),
+      removeUserFiles: (userId) => removeUserFiles(deps, hosted, userId),
+    },
+  );
+  if (handled) return;
   if (method === 'GET' && path === '/api/admin/usage') {
     const month = url.searchParams.get('month') ?? '';
     const match = /^(\d{4})-(\d{2})$/.exec(month);
@@ -6902,6 +6865,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, deps: Se
       sendJson(res, 401, { error: '桌宠令牌无效或已撤销' });
       return;
     }
+    if (!canUsePet(petUser)) {
+      sendJson(res, 403, { error: '桌宠功能未开通，请联系管理员', code: 'pet_access_required' });
+      return;
+    }
     await routePetBearer(petHttpContext(req, res, url), petServicePort(scopedDeps(deps, petUser)));
     return;
   }
@@ -6928,7 +6895,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, deps: Se
     return;
   }
   if (method === 'GET' && path === '/api/me') {
-    sendJson(res, 200, { user: userPayload(hosted, user) });
+    sendJson(res, 200, { user: userPayload(hosted.db, user) });
     return;
   }
   if (method === 'PATCH' && path === '/api/me/password') {
@@ -6940,11 +6907,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, deps: Se
       sendJson(res, 403, { error: '需要管理员权限' });
       return;
     }
-    await handleAdmin(req, res, url, user, hosted);
+    await handleAdmin(req, res, url, user, hosted, deps);
     return;
   }
   if (user.mustChangePassword) {
     sendJson(res, 403, { error: '首次登录请先修改密码', code: 'password_change_required' });
+    return;
+  }
+  if (isPetPath(path) && !canUsePet(user)) {
+    sendJson(res, 403, { error: '桌宠功能未开通，请联系管理员', code: 'pet_access_required' });
     return;
   }
   if (path === '/api/pet-tokens' || path.startsWith('/api/pet-tokens/')) {

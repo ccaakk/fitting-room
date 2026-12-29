@@ -1,3 +1,4 @@
+import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadAssets } from './assets.ts';
 import type { Db } from './db.ts';
@@ -42,6 +43,11 @@ export function userPaths(dataDir: string, userId: number): UserPaths {
     setsDir: join(root, 'sets'),
     petsDir: join(root, 'pets'),
   };
+}
+
+/** 删除用户在 DATA_DIR 下的全部文件；数据库行由调用方先删。 */
+export function deleteUserData(dataDir: string, userId: number): void {
+  rmSync(userPaths(dataDir, userId).root, { recursive: true, force: true });
 }
 
 interface ModelRow {

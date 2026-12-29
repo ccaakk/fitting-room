@@ -10,7 +10,7 @@ import { LoginLimiter } from '../src/auth.ts';
 import type { AppConfig } from '../src/config.ts';
 import { openDb } from '../src/db.ts';
 import { reserveRun, settleRun } from '../src/run-store.ts';
-import { createUserWithPassword } from '../src/users.ts';
+import { createUserWithPassword, setUserPetAccess } from '../src/users.ts';
 import { createPreviewServer, WEB_HOST, type HostedConfig } from '../src/web.ts';
 import type { OotdPlanShot } from '../src/looksets.ts';
 import type { OotdShotInput } from '../src/ootd.ts';
@@ -63,12 +63,18 @@ export interface HostedCtx {
 export async function startHosted(
   extraDeps: Record<string, unknown> = {},
   hosted: Partial<HostedConfig> = {},
+  options: { petAccess?: boolean } = {},
 ): Promise<HostedCtx> {
   const dir = mkdtempSync(join(tmpdir(), 'fr-pet-hosted-'));
   const db = openDb(join(dir, 'hosted.sqlite'));
   const admin = await createUserWithPassword(db, { username: 'admin', password: 'admin-password-1', isAdmin: true });
   const alice = await createUserWithPassword(db, { username: 'alice', password: 'alice-password-1' });
   const bob = await createUserWithPassword(db, { username: 'bob', password: 'bob-password-1' });
+  // 普通用户默认没有桌宠权限；现有桌宠测试默认给 alice/bob 开通，权限测试传 { petAccess: false }。
+  if (options.petAccess !== false) {
+    setUserPetAccess(db, alice.id, true);
+    setUserPetAccess(db, bob.id, true);
+  }
   const deps = {
     checkModelPhoto: async () => ({ status: 'passed', imageSize: { width: 8, height: 8 } }),
     ...extraDeps,
