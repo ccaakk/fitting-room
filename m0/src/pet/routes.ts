@@ -18,6 +18,8 @@ import {
   petSkinPayloadWithDraft,
   sendPetDraftPreview,
 } from './draft-routes.ts';
+import { getPetSkinActionJob, startPetSkinActions } from './action-routes.ts';
+import { hasActivePetActionJob } from './action-jobs.ts';
 import { PetHttpError } from './http-error.ts';
 import { isPetSkinId } from './ids.ts';
 import {
@@ -91,12 +93,13 @@ function mutationForbidden(ctx: PetHttpContext, options: { allowMutations: boole
 }
 
 /**
- * 桌宠皮肤接口：Cookie 网页端可用全部方法；Bearer 令牌端只允许查询、预览和下载。
+ * 桌宠皮肤接口：Cookie 网页端可用全部方法；Bearer 令牌端只允许查询、预览、下载，
+ * 以及唯一放行的写入接口 POST /api/pet/skins/:id/actions（追加动作计入令牌用户额度）。
  */
 export async function routePetSkins(
   ctx: PetHttpContext,
   port: PetServicePort,
-  options: { allowMutations: boolean },
+  options: { allowMutations: boolean; allowActions?: boolean },
 ): Promise<void> {
   const method = ctx.method;
   const path = ctx.path;
@@ -193,6 +196,37 @@ export async function routePetSkins(
     return;
   }
 
+  const actionsMatch = /^\/api\/pet\/skins\/([^/]+)\/actions$/.exec(path);
+  if (actionsMatch) {
+    if (method !== 'POST') {
+      ctx.sendJson(405, { error: '不支持的请求方法' });
+      return;
+    }
+    if (!options.allowMutations && !options.allowActions) {
+      mutationForbidden(ctx, options);
+      return;
+    }
+    await startPetSkinActions(ctx, port, petsDir, decodeSkinId(actionsMatch[1]!));
+    return;
+  }
+
+  const actionJobMatch = /^\/api\/pet\/skins\/([^/]+)\/action-jobs\/([^/]+)$/.exec(path);
+  if (actionJobMatch) {
+    if (!readMethod) {
+      ctx.sendJson(405, { error: '不支持的请求方法' });
+      return;
+    }
+    const id = decodeSkinId(actionJobMatch[1]!);
+    let jobId: string;
+    try {
+      jobId = decodeURIComponent(actionJobMatch[2]!);
+    } catch {
+      throw new PetHttpError('没有这个动作生成任务', 404);
+    }
+    getPetSkinActionJob(ctx, petsDir, id, jobId);
+    return;
+  }
+
   const itemMatch = /^\/api\/pet\/skins\/([^/]+)$/.exec(path);
   if (!itemMatch) {
     ctx.sendJson(404, { error: '没有这个接口' });
@@ -213,7 +247,7 @@ export async function routePetSkins(
     if (!isPetSkinId(id)) throw new PetHttpError('桌宠皮肤不存在', 404);
     const record = getPetSkin(petsDir, id);
     if (!record) throw new PetHttpError('桌宠皮肤不存在', 404);
-    if (record.status === 'running' || hasActiveAtlasDraft(petsDir, id)) {
+    if (record.status === 'running' || hasActiveAtlasDraft(petsDir, id) || hasActivePetActionJob(petsDir, id)) {
       throw new PetHttpError('这个桌宠皮肤正在生成，等它完成后再删', 409);
     }
     if (!deletePetSkin(petsDir, id)) throw new PetHttpError('桌宠皮肤不存在', 404);
@@ -227,10 +261,10 @@ export async function routePetSkins(
   ctx.sendJson(method === 'DELETE' ? 403 : 405, { error: '不支持的请求方法' });
 }
 
-/** 桌宠个人令牌专用路由：只开放 /api/pet/skins*（列表、详情、预览、bundle 下载；写入类方法一律 403）。 */
+/** 桌宠个人令牌专用路由：只开放 /api/pet/skins*（列表、详情、预览、bundle 下载与追加动作；其它写入一律 403）。 */
 export async function routePetBearer(ctx: PetHttpContext, port: PetServicePort): Promise<void> {
   if (ctx.path === '/api/pet/skins' || ctx.path.startsWith('/api/pet/skins/')) {
-    await routePetSkins(ctx, port, { allowMutations: false });
+    await routePetSkins(ctx, port, { allowMutations: false, allowActions: true });
     return;
   }
   ctx.sendJson(404, { error: '没有这个接口' });

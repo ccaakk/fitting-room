@@ -4,12 +4,18 @@ import {
   buildMotion,
   canvasBoxToWindow,
   type FrameAnalysis,
-  PET_SKIN_BASELINE_Y,
-  PET_SKIN_CANVAS_H,
-  PET_SKIN_CANVAS_W,
+  PET_SKIN_CANVAS,
   PET_SKIN_WINDOW,
+  type PetSkinCanvasSpec,
 } from '../frame.ts';
-import { computeSkinFrameLayout, renderSkinFrame } from '../frame-layout.ts';
+import { canvasWindowScale, isHiresCanvas, rowGenerationSpec } from '../canvas.ts';
+import {
+  computeSkinFrameLayout,
+  normalizeCellSize,
+  renderSkinFrame,
+  type SkinFrameLayout,
+  type StoredAtlasFrameLayout,
+} from '../frame-layout.ts';
 import type { PetActionSkinManifest } from '../manifest.ts';
 import { assessAtlasCell, mirrorAtlasCell } from './chroma.ts';
 import {
@@ -52,6 +58,8 @@ export interface ComposeAtlasInput {
   slug: string;
   displayName: string;
   description?: string;
+  /** 目标母版画布：缺省 480×640；960×1280 产出 webp 帧并写入高分辨率 canvas。 */
+  canvas?: PetSkinCanvasSpec;
 }
 
 export interface ComposeAtlasReport {
@@ -66,6 +74,8 @@ export interface ComposeAtlasResult {
   atlasManifest: PetAtlasManifest;
   files: Map<string, Buffer>;
   report: ComposeAtlasReport;
+  /** 裁剪框/缩放/脚底基线/单格尺寸与画布规格，随 skin.json 持久化供追加动作复用。 */
+  frameLayout: StoredAtlasFrameLayout;
 }
 
 function collectRows(rows: readonly AtlasRowInput[]): Map<string, readonly Buffer[]> {
@@ -100,7 +110,32 @@ async function validateCells(action: string, frames: readonly Buffer[]): Promise
   }
 }
 
-async function renderAtlasCell(
+/** 图集单格的裁剪框与目标缩放（追加动作时复用同一换算，保证新格子与旧格子对齐）。 */
+export function computeAtlasCellGeometry(layout: SkinFrameLayout): {
+  crop: { left: number; top: number; width: number; height: number };
+  size: { outW: number; outH: number; left: number; top: number };
+} {
+  const crop = {
+    left: layout.crop.left,
+    top: layout.crop.top,
+    width: layout.cropW,
+    height: layout.cropH,
+  };
+  const atlasMaxW = PET_ATLAS_CELL_W - 8;
+  const atlasMaxH = PET_ATLAS_CELL_H - 10;
+  const atlasScale = Math.min(atlasMaxW / layout.cropW, atlasMaxH / layout.cropH);
+  const size = {
+    outW: Math.max(1, Math.round(layout.cropW * atlasScale)),
+    outH: Math.max(1, Math.round(layout.cropH * atlasScale)),
+    left: 0,
+    top: 0,
+  };
+  size.left = Math.round((PET_ATLAS_CELL_W - size.outW) / 2);
+  size.top = Math.round((PET_ATLAS_CELL_H - size.outH) / 2);
+  return { crop, size };
+}
+
+export async function renderAtlasCell(
   cell: Buffer,
   crop: { left: number; top: number; width: number; height: number },
   size: { outW: number; outH: number; left: number; top: number },
@@ -124,21 +159,22 @@ async function renderAtlasCell(
     .toBuffer();
 }
 
-async function buildMiniAndFace(idle0: Buffer): Promise<{
+async function buildMiniAndFace(idle0: Buffer, canvas: PetSkinCanvasSpec): Promise<{
   headBox: [number, number, number, number];
   mouthPoint: [number, number];
   mini: Buffer;
 }> {
   const base = await analyzeAlpha(idle0);
-  const headBox = canvasBoxToWindow(base.bbox);
+  const headBox = canvasBoxToWindow(base.bbox, canvas);
   const mouthPoint: [number, number] = [
     Math.round((headBox[0] + headBox[2]) / 2),
     Math.max(8, Math.min(PET_SKIN_WINDOW.h - 8, Math.round(headBox[3] - 0.12 * (headBox[3] - headBox[1])))),
   ];
-  const miniLeft = Math.max(0, headBox[0] * 2);
-  const miniTop = Math.max(0, headBox[1] * 2);
-  const miniW = Math.min(PET_SKIN_CANVAS_W - miniLeft, (headBox[2] - headBox[0]) * 2);
-  const miniH = Math.min(PET_SKIN_CANVAS_H - miniTop, (headBox[3] - headBox[1]) * 2);
+  const ratio = canvasWindowScale(canvas);
+  const miniLeft = Math.max(0, headBox[0] * ratio);
+  const miniTop = Math.max(0, headBox[1] * ratio);
+  const miniW = Math.min(canvas.w - miniLeft, (headBox[2] - headBox[0]) * ratio);
+  const miniH = Math.min(canvas.h - miniTop, (headBox[3] - headBox[1]) * ratio);
   const mini = await sharp(idle0).extract({ left: miniLeft, top: miniTop, width: miniW, height: miniH }).png().toBuffer();
   return { headBox, mouthPoint, mini };
 }
@@ -149,6 +185,10 @@ async function buildMiniAndFace(idle0: Buffer): Promise<{
  * - momoyu 兼容的 72 张 480×640 PNG + mini.png + pet.json manifest
  */
 export async function composeAtlasSkin(input: ComposeAtlasInput): Promise<ComposeAtlasResult> {
+  const canvas = input.canvas ?? PET_SKIN_CANVAS;
+  const spec = rowGenerationSpec(canvas);
+  const hires = isHiresCanvas(canvas);
+  const frameExt = hires ? 'webp' : 'png';
   const byAction = collectRows(input.rows);
   for (const action of ATLAS_GENERATED_ACTIONS) {
     await validateCells(action, byAction.get(action)!);
@@ -159,43 +199,36 @@ export async function composeAtlasSkin(input: ComposeAtlasInput): Promise<Compos
   const cellsByKey = new Map<string, Buffer>();
   for (const action of PET_ATLAS_ACTIONS) {
     const frames = action.mirrorOf ? runningLeft : byAction.get(action.name)!;
-    frames.forEach((frame, index) => cellsByKey.set(atlasFrameKey(action.name, index), frame));
+    for (let index = 0; index < frames.length; index += 1) {
+      const key = atlasFrameKey(action.name, index);
+      // 统一归一到目标母版的单格尺寸（不同来源/母版的格子混用时坐标一致）。
+      cellsByKey.set(key, await normalizeCellSize(frames[index]!, spec.cellW, spec.cellH));
+    }
   }
 
   const analyses = new Map<string, FrameAnalysis>();
   for (const [key, cell] of cellsByKey) analyses.set(key, await analyzeAlpha(cell));
   const orderedAnalyses = [...cellsByKey.keys()].map((key) => analyses.get(key)!);
-  const skinLayout = computeSkinFrameLayout(orderedAnalyses, 0);
+  const skinLayout = computeSkinFrameLayout(orderedAnalyses, 0, canvas);
 
   const files = new Map<string, Buffer>();
   const frameKeys: string[] = [];
+  let idleFramePng: Buffer | undefined;
   for (const action of PET_ATLAS_ACTIONS) {
     for (let frame = 0; frame < 8; frame += 1) {
       const key = atlasFrameKey(action.name, frame);
       frameKeys.push(key);
-      files.set(`${key}.png`, await renderSkinFrame(cellsByKey.get(key)!, skinLayout));
+      const png = await renderSkinFrame(cellsByKey.get(key)!, skinLayout, canvas);
+      if (key === 'idle_0') idleFramePng = png;
+      // 960 母版帧用 webp（967×1280 级别的 72 张 PNG 会撑爆客户端 64MB 解压上限）。
+      const out = hires ? await sharp(png).webp({ quality: 92 }).toBuffer() : png;
+      files.set(`${key}.${frameExt}`, out);
     }
   }
-  const { headBox, mouthPoint, mini } = await buildMiniAndFace(files.get('idle_0.png')!);
+  const { headBox, mouthPoint, mini } = await buildMiniAndFace(idleFramePng!, canvas);
   files.set('mini.png', mini);
 
-  const cropRect = {
-    left: skinLayout.crop.left,
-    top: skinLayout.crop.top,
-    width: skinLayout.cropW,
-    height: skinLayout.cropH,
-  };
-  const atlasMaxW = PET_ATLAS_CELL_W - 8;
-  const atlasMaxH = PET_ATLAS_CELL_H - 10;
-  const atlasScale = Math.min(atlasMaxW / skinLayout.cropW, atlasMaxH / skinLayout.cropH);
-  const atlasSize = {
-    outW: Math.max(1, Math.round(skinLayout.cropW * atlasScale)),
-    outH: Math.max(1, Math.round(skinLayout.cropH * atlasScale)),
-    left: 0,
-    top: 0,
-  };
-  atlasSize.left = Math.round((PET_ATLAS_CELL_W - atlasSize.outW) / 2);
-  atlasSize.top = Math.round((PET_ATLAS_CELL_H - atlasSize.outH) / 2);
+  const { crop: cropRect, size: atlasSize } = computeAtlasCellGeometry(skinLayout);
 
   const atlasCells: Array<{ input: Buffer; left: number; top: number }> = [];
   for (let row = 0; row < PET_ATLAS_ACTIONS.length; row += 1) {
@@ -244,10 +277,10 @@ export async function composeAtlasSkin(input: ComposeAtlasInput): Promise<Compos
     display_name: input.displayName,
     window: { ...PET_SKIN_WINDOW },
     canvas: {
-      w: PET_SKIN_CANVAS_W,
-      h: PET_SKIN_CANVAS_H,
-      baseline_y: PET_SKIN_BASELINE_Y,
-      center_x: PET_SKIN_CANVAS_W / 2,
+      w: canvas.w,
+      h: canvas.h,
+      baseline_y: canvas.baselineY,
+      center_x: canvas.w / 2,
       align: 'canvas',
     },
     scale: 1.0,
@@ -263,7 +296,7 @@ export async function composeAtlasSkin(input: ComposeAtlasInput): Promise<Compos
     },
     outline: { color: '#0B1B2E', threshold: 130, grow: 0 },
     fx: { kind: 'hearts', count: [2, 4], colors: ['#FF9DB3', '#FFD1DC', '#B9E6FF'] },
-    frames: Object.fromEntries(frameKeys.map((key) => [key, `${key}.png`])),
+    frames: Object.fromEntries(frameKeys.map((key) => [key, `${key}.${frameExt}`])),
     idle_cycle: idleCycle,
     actions,
     action_steps_ms: actionSteps,
@@ -288,6 +321,12 @@ export async function composeAtlasSkin(input: ComposeAtlasInput): Promise<Compos
       mirrored: ['running-left'],
       cellCount: PET_ATLAS_ACTIONS.length * 8,
       meanKeyed: true,
+    },
+    frameLayout: {
+      ...skinLayout,
+      cellW: spec.cellW,
+      cellH: spec.cellH,
+      canvas: { ...canvas },
     },
   };
 }

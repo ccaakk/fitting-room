@@ -1,7 +1,9 @@
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildSkinBundleZip, expectedBundleFiles } from './bundle.ts';
 import type { PetAtlasRenderDescriptor } from './atlas/types.ts';
+import type { StoredAtlasFrameLayout } from './frame-layout.ts';
 import { isPetSkinId } from './ids.ts';
 import type { PetActionSkinManifest } from './manifest.ts';
 
@@ -49,6 +51,10 @@ export interface PetSkinRecord {
   estimatedCostCny?: number;
   actualCostCny?: number;
   bundleBytes?: number;
+  /** bundle.zip 的 sha256（十六进制），供客户端下载校验。 */
+  bundleSha256?: string;
+  /** 合成时的裁剪框/缩放/脚底基线/单格尺寸与母版画布；追加动作时复用。 */
+  frameLayout?: StoredAtlasFrameLayout;
 }
 
 const SHORT_ID_MAX = 60;
@@ -259,6 +265,8 @@ export interface CompletePetSkinInput {
   runId?: string;
   estimatedCostCny?: number;
   actualCostCny?: number;
+  /** 合成布局（追加动作时复用）；不传时保留记录里原有布局。 */
+  frameLayout?: StoredAtlasFrameLayout;
 }
 
 /**
@@ -285,6 +293,7 @@ export function completePetSkin(petsDir: string, id: string, input: CompletePetS
 
   const bundle = buildSkinBundleZip(manifest, files);
   writeFileSync(join(dir, 'bundle.zip'), bundle);
+  const bundleSha256 = createHash('sha256').update(bundle).digest('hex');
 
   const frameKeys = Object.keys(manifest.frames);
   const now = new Date().toISOString();
@@ -304,13 +313,22 @@ export function completePetSkin(petsDir: string, id: string, input: CompletePetS
       actions: Object.fromEntries(Object.entries(manifest.actions).map(([name, keys]) => [name, [...keys]])),
       actionStepsMs: { ...manifest.action_steps_ms },
       ...(manifest.render?.kind === 'atlas' ? { renderKind: 'atlas' as const, render: manifest.render } : {}),
+      ...(input.frameLayout ? { frameLayout: input.frameLayout } : {}),
       ...(input.estimatedCostCny !== undefined ? { estimatedCostCny: input.estimatedCostCny } : {}),
       ...(input.actualCostCny !== undefined ? { actualCostCny: input.actualCostCny } : {}),
       bundleBytes: bundle.length,
+      bundleSha256,
     };
     return updated;
   });
   return updated!;
+}
+
+/** 成品目录里保留的标准底图 base.png（不进 bundle），供追加动作生图使用。 */
+export function petSkinBasePath(petsDir: string, id: string): string | undefined {
+  if (!isPetSkinId(id)) return undefined;
+  const path = join(petSkinDir(petsDir, id), 'base.png');
+  return existsSync(path) && statSync(path).isFile() ? path : undefined;
 }
 
 export function deletePetSkin(petsDir: string, id: string): boolean {

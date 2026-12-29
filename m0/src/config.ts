@@ -76,8 +76,18 @@ export interface RelayConfig {
   visionUnitCostCny?: number;
   /** 生成后用视觉模型核对版型、必要时修补一次；默认关闭，开启后额外计费。 */
   shapeCheck?: boolean;
+  /** 桌宠图集是否用 4K 生图产出 960×1280 高分母版（RELAY_PET_HIRES，默认开；仅 4K 可用协议生效）。 */
+  petHires?: boolean;
   /** 网页试衣的出图尺寸目录与默认值（一套多拍固定 2K · 2:3，不使用该目录）；缺省时使用内置 1K/2K/4K × 常用画幅、默认 2K + 2:3。 */
   imageSize?: ImageSizeCatalog;
+}
+
+/** 解析 RELAY_PET_HIRES：默认开启，0/false/off/no 显式关闭。 */
+export function resolvePetHires(raw: string | undefined): boolean {
+  if (raw === undefined) return true;
+  const value = raw.trim();
+  if (!value) return true;
+  return !/^(0|false|off|no)$/i.test(value);
 }
 
 /** 生效的视觉协议：旧配置或缺失时一律按 OpenAI Chat 兼容接口处理，不按模型名推断。 */
@@ -299,6 +309,7 @@ export function loadConfig(): AppConfig {
       ...(visionProtocol ? { visionProtocol } : {}),
       visionUnitCostCny,
       shapeCheck,
+      petHires: resolvePetHires(optionalEnv('RELAY_PET_HIRES')),
       imageSize,
     },
     dashscopeApiKey: optionalEnv('DASHSCOPE_API_KEY'),

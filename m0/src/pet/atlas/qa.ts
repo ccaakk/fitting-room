@@ -10,9 +10,9 @@ import {
   runChatCompletion,
   type ChatCompletionResult,
 } from '../../providers/relay-vision.ts';
-import { ATLAS_GENERATED_ACTIONS, PET_ATLAS_ACTIONS, atlasActionSemantics } from './layout.ts';
+import { ATLAS_GENERATED_ACTIONS, PET_ATLAS_ACTIONS, PET_ATLAS_ALL_ACTIONS, atlasActionSemantics } from './layout.ts';
 
-const VALID_ACTIONS = new Set(PET_ATLAS_ACTIONS.map((action) => action.name));
+const VALID_ACTIONS = new Set(PET_ATLAS_ALL_ACTIONS.map((action) => action.name));
 const QA_ROW_NAMES = PET_ATLAS_ACTIONS.map((action) => action.name).join(', ');
 
 export const ATLAS_QA_PROMPT = [

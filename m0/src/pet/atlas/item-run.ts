@@ -7,6 +7,8 @@ import { runRelayRequest } from '../../providers/relay-media.ts';
 import type { RunRecorder } from '../../run-store.ts';
 import type { OotdSpriteRunRecord } from '../../types.ts';
 import { mattePetPng } from '../matte.ts';
+import { isHiresCanvas, resolvePetCanvas } from '../canvas.ts';
+import { PET_SKIN_CANVAS, type PetSkinCanvasSpec } from '../frame.ts';
 import { accumulatePetSkinCost } from '../skins.ts';
 import type { PetSkinSource } from '../start-source.ts';
 import { ATLAS_DRAFT_BASE, isAtlasDraftItemKey, isAtlasDraftItemReady } from './draft.ts';
@@ -32,13 +34,18 @@ import {
 import { assertPetAtlasReady } from './runtime.ts';
 import {
   loadAtlasBase,
+  loadAtlasCanvas,
   loadAtlasRowProblems,
   removeAtlasPreview,
   saveAtlasBase,
+  saveAtlasCanvas,
   saveAtlasRow,
   saveAtlasRowProblems,
   saveRunningSlot,
 } from './work.ts';
+
+/** 4K 生图被网关拒绝/不支持时的错误特征：触发整张皮肤回退 480×640 母版。 */
+const HIRES_UNSUPPORTED = /4k|resolution|image_resolution|分辨率|unsupported/i;
 
 export interface GenerateAtlasItemInput {
   skinId: string;
@@ -98,6 +105,7 @@ function runningSlotTask(
   runDir: string,
   costs: ReturnType<typeof createCostTracker>,
   initialProblems: readonly string[] | undefined,
+  canvas: PetSkinCanvasSpec,
 ): AtlasRowTask {
   return {
     action: RUNNING_ROW_ACTION,
@@ -107,6 +115,7 @@ function runningSlotTask(
     matte,
     runDir,
     costs,
+    canvas,
     ...(initialProblems ? { initialProblems } : {}),
   };
 }
@@ -158,6 +167,7 @@ export async function generateAtlasItem(input: GenerateAtlasItemInput): Promise<
   const execute = input.execute ?? runRelayRequest;
   const matte = input.matte ?? ((png: Buffer) => mattePetPng(png));
   const costs = createCostTracker();
+  const canvas = loadAtlasCanvas(workDir) ?? resolvePetCanvas(config.relay);
   let ok = false;
   let errorMessage: string | undefined;
   let problems: string[] | undefined;
@@ -180,7 +190,7 @@ export async function generateAtlasItem(input: GenerateAtlasItemInput): Promise<
       const slot = parseRunningSlotDraftKey(itemKey)!;
       const initialProblems = loadAtlasRowProblems(workDir, itemKey);
       const generated = await generateRunningSlot(
-        runningSlotTask(input, baseBytes!, execute, matte, runDir, costs, initialProblems),
+        runningSlotTask(input, baseBytes!, execute, matte, runDir, costs, initialProblems, canvas),
         slot,
       );
       saveRunningSlot(workDir, slot, generated.png);
@@ -197,7 +207,7 @@ export async function generateAtlasItem(input: GenerateAtlasItemInput): Promise<
         if (await isAtlasDraftItemReady(workDir, slotKey)) continue;
         try {
           const generated = await generateRunningSlot(
-            runningSlotTask(input, baseBytes!, execute, matte, runDir, costs, initialProblems),
+            runningSlotTask(input, baseBytes!, execute, matte, runDir, costs, initialProblems, canvas),
             name,
           );
           saveRunningSlot(workDir, name, generated.png);
@@ -231,6 +241,7 @@ export async function generateAtlasItem(input: GenerateAtlasItemInput): Promise<
         matte,
         runDir,
         costs,
+        canvas,
         ...(initialProblems ? { initialProblems } : {}),
       });
       saveAtlasRow(workDir, itemKey, row.frames);
@@ -240,6 +251,11 @@ export async function generateAtlasItem(input: GenerateAtlasItemInput): Promise<
     ok = true;
   } catch (error) {
     errorMessage = describeError(error);
+    // 4K 请求被网关拒绝/不支持时整张皮肤回退 480×640 母版（不留假高清），下次重试按 2K 生成。
+    if (isHiresCanvas(canvas) && HIRES_UNSUPPORTED.test(errorMessage)) {
+      saveAtlasCanvas(workDir, PET_SKIN_CANVAS);
+      errorMessage = `${errorMessage}；4K 母版不可用，已回退 480×640 母版，请重试`;
+    }
     problems = error instanceof AtlasRowError ? error.problems : [errorMessage];
     saveAtlasRowProblems(workDir, itemKey, problems);
     removeAtlasPreview(workDir, itemKey);

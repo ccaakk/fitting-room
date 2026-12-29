@@ -5,7 +5,8 @@ import { describeError, redactUrlsInText } from '../../http.ts';
 import { appendLedger, ensureRunsDir, RUNS_DIR } from '../../ledger.ts';
 import type { RunRecorder } from '../../run-store.ts';
 import type { OotdSpriteRunRecord } from '../../types.ts';
-import { accumulatePetSkinCost, completePetSkin, getPetSkin } from '../skins.ts';
+import { accumulatePetSkinCost, completePetSkin, getPetSkin, petSkinDir } from '../skins.ts';
+import { resolvePetCanvas } from '../canvas.ts';
 import { ATLAS_DRAFT_BASE } from './draft.ts';
 import { ATLAS_GENERATED_ACTIONS, PET_ATLAS_COLS, PET_ATLAS_H, PET_ATLAS_ROWS, PET_ATLAS_W } from './layout.ts';
 import { writeComposedAtlas } from './output.ts';
@@ -18,7 +19,7 @@ import {
   type QaReport,
 } from './qa.ts';
 import type { AtlasRowResult } from './rows.ts';
-import { invalidateAtlasRows, loadAtlasBase, loadAtlasRow, removeAtlasWork } from './work.ts';
+import { invalidateAtlasRows, loadAtlasBase, loadAtlasCanvas, loadAtlasRow, removeAtlasWork } from './work.ts';
 import type { ComposeAtlasResult } from './compose.ts';
 
 export interface FinalizeAtlasInput {
@@ -122,10 +123,12 @@ export async function finalizeAtlas(input: FinalizeAtlasInput): Promise<Finalize
   let visionCostRecorded = false;
 
   try {
+    const canvas = loadAtlasCanvas(workDir) ?? resolvePetCanvas(config.relay);
     const built = await writeComposedAtlas(runDir, rows, {
       skinId: input.skinId,
       displayName: input.displayName,
       ...(input.description ? { description: input.description } : {}),
+      canvas,
     });
     compose = built.compose;
     atlasPng = built.atlasPng;
@@ -158,10 +161,14 @@ export async function finalizeAtlas(input: FinalizeAtlasInput): Promise<Finalize
         manifest: compose.manifest,
         files: compose.files,
         sourceSheetPng: atlasPng,
+        frameLayout: compose.frameLayout,
         runId,
         estimatedCostCny: before?.estimatedCostCny ?? plan.estimatedCostCny,
         ...(totalActual !== undefined ? { actualCostCny: totalActual } : {}),
       });
+      // 保留标准底图到成品目录（不进 bundle），供后续 POST /actions 追加新动作复用身份与服装。
+      const baseBytes = loadAtlasBase(workDir);
+      if (baseBytes) writeFileSync(join(petSkinDir(input.petsDir, input.skinId), 'base.png'), baseBytes);
       removeAtlasWork(workDir);
       status = 'succeeded';
     }

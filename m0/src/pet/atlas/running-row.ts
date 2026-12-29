@@ -4,6 +4,7 @@ import sharp from 'sharp';
 import { describeError } from '../../http.ts';
 import { analyzeAlpha } from '../frame.ts';
 import { buildPoseStyleRequest, downloadGenerated } from '../../pose-gen.ts';
+import { rowGenerationSpec } from '../canvas.ts';
 import type { ProviderRunResult } from '../../types.ts';
 import { assessAtlasCell, cutoutAtlasCell } from './chroma.ts';
 import { PET_ATLAS_ROW_CELL_H, PET_ATLAS_ROW_CELL_W } from './layout.ts';
@@ -71,25 +72,30 @@ export function buildRunningPoseRequest(
   base: { bytes: Buffer; mime: string },
   relay: AtlasRowTask['config']['relay'],
   problems: readonly string[] = [],
+  options: { resolution?: '2K' | '4K' } = {},
 ): Record<string, unknown> {
   return buildPoseStyleRequest(
     buildRunningPosePrompt(slot, problems),
     [{ image: base, label: 'source' }],
     relay,
-    { resolution: '2K', aspectRatio: '2:3' },
+    { resolution: options.resolution ?? '2K', aspectRatio: '2:3' },
   );
 }
 
-/** 把四张单帧统一到同一比例和脚底基线，避免 A/B 之间人物忽大忽小或上下跳。 */
-export async function normalizeRunningFrames(frames: readonly Buffer[]): Promise<Buffer[]> {
+/** 把四张单帧统一到同一比例和脚底基线，避免 A/B 之间人物忽大忽小或上下跳；单格尺寸随母版变化。 */
+export async function normalizeRunningFrames(
+  frames: readonly Buffer[],
+  cellW: number = PET_ATLAS_ROW_CELL_W,
+  cellH: number = PET_ATLAS_ROW_CELL_H,
+): Promise<Buffer[]> {
   const analyses = await Promise.all(frames.map((frame) => analyzeAlpha(frame)));
   const maxWidth = Math.max(...analyses.map((item) => item.bbox.right - item.bbox.left));
   const maxHeight = Math.max(...analyses.map((item) => item.bbox.bottom - item.bbox.top));
   const scale = Math.min(
-    (PET_ATLAS_ROW_CELL_H * 0.74) / maxHeight,
-    (PET_ATLAS_ROW_CELL_W * 0.8) / maxWidth,
+    (cellH * 0.74) / maxHeight,
+    (cellW * 0.8) / maxWidth,
   );
-  const baselineY = Math.round(PET_ATLAS_ROW_CELL_H * 0.9);
+  const baselineY = Math.round(cellH * 0.9);
   const result: Buffer[] = [];
   for (let index = 0; index < frames.length; index += 1) {
     const frame = frames[index]!;
@@ -108,13 +114,13 @@ export async function normalizeRunningFrames(frames: readonly Buffer[]): Promise
       .resize({ width: scaledWidth, height: scaledHeight, fit: 'fill' })
       .png()
       .toBuffer();
-    const leftOnCanvas = Math.round((PET_ATLAS_ROW_CELL_W - scaledWidth) / 2);
+    const leftOnCanvas = Math.round((cellW - scaledWidth) / 2);
     const topOnCanvas = baselineY - scaledHeight;
     result.push(
       await sharp({
         create: {
-          width: PET_ATLAS_ROW_CELL_W,
-          height: PET_ATLAS_ROW_CELL_H,
+          width: cellW,
+          height: cellH,
           channels: 4,
           background: { r: 0, g: 0, b: 0, alpha: 0 },
         },
@@ -152,6 +158,7 @@ export async function generateRunningSlot(
 ): Promise<{ png: Buffer; attempts: number }> {
   const { config } = task;
   const slot = runningPoseSlot(slotName);
+  const spec = task.canvas ? rowGenerationSpec(task.canvas) : undefined;
   const dir = join(task.runDir, RUNNING_ROW_ACTION);
   mkdirSync(dir, { recursive: true });
   const maxAttempts = 1 + PET_ATLAS_MAX_ROW_RETRIES;
@@ -161,7 +168,13 @@ export async function generateRunningSlot(
     const attemptDir = join(dir, `attempt-${attempt + 1}`);
     mkdirSync(attemptDir, { recursive: true });
     const promptProblems = attempt === 0 ? (task.initialProblems ?? []) : lastProblems;
-    const body = buildRunningPoseRequest(slot, task.base, config.relay, promptProblems);
+    const body = buildRunningPoseRequest(
+      slot,
+      task.base,
+      config.relay,
+      promptProblems,
+      spec ? { resolution: spec.resolution } : {},
+    );
     writeFileSync(join(attemptDir, `${slot.name}.prompt.txt`), `${buildRunningPosePrompt(slot, promptProblems)}\n`, 'utf8');
     const result = await executeSafely(task.execute, config, body);
     task.costs.add(result.usage);
@@ -197,9 +210,11 @@ export async function generateRunningSlot(
 
 async function buildRunningRowFromSlots(
   slots: readonly [Buffer, Buffer, Buffer, Buffer],
+  cellW: number = PET_ATLAS_ROW_CELL_W,
+  cellH: number = PET_ATLAS_ROW_CELL_H,
 ): Promise<{ frames?: Buffer[]; problems: string[] }> {
   try {
-    const normalized = await normalizeRunningFrames(slots);
+    const normalized = await normalizeRunningFrames(slots, cellW, cellH);
     const problems: string[] = [];
     for (let index = 0; index < normalized.length; index += 1) {
       const assessment = await assessAtlasCell(normalized[index]!);
@@ -217,12 +232,15 @@ async function buildRunningRowFromSlots(
 /** 4 张单帧统一比例/脚底基线并校验后按固定顺序拼成 8 帧；校验失败返回 undefined。 */
 export async function assembleRunningSlots(
   slots: readonly [Buffer, Buffer, Buffer, Buffer],
+  cellW?: number,
+  cellH?: number,
 ): Promise<Buffer[] | undefined> {
-  const built = await buildRunningRowFromSlots(slots);
+  const built = await buildRunningRowFromSlots(slots, cellW, cellH);
   return built.frames;
 }
 
 export async function generateRunningAtlasRow(task: AtlasRowTask): Promise<AtlasRowResult> {
+  const spec = task.canvas ? rowGenerationSpec(task.canvas) : undefined;
   const slots: Buffer[] = [];
   let attempts = 1;
   for (const slot of RUNNING_POSE_SLOTS) {
@@ -230,7 +248,11 @@ export async function generateRunningAtlasRow(task: AtlasRowTask): Promise<Atlas
     slots.push(generated.png);
     attempts = Math.max(attempts, generated.attempts);
   }
-  const built = await buildRunningRowFromSlots(slots as [Buffer, Buffer, Buffer, Buffer]);
+  const built = await buildRunningRowFromSlots(
+    slots as [Buffer, Buffer, Buffer, Buffer],
+    spec?.cellW,
+    spec?.cellH,
+  );
   if (!built.frames) {
     throw new AtlasRowError(
       `动作 ${RUNNING_ROW_ACTION} 质检不通过：${built.problems.join('；')}`,

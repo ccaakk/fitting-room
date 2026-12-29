@@ -11,6 +11,7 @@ import {
   PET_ATLAS_COLS,
   PET_ATLAS_FRAMES,
   PET_ATLAS_H,
+  PET_ATLAS_MAX_ROWS,
   PET_ATLAS_ROWS,
   PET_ATLAS_W,
   petAtlasTracks,
@@ -90,7 +91,10 @@ test('图集格子坐标按行优先且不越界，tracks 记录行号/帧数/�
   const last = atlasCellRect(PET_ATLAS_ROWS - 1, PET_ATLAS_COLS - 1);
   assert.equal(last.left + last.width, PET_ATLAS_W);
   assert.equal(last.top + last.height, PET_ATLAS_H);
-  assert.throws(() => atlasCellRect(9, 0), /越界/);
+  // 追加动作后图集最多 12 行；超出上限才算越界。
+  assert.equal(PET_ATLAS_MAX_ROWS, 12);
+  assert.deepEqual(atlasCellRect(PET_ATLAS_ROWS, 0), { left: 0, top: 9 * PET_ATLAS_CELL_H, width: 192, height: 208 });
+  assert.throws(() => atlasCellRect(PET_ATLAS_MAX_ROWS, 0), /越界/);
   assert.throws(() => atlasCellRect(0, 8), /越界/);
 
   const tracks = petAtlasTracks();

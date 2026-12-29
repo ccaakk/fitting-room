@@ -32,6 +32,7 @@ export function petSkinPayload(record: PetSkinRecord, draft?: AtlasDraftSummary)
   if (record.estimatedCostCny !== undefined) base.estimatedCostCny = record.estimatedCostCny;
   if (record.actualCostCny !== undefined) base.actualCostCny = record.actualCostCny;
   if (record.bundleBytes !== undefined) base.bundleBytes = record.bundleBytes;
+  if (record.bundleSha256) base.bundleSha256 = record.bundleSha256;
   if (draft) base.draft = { readyCount: draft.readyCount, totalCount: draft.totalCount, allReady: draft.allReady };
   if (record.status === 'succeeded') {
     base.previewUrl = `/api/pet/skins/${record.id}/preview`;

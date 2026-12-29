@@ -6,6 +6,7 @@ import type { OotdIdentityReference, OotdSource } from '../../ootd.ts';
 import { downloadGenerated } from '../../pose-gen.ts';
 import { actualRelayCost, sanitizeRelayRequest } from '../../providers/relay-media.ts';
 import type { ProviderRunResult } from '../../types.ts';
+import { rowGenerationSpec } from '../canvas.ts';
 import { cutoutAtlasCell, sliceAtlasRowStrip } from './chroma.ts';
 import { buildAtlasBaseRequest, buildAtlasRowRequest } from './prompt.ts';
 import { PET_ATLAS_MAX_BASE_RETRIES, PET_ATLAS_MAX_ROW_RETRIES } from './plan.ts';
@@ -173,13 +174,18 @@ async function cutoutAndCheck(
 export async function generateAtlasActionRow(task: AtlasRowTask): Promise<AtlasRowResult> {
   const { action, config } = task;
   if (action === 'running-right') return generateRunningAtlasRow(task);
+  const spec = task.canvas ? rowGenerationSpec(task.canvas) : undefined;
   const dir = join(task.runDir, action);
   mkdirSync(dir, { recursive: true });
   const maxAttempts = 1 + PET_ATLAS_MAX_ROW_RETRIES;
   let lastProblems: string[] = [];
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    const options = rowPromptOptions(attempt, task.initialProblems, lastProblems);
+    const options = {
+      ...rowPromptOptions(attempt, task.initialProblems, lastProblems),
+      ...(spec ? { resolution: spec.resolution } : {}),
+      ...(task.extraPrompt ? { extraPrompt: task.extraPrompt } : {}),
+    };
     const body = buildAtlasRowRequest(action, task.base, config.relay, options);
     writeJson(join(dir, 'request.json'), sanitizeRelayRequest(body));
     const result = await executeSafely(task.execute, config, body);
@@ -193,7 +199,7 @@ export async function generateAtlasActionRow(task: AtlasRowTask): Promise<AtlasR
     try {
       const strip = await downloadGenerated(result.resultUrl);
       writeFileSync(join(dir, 'result.png'), strip);
-      const cells = await sliceAtlasRowStrip(strip);
+      const cells = await sliceAtlasRowStrip(strip, spec ? { width: spec.stripW, height: spec.stripH } : undefined);
       const { frames, problems } = await cutoutAndCheck(cells, task.matte);
       if (problems.length === 0 && frames.length === cells.length) {
         return { action, frames, attempts: attempt + 1 };

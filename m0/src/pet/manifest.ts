@@ -42,6 +42,8 @@ export interface PetActionSkinManifest {
   idle_cycle: string[];
   actions: Record<string, string[]>;
   action_steps_ms: Record<string, number>;
+  /** 追加动作（dance/eat/sleep）的中文展示名；客户端右键菜单/动作提示优先读取。 */
+  action_labels?: Record<string, string>;
   mini: string;
   source: { provider: string; slug: string; kind: string };
   /** 图集皮肤才有：客户端按 render.kind 分派渲染；普通动作表皮肤没有该字段。 */

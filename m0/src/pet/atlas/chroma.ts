@@ -1,10 +1,9 @@
 import sharp from 'sharp';
 import type { AlphaBox } from '../frame.ts';
 import {
-  PET_ATLAS_ROW_CELL_H,
-  PET_ATLAS_ROW_CELL_W,
   PET_ATLAS_ROW_COLS,
   PET_ATLAS_ROW_H,
+  PET_ATLAS_ROW_ROWS,
   PET_ATLAS_ROW_W,
 } from './layout.ts';
 import { despillGreenEdge } from './green-despill.ts';
@@ -259,8 +258,18 @@ export async function cutoutAtlasCell(
   return { png: matted, method: 'matte', assessment: await assessAtlasCell(matted) };
 }
 
-/** 把动作行整图归一到 2048×1368 并裁成 4×2 共 8 格（512×684 RGBA PNG）。 */
-export async function sliceAtlasRowStrip(png: Buffer): Promise<Buffer[]> {
+/**
+ * 把动作行整图归一到目标条带尺寸（默认 2048×1368，4K 母版传 4096×2736）
+ * 并裁成 4×2 共 8 格（默认单格 512×684，4K 为 1024×1368 RGBA PNG）。
+ */
+export async function sliceAtlasRowStrip(
+  png: Buffer,
+  target?: { width: number; height: number },
+): Promise<Buffer[]> {
+  const stripW = target?.width ?? PET_ATLAS_ROW_W;
+  const stripH = target?.height ?? PET_ATLAS_ROW_H;
+  const cellW = stripW / PET_ATLAS_ROW_COLS;
+  const cellH = stripH / PET_ATLAS_ROW_ROWS;
   let normalized: Buffer;
   try {
     normalized = await sharp(png, { animated: false }).rotate().png().toBuffer();
@@ -271,17 +280,17 @@ export async function sliceAtlasRowStrip(png: Buffer): Promise<Buffer[]> {
   if (!meta.width || !meta.height || meta.width < 256 || meta.height < 128) {
     throw new Error(`动作行图分辨率过低（${meta.width ?? 0}×${meta.height ?? 0}）`);
   }
-  const sheet = await sharp(normalized).resize({ width: PET_ATLAS_ROW_W, height: PET_ATLAS_ROW_H, fit: 'fill' }).png().toBuffer();
+  const sheet = await sharp(normalized).resize({ width: stripW, height: stripH, fit: 'fill' }).png().toBuffer();
   const cells: Buffer[] = [];
-  for (let row = 0; row < 2; row += 1) {
+  for (let row = 0; row < PET_ATLAS_ROW_ROWS; row += 1) {
     for (let col = 0; col < PET_ATLAS_ROW_COLS; col += 1) {
       cells.push(
         await sharp(sheet)
           .extract({
-            left: col * PET_ATLAS_ROW_CELL_W,
-            top: row * PET_ATLAS_ROW_CELL_H,
-            width: PET_ATLAS_ROW_CELL_W,
-            height: PET_ATLAS_ROW_CELL_H,
+            left: col * cellW,
+            top: row * cellH,
+            width: cellW,
+            height: cellH,
           })
           .png()
           .toBuffer(),

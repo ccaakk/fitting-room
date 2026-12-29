@@ -1,10 +1,21 @@
 import sharp from 'sharp';
 
-/** 桌宠皮肤统一使用的 480×640 画布、脚底基线和头部窗口几何。 */
-export const PET_SKIN_CANVAS_W = 480;
-export const PET_SKIN_CANVAS_H = 640;
-export const PET_SKIN_BASELINE_Y = 600;
-export const PET_SKIN_TOP_PAD = 40;
+/** 桌宠皮肤画布规格：480×640 标准母版与 960×1280 高分母版共用 window 240×320 的几何。 */
+export interface PetSkinCanvasSpec {
+  w: number;
+  h: number;
+  baselineY: number;
+  topPad: number;
+}
+
+/** 标准 480×640 画布：脚底基线 600、顶部预留 40。 */
+export const PET_SKIN_CANVAS: PetSkinCanvasSpec = { w: 480, h: 640, baselineY: 600, topPad: 40 };
+/** 960×1280 高分母版：即使 400% 缩放也 1:1 采样不失真。 */
+export const PET_SKIN_CANVAS_HIRES: PetSkinCanvasSpec = { w: 960, h: 1280, baselineY: 1200, topPad: 80 };
+export const PET_SKIN_CANVAS_W = PET_SKIN_CANVAS.w;
+export const PET_SKIN_CANVAS_H = PET_SKIN_CANVAS.h;
+export const PET_SKIN_BASELINE_Y = PET_SKIN_CANVAS.baselineY;
+export const PET_SKIN_TOP_PAD = PET_SKIN_CANVAS.topPad;
 export const PET_SKIN_WINDOW = { w: 240, h: 320 };
 export const PET_SKIN_IDLE_STEP_MS = 420;
 
@@ -84,11 +95,16 @@ export function expandBox(box: AlphaBox, width: number, height: number): AlphaBo
   };
 }
 
-export function canvasBoxToWindow(box: AlphaBox): [number, number, number, number] {
-  const w = (box.right - box.left) / 2;
-  const h = (box.bottom - box.top) / 2;
-  const x0 = box.left / 2;
-  const y0 = box.top / 2;
+/** 把画布像素外接框换算成 240×320 窗口坐标的头部框（按画布宽度与窗口宽度之比缩放）。 */
+export function canvasBoxToWindow(
+  box: AlphaBox,
+  canvas: PetSkinCanvasSpec = PET_SKIN_CANVAS,
+): [number, number, number, number] {
+  const ratio = canvas.w / PET_SKIN_WINDOW.w;
+  const w = (box.right - box.left) / ratio;
+  const h = (box.bottom - box.top) / ratio;
+  const x0 = box.left / ratio;
+  const y0 = box.top / ratio;
   const head: [number, number, number, number] = [
     Math.max(2, Math.round(x0 + 0.06 * w)),
     Math.max(2, Math.round(y0 + 0.02 * h)),

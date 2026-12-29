@@ -185,8 +185,79 @@ export const ATLAS_GENERATED_ACTIONS: readonly string[] = PET_ATLAS_ACTIONS
   .filter((action) => !action.mirrorOf)
   .map((action) => action.name);
 
+/** 图集基础行数（9 行）与追加可选动作后的最大行数；momoyu 客户端最多允许 24 行。 */
+export const PET_ATLAS_BASE_ROWS = PET_ATLAS_ROWS;
+export const PET_ATLAS_MAX_ROWS = PET_ATLAS_ROWS + 3;
+
+/**
+ * 追加给已生成皮肤的新动作行（不参与首次 12 项草稿生成）：
+ * 通过 POST /api/pet/skins/:id/actions 按需生图并追加到图集末尾。
+ */
+export const ATLAS_APPEND_ACTIONS: readonly PetAtlasAction[] = [
+  {
+    name: 'dance',
+    momoyuName: 'dance',
+    stepMs: 140,
+    loop: true,
+    frames: [
+      'neutral standing pose, starting to groove with a slight knee bend and shoulders leaning toward one side',
+      'sways the hips and shoulders to the other side, one arm lifting for a playful dance move',
+      'sways back to the first side with a cheerful bounce, both arms bending at the elbows',
+      'raises both hands near shoulder height with a lively sway to the other side, happy grin',
+      'turns the body slightly and twists at the waist, arms swinging in rhythm',
+      'pops back to the front with a small bounce and tilted head, smiling brightly',
+      'sways gently to one side while lowering the arms, easing out of the move',
+      'returns smoothly to the neutral standing pose, completing the loop',
+    ],
+  },
+  {
+    name: 'eat',
+    momoyuName: 'eat',
+    stepMs: 160,
+    loop: true,
+    frames: [
+      'neutral standing pose, raising one hand near the chest holding a small snack or treat',
+      'brings the hand with the snack closer to the mouth, head tilting slightly, looking pleased',
+      'takes a small bite, cheeks slightly puffed, eyes happy',
+      'chews happily with the hand lowered a little, small content smile',
+      'raises the hand again for another bite, leaning the head slightly forward',
+      'takes another bite with an eager expression, hand close to the mouth',
+      'chews and savors the snack, relaxed shoulders and satisfied face',
+      'lowers the hand back toward the side and returns to the neutral standing pose, completing the loop',
+    ],
+  },
+  {
+    name: 'sleep',
+    momoyuName: 'sleep',
+    stepMs: 240,
+    loop: true,
+    frames: [
+      'neutral standing pose, eyelids growing heavy and shoulders relaxing',
+      'eyes closing, head starting to droop gently to one side',
+      'eyes fully closed, head resting slightly tilted, body swaying a tiny amount as if dozing off',
+      'dozing standing up, head dipped and body settled in a sleepy pose, arms relaxed',
+      'head bobbing slightly as if nodding off, eyes still closed, calm face',
+      'a small sleepy sway to the other side, still standing with eyes closed',
+      'eyes half open as if waking briefly, head lifting a little, dazed expression',
+      'eyes opening fully and straightening back to the neutral standing pose, completing the loop',
+    ],
+  },
+];
+
+/** 追加动作的中文展示名，写进 pet.json 的 action_labels。 */
+export const ATLAS_APPEND_LABELS: Record<string, string> = {
+  dance: '跳舞',
+  eat: '干饭',
+  sleep: '打盹',
+};
+
+export const ATLAS_APPEND_ACTION_NAMES: readonly string[] = ATLAS_APPEND_ACTIONS.map((action) => action.name);
+
+/** 全部图集动作（基础 9 行 + 可追加动作），按追加顺序。 */
+export const PET_ATLAS_ALL_ACTIONS: readonly PetAtlasAction[] = [...PET_ATLAS_ACTIONS, ...ATLAS_APPEND_ACTIONS];
+
 export function atlasAction(name: string): PetAtlasAction {
-  const action = PET_ATLAS_ACTIONS.find((item) => item.name === name);
+  const action = PET_ATLAS_ALL_ACTIONS.find((item) => item.name === name);
   if (!action) throw new Error(`未定义图集动作：${name}`);
   return action;
 }
@@ -194,6 +265,12 @@ export function atlasAction(name: string): PetAtlasAction {
 /** 动作语义的唯一来源：生图提示词与视觉质检提示词共用，避免两边口径漂移。 */
 export function atlasActionSemantics(name: string): string {
   switch (name) {
+    case 'dance':
+      return 'show a playful gentle dance groove through hip and shoulder sway, small pleasant bounces and bent arms moving near the chest, keeping every pose compact inside the cell with no props and no motion marks';
+    case 'eat':
+      return 'show eating a small snack with one hand: the hand rises to the mouth and comes back down, cheeks and expression look pleased, keep the snack tiny and inside the hand without extra props, tables or dishes';
+    case 'sleep':
+      return 'show getting sleepy and dozing off while standing: heavy eyelids, closed eyes, head drooping gently to one side and small sleepy sways, with no bed, pillow or floating sleep symbols';
     case 'waving':
       return 'show the wave through the arm and hand pose only, keeping the raised hand no wider than the head and well away from cell borders, with no wave lines or motion marks';
     case 'jumping':
@@ -233,7 +310,7 @@ export interface AtlasCellRect {
 
 /** 第 row 行、第 col 帧在图集中的像素矩形（行 0 为 idle）。 */
 export function atlasCellRect(row: number, col: number): AtlasCellRect {
-  if (!Number.isInteger(row) || row < 0 || row >= PET_ATLAS_ROWS) {
+  if (!Number.isInteger(row) || row < 0 || row >= PET_ATLAS_MAX_ROWS) {
     throw new Error(`图集行号越界：${row}`);
   }
   if (!Number.isInteger(col) || col < 0 || col >= PET_ATLAS_COLS) {
@@ -254,10 +331,10 @@ export interface PetAtlasTrack {
   loop: boolean;
 }
 
-/** 写进 atlas.json 的轨道表：动作名 → 行号/帧数/步进/是否循环。 */
-export function petAtlasTracks(): Record<string, PetAtlasTrack> {
+/** 写进 atlas.json 的轨道表：动作名 → 行号/帧数/步进/是否循环；行号按传入动作列表顺序。 */
+export function petAtlasTracks(actions: readonly PetAtlasAction[] = PET_ATLAS_ACTIONS): Record<string, PetAtlasTrack> {
   const tracks: Record<string, PetAtlasTrack> = {};
-  PET_ATLAS_ACTIONS.forEach((action, row) => {
+  actions.forEach((action, row) => {
     tracks[action.name] = {
       row,
       frames: PET_ATLAS_FRAMES,

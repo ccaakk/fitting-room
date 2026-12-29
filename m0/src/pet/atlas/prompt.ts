@@ -87,6 +87,10 @@ function cellLines(action: PetAtlasAction): string[] {
 export interface AtlasRowPromptOptions {
   retry?: number;
   problems?: readonly string[];
+  /** 追加动作时可选的用户补充要求（中文或英文一句话），限长 500 字。 */
+  extraPrompt?: string;
+  /** 动作行生图分辨率：480 母版用 2K，960 母版用 4K。 */
+  resolution?: '2K' | '4K';
 }
 
 const LITERAL_RUNNING_DEMAND_PATTERNS: readonly RegExp[] = [
@@ -140,6 +144,8 @@ export function buildAtlasRowPrompt(actionName: string, options: AtlasRowPromptO
       `The previous attempt was rejected: ${retryProblems.join('; ')}. Fix these problems in this attempt.`,
     );
   }
+  const extra = typeof options.extraPrompt === 'string' ? options.extraPrompt.trim().slice(0, 500) : '';
+  if (extra) lines.push(`Additional direction from the user: ${extra}`);
   return lines.join('\n');
 }
 
@@ -171,6 +177,6 @@ export function buildAtlasRowRequest(
     buildAtlasRowPrompt(actionName, options),
     [{ image: base, label: 'source' }],
     relay,
-    { resolution: '2K', aspectRatio: '3:2' },
+    { resolution: options.resolution ?? '2K', aspectRatio: '3:2' },
   );
 }

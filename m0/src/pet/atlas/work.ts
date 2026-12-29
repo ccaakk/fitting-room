@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import sharp from 'sharp';
 import { assessAtlasCell } from './chroma.ts';
 import { ATLAS_GENERATED_ACTIONS, PET_ATLAS_FRAMES } from './layout.ts';
+import type { PetSkinCanvasSpec } from '../frame.ts';
 import { assembleRunningSlots } from './running-row.ts';
 import {
   parseRunningSlotDraftKey,
@@ -20,6 +21,7 @@ const BASE_FILE = 'base.png';
 const ROWS_DIR = 'rows';
 const RUNNING_DIR = 'running';
 const FAILED_FILE = 'failed.json';
+const CANVAS_FILE = 'canvas.json';
 const PREVIEWS_DIR = 'previews';
 const PREVIEW_HEIGHT = 256;
 
@@ -135,6 +137,28 @@ export function hasAtlasWork(workDir: string): boolean {
 export function saveAtlasBase(workDir: string, bytes: Buffer): void {
   mkdirSync(workDir, { recursive: true });
   writeFileSync(join(workDir, BASE_FILE), bytes);
+}
+
+/** 记录本皮肤目标母版画布（960×1280 或回退后的 480×640）；缺省时由请求时的配置推导。 */
+export function saveAtlasCanvas(workDir: string, canvas: PetSkinCanvasSpec): void {
+  mkdirSync(workDir, { recursive: true });
+  writeFileSync(join(workDir, CANVAS_FILE), `${JSON.stringify(canvas, null, 2)}\n`, 'utf8');
+}
+
+export function loadAtlasCanvas(workDir: string): PetSkinCanvasSpec | undefined {
+  const path = join(workDir, CANVAS_FILE);
+  if (!existsSync(path)) return undefined;
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
+    const w = Number(parsed.w);
+    const h = Number(parsed.h);
+    const baselineY = Number(parsed.baselineY);
+    const topPad = Number(parsed.topPad);
+    if (![w, h, baselineY, topPad].every((value) => Number.isInteger(value) && value > 0)) return undefined;
+    return { w, h, baselineY, topPad };
+  } catch {
+    return undefined;
+  }
 }
 
 export function loadAtlasBase(workDir: string): Buffer | undefined {

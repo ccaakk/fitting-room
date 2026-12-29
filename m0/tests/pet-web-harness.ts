@@ -14,7 +14,7 @@ import { createUserWithPassword, setUserPetAccess } from '../src/users.ts';
 import { createPreviewServer, WEB_HOST, type HostedConfig } from '../src/web.ts';
 import type { OotdPlanShot } from '../src/looksets.ts';
 import type { OotdShotInput } from '../src/ootd.ts';
-import { ATLAS_GENERATED_ACTIONS } from '../src/pet/atlas/layout.ts';
+import { ATLAS_GENERATED_ACTIONS, PET_ATLAS_ALL_ACTIONS } from '../src/pet/atlas/layout.ts';
 import { PET_ATLAS_KEY_COLOR } from '../src/pet/atlas/prompt.ts';
 import type { PetAtlasRuntime } from '../src/pet/atlas/runtime.ts';
 import type { OotdSpriteRunRecord, ShotRunRecord } from '../src/types.ts';
@@ -38,6 +38,8 @@ export function makeConfig(): AppConfig {
       model: 'tt-image-2.5',
       version: 'flare',
       protocol: 'media',
+      // 既有测试保持 480 母版快跑；hires 用例显式打开 petHires。
+      petHires: false,
       unitCostCny: 0.05,
     },
     dashscopeBaseUrl: 'https://dashscope.aliyuncs.com/api/v1',
@@ -383,8 +385,8 @@ export function atlasRunningSlotFromPrompt(prompt: string): 'A1' | 'B1' | 'A2' |
 export function atlasActionFromPrompt(prompt: string): string {
   if (/canonical full-body reference/.test(prompt)) return 'base';
   if (/\nPose [AB]:/.test(prompt)) return 'running-right';
-  for (const action of ATLAS_GENERATED_ACTIONS) {
-    if (prompt.includes(`\n${action.toUpperCase()}:`)) return action;
+  for (const action of PET_ATLAS_ALL_ACTIONS) {
+    if (prompt.includes(`\n${action.name.toUpperCase()}:`)) return action.name;
   }
   throw new Error(`无法识别动作行：${prompt.slice(0, 80)}`);
 }

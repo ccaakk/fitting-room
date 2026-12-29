@@ -1,5 +1,6 @@
 import type { AppConfig } from '../../config.ts';
 import type { ProviderRunResult } from '../../types.ts';
+import type { PetSkinCanvasSpec } from '../frame.ts';
 
 export type PetAtlasExecutor = (config: AppConfig, body: Record<string, unknown>) => Promise<ProviderRunResult>;
 export type PetMatteFn = (png: Buffer) => Promise<Buffer>;
@@ -24,6 +25,10 @@ export interface AtlasRowTask {
   costs: AtlasCostTracker;
   /** 视觉 QA 要求修补时，首次尝试就带上问题说明。 */
   initialProblems?: readonly string[];
+  /** 目标母版画布：960 母版用 4K 条带与 1024×1368 单格；缺省按 480 母版的 2K 规格。 */
+  canvas?: PetSkinCanvasSpec;
+  /** 追加动作时用户补充的生图要求。 */
+  extraPrompt?: string;
 }
 
 export interface AtlasRowResult {

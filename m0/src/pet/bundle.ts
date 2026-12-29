@@ -2,16 +2,18 @@ import { strToU8, zipSync } from 'fflate';
 import type { PetActionSkinManifest } from './manifest.ts';
 
 const PNG_NAME = /^[a-z0-9_]+\.png$/;
+/** 帧文件：480 母版用 PNG，960 高分母版用 WebP（控制客户端解压体积上限）。 */
+const FRAME_NAME = /^[a-z0-9_]+\.(png|webp)$/;
 const ATLAS_NAME = /^[a-z0-9_]+\.(png|webp|json)$/;
 
 /**
- * bundle.zip 的预期成员：pet.json + 帧 PNG + mini + 图集皮肤的 render.files（atlas.json / spritesheet.webp）。
+ * bundle.zip 的预期成员：pet.json + 帧（PNG/WebP）+ mini + 图集皮肤的 render.files（atlas.json / spritesheet.webp）。
  * 只接受单段扁平文件名，防止 zip-slip 和未声明文件混进皮肤包。
  */
 export function expectedBundleFiles(manifest: PetActionSkinManifest): string[] {
   const names: string[] = ['pet.json'];
   for (const name of Object.values(manifest.frames)) {
-    if (typeof name !== 'string' || !PNG_NAME.test(name)) {
+    if (typeof name !== 'string' || !FRAME_NAME.test(name)) {
       throw new Error(`皮肤帧文件名不合法：${String(name)}`);
     }
     names.push(name);
