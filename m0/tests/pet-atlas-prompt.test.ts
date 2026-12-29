@@ -79,7 +79,7 @@ test('动作行提示词要求 4×2 共 8 格、身份/服装/比例锁定底图
 test('动作行提示词按动作收敛语义：挥手只用手臂，跳跃只用身体位置，跑步有方向', () => {
   assert.match(buildAtlasRowPrompt('waving'), /show the wave through the arm and hand pose only/i);
   assert.match(buildAtlasRowPrompt('jumping'), /show vertical motion through body position only/i);
-  assert.match(buildAtlasRowPrompt('running-right'), /three-quarter running view angled toward the viewer's right/i);
+  assert.match(buildAtlasRowPrompt('running-right'), /front three-quarter running view toward the viewer's right/i);
   assert.match(buildAtlasRowPrompt('running'), /not literal running, show active task work/i);
   assert.match(buildAtlasRowPrompt('running'), /legs mostly straight and close together/i);
   assert.match(buildAtlasRowPrompt('running'), /expected and acceptable/i);
@@ -87,26 +87,30 @@ test('动作行提示词按动作收敛语义：挥手只用手臂，跳跃只�
   assert.match(buildAtlasRowPrompt('failed'), /disappointed, sad and tired/i);
 });
 
-test('跑步行单张八格要求侧身朝向、统一镜头比例、紧凑步幅并交替领先腿与对侧摆臂', () => {
+test('跑步行单张八格要求正面三四分朝向、统一镜头比例、紧凑步幅并交替领先腿与对侧摆臂', () => {
   const right = buildAtlasRowPrompt('running-right');
   assert.match(right, /exactly eight photographs arranged in 4 equal-width columns and 2 equal-height rows/i);
-  assert.match(right, /three-quarter running view angled toward the viewer's right/i);
-  assert.match(right, /both arms and both legs are clearly visible/i);
-  assert.match(right, /body is turned away from the camera, never facing it/i);
+  assert.match(right, /front three-quarter running view toward the viewer's right/i);
+  assert.match(right, /chest and the front of the torso are partly visible to the camera/i);
+  assert.match(right, /not a back view and not a flat side profile/i);
+  assert.doesNotMatch(right, /turned away from the camera/i);
+  assert.doesNotMatch(right, /both arms[^.]*clearly visible/i);
+  assert.doesNotMatch(right, /Both arms must stay visible/i);
   assert.match(right, /same viewing angle, camera distance, figure size and foot line from cell 1 to cell 8/i);
   assert.match(right, /do not zoom, reframe or change angle/i);
   assert.match(right, /short compact bent-knee steps/i);
   assert.match(right, /no extended lunges/i);
   assert.match(right, /draw the eight cells strictly A, B, A, B, A, B, A, B/i);
   assert.match(right, /Pose A has the right leg bent forward with the left arm forward and the right arm back/i);
-  assert.match(right, /pose B is the exact opposite, with the left leg bent forward, the right arm swinging clearly forward across the front of the torso, and the left arm pulled clearly back behind the hip — the left arm must not stay forward/i);
+  assert.match(right, /pose B is the exact opposite, with the left leg bent forward, the right arm swinging forward across the front of the torso, and the left arm pulled back behind the hip — the left arm must not stay forward/i);
   assert.match(right, /short and compact with bent knees and both feet under the hips — no extended lunges/i);
   assert.match(right, /Never draw two consecutive cells with the same pose/i);
-  assert.match(right, /on every pose B cell the near arm \(right arm\) must visibly cross the front of the torso and swing forward while the far arm \(left arm\) is pulled clearly back behind the hip/i);
-  assert.match(right, /both arms must be on opposite sides of the torso, never both forward/i);
-  assert.match(right, /Both arms must stay visible in every cell/i);
-  assert.match(right, /On every B cell the near arm must visibly cross the front of the torso and swing forward while the far arm is pulled clearly back behind the hip/i);
-  assert.match(right, /if the far arm stays forward or both arms point forward, redraw that cell/i);
+  assert.match(right, /the trailing left arm may be partly hidden by the body and must never be brought forward to keep it visible/i);
+  assert.match(right, /Both hands must never be in front of the torso at the same time/i);
+  assert.match(right, /In every cell the two hands must never both be in front of the torso/i);
+  assert.match(right, /on every B cell the trailing arm must stay behind the hip/i);
+  assert.match(right, /must never be moved forward to keep it visible/i);
+  assert.match(right, /Redraw any cell that faces the camera straight on, turns its back to the camera/i);
   assert.match(right, /Cell 1 and cell 2 must show opposite legs and opposite arms/i);
   assert.match(right, /no green rim light, glow, reflection, spill or bright green fringe/i);
   assert.match(right, /shoe soles, heels, hair, hands and clothing edges clean and free of green pixels/i);
@@ -124,10 +128,10 @@ test('跑步行单张八格要求侧身朝向、统一镜头比例、紧凑步�
     assert.match(frames[index]!, /Pose B/i);
     assert.match(frames[index]!, /left leg bent/i);
     assert.match(frames[index]!, /right arm.*forward.*left arm.*back/i);
+    assert.match(frames[index]!, /partly hidden by the body is fine/i);
   }
-  assert.match(frames[0]!, /three-quarter running view angled toward the viewer's right/i);
-  assert.match(frames[1]!, /same three-quarter view/i);
-  assert.match(frames[1]!, /both arms visible/i);
+  assert.match(frames[0]!, /front three-quarter running view toward the viewer's right/i);
+  assert.match(frames[1]!, /same front three-quarter view/i);
   assert.match(frames[7]!, /ready to loop/i);
 
   const leftFrames = atlasAction('running-left').frames;
