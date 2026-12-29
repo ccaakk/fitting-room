@@ -42,7 +42,13 @@ chmod 600 deploy/fitting.env
 - `RELAY_API_KEY=新的中转 Key`（**换新 Key**，不要用开发机上曾经明文落盘的旧 Key）
 - 其余 `RELAY_*` 按需保留或修改
 
-`deploy/Caddyfile.compose` 的站点地址要和 `APP_ORIGIN` 一致：仓库里当前是未备案过渡用的 IP + HTTPS 配置（见下）；用域名时把站点地址、`default_sni` 换成你的域名并删掉 `tls` 块：
+仓库里只提交模板 `deploy/Caddyfile.compose.example`，实际使用的 `deploy/Caddyfile.compose` 已在 `.gitignore` 里（各部署自己的站点地址不进仓库）：
+
+```bash
+cp deploy/Caddyfile.compose.example deploy/Caddyfile.compose
+```
+
+`deploy/Caddyfile.compose` 的站点地址要和 `APP_ORIGIN` 一致：模板里是未备案过渡用的 IP + HTTPS 配置（见下）；用域名时把站点地址、`default_sni` 换成你的域名并删掉 `tls` 块：
 
 ```bash
 nano deploy/Caddyfile.compose
@@ -52,7 +58,7 @@ nano deploy/Caddyfile.compose
 
 ### 未备案期间：临时改用 IP + HTTPS
 
-腾讯云对未备案域名按 Host / SNI 匹配阻断（80 跳阻断页、443 直接 RST），但裸 IP 流量不拦，所以备案下来之前可以先用服务器公网 IP 提供 HTTPS。仓库里的 `deploy/Caddyfile.compose` 默认就是这套 IP 配置（站点地址 `111.229.212.231`、全局 `default_sni 111.229.212.231`、`tls` 里 `profile shortlived`）：
+腾讯云对未备案域名按 Host / SNI 匹配阻断（80 跳阻断页、443 直接 RST），但裸 IP 流量不拦，所以备案下来之前可以先用服务器公网 IP 提供 HTTPS。模板 `deploy/Caddyfile.compose.example` 就是这套 IP 配置（站点地址和全局 `default_sni` 写的是占位符 `<服务器公网IP>`、`tls` 里 `profile shortlived`），复制成 `deploy/Caddyfile.compose` 后把两处 `<服务器公网IP>` 改成自己的公网 IP：
 
 - 要求 Caddy **≥ 2.10**（`docker-compose.yml` 已钉 `caddy:2.10`，首次升级先 `docker compose pull caddy`）；Let's Encrypt 的 IP 证书只能走 HTTP-01，80 端口必须公网可达。
 - IP 证书免费、约 6 天有效，Caddy 在剩约 48 小时时自动续期，不需要手动操作，也不要手动删证书目录。
@@ -209,7 +215,7 @@ docker compose up -d
 
 数据在命名卷 `fitting-data` 里，重建容器和镜像不影响数据。升级后 `docker compose ps` 等 `app` 变 healthy，再看一眼 `docker compose logs app`。
 
-如果这次改动涉及 `deploy/Caddyfile.compose`，`docker compose up -d` 不会重建 `caddy`（文件是 bind mount，内容变化不进 compose 的 config-hash）。改完必须显式重新加载：
+`deploy/Caddyfile.compose` 不在仓库里，`git pull` 不会动它。如果这次改动涉及模板 `deploy/Caddyfile.compose.example`，把模板里的变化手动合到自己的 `deploy/Caddyfile.compose`。改完 Caddyfile 后 `docker compose up -d` 不会重建 `caddy`（文件是 bind mount，内容变化不进 compose 的 config-hash），必须显式重新加载：
 
 ```bash
 docker compose up -d --force-recreate caddy   # 或 docker compose restart caddy

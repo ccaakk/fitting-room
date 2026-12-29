@@ -1,7 +1,7 @@
 # 试衣间网页端 Docker Compose 编排：app（Node 服务）+ caddy（HTTPS 反代）+ matte（内部抠图服务）。
 # 使用前：
 #   1. cp deploy/fitting.env.example deploy/fitting.env 并填 APP_ORIGIN / RELAY_API_KEY；
-#   2. 把 deploy/Caddyfile.compose 的域名改成与 APP_ORIGIN 一致；
+#   2. cp deploy/Caddyfile.compose.example deploy/Caddyfile.compose（已 gitignore），把站点地址改成与 APP_ORIGIN 一致；
 #   3. docker compose build && docker compose up -d；详细步骤见 deploy/DEPLOY.md。
 services:
   app:

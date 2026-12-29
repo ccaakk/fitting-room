@@ -17,8 +17,9 @@ runs/
 # 桌宠脚本的 Python 缓存只留本机
 /scripts/pet/__pycache__/
 
-# Docker 部署的密钥文件和备份
+# Docker 部署的密钥文件、各部署自己的 Caddyfile 和备份（模板是 deploy/Caddyfile.compose.example）
 /deploy/fitting.env
+/deploy/Caddyfile.compose
 /backups/
 # Capacitor 安卓壳：构建产物、Gradle 缓存、本机签名配置（keystore.properties）和冒烟截图，只留本机
 /app/
