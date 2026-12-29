@@ -64,7 +64,7 @@ function makeFinalizeRunId(slot: string): string {
   return `petatlas-${slot.replace(/[^A-Za-z0-9_-]/g, '_')}-finalize-${stamp}-${suffix}`;
 }
 
-/** 从 work 读取九项产物，要求全部就绪；返回合成所需的 8 个动作行。 */
+/** 从 work 读取全部 12 项产物（向右跑由 4 张单帧组装），要求全部就绪；返回合成所需的 8 个动作行。 */
 async function loadReadyRows(workDir: string): Promise<AtlasRowResult[]> {
   const missing: string[] = [];
   if (!loadAtlasBase(workDir)) missing.push(ATLAS_DRAFT_BASE);

@@ -167,7 +167,7 @@
       if (skin.status === 'preparing') {
         var draftInfo = skin.draft || {};
         var readyCount = Number(draftInfo.readyCount) || 0;
-        var totalCount = Number(draftInfo.totalCount) || 9;
+        var totalCount = Number(draftInfo.totalCount) || 12;
         metaParts.push('草稿进度：已完成 ' + readyCount + ' / ' + totalCount + ' 项');
       }
       if (skin.status === 'succeeded') {
@@ -216,7 +216,7 @@
         if (preview) card.append(preview);
         return card;
       }
-      card.append(el('p', 'muted', '正在生成 8×9 动作图集（9 次生图 + 逐行质检打包），通常需要 5–10 分钟左右…'));
+      card.append(el('p', 'muted', '正在生成 8×9 动作图集（12 次生图 + 逐行质检打包），通常需要 5–10 分钟左右…'));
       return card;
     }
 

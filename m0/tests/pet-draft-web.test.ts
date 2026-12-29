@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import sharp from 'sharp';
+import { ATLAS_DRAFT_ITEMS } from '../src/pet/atlas/draft.ts';
 import { ATLAS_GENERATED_ACTIONS } from '../src/pet/atlas/layout.ts';
 import {
   createPetSkin,
@@ -37,14 +38,14 @@ async function seedDraft(
 }
 
 async function generateAllItems(ctx: HostedCtx, cookie: string, skinId: string): Promise<any> {
-  for (const key of ['base', ...ATLAS_GENERATED_ACTIONS]) {
+  for (const key of ATLAS_DRAFT_ITEMS) {
     const res = await call(ctx.port, 'POST', `/api/pet/skins/${skinId}/items/${key}`, { cookie });
     assert.equal(res.status, 200, `${key}: ${JSON.stringify(res.json)}`);
   }
   return (await call(ctx.port, 'GET', `/api/pet/skins/${skinId}/draft`, { cookie })).json;
 }
 
-test('草稿：创建只落 preparing 与九项 pending，不开生图，列表/详情带进度摘要', async () => {
+test('草稿：创建只落 preparing 与 12 项 pending，不开生图，列表/详情带进度摘要', async () => {
   const rt = petAtlasRuntime('ok');
   const ctx = await startHosted({ ...ootdDeps(), atlasRuntime: rt.runtime });
   try {
@@ -55,13 +56,13 @@ test('草稿：创建只落 preparing 与九项 pending，不开生图，列表/
     assert.equal(skin.status, 'preparing');
     assert.equal(skin.displayName, '草稿桌宠');
     assert.ok(skin.estimatedCostCny > 0);
-    assert.deepEqual(skin.draft, { readyCount: 0, totalCount: 9, allReady: false });
+    assert.deepEqual(skin.draft, { readyCount: 0, totalCount: 12, allReady: false });
     assert.equal('bundleUrl' in skin, false);
     assert.equal(rt.executeActions.length, 0, '创建草稿不应调用生图');
     assert.equal(created.draft.allReady, false);
     assert.equal(created.draft.readyCount, 0);
-    assert.equal(created.draft.totalCount, 9);
-    assert.deepEqual(created.draft.items.map((item: any) => item.key), ['base', ...ATLAS_GENERATED_ACTIONS]);
+    assert.equal(created.draft.totalCount, 12);
+    assert.deepEqual(created.draft.items.map((item: any) => item.key), [...ATLAS_DRAFT_ITEMS]);
     assert.ok(created.draft.items.every((item: any) => item.status === 'pending'));
     assert.deepEqual(created.draft.mirrored, [{ key: 'running-left', mirrorOf: 'running-right' }]);
     assert.equal(created.budget.reservedCny > 0, true);
@@ -70,10 +71,10 @@ test('草稿：创建只落 preparing 与九项 pending，不开生图，列表/
     const list = (await call(ctx.port, 'GET', '/api/pet/skins', { cookie })).json.skins;
     assert.equal(list.length, 1);
     assert.equal(list[0].status, 'preparing');
-    assert.deepEqual(list[0].draft, { readyCount: 0, totalCount: 9, allReady: false });
+    assert.deepEqual(list[0].draft, { readyCount: 0, totalCount: 12, allReady: false });
     const detail = (await call(ctx.port, 'GET', `/api/pet/skins/${skin.id}`, { cookie })).json.skin;
     assert.equal(detail.status, 'preparing');
-    assert.deepEqual(detail.draft, { readyCount: 0, totalCount: 9, allReady: false });
+    assert.deepEqual(detail.draft, { readyCount: 0, totalCount: 12, allReady: false });
 
     const reopened = await call(ctx.port, 'POST', `/api/pet/skins/${skin.id}/draft`, { cookie });
     assert.equal(reopened.status, 200);
@@ -120,22 +121,28 @@ test('单项：底图先于动作行，镜像/未知 key 拒绝，preview 缩略
     const meta = await sharp(preview.buffer).metadata();
     assert.equal(meta.height !== undefined && meta.height <= 256, true);
 
-    for (const action of ATLAS_GENERATED_ACTIONS) {
-      const res = await call(ctx.port, 'POST', `/api/pet/skins/${skinId}/items/${action}`, { cookie });
-      assert.equal(res.status, 200, `${action}: ${JSON.stringify(res.json)}`);
+    for (const key of ATLAS_DRAFT_ITEMS.slice(1)) {
+      const res = await call(ctx.port, 'POST', `/api/pet/skins/${skinId}/items/${key}`, { cookie });
+      assert.equal(res.status, 200, `${key}: ${JSON.stringify(res.json)}`);
     }
-    assert.equal(rt.executeActions.length, 9);
+    assert.equal(rt.executeActions.length, 12, '底图 1 次 + 普通动作 7 次 + 跑步单帧 4 次');
     const draft = (await call(ctx.port, 'GET', `/api/pet/skins/${skinId}/draft`, { cookie })).json.draft;
     assert.equal(draft.allReady, true);
-    assert.equal(draft.readyCount, 9);
+    assert.equal(draft.readyCount, 12);
 
     const rowPreview = await call(ctx.port, 'GET', draft.items[1].previewUrl, { cookie });
     assert.equal(rowPreview.status, 200);
     assert.equal(rowPreview.headers['content-type'], 'image/png');
+    const slotItem = draft.items.find((item: any) => item.key === 'running-right:A1');
+    assert.equal(slotItem.status, 'ready');
+    assert.match(slotItem.previewUrl, /\/items\/running-right%3AA1\/preview\?v=\d+$/);
+    const slotPreview = await call(ctx.port, 'GET', slotItem.previewUrl, { cookie });
+    assert.equal(slotPreview.status, 200);
+    assert.equal(slotPreview.headers['content-type'], 'image/png');
 
     const cached = await call(ctx.port, 'POST', `/api/pet/skins/${skinId}/items/waving`, { cookie });
     assert.equal(cached.status, 200);
-    assert.equal(rt.executeActions.length, 9, '已完成项应直接复用，不再调用生图');
+    assert.equal(rt.executeActions.length, 12, '已完成项应直接复用，不再调用生图');
     assert.equal((await call(ctx.port, 'GET', `/api/pet/skins/${skinId}/items/running-left/preview`, { cookie })).status, 404);
     assert.equal((await call(ctx.port, 'GET', `/api/pet/skins/${skinId}/items/nope/preview`, { cookie })).status, 404);
   } finally {
@@ -176,6 +183,45 @@ test('单项失败：只标记该项并保存原因，手动重试只重跑该�
     assert.equal(fixed.status, 'ready');
     assert.equal(fixed.problems, undefined);
     assert.ok(fixed.previewUrl);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('跑步单帧失败：只标记失败帧，重试只重跑该帧', async () => {
+  const rt = petAtlasRuntime({ failActions: ['running-right:A1'] });
+  const ctx = await startHosted({ ...ootdDeps(), atlasRuntime: rt.runtime });
+  try {
+    const cookie = await login(ctx.port, 'alice', 'alice-password-1');
+    const created = await seedDraft(ctx, cookie, 'run-draft-slot-fail');
+    const skinId = created.skin.id;
+    await call(ctx.port, 'POST', `/api/pet/skins/${skinId}/items/base`, { cookie });
+    const failed = await call(ctx.port, 'POST', `/api/pet/skins/${skinId}/items/running-right:A1`, { cookie });
+    assert.equal(failed.status, 200, JSON.stringify(failed.json));
+    const failing = failed.json.draft.items.find((item: any) => item.key === 'running-right:A1');
+    assert.equal(failing.status, 'failed');
+    assert.ok(failing.problems?.some((text: string) => text.includes('A1')));
+    assert.equal(rt.executeActions.filter((action) => action === 'running-right:A1').length, 2, '单帧内部自动重试 1 次');
+    assert.equal(rt.executeActions.length, 3, '底图 + A1 两次，不牵连其他帧');
+
+    const b1 = await call(ctx.port, 'POST', `/api/pet/skins/${skinId}/items/running-right:B1`, { cookie });
+    assert.equal(b1.status, 200, JSON.stringify(b1.json));
+    assert.equal(b1.json.draft.items.find((item: any) => item.key === 'running-right:B1').status, 'ready');
+    assert.equal(b1.json.draft.items.find((item: any) => item.key === 'running-right:A1').status, 'failed');
+    assert.equal(b1.json.draft.items.find((item: any) => item.key === 'running-right:A2').status, 'pending');
+
+    rt.setFailActions([]);
+    rt.executeActions.length = 0;
+    rt.prompts.length = 0;
+    const retried = await call(ctx.port, 'POST', `/api/pet/skins/${skinId}/items/running-right:A1`, { cookie });
+    assert.equal(retried.status, 200, JSON.stringify(retried.json));
+    assert.deepEqual(rt.executeActions, ['running-right:A1'], '手动重试只重跑失败的那一帧');
+    assert.match(rt.prompts[0]!, /previous attempt was rejected/);
+    const fixed = retried.json.draft.items.find((item: any) => item.key === 'running-right:A1');
+    assert.equal(fixed.status, 'ready');
+    assert.equal(fixed.problems, undefined);
+    assert.ok(fixed.previewUrl);
+    assert.equal(retried.json.draft.items.find((item: any) => item.key === 'running-right:B1').status, 'ready');
   } finally {
     await ctx.close();
   }
@@ -250,7 +296,7 @@ test('下一步：缺项 409，齐全后合成成功并清理 work，下载 bund
   }
 });
 
-test('视觉复核：点名失败退回弹窗标红且不自动重生成，手动重试两行后下一步成功', async () => {
+test('视觉复核：点名失败退回弹窗标红且不自动重生成，手动重试失败行与 4 张单帧后下一步成功', async () => {
   const rt = petAtlasRuntime({ vision: 'fail-rows' });
   const ctx = await startHosted({ ...ootdDeps(), atlasRuntime: rt.runtime });
   try {
@@ -269,8 +315,12 @@ test('视觉复核：点名失败退回弹窗标红且不自动重生成，手�
     const statusOf = (key: string) => items.find((item) => item.key === key);
     assert.equal(statusOf('waving').status, 'failed');
     assert.ok(statusOf('waving').problems?.some((text: string) => text.includes('waving arm torn')));
-    assert.equal(statusOf('running-right').status, 'failed');
-    assert.ok(statusOf('running-right').problems?.some((text: string) => text.includes('running-left')));
+    for (const name of ['A1', 'B1', 'A2', 'B2']) {
+      const slot = statusOf(`running-right:${name}`);
+      assert.equal(slot.status, 'failed');
+      assert.ok(slot.problems?.some((text: string) => text.includes('running-left')));
+    }
+    assert.equal(statusOf('running-right'), undefined, '草稿列表里跑步项已拆成 4 个单帧');
     for (const action of ATLAS_GENERATED_ACTIONS) {
       if (action === 'waving' || action === 'running-right') continue;
       assert.equal(statusOf(action).status, 'ready', `${action} 不应被作废`);
@@ -278,11 +328,11 @@ test('视觉复核：点名失败退回弹窗标红且不自动重生成，手�
     assert.equal(qaFailed.json.draft.allReady, false);
 
     rt.setVision('ok');
-    for (const key of ['waving', 'running-right']) {
+    for (const key of ['waving', 'running-right:A1', 'running-right:B1', 'running-right:A2', 'running-right:B2']) {
       const res = await call(ctx.port, 'POST', `/api/pet/skins/${skinId}/items/${key}`, { cookie });
       assert.equal(res.status, 200, JSON.stringify(res.json));
     }
-    assert.deepEqual(rt.executeActions, ['waving', 'running-right']);
+    assert.deepEqual(rt.executeActions, ['waving', 'running-right:A1', 'running-right:B1', 'running-right:A2', 'running-right:B2']);
     const done = await call(ctx.port, 'POST', `/api/pet/skins/${skinId}/finalize`, { cookie });
     assert.equal(done.status, 200, JSON.stringify(done.json));
     assert.equal(done.json.skin.status, 'succeeded');

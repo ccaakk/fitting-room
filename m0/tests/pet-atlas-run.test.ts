@@ -86,16 +86,16 @@ function dataUrl(png: Buffer): string {
   return `data:image/png;base64,${png.toString('base64')}`;
 }
 
-test('图集计划：1 底图 + 8 行 = 9 次生图，含重试与视觉 QA 费用', () => {
+test('图集计划：1 底图 + 7 普通行 + 跑步 4 单帧 = 12 次生图，含重试与视觉 QA 费用', () => {
   const plan = buildPetAtlasPlan(makeConfig().relay);
   assert.equal(plan.baseCalls, 1);
   assert.equal(plan.maxBaseCalls, 2);
   assert.equal(plan.maxBaseRetries, 1);
-  assert.equal(plan.imageCalls, 9);
-  assert.equal(plan.maxImageCalls, 18);
+  assert.equal(plan.imageCalls, 12);
+  assert.equal(plan.maxImageCalls, 24);
   assert.equal(plan.visionCalls, 1);
   assert.equal(plan.maxRowRetries, 1);
-  assert.ok(Math.abs(plan.estimatedCostCny - (9 * 0.3 + 1 * 0.02)) < 1e-6);
+  assert.ok(Math.abs(plan.estimatedCostCny - (12 * 0.3 + 1 * 0.02)) < 1e-6);
   const resume = buildPetAtlasPlan(makeConfig().relay, { baseCalls: 0, rowCalls: 1 });
   assert.equal(resume.imageCalls, 1);
   assert.equal(resume.maxImageCalls, 2);
@@ -108,6 +108,15 @@ test('图集计划：1 底图 + 8 行 = 9 次生图，含重试与视觉 QA 费�
   assert.equal(item.imageCalls, 1);
   assert.equal(item.visionCalls, 0);
   assert.ok(Math.abs(item.estimatedCostCny - 0.3) < 1e-6);
+  const runningItem = buildPetAtlasPlan(makeConfig().relay, {
+    baseCalls: 0,
+    rowCalls: 1,
+    runningRowCalls: 1,
+    visionCalls: 0,
+  });
+  assert.equal(runningItem.imageCalls, 4);
+  assert.equal(runningItem.maxImageCalls, 8);
+  assert.ok(Math.abs(runningItem.estimatedCostCny - 4 * 0.3) < 1e-6);
   const info = petAtlasPlanInfo(makeConfig().relay);
   assert.equal(info.available, true);
   const noKey = petAtlasPlanInfo(makeConfig({ apiKey: '' }).relay);

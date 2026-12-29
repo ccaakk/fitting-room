@@ -1,7 +1,7 @@
 /*
- * 桌宠图集草稿调度器：底图优先 → 8 个动作行并发上限 3 → 失败项不自动重入队，
- * 手动 retry 单项重跑，stop 后不再领取新任务。纯逻辑，不访问 DOM。
- * 经典脚本命名空间 FittingRoomPetDraftRunner；加载期不访问 DOM。
+ * 桌宠图集草稿调度器：底图优先 → 其余 11 个生成项（含向右跑 4 张单帧）并发上限 3 →
+ * 失败项不自动重入队，手动 retry 单项（含单张跑步帧）重跑，stop 后不再领取新任务。
+ * 纯逻辑，不访问 DOM。经典脚本命名空间 FittingRoomPetDraftRunner；加载期不访问 DOM。
  */
 (function attachPetDraftRunner(root) {
   'use strict';

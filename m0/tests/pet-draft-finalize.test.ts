@@ -8,11 +8,14 @@ import type { AppConfig } from '../src/config.ts';
 import { finalizeAtlas } from '../src/pet/atlas/finalize.ts';
 import { ATLAS_GENERATED_ACTIONS } from '../src/pet/atlas/layout.ts';
 import { buildPetAtlasPlan } from '../src/pet/atlas/plan.ts';
+import { RUNNING_SLOT_NAMES, runningSlotDraftKey } from '../src/pet/atlas/running-slots.ts';
 import {
   loadAtlasRow,
   loadAtlasRowProblems,
+  loadRunningSlot,
   saveAtlasBase,
   saveAtlasRow,
+  saveRunningSlot,
 } from '../src/pet/atlas/work.ts';
 import {
   accumulatePetSkinCost,
@@ -67,7 +70,11 @@ async function prepareWork(root: string, id: string, options: { skip?: string } 
   saveAtlasBase(workDir, await framePng());
   for (const action of ATLAS_GENERATED_ACTIONS) {
     if (action === options.skip) continue;
-    saveAtlasRow(workDir, action, Array.from({ length: 8 }, () => frame));
+    if (action === 'running-right') {
+      for (const name of RUNNING_SLOT_NAMES) saveRunningSlot(workDir, name, frame);
+    } else {
+      saveAtlasRow(workDir, action, Array.from({ length: 8 }, () => frame));
+    }
   }
   return { petsDir, workDir };
 }
@@ -93,7 +100,7 @@ const BASE_INPUT = {
   displayName: '合成桌宠',
 };
 
-test('finalize：九项齐全后合成打包、计入视觉成本并清理 work', async () => {
+test('finalize：12 项齐全后合成打包、计入视觉成本并清理 work', async () => {
   const root = mkdtempSync(join(tmpdir(), 'fitting-pet-finalize-'));
   try {
     const id = 'pet-final-a1b2c3';
@@ -206,9 +213,15 @@ test('finalize：视觉复核点名失败只作废对应行、不自动重生成
     assert.equal((await loadAtlasRow(workDir, 'idle'))?.length, 8, '未点名行保留');
     assert.ok(loadAtlasRowProblems(workDir, 'waving')?.includes('waving arm torn'));
     assert.ok(loadAtlasRowProblems(workDir, 'running-right')?.includes('running-left faces wrong way'));
+    for (const name of RUNNING_SLOT_NAMES) {
+      const slotKey = runningSlotDraftKey(name);
+      assert.equal(await loadRunningSlot(workDir, name), undefined, `${name} 应被作废`);
+      assert.ok(loadAtlasRowProblems(workDir, slotKey)?.includes('running-left faces wrong way'));
+    }
     const saved = JSON.parse(readFileSync(join(workDir, 'failed.json'), 'utf8'));
     assert.ok(Array.isArray(saved.waving));
     assert.ok(Array.isArray(saved['running-right']));
+    assert.ok(Array.isArray(saved['running-right:A1']));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -5,8 +5,15 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { ROOT } from '../src/config.ts';
 import { ATLAS_GENERATED_ACTIONS } from '../src/pet/atlas/layout.ts';
+import { RUNNING_SLOT_NAMES, runningSlotDraftKey } from '../src/pet/atlas/running-slots.ts';
 
-const ALL_KEYS = ['base', ...ATLAS_GENERATED_ACTIONS];
+const RUNNING_SLOT_KEYS = RUNNING_SLOT_NAMES.map(runningSlotDraftKey);
+const ALL_KEYS = [
+  'base',
+  ...ATLAS_GENERATED_ACTIONS.flatMap((action) =>
+    action === 'running-right' ? RUNNING_SLOT_KEYS : [action],
+  ),
+];
 const SKIN_ID = 'pet-dialog-a1b2c3';
 
 class FakeNode {
@@ -199,8 +206,8 @@ function makeDraft(statuses: Record<string, string>, extras: Record<string, Reco
     items,
     mirrored: [{ key: 'running-left', mirrorOf: 'running-right' }],
     readyCount,
-    totalCount: 9,
-    allReady: readyCount === 9,
+    totalCount: 12,
+    allReady: readyCount === 12,
   };
 }
 
@@ -281,7 +288,7 @@ function loadDialog() {
   return { doc, sandbox, api, appRoot, script, trigger, el, updates, finished };
 }
 
-test('图集弹窗：渲染九项与镜像说明，底图就绪后自动跑动作行，九项齐全才启用下一步', async () => {
+test('图集弹窗：渲染 12 项（向右跑分组 4 张单帧）与镜像说明，底图就绪后自动跑生成项，齐全才启用下一步', async () => {
   const ctx = loadDialog();
   const statuses: Record<string, string> = { base: 'ready' };
   const extras: Record<string, Record<string, unknown>> = { base: { previewUrl: '/preview/base' } };
@@ -318,15 +325,20 @@ test('图集弹窗：渲染九项与镜像说明，底图就绪后自动跑动�
   assert.equal(roleNode.getAttribute('aria-modal'), 'true');
   assert.ok(roleNode.getAttribute('aria-labelledby'));
   const rows = findAll(dialogRoot, (node) => hasClass(node, 'pet-atlas-dialog-item'));
-  assert.equal(rows.length, 9);
+  assert.equal(rows.length, 9, '8 个普通行 + 1 个向右跑分组');
+  const slots = findAll(dialogRoot, (node) => hasClass(node, 'pet-atlas-dialog-slot'));
+  assert.equal(slots.length, 4);
+  assert.deepEqual(slots.map((node) => node.getAttribute('data-item-key')), RUNNING_SLOT_KEYS);
   const text = allText(dialogRoot);
   assert.match(text, /标准底图/);
   assert.match(text, /待机/);
   assert.match(text, /向右跑/);
+  assert.match(text, /4 张单帧交替拼接/);
+  assert.match(text, /A1\/B1\/A2\/B2 四张单帧/);
   assert.match(text, /向左跑.*由向右跑.*自动镜像生成/);
-  assert.equal(posted.length, 3, '底图就绪后自动并发启动 3 个动作行');
+  assert.equal(posted.length, 3, '底图就绪后自动并发启动 3 个生成项');
   const next = findButton(dialogRoot, '下一步：生成桌宠')!;
-  assert.equal(next.disabled, true, '九项未齐前下一步禁用');
+  assert.equal(next.disabled, true, '12 项未齐前下一步禁用');
   assert.ok(findAll(dialogRoot, (node) => node.tagName === 'IMG' && node.src === '/preview/base').length >= 0);
 
   let guard = 0;
@@ -337,19 +349,21 @@ test('图集弹窗：渲染九项与镜像说明，底图就绪后自动跑动�
     entry.gate.resolve(jsonResponse(draftResponse(makeDraft(statuses, extras))));
     await flush();
   }
-  assert.equal(next.disabled, false, '九项全部完成后下一步应启用');
-  assert.equal(posted.length, 8);
-  assert.deepEqual([...posted].sort(), [...ATLAS_GENERATED_ACTIONS].sort());
+  assert.equal(next.disabled, false, '12 项全部完成后下一步应启用');
+  assert.equal(posted.length, 11);
+  assert.deepEqual([...posted].sort(), ALL_KEYS.slice(1).sort());
   assert.equal(ctx.updates.length > 0, true);
   const finalText = allText(dialogRoot);
-  assert.match(finalText, /已完成 9 \/ 9/);
+  assert.match(finalText, /已完成 12 \/ 12/);
   assert.ok(findAll(dialogRoot, (node) => node.tagName === 'IMG' && node.src === '/preview/waving').length >= 1);
+  assert.ok(findAll(dialogRoot, (node) => node.tagName === 'IMG' && node.src === '/preview/running-right:A1').length >= 1);
 });
 
 test('图集弹窗：失败行显示原因与重试按钮，点击重试只重跑该行', async () => {
   const ctx = loadDialog();
-  const statuses: Record<string, string> = { base: 'ready', idle: 'ready', waving: 'failed' };
-  for (const action of ATLAS_GENERATED_ACTIONS) statuses[action] ??= 'ready';
+  const statuses: Record<string, string> = {};
+  for (const key of ALL_KEYS) statuses[key] = 'ready';
+  statuses.waving = 'failed';
   const extras: Record<string, Record<string, unknown>> = {
     waving: { problems: ['waving arm torn'] },
   };
@@ -384,7 +398,72 @@ test('图集弹窗：失败行显示原因与重试按钮，点击重试只重�
   await waitUntil(() => !next.disabled, '重试后下一步启用');
   assert.deepEqual(posted, ['waving']);
   assert.equal(findButton(dialogRoot, '重试'), undefined);
-  assert.match(allText(dialogRoot), /已完成 9 \/ 9/);
+  assert.match(allText(dialogRoot), /已完成 12 \/ 12/);
+});
+
+test('图集弹窗：跑步分组展示 4 张单帧，失败帧只显示并重试该帧', async () => {
+  const ctx = loadDialog();
+  const statuses: Record<string, string> = {};
+  const extras: Record<string, Record<string, unknown>> = {};
+  for (const key of ALL_KEYS) {
+    statuses[key] = 'ready';
+    extras[key] = { previewUrl: `/preview/${key}` };
+  }
+  statuses['running-right:A1'] = 'failed';
+  statuses['running-right:B1'] = 'failed';
+  extras['running-right:A1'] = { problems: ['A1: 两只手都在身前'] };
+  extras['running-right:B1'] = { problems: ['B1: 腿没交替'] };
+  const posted: string[] = [];
+  const apiFetch = (url: string, options: { method?: string } = {}) => {
+    const method = options.method ?? 'GET';
+    if (method === 'GET' && url.endsWith('/draft')) {
+      return jsonResponse(draftResponse(makeDraft(statuses, extras)));
+    }
+    const match = /\/items\/([^/]+)$/.exec(url);
+    if (method === 'POST' && match) {
+      const key = decodeURIComponent(match[1]!);
+      posted.push(key);
+      statuses[key] = 'ready';
+      delete extras[key];
+      extras[key] = { previewUrl: `/preview/${key}` };
+      return jsonResponse(draftResponse(makeDraft(statuses, extras)));
+    }
+    throw new Error(`未预期的请求：${method} ${url}`);
+  };
+  const dialog = ctx.api.create({ el: ctx.el, apiFetch, onUpdate: () => {} });
+  await dialog.open(makeSkin());
+  const dialogRoot = findAll(ctx.doc.body, (node) => hasClass(node, 'pet-atlas-dialog'))[0]!;
+  await flush();
+  assert.equal(posted.length, 0, '失败帧不应自动重跑');
+  const group = findAll(dialogRoot, (node) => hasClass(node, 'pet-atlas-dialog-running'))[0];
+  assert.ok(group, '应有向右跑分组卡片');
+  assert.match(allText(group), /有失败项 · 2 \/ 4 已完成/);
+  const slots = findAll(group, (node) => hasClass(node, 'pet-atlas-dialog-slot'));
+  assert.equal(slots.length, 4);
+  const failedSlots = slots.filter((node) => hasClass(node, 'is-failed'));
+  assert.equal(failedSlots.length, 2);
+  assert.match(allText(failedSlots[0]!), /A1: 两只手都在身前/);
+  assert.match(allText(failedSlots[1]!), /B1: 腿没交替/);
+  assert.equal(findAll(group, (node) => node.tagName === 'BUTTON' && node.textContent === '重试').length, 2);
+  const next = findButton(dialogRoot, '下一步：生成桌宠')!;
+  assert.equal(next.disabled, true);
+
+  const retryA1 = findAll(failedSlots[0]!, (node) => node.tagName === 'BUTTON' && node.textContent === '重试')[0]!;
+  retryA1.dispatch('click');
+  await flush();
+  assert.deepEqual(posted, ['running-right:A1'], '只重试 A1 这一帧');
+  const groupAfterA1 = findAll(dialogRoot, (node) => hasClass(node, 'pet-atlas-dialog-running'))[0]!;
+  assert.match(allText(groupAfterA1), /有失败项 · 3 \/ 4 已完成/);
+  assert.equal(findAll(groupAfterA1, (node) => node.tagName === 'BUTTON' && node.textContent === '重试').length, 1);
+
+  const retryB1 = findButton(groupAfterA1, '重试')!;
+  retryB1.dispatch('click');
+  await waitUntil(() => !next.disabled, '两帧重试后下一步启用');
+  assert.deepEqual(posted, ['running-right:A1', 'running-right:B1']);
+  const groupDone = findAll(dialogRoot, (node) => hasClass(node, 'pet-atlas-dialog-running'))[0]!;
+  assert.equal(findButton(groupDone, '重试'), undefined);
+  assert.match(allText(groupDone), /已完成 4 \/ 4/);
+  assert.match(allText(dialogRoot), /已完成 12 \/ 12/);
 });
 
 test('图集弹窗：下一步视觉复核失败退回标红且不自动重跑，手动重试后再次下一步成功关闭', async () => {
@@ -440,12 +519,18 @@ test('图集弹窗：下一步视觉复核失败退回标红且不自动重跑�
   const closeBtn = findButton(dialogRoot, '关闭')!;
   assert.equal(closeBtn.disabled, false, '合成期间允许关闭');
 
-  const qaDraft = makeDraft(
-    { ...statuses, waving: 'failed', 'running-right': 'failed' },
-    { waving: { problems: ['waving arm torn'] }, 'running-right': { problems: ['running-left faces wrong way'] } },
-  );
+  const qaStatuses: Record<string, string> = { ...statuses, waving: 'failed' };
+  const qaExtras: Record<string, Record<string, unknown>> = { waving: { problems: ['waving arm torn'] } };
+  for (const key of RUNNING_SLOT_KEYS) {
+    qaStatuses[key] = 'failed';
+    qaExtras[key] = { problems: ['running-left faces wrong way'] };
+  }
+  const qaDraft = makeDraft(qaStatuses, qaExtras);
   firstFinalize.resolve(jsonResponse(
-    draftResponse(qaDraft, makeSkin(), { error: '图集视觉复核未通过：waving arm torn；running-left faces wrong way', failedItems: ['waving', 'running-right'] }),
+    draftResponse(qaDraft, makeSkin(), {
+      error: '图集视觉复核未通过：waving arm torn；running-left faces wrong way',
+      failedItems: ['waving', 'running-right'],
+    }),
   ));
   await flush();
   assert.equal(postedItems.length, 0, '视觉复核失败后不能自动重跑动作行');
@@ -454,16 +539,20 @@ test('图集弹窗：下一步视觉复核失败退回标红且不自动重跑�
   assert.match(text, /waving arm torn/);
   assert.match(text, /running-left faces wrong way/);
   assert.equal(next.disabled, true);
-  assert.equal(findAll(dialogRoot, (node) => node.tagName === 'BUTTON' && node.textContent === '重试').length, 2);
+  assert.equal(
+    findAll(dialogRoot, (node) => node.tagName === 'BUTTON' && node.textContent === '重试').length,
+    5,
+    'waving 1 个 + 跑步 4 帧各 1 个',
+  );
 
-  for (let guard = 0; guard < 10; guard += 1) {
+  for (let guard = 0; guard < 12; guard += 1) {
     const retry = findButton(dialogRoot, '重试');
     if (!retry) break;
     retry.dispatch('click');
     await flush();
   }
-  await waitUntil(() => !next.disabled, '两行重试后下一步启用');
-  assert.deepEqual([...postedItems].sort(), ['running-right', 'waving']);
+  await waitUntil(() => !next.disabled, '失败行与 4 帧重试后下一步启用');
+  assert.deepEqual([...postedItems].sort(), ['running-right:A1', 'running-right:A2', 'running-right:B1', 'running-right:B2', 'waving']);
   next.dispatch('click');
   await waitUntil(() => ctx.finished.length === 1, '第二次下一步完成');
   assert.equal(finalizeCalls, 2);

@@ -8,7 +8,7 @@ import type { AppConfig } from '../src/config.ts';
 import { generateAtlasItem } from '../src/pet/atlas/item-run.ts';
 import { ATLAS_GENERATED_ACTIONS } from '../src/pet/atlas/layout.ts';
 import { buildPetAtlasPlan } from '../src/pet/atlas/plan.ts';
-import { loadAtlasBase, loadAtlasRow, loadAtlasRowProblems, saveAtlasBase } from '../src/pet/atlas/work.ts';
+import { loadAtlasBase, loadAtlasRow, loadAtlasRowProblems, loadRunningSlot, saveAtlasBase } from '../src/pet/atlas/work.ts';
 import { createPetSkin, getPetSkin, petSkinDir } from '../src/pet/skins.ts';
 import type { PetSkinSource } from '../src/pet/start-source.ts';
 import type { OotdSpriteRunRecord } from '../src/types.ts';
@@ -65,8 +65,16 @@ async function stripPng(action: string, bad = false): Promise<Buffer> {
   )).png().toBuffer();
 }
 
+async function runningFramePng(kind: 'A' | 'B'): Promise<Buffer> {
+  const height = kind === 'A' ? 1000 : 900;
+  return sharp(Buffer.from(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1536"><rect width="1024" height="1536" fill="${KEY}"/><rect x="${kind === 'A' ? 360 : 420}" y="260" width="240" height="${height}" rx="20" fill="#c0504d"/></svg>`,
+  )).png().toBuffer();
+}
+
 function actionFromPrompt(prompt: string): string {
   if (/canonical full-body reference/.test(prompt)) return 'base';
+  if (/\nPose [AB]:/.test(prompt)) return 'running-right';
   for (const action of ATLAS_GENERATED_ACTIONS) {
     if (prompt.includes(`\n${action.toUpperCase()}:`)) return action;
   }
@@ -126,7 +134,11 @@ test('单项生成：底图与动作行分别落盘、计价、结算并累计�
     const execute = async (_config: AppConfig, body: Record<string, unknown>) => {
       const action = actionFromPrompt(String(body.prompt));
       actions.push(action);
-      const png = action === 'base' ? await basePng() : await stripPng(action);
+      const png = action === 'base'
+        ? await basePng()
+        : action === 'running-right'
+          ? await runningFramePng(/Pose A:/.test(String(body.prompt)) ? 'A' : 'B')
+          : await stripPng(action);
       return { status: 'succeeded' as const, resultUrl: dataUrl(png), totalLatencyMs: 5, usage: { cost: 0.3 } };
     };
     const matte = async () => {
@@ -349,6 +361,129 @@ test('单项生成：行失败保存原因、按失败结算，手动重试只�
     assert.equal(rec.settled.length, 2);
     assert.equal(rec.settled[1]?.status, 'succeeded');
     assert.equal(getPetSkin(petsDir, id)?.status, 'preparing');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('单项生成：跑步单帧单独落盘，1 次生图计费，失败只重跑该帧', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'fitting-pet-item-slot-'));
+  try {
+    const id = 'pet-draft-slot1';
+    const { petsDir, workDir } = setup(root, id);
+    const config = makeConfig();
+    const rec = makeRecorder();
+    saveAtlasBase(workDir, await basePng());
+    const prompts: string[] = [];
+    let failA1 = true;
+    const execute = async (_config: AppConfig, body: Record<string, unknown>) => {
+      const prompt = String(body.prompt);
+      prompts.push(prompt);
+      assert.match(prompt, /Pose A:/);
+      if (failA1) return { status: 'failed' as const, totalLatencyMs: 5, error: 'A1 瞬时失败' };
+      return {
+        status: 'succeeded' as const,
+        resultUrl: dataUrl(await runningFramePng('A')),
+        totalLatencyMs: 5,
+        usage: { cost: 0.3 },
+      };
+    };
+    const input = {
+      skinId: id,
+      displayName: '草稿桌宠',
+      itemKey: 'running-right:A1',
+      workDir,
+      petsDir,
+      sourceRunId: 'run-source',
+      slot: 'shot-1',
+      slotLabel: '街拍',
+      config,
+      runsDir: join(root, 'runs'),
+      execute,
+      matte: async () => stripPng('idle'),
+      recorder: rec.recorder,
+    };
+    const failed = await generateAtlasItem(input);
+    assert.equal(failed.ok, false);
+    assert.equal(prompts.length, 2, '单帧失败自动重试 1 次');
+    assert.ok(failed.problems?.some((item) => item.includes('A1')));
+    assert.equal(await loadRunningSlot(workDir, 'A1'), undefined);
+    const slotPlan = buildPetAtlasPlan(config.relay, { baseCalls: 0, rowCalls: 1, visionCalls: 0 });
+    assert.ok(Math.abs((failed.record?.estimatedCostCny ?? 0) - slotPlan.estimatedCostCny) < 1e-6);
+    assert.equal(failed.record?.estimatedSummary.includes('向右跑单帧 A1'), true);
+
+    failA1 = false;
+    prompts.length = 0;
+    const ok = await generateAtlasItem(input);
+    assert.equal(ok.ok, true);
+    assert.equal(prompts.length, 1, '手动重试只调用 1 次');
+    assert.match(prompts[0]!, /previous attempt was rejected/);
+    assert.ok(await loadRunningSlot(workDir, 'A1'));
+    assert.equal(loadAtlasRowProblems(workDir, 'running-right:A1'), undefined);
+    assert.equal(await loadRunningSlot(workDir, 'B1'), undefined, '不牵连其他帧');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('单项生成：聚合 running-right 生成 4 张单帧，重试只补失败帧', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'fitting-pet-item-running-'));
+  try {
+    const id = 'pet-draft-run1';
+    const { petsDir, workDir } = setup(root, id);
+    const config = makeConfig();
+    const rec = makeRecorder();
+    saveAtlasBase(workDir, await basePng());
+    const slots: string[] = [];
+    let failB2 = true;
+    const execute = async (_config: AppConfig, body: Record<string, unknown>) => {
+      const prompt = String(body.prompt);
+      const kind: 'A' | 'B' = /Pose A:/.test(prompt) ? 'A' : 'B';
+      const name = `${kind}${/slightly different phase/.test(prompt) ? '2' : '1'}`;
+      slots.push(name);
+      if (name === 'B2' && failB2) return { status: 'failed' as const, totalLatencyMs: 5, error: 'B2 失败' };
+      return {
+        status: 'succeeded' as const,
+        resultUrl: dataUrl(await runningFramePng(kind)),
+        totalLatencyMs: 5,
+        usage: { cost: 0.3 },
+      };
+    };
+    const input = {
+      skinId: id,
+      displayName: '草稿桌宠',
+      itemKey: 'running-right',
+      workDir,
+      petsDir,
+      sourceRunId: 'run-source',
+      slot: 'shot-1',
+      slotLabel: '街拍',
+      config,
+      runsDir: join(root, 'runs'),
+      execute,
+      matte: async () => stripPng('idle'),
+      recorder: rec.recorder,
+    };
+    const failed = await generateAtlasItem(input);
+    assert.equal(failed.ok, false);
+    assert.deepEqual(slots, ['A1', 'B1', 'A2', 'B2', 'B2'], 'B2 失败只重试 B2');
+    assert.ok(await loadRunningSlot(workDir, 'A1'));
+    assert.ok(await loadRunningSlot(workDir, 'B1'));
+    assert.ok(await loadRunningSlot(workDir, 'A2'));
+    assert.equal(await loadRunningSlot(workDir, 'B2'), undefined);
+    assert.ok(loadAtlasRowProblems(workDir, 'running-right:B2')?.some((item) => item.includes('B2')));
+    assert.equal(loadAtlasRowProblems(workDir, 'running-right:A1'), undefined);
+    const runningPlan = buildPetAtlasPlan(config.relay, { baseCalls: 0, rowCalls: 0, runningRowCalls: 1, visionCalls: 0 });
+    assert.ok(Math.abs((failed.record?.estimatedCostCny ?? 0) - runningPlan.estimatedCostCny) < 1e-6);
+
+    failB2 = false;
+    slots.length = 0;
+    const retried = await generateAtlasItem(input);
+    assert.equal(retried.ok, true);
+    assert.deepEqual(slots, ['B2'], '已成功的 A1/B1/A2 不重跑');
+    assert.equal((await loadAtlasRow(workDir, 'running-right'))?.length, 8);
+    assert.equal(loadAtlasRowProblems(workDir, 'running-right'), undefined);
+    assert.equal(loadAtlasRowProblems(workDir, 'running-right:B2'), undefined);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

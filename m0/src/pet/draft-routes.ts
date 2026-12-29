@@ -145,7 +145,7 @@ export async function getPetDraft(ctx: PetHttpContext, port: PetServicePort, pet
   ctx.sendJson(200, await draftResponse(port, petsDir, record));
 }
 
-/** 生成或重试九项中的单项；失败作为业务结果 200 返回，由 draft 标出问题。 */
+/** 生成或重试 12 项中的单项（含跑步单帧）；失败作为业务结果 200 返回，由 draft 标出问题。 */
 export async function generatePetDraftItem(
   ctx: PetHttpContext,
   port: PetServicePort,
@@ -220,7 +220,7 @@ export async function sendPetDraftPreview(
   ctx.sendFile(previewPath, { noStore: true });
 }
 
-/** 下一步：九项齐全后合成、打包并视觉复核；复核点名失败退回草稿弹窗不自动重生成。 */
+/** 下一步：12 项齐全后合成、打包并视觉复核；复核点名失败退回草稿弹窗不自动重生成。 */
 export async function finalizePetDraft(
   ctx: PetHttpContext,
   port: PetServicePort,

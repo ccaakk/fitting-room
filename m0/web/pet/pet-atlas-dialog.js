@@ -1,15 +1,21 @@
 /*
- * 桌宠九项生成进度弹窗：底图 + 8 个生图动作行（running-left 由 running-right 镜像派生）。
- * 逐项显示等待/生成/完成/失败原因，失败项可单独重试；九项齐全后点“下一步：生成桌宠”合成复核。
+ * 桌宠图集生成进度弹窗：底图 + 7 个普通动作行 + 向右跑 4 张单帧（running-left 由 running-right 镜像派生）。
+ * 逐项显示等待/生成/完成/失败原因，失败项可单独重试；向右跑 4 张单帧分组展示、可逐格重试。
+ * 全部 12 项齐全后点“下一步：生成桌宠”合成复核。
  * 经典脚本命名空间 FittingRoomPetAtlasDialog；加载期不访问 DOM。
  */
 (function attachPetAtlasDialog(root) {
   'use strict';
 
+  var RUNNING_PREFIX = 'running-right:';
   var ITEM_LABELS = {
     base: '标准底图',
     idle: '待机',
     'running-right': '向右跑',
+    'running-right:A1': '向右跑 A1',
+    'running-right:B1': '向右跑 B1',
+    'running-right:A2': '向右跑 A2',
+    'running-right:B2': '向右跑 B2',
     waving: '挥手',
     jumping: '跳跃',
     failed: '沮丧',
@@ -107,46 +113,130 @@
       });
     }
 
-    function renderItems(ctx, snapshot) {
-      ctx.listEl.textContent = '';
-      ctx.focusables = [ctx.closeBtn];
-      if (!snapshot) return;
-      for (var i = 0; i < snapshot.keys.length; i += 1) {
-        (function (key) {
-          var status = snapshot.states[key] || 'pending';
-          var meta = ctx.metaMap[key] || {};
-          var row = el('div', 'pet-atlas-dialog-item is-' + status);
-          row.setAttribute('data-item-key', key);
+    function renderItemRow(ctx, snapshot, key) {
+      var status = snapshot.states[key] || 'pending';
+      var meta = ctx.metaMap[key] || {};
+      var row = el('div', 'pet-atlas-dialog-item is-' + status);
+      row.setAttribute('data-item-key', key);
+      if (meta.previewUrl) {
+        var img = el('img', 'pet-atlas-dialog-thumb');
+        img.src = meta.previewUrl;
+        img.alt = (ctx.skin && ctx.skin.displayName ? ctx.skin.displayName : '桌宠') + ' ' + labelFor(key);
+        row.append(img);
+      } else {
+        row.append(el('div', 'pet-atlas-dialog-thumb is-placeholder', STATUS_TEXT[status] || ''));
+      }
+      var main = el('div', 'pet-atlas-dialog-item-main');
+      var head = el('div', 'pet-atlas-dialog-item-head');
+      head.append(
+        el('strong', null, labelFor(key)),
+        el('span', 'pet-atlas-dialog-key muted', key),
+        el('span', 'pet-atlas-dialog-item-status', STATUS_TEXT[status] || status),
+      );
+      main.append(head);
+      if (status === 'failed' && meta.problems && meta.problems.length) {
+        main.append(el('p', 'pet-atlas-dialog-problem', meta.problems.join('；')));
+      }
+      row.append(main);
+      if (status === 'failed') {
+        var retryBtn = el('button', 'ghost small pet-atlas-dialog-retry', '重试');
+        retryBtn.type = 'button';
+        retryBtn.disabled = ctx.finalizing;
+        retryBtn.addEventListener('click', function () { retryItem(ctx, key); });
+        row.append(retryBtn);
+        if (!ctx.finalizing) ctx.focusables.push(retryBtn);
+      }
+      ctx.listEl.append(row);
+    }
+
+    function renderRunningGroup(ctx, snapshot, slotKeys) {
+      var ready = 0;
+      var running = 0;
+      var failed = 0;
+      for (var i = 0; i < slotKeys.length; i += 1) {
+        var state = snapshot.states[slotKeys[i]] || 'pending';
+        if (state === 'ready') ready += 1;
+        else if (state === 'running') running += 1;
+        else if (state === 'failed') failed += 1;
+      }
+      var groupStatus = failed > 0
+        ? 'failed'
+        : running > 0
+          ? 'running'
+          : ready === slotKeys.length && slotKeys.length > 0 ? 'ready' : 'pending';
+      var groupStatusText = failed > 0
+        ? '有失败项 · ' + ready + ' / ' + slotKeys.length + ' 已完成'
+        : running > 0
+          ? '生成中… ' + ready + ' / ' + slotKeys.length + ' 已完成'
+          : ready === slotKeys.length && slotKeys.length > 0
+            ? '已完成 ' + ready + ' / ' + slotKeys.length
+            : ready + ' / ' + slotKeys.length + ' 已完成';
+      var row = el('div', 'pet-atlas-dialog-item pet-atlas-dialog-running is-' + groupStatus);
+      row.setAttribute('data-item-key', 'running-right');
+      var main = el('div', 'pet-atlas-dialog-item-main');
+      var head = el('div', 'pet-atlas-dialog-item-head');
+      head.append(
+        el('strong', null, '向右跑'),
+        el('span', 'pet-atlas-dialog-key muted', '4 张单帧交替拼接'),
+        el('span', 'pet-atlas-dialog-item-status', groupStatusText),
+      );
+      main.append(head);
+      var slotsEl = el('div', 'pet-atlas-dialog-slots');
+      for (var j = 0; j < slotKeys.length; j += 1) {
+        (function (slotKey) {
+          var status = snapshot.states[slotKey] || 'pending';
+          var meta = ctx.metaMap[slotKey] || {};
+          var slotName = slotKey.slice(RUNNING_PREFIX.length);
+          var cell = el('div', 'pet-atlas-dialog-slot is-' + status);
+          cell.setAttribute('data-item-key', slotKey);
           if (meta.previewUrl) {
             var img = el('img', 'pet-atlas-dialog-thumb');
             img.src = meta.previewUrl;
-            img.alt = (ctx.skin && ctx.skin.displayName ? ctx.skin.displayName : '桌宠') + ' ' + labelFor(key);
-            row.append(img);
+            img.alt = (ctx.skin && ctx.skin.displayName ? ctx.skin.displayName : '桌宠') + ' 向右跑 ' + slotName;
+            cell.append(img);
           } else {
-            row.append(el('div', 'pet-atlas-dialog-thumb is-placeholder', STATUS_TEXT[status] || ''));
+            cell.append(el('div', 'pet-atlas-dialog-thumb is-placeholder', STATUS_TEXT[status] || ''));
           }
-          var main = el('div', 'pet-atlas-dialog-item-main');
-          var head = el('div', 'pet-atlas-dialog-item-head');
-          head.append(
-            el('strong', null, labelFor(key)),
-            el('span', 'pet-atlas-dialog-key muted', key),
-            el('span', 'pet-atlas-dialog-item-status', STATUS_TEXT[status] || status),
-          );
-          main.append(head);
+          cell.append(el('span', 'pet-atlas-dialog-slot-name', slotName));
+          cell.append(el('span', 'pet-atlas-dialog-slot-status', STATUS_TEXT[status] || status));
           if (status === 'failed' && meta.problems && meta.problems.length) {
-            main.append(el('p', 'pet-atlas-dialog-problem', meta.problems.join('；')));
+            cell.append(el('p', 'pet-atlas-dialog-problem', meta.problems.join('；')));
           }
-          row.append(main);
           if (status === 'failed') {
             var retryBtn = el('button', 'ghost small pet-atlas-dialog-retry', '重试');
             retryBtn.type = 'button';
             retryBtn.disabled = ctx.finalizing;
-            retryBtn.addEventListener('click', function () { retryItem(ctx, key); });
-            row.append(retryBtn);
+            retryBtn.addEventListener('click', function () { retryItem(ctx, slotKey); });
+            cell.append(retryBtn);
             if (!ctx.finalizing) ctx.focusables.push(retryBtn);
           }
-          ctx.listEl.append(row);
-        })(snapshot.keys[i]);
+          slotsEl.append(cell);
+        })(slotKeys[j]);
+      }
+      main.append(slotsEl);
+      row.append(main);
+      ctx.listEl.append(row);
+    }
+
+    function renderItems(ctx, snapshot) {
+      ctx.listEl.textContent = '';
+      ctx.focusables = [ctx.closeBtn];
+      if (!snapshot) return;
+      var runningSlotKeys = [];
+      for (var r = 0; r < snapshot.keys.length; r += 1) {
+        if (String(snapshot.keys[r]).indexOf(RUNNING_PREFIX) === 0) runningSlotKeys.push(snapshot.keys[r]);
+      }
+      var runningRendered = false;
+      for (var i = 0; i < snapshot.keys.length; i += 1) {
+        var key = snapshot.keys[i];
+        if (String(key).indexOf(RUNNING_PREFIX) === 0) {
+          if (!runningRendered) {
+            renderRunningGroup(ctx, snapshot, runningSlotKeys);
+            runningRendered = true;
+          }
+          continue;
+        }
+        renderItemRow(ctx, snapshot, key);
       }
       if (!ctx.finalizing) ctx.focusables.push(ctx.nextBtn);
     }
@@ -168,7 +258,7 @@
       renderItems(ctx, snapshot);
       ctx.nextBtn.disabled = !(snapshot && snapshot.allReady && snapshot.idle && !ctx.finalizing);
       if (ctx.finalizing) ctx.statusEl.textContent = '正在合成并做视觉复核…';
-      else if (snapshot && snapshot.allReady) ctx.statusEl.textContent = '九项已就绪，点击下一步合成桌宠。';
+      else if (snapshot && snapshot.allReady) ctx.statusEl.textContent = '全部生成项已就绪，点击下一步合成桌宠。';
       else ctx.statusEl.textContent = '';
     }
 
@@ -300,7 +390,7 @@
       errorEl.hidden = true;
       errorEl.setAttribute('role', 'alert');
       var listEl = el('div', 'pet-atlas-dialog-items');
-      var note = el('p', 'muted pet-atlas-dialog-note', '向左跑（running-left）由向右跑（running-right）自动镜像生成，不单独生图。');
+      var note = el('p', 'muted pet-atlas-dialog-note', '向右跑拆成 A1/B1/A2/B2 四张单帧分别生成再交替拼接；向左跑（running-left）由向右跑自动镜像生成，不单独生图。');
       var foot = el('div', 'pet-atlas-dialog-foot');
       var statusEl = el('p', 'muted pet-atlas-dialog-status', '');
       statusEl.setAttribute('role', 'status');

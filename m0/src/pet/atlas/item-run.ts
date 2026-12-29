@@ -18,9 +18,17 @@ import {
   createCostTracker,
   generateAtlasActionRow,
   generateAtlasBase,
+  type AtlasRowTask,
   type PetAtlasExecutor,
   type PetMatteFn,
 } from './rows.ts';
+import { generateRunningSlot } from './running-row.ts';
+import {
+  parseRunningSlotDraftKey,
+  RUNNING_ROW_ACTION,
+  RUNNING_SLOT_NAMES,
+  runningSlotDraftKey,
+} from './running-slots.ts';
 import { assertPetAtlasReady } from './runtime.ts';
 import {
   loadAtlasBase,
@@ -29,6 +37,7 @@ import {
   saveAtlasBase,
   saveAtlasRow,
   saveAtlasRowProblems,
+  saveRunningSlot,
 } from './work.ts';
 
 export interface GenerateAtlasItemInput {
@@ -68,16 +77,42 @@ function writeJson(path: string, value: unknown): void {
 function makeItemRunId(slot: string, itemKey: string): string {
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('.', '-').replace('Z', '');
   const suffix = Math.random().toString(36).slice(2, 6);
-  const item = itemKey === ATLAS_DRAFT_BASE ? 'base' : `row-${itemKey}`;
+  // itemKey 可能含冒号（running-right:A1），Windows 路径里换成下划线。
+  const item = itemKey === ATLAS_DRAFT_BASE ? 'base' : `row-${itemKey.replace(/[^A-Za-z0-9_-]/g, '_')}`;
   return `petatlas-${slot.replace(/[^A-Za-z0-9_-]/g, '_')}-${item}-${stamp}-${suffix}`;
 }
 
 function itemSummaryLabel(itemKey: string): string {
-  return itemKey === ATLAS_DRAFT_BASE ? '标准底图' : `动作行 ${itemKey}`;
+  if (itemKey === ATLAS_DRAFT_BASE) return '标准底图';
+  const slot = parseRunningSlotDraftKey(itemKey);
+  if (slot) return `向右跑单帧 ${slot}`;
+  if (itemKey === RUNNING_ROW_ACTION) return '向右跑单帧';
+  return `动作行 ${itemKey}`;
+}
+
+function runningSlotTask(
+  input: GenerateAtlasItemInput,
+  baseBytes: Buffer,
+  execute: PetAtlasExecutor,
+  matte: PetMatteFn,
+  runDir: string,
+  costs: ReturnType<typeof createCostTracker>,
+  initialProblems: readonly string[] | undefined,
+): AtlasRowTask {
+  return {
+    action: RUNNING_ROW_ACTION,
+    base: { bytes: baseBytes, mime: 'image/png' },
+    config: input.config,
+    execute,
+    matte,
+    runDir,
+    costs,
+    ...(initialProblems ? { initialProblems } : {}),
+  };
 }
 
 /**
- * 生成或重试九项中的单项：已完成项直接复用；任务本身只跑指定底图/动作行并立即落盘。
+ * 生成或重试 12 项中的单项：已完成项直接复用；任务本身只跑指定底图/动作行/跑步单帧并立即落盘。
  * 生图/抠图失败作为业务结果返回 ok:false 并保存原因，仍结算一条失败 run 记录。
  */
 export async function generateAtlasItem(input: GenerateAtlasItemInput): Promise<GenerateAtlasItemOutcome> {
@@ -104,7 +139,9 @@ export async function generateAtlasItem(input: GenerateAtlasItemInput): Promise<
   const plan = buildPetAtlasPlan(config.relay,
     itemKey === ATLAS_DRAFT_BASE
       ? { baseCalls: 1, rowCalls: 0, visionCalls: 0 }
-      : { baseCalls: 0, rowCalls: 1, visionCalls: 0 });
+      : itemKey === RUNNING_ROW_ACTION
+        ? { baseCalls: 0, rowCalls: 0, runningRowCalls: 1, visionCalls: 0 }
+        : { baseCalls: 0, rowCalls: 1, visionCalls: 0 });
   input.recorder?.reserve({
     runId,
     kind: 'sprite',
@@ -139,6 +176,51 @@ export async function generateAtlasItem(input: GenerateAtlasItemInput): Promise<
       saveAtlasBase(workDir, image.bytes);
       saveAtlasRowProblems(workDir, ATLAS_DRAFT_BASE, []);
       removeAtlasPreview(workDir, ATLAS_DRAFT_BASE);
+    } else if (parseRunningSlotDraftKey(itemKey)) {
+      const slot = parseRunningSlotDraftKey(itemKey)!;
+      const initialProblems = loadAtlasRowProblems(workDir, itemKey);
+      const generated = await generateRunningSlot(
+        runningSlotTask(input, baseBytes!, execute, matte, runDir, costs, initialProblems),
+        slot,
+      );
+      saveRunningSlot(workDir, slot, generated.png);
+      saveAtlasRowProblems(workDir, itemKey, []);
+      removeAtlasPreview(workDir, itemKey);
+      if (await isAtlasDraftItemReady(workDir, RUNNING_ROW_ACTION)) {
+        saveAtlasRowProblems(workDir, RUNNING_ROW_ACTION, []);
+      }
+    } else if (itemKey === RUNNING_ROW_ACTION) {
+      const initialProblems = loadAtlasRowProblems(workDir, itemKey);
+      const failedProblems: string[] = [];
+      for (const name of RUNNING_SLOT_NAMES) {
+        const slotKey = runningSlotDraftKey(name);
+        if (await isAtlasDraftItemReady(workDir, slotKey)) continue;
+        try {
+          const generated = await generateRunningSlot(
+            runningSlotTask(input, baseBytes!, execute, matte, runDir, costs, initialProblems),
+            name,
+          );
+          saveRunningSlot(workDir, name, generated.png);
+          saveAtlasRowProblems(workDir, slotKey, []);
+          removeAtlasPreview(workDir, slotKey);
+        } catch (error) {
+          const slotProblems = error instanceof AtlasRowError
+            ? error.problems
+            : [`${name}: ${describeError(error)}`];
+          saveAtlasRowProblems(workDir, slotKey, slotProblems);
+          removeAtlasPreview(workDir, slotKey);
+          failedProblems.push(...slotProblems);
+        }
+      }
+      if (failedProblems.length > 0) {
+        throw new AtlasRowError(
+          `动作 ${RUNNING_ROW_ACTION} 有单帧未通过：${failedProblems.join('；')}`,
+          RUNNING_ROW_ACTION,
+          failedProblems,
+        );
+      }
+      saveAtlasRowProblems(workDir, itemKey, []);
+      removeAtlasPreview(workDir, itemKey);
     } else {
       const initialProblems = loadAtlasRowProblems(workDir, itemKey);
       const row = await generateAtlasActionRow({

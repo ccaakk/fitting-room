@@ -131,7 +131,7 @@ curl -s -o /dev/null -w '%{http_code}\n' --max-time 3 http://服务器公网IP:8
 网页「桌宠」Tab 已切换为 **8×9 动作图集帧动画**（对齐 OpenAI Codex hatch-pet / DeepSeek dsh-pet 规格）：从该用户全部可用的历史结果（试衣结果图）和已完成的一套多拍造型图中选一张 → 先生成 1 张纯绿色键底图（`#00B140`，正面全身站姿），再逐行生成 8 个动作行（`idle, running-right, waving, jumping, failed, waiting, running, review`，每行 4×2 共 8 格；`running-left` 由 `running-right` 逐帧水平镜像派生）→ 每格色键去背（检测失败回退内部 `matte` 服务）并逐格质检（空帧、触格裁切、多连通域/重影、人物过小）→ 合成 `spritesheet.webp`（1536×1872，单格 192×208）+ `atlas.json`，同时输出兼容 momoyu 的 72 张 480×640 PNG + `pet.json` → 打包到 `DATA_DIR/users/<uid>/pets/<skinId>/` + `bundle.zip` 并登记账本。
 
 - **同步生成与失败重试**：`POST /api/pet/skins` 同步等待整个图集生成完成后才返回（成功直接是 `succeeded`，失败返回 `failed` 皮肤与 `error`/`failedActions`/`retryable`），网页端按钮保持「生成中…」并提示约 5–10 分钟，不再依赖轮询（刷新页面时若任务仍在跑会继续轮询恢复）。生成中的皮肤禁止删除/重试（409）。失败时底图与已完成动作行的抠图帧保留在 `DATA_DIR/users/<uid>/pets/<skinId>/work/`，可在卡片点「重试失败动作」调用 `POST /api/pet/skins/<skinId>/retry` 只补跑缺失底图/动作行（复用已完成行与上次失败原因），成功写入成品后自动清理 `work/`。同步接口需要反代放宽超时，`deploy/Caddyfile.compose` 已配置 `transport http` 的 15 分钟读/写/响应头超时；更新 Caddyfile 后要 `docker compose up -d --force-recreate caddy` 生效。
-- **费用与调用次数**：典型 9 次生图（底图 1 + 动作行 8）+ 视觉复核 1 次（仅配置 `RELAY_VISION_MODEL` 时，不算生图）；底图失败自动重试 1 次，单行质检失败只重试该行（每行最多 1 次），最坏 18 次生图。失败后点重试只按缺失的底图/动作行重新预留和累计费用。预估按 9 次生图 + 1 次视觉费用展示，实际按每次调用 usage 累加。
+- **费用与调用次数**：典型 12 次生图（底图 1 + 7 个普通动作行 + 跑步右向 4 张单帧）+ 视觉复核 1 次（仅配置 `RELAY_VISION_MODEL` 时，不算生图）；底图失败自动重试 1 次，单行质检失败只重试该行（每行最多 1 次），最坏 24 次生图。失败后点重试只按缺失的底图/动作行重新预留和累计费用。预估按 12 次生图 + 1 次视觉费用展示，实际按每次调用 usage 累加。
 - **视觉复核（可选）**：生成后拼 `qa/contact-sheet.png` 调视觉模型检查身份漂移/多肢/方向/裁切；不通过只重生成被点名的动作行并再复核一次。未配置 `RELAY_VISION_MODEL` 时自动跳过并记录在 `qa/report.json`。
 - **旧 2.5D 骨骼生成已停用**：`POST /api/pet/skins` 传 `render: "rig"` 会返回 400「2.5D 骨骼生成已停用，请使用动作图集」；线上旧 `rigfit` 部署不再是生成链路依赖，可下线。历史上已生成的旧 rig 皮肤记录仍可列出/删除（标记「2.5D 骨骼（旧）」），但不再提供网页端骨骼预览。
 - **排查目录**：每次生成在 `runs/<runId>/` 下落盘 `base/result.png`、`<action>/result.png`、`result.png`（合成图集）、`spritesheet.webp`、`atlas-summary.json`、`qa/report.json`、`summary.json`，可按动作行直接定位哪一帧/哪一行被质检拒绝；失败后可重试的皮肤额外保留 `pets/<skinId>/work/`（`base.png`、`rows/<action>/0..7.png`、`failed.json`），成品成功后自动删除。
@@ -155,9 +155,9 @@ curl -s -o /dev/null -w '%{http_code}
 浏览器登录后在「桌宠」Tab：
 
 1. 「接入信息」里生成个人令牌（明文只显示一次，站内只保存 SHA-256 哈希；撤销后立即 401）。
-2. 「生成桌宠动作图集」选一张历史结果或一套多拍造型图 → 生成：请求同步等待典型 9 次生图 + 1 次视觉复核（约 5–10 分钟，逐行生成、色键抠图质检、打包）；成功后卡片出现「动作图集（8×9）」，网页按轨道表切帧播放 9 个动作（待机/向右跑/向左跑/挥手/跳跃/沮丧/等待/忙碌/张望），`spritesheet.webp` 加载失败时回退 `idle_0.png`。若某行动作最终失败，卡片列出缺失动作并提供「重试失败动作」，只补跑缺失部分；确认反代/浏览器等待超过 5 分钟不中断（见 `Caddyfile.compose` 超时配置）。
+2. 「生成桌宠动作图集」选一张历史结果或一套多拍造型图 → 生成：请求同步等待典型 12 次生图 + 1 次视觉复核（约 5–10 分钟，逐行生成、色键抠图质检、打包）；成功后卡片出现「动作图集（8×9）」，网页按轨道表切帧播放 9 个动作（待机/向右跑/向左跑/挥手/跳跃/沮丧/等待/忙碌/张望），`spritesheet.webp` 加载失败时回退 `idle_0.png`。若某行动作最终失败，卡片列出缺失动作并提供「重试失败动作」，只补跑缺失部分；确认反代/浏览器等待超过 5 分钟不中断（见 `Caddyfile.compose` 超时配置）。
 3. 「下载 zip」可拿到 `bundle.zip`（含 `pet.json`、72 帧 PNG、`mini.png`、`atlas.json`、`spritesheet.webp`）；桌宠端（momoyu 设置 →「试衣间桌宠（可选）」）填服务器地址 + 个人令牌 →「测试连接」→「刷新皮肤列表」→「下载并换装」。
-4. 确认账本按实际生图调用累加（典型 9 次）；刷新列表 / 下载皮肤 / 桌宠离线播放动画不产生 AI 或生图请求。
+4. 确认账本按实际生图调用累加（典型 12 次）；刷新列表 / 下载皮肤 / 桌宠离线播放动画不产生 AI 或生图请求。
 5. 若生成报「抠图服务未配置」或 502：检查 `docker-compose.yml` 里 `app` 的 `MATTE_URL: http://matte:8790`、`matte` 是否 healthy（`docker compose logs matte`）；`MATTE_URL` 由 compose 固定写入，不需要在 `fitting.env` 里重复。`matte` 请求串行执行，多个生成任务同时进行时会排队，不会抢内存。若生图 Key 缺失，接口直接返回 400「生成桌宠图集需要生图 Key」。
 
 `pet_tokens` 表由迁移 `012_pet_tokens.sql` 自动创建（升级时随 `docker compose up -d` 执行，无需手动步骤）；令牌无法恢复，遗失只能撤销重建。

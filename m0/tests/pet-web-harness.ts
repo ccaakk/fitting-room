@@ -366,8 +366,23 @@ export async function atlasStripPng(action: string, bad = false): Promise<Buffer
   )).png().toBuffer();
 }
 
+export function atlasRunningFramePng(kind: 'A' | 'B'): Promise<Buffer> {
+  const height = kind === 'A' ? 1000 : 900;
+  return sharp(Buffer.from(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1536"><rect width="1024" height="1536" fill="${PET_ATLAS_KEY_COLOR}"/><rect x="${kind === 'A' ? 360 : 420}" y="260" width="240" height="${height}" rx="20" fill="#c0504d"/></svg>`,
+  )).png().toBuffer();
+}
+
+export function atlasRunningSlotFromPrompt(prompt: string): 'A1' | 'B1' | 'A2' | 'B2' | undefined {
+  if (!/\nPose [AB]:/.test(prompt)) return undefined;
+  const kind = /Pose A:/.test(prompt) ? 'A' : 'B';
+  const variant = /slightly different phase/.test(prompt) ? '2' : '1';
+  return `${kind}${variant}` as 'A1' | 'B1' | 'A2' | 'B2';
+}
+
 export function atlasActionFromPrompt(prompt: string): string {
   if (/canonical full-body reference/.test(prompt)) return 'base';
+  if (/\nPose [AB]:/.test(prompt)) return 'running-right';
   for (const action of ATLAS_GENERATED_ACTIONS) {
     if (prompt.includes(`\n${action.toUpperCase()}:`)) return action;
   }
@@ -397,13 +412,21 @@ export function petAtlasRuntime(options: 'ok' | 'fail' | PetAtlasRuntimeOptions 
     execute: async (_config, body) => {
       const prompt = String(body.prompt);
       prompts.push(prompt);
-      const action = atlasActionFromPrompt(prompt);
+      const runningSlot = atlasRunningSlotFromPrompt(prompt);
+      const action = runningSlot ? `running-right:${runningSlot}` : atlasActionFromPrompt(prompt);
       executeActions.push(action);
       if (state.delayMs > 0) await new Promise((resolve) => setTimeout(resolve, state.delayMs));
       if (state.mode === 'fail') {
         return { status: 'failed', totalLatencyMs: 5, error: '模拟图集失败' };
       }
-      const png = action === 'base' ? await atlasBasePng() : await atlasStripPng(action, state.failActions.has(action));
+      if (runningSlot && (state.failActions.has('running-right') || state.failActions.has(action))) {
+        return { status: 'failed', totalLatencyMs: 5, error: `模拟跑步单帧失败 ${runningSlot}` };
+      }
+      const png = action === 'base'
+        ? await atlasBasePng()
+        : runningSlot
+          ? await atlasRunningFramePng(/Pose A:/.test(prompt) ? 'A' : 'B')
+          : await atlasStripPng(action, state.failActions.has(action));
       return {
         status: 'succeeded',
         resultUrl: `data:image/png;base64,${png.toString('base64')}`,

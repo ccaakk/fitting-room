@@ -12,6 +12,8 @@ export const PET_ATLAS_MAX_ROW_RETRIES = 1;
 export const PET_ATLAS_MAX_BASE_RETRIES = 1;
 /** 生成完成后视觉模型 contact sheet 复核次数（不含修补后的二次复核）。 */
 export const PET_ATLAS_VISION_CALLS = 1;
+/** 跑步右向行改为 A1/B1/A2/B2 四张单帧生成，再由代码交替拼成 8 格。 */
+export const PET_ATLAS_RUNNING_FRAME_CALLS = 4;
 
 export interface PetAtlasPlan {
   /** 本次实际需要生成的标准底图调用数（新建为 1，续跑已有底图为 0）。 */
@@ -40,16 +42,21 @@ export interface PetAtlasPlanInfo extends PetAtlasPlan {
 export interface PetAtlasPlanOverrides {
   baseCalls?: number;
   rowCalls?: number;
+  /** 本次要生成的跑步右向行数（0 或 1）；不传时只有整套 8 行默认算 1 行。 */
+  runningRowCalls?: number;
   visionCalls?: number;
 }
 
 export function buildPetAtlasPlan(relay: RelayConfig, overrides: PetAtlasPlanOverrides = {}): PetAtlasPlan {
   const baseCalls = overrides.baseCalls ?? 1;
   const rowCalls = overrides.rowCalls ?? ATLAS_GENERATED_ACTIONS.length;
+  const runningRowCalls = overrides.runningRowCalls ?? (overrides.rowCalls === undefined ? 1 : 0);
+  const regularRowCalls = Math.max(0, rowCalls - runningRowCalls);
+  const runningFrameCalls = runningRowCalls * PET_ATLAS_RUNNING_FRAME_CALLS;
   const maxBaseRetries = PET_ATLAS_MAX_BASE_RETRIES;
   const maxBaseCalls = baseCalls * (1 + maxBaseRetries);
-  const imageCalls = baseCalls + rowCalls;
-  const maxImageCalls = maxBaseCalls + rowCalls * (1 + PET_ATLAS_MAX_ROW_RETRIES);
+  const imageCalls = baseCalls + regularRowCalls + runningFrameCalls;
+  const maxImageCalls = maxBaseCalls + (regularRowCalls + runningFrameCalls) * (1 + PET_ATLAS_MAX_ROW_RETRIES);
   const visionCalls = overrides.visionCalls ?? PET_ATLAS_VISION_CALLS;
   const estimatedCostCny = Math.round(
     (imageCalls * relayEstimateCostCny(relay) + visionCalls * visionEstimateCostCny(relay)) * 10000,

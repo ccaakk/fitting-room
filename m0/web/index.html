@@ -440,7 +440,7 @@
         <div class="view-head">
           <h2>桌宠</h2>
         </div>
-        <p class="hint">从「作品 → 历史结果」的试衣结果或已完成的「一套多拍」造型图中选一张生成 8 列 × 9 行的动作图集（9 个动作各 8 帧，共 72 帧，对齐 OpenAI Codex / DeepSeek 桌宠规格）：先生成 1 张标准底图，再逐行生成 8 个动作行并自动抠图、逐格质检（失败只重试该行），最后合成 spritesheet.webp 与 atlas.json 清单，同时保留兼容 momoyu 的 72 张帧图和 pet.json。典型消耗 9 次生图 + 1 次视觉复核，并在本站服务器本地完成抠图打包。生成后在 momoyu 桌宠设置里填下面的服务器地址和个人令牌，刷新列表即可下载并换装。桌宠播放动画、拖拽和换装都不消耗请求。</p>
+        <p class="hint">从「作品 → 历史结果」的试衣结果或已完成的「一套多拍」造型图中选一张生成 8 列 × 9 行的动作图集（9 个动作各 8 帧，共 72 帧，对齐 OpenAI Codex / DeepSeek 桌宠规格）：先生成 1 张标准底图，再逐行生成 8 个动作行并自动抠图、逐格质检（失败只重试该行），最后合成 spritesheet.webp 与 atlas.json 清单，同时保留兼容 momoyu 的 72 张帧图和 pet.json。典型消耗 12 次生图 + 1 次视觉复核，并在本站服务器本地完成抠图打包。生成后在 momoyu 桌宠设置里填下面的服务器地址和个人令牌，刷新列表即可下载并换装。桌宠播放动画、拖拽和换装都不消耗请求。</p>
 
         <section class="panel" aria-labelledby="pet-access-title">
           <div class="section-head">
@@ -473,7 +473,7 @@
             <h2 id="pet-generate-title"><span class="step-no">02</span>生成桌宠动作图集</h2>
             <button type="button" id="pet-shots-reload" class="ghost small">刷新图片</button>
           </div>
-          <p class="hint">选一张历史结果或一套多拍造型图：弹出九项进度弹窗（标准底图 + 8 个动作行，可在弹窗里看到每项状态并单独重试失败项），九项就绪后点击“下一步：生成桌宠”合成 8×9 动作图集（72 帧 + spritesheet.webp + atlas.json）并做视觉复核，预估花费 <span id="pet-unit-cost">—</span>（9 次生图 + 1 次视觉复核；单次失败自动重试 1 次；中途关闭弹窗草稿保留，可从卡片“继续生成”续跑）。</p>
+          <p class="hint">选一张历史结果或一套多拍造型图：弹出 12 项进度弹窗（标准底图 + 7 个动作行 + 向右跑 A1/B1/A2/B2 四张单帧，可在弹窗里看到每项状态并单独重试失败项），全部就绪后点击“下一步：生成桌宠”合成 8×9 动作图集（72 帧 + spritesheet.webp + atlas.json）并做视觉复核，预估花费 <span id="pet-unit-cost">—</span>（12 次生图 + 1 次视觉复核；单次失败自动重试 1 次；中途关闭弹窗草稿保留，可从卡片“继续生成”续跑）。</p>
           <div class="pet-sources-toolbar">
             <input type="search" id="pet-sources-search" maxlength="100" placeholder="搜索模特名或标题" autocomplete="off" aria-label="搜索历史结果和一套多拍图片" />
             <span class="muted" id="pet-sources-summary" role="status" aria-live="polite"></span>

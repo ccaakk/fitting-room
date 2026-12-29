@@ -3,29 +3,49 @@ import { join } from 'node:path';
 import sharp from 'sharp';
 import { assessAtlasCell } from './chroma.ts';
 import { ATLAS_GENERATED_ACTIONS, PET_ATLAS_FRAMES } from './layout.ts';
+import { assembleRunningSlots } from './running-row.ts';
+import {
+  parseRunningSlotDraftKey,
+  RUNNING_ROW_ACTION,
+  RUNNING_SLOT_NAMES,
+  runningSlotDraftKey,
+  type RunningSlotName,
+} from './running-slots.ts';
 
 /**
- * 图集生成中间进度（底图、已完成动作行抠图帧、失败原因）持久化在 `<skin>/work/`。
- * 生成失败时保留，供后续重试只补跑缺失底图/动作行；成功后由路由清理。
+ * 图集生成中间进度（底图、已完成动作行抠图帧、跑步单帧、失败原因）持久化在 `<skin>/work/`。
+ * 生成失败时保留，供后续重试只补跑缺失底图/动作行/单帧；成功后由路由清理。
  */
 const BASE_FILE = 'base.png';
 const ROWS_DIR = 'rows';
+const RUNNING_DIR = 'running';
 const FAILED_FILE = 'failed.json';
 const PREVIEWS_DIR = 'previews';
 const PREVIEW_HEIGHT = 256;
 
 function previewKeyValid(key: string): boolean {
-  return key === 'base' || ATLAS_GENERATED_ACTIONS.includes(key);
+  return key === 'base' || ATLAS_GENERATED_ACTIONS.includes(key) || parseRunningSlotDraftKey(key) !== undefined;
 }
 
 function previewPath(workDir: string, key: string): string {
-  return join(workDir, PREVIEWS_DIR, `${key}.png`);
+  // Windows 文件名不允许冒号，slot key（running-right:A1）落缓存前先换成安全字符。
+  const stem = key.replace(/[^A-Za-z0-9_-]/g, '-');
+  return join(workDir, PREVIEWS_DIR, `${stem}.png`);
 }
 
-/** 缩略图来源：底图原图或动作行首帧；不存在返回 undefined。 */
+function runningSlotPath(workDir: string, slot: RunningSlotName): string {
+  return join(workDir, RUNNING_DIR, `${slot}.png`);
+}
+
+/** 缩略图来源：底图原图、跑步单帧或普通动作行首帧；不存在返回 undefined。 */
 export function atlasPreviewSourcePath(workDir: string, key: string): string | undefined {
   if (!previewKeyValid(key)) return undefined;
-  const source = key === 'base' ? join(workDir, BASE_FILE) : framePath(workDir, key, 0);
+  const slot = parseRunningSlotDraftKey(key);
+  let source: string | undefined;
+  if (key === 'base') source = join(workDir, BASE_FILE);
+  else if (slot) source = runningSlotPath(workDir, slot);
+  else if (key === RUNNING_ROW_ACTION) return undefined;
+  else source = framePath(workDir, key, 0);
   try {
     return existsSync(source) && statSync(source).isFile() ? source : undefined;
   } catch {
@@ -129,7 +149,7 @@ export function loadAtlasBase(workDir: string): Buffer | undefined {
 }
 
 export function saveAtlasRow(workDir: string, action: string, frames: readonly Buffer[]): void {
-  if (!ATLAS_GENERATED_ACTIONS.includes(action)) return;
+  if (!ATLAS_GENERATED_ACTIONS.includes(action) || action === RUNNING_ROW_ACTION) return;
   if (frames.length !== PET_ATLAS_FRAMES) return;
   const dir = rowDir(workDir, action);
   mkdirSync(dir, { recursive: true });
@@ -138,9 +158,66 @@ export function saveAtlasRow(workDir: string, action: string, frames: readonly B
   }
 }
 
-/** 读取某动作行的 8 帧抠图结果；缺帧、损坏或质检不过都视为无缓存。 */
+/** 保存一张跑步单帧的原始抠图；4 帧统一比例和脚底基线留到合成读取时再做。 */
+export function saveRunningSlot(workDir: string, slot: RunningSlotName, png: Buffer): void {
+  mkdirSync(join(workDir, RUNNING_DIR), { recursive: true });
+  writeFileSync(runningSlotPath(workDir, slot), png);
+}
+
+/** 读取单张跑步单帧并校验；缺文件或校验不过返回 undefined。 */
+export async function loadRunningSlot(workDir: string, slot: RunningSlotName): Promise<Buffer | undefined> {
+  const path = runningSlotPath(workDir, slot);
+  if (!existsSync(path)) return undefined;
+  try {
+    const bytes = readFileSync(path);
+    if (bytes.length === 0) return undefined;
+    const assessment = await assessAtlasCell(bytes);
+    return assessment.ok ? bytes : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function removeRunningSlot(workDir: string, slot: RunningSlotName): void {
+  rmSync(runningSlotPath(workDir, slot), { force: true });
+  removeAtlasPreview(workDir, runningSlotDraftKey(slot));
+}
+
+export function removeRunningSlots(workDir: string): void {
+  rmSync(join(workDir, RUNNING_DIR), { recursive: true, force: true });
+  for (const slot of RUNNING_SLOT_NAMES) removeAtlasPreview(workDir, runningSlotDraftKey(slot));
+}
+
+/** 4 张单帧原始抠图都通过校验时按固定顺序 [A1,B1,A2,B2] 返回，否则 undefined。 */
+export async function loadRunningSlots(
+  workDir: string,
+): Promise<[Buffer, Buffer, Buffer, Buffer] | undefined> {
+  const slots: Buffer[] = [];
+  for (const name of RUNNING_SLOT_NAMES) {
+    const png = await loadRunningSlot(workDir, name);
+    if (!png) return undefined;
+    slots.push(png);
+  }
+  return slots as [Buffer, Buffer, Buffer, Buffer];
+}
+
+/** 已落盘的跑步单帧名称（同步检查文件存在，供草稿摘要计数）。 */
+export function readyRunningSlots(workDir: string): RunningSlotName[] {
+  return RUNNING_SLOT_NAMES.filter((name) => existsSync(runningSlotPath(workDir, name)));
+}
+
+function runningSlotsPresent(workDir: string): boolean {
+  return RUNNING_SLOT_NAMES.every((name) => existsSync(runningSlotPath(workDir, name)));
+}
+
+/** 读取某动作行的 8 帧抠图结果；跑步行由 4 张单帧归一化后交替组装；缺帧、损坏或质检不过都视为无缓存。 */
 export async function loadAtlasRow(workDir: string, action: string): Promise<Buffer[] | undefined> {
   if (!ATLAS_GENERATED_ACTIONS.includes(action)) return undefined;
+  if (action === RUNNING_ROW_ACTION) {
+    const slots = await loadRunningSlots(workDir);
+    if (!slots) return undefined;
+    return assembleRunningSlots(slots);
+  }
   const frames: Buffer[] = [];
   for (let index = 0; index < PET_ATLAS_FRAMES; index += 1) {
     const path = framePath(workDir, action, index);
@@ -165,6 +242,7 @@ export async function loadAtlasRow(workDir: string, action: string): Promise<Buf
 export function removeAtlasRow(workDir: string, action: string): void {
   if (!ATLAS_GENERATED_ACTIONS.includes(action)) return;
   rmSync(rowDir(workDir, action), { recursive: true, force: true });
+  if (action === RUNNING_ROW_ACTION) removeRunningSlots(workDir);
   removeAtlasPreview(workDir, action);
 }
 
@@ -193,6 +271,11 @@ export function invalidateAtlasRows(
 ): void {
   for (const action of actions) {
     removeAtlasRow(workDir, action);
+    if (action === RUNNING_ROW_ACTION) {
+      for (const slot of RUNNING_SLOT_NAMES) {
+        saveAtlasRowProblems(workDir, runningSlotDraftKey(slot), problems);
+      }
+    }
     saveAtlasRowProblems(workDir, action, problems);
   }
 }
@@ -212,9 +295,9 @@ export function loadAtlasRowProblems(workDir: string, action: string): string[] 
 /** 已经完成并通过质检、可直接复用的动作行（用于计算续跑需要生成哪些行）。 */
 export function readyAtlasActions(workDir: string): string[] {
   const rowsDir = join(workDir, ROWS_DIR);
-  if (!existsSync(rowsDir)) return [];
-  const present = new Set(readdirSync(rowsDir));
+  const present = existsSync(rowsDir) ? new Set(readdirSync(rowsDir)) : new Set<string>();
   return ATLAS_GENERATED_ACTIONS.filter((action) => {
+    if (action === RUNNING_ROW_ACTION) return runningSlotsPresent(workDir);
     if (!present.has(action)) return false;
     for (let index = 0; index < PET_ATLAS_FRAMES; index += 1) {
       if (!existsSync(framePath(workDir, action, index))) return false;

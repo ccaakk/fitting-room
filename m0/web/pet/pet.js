@@ -140,7 +140,7 @@
           const calls = plan.visionQa ? `${plan.imageCalls} 次生图 + 1 次视觉复核` : `${plan.imageCalls} 次生图`;
           costEl.textContent = `约 ${moneyFine(plan.estimatedCostCny)}（${calls}）`;
         } else {
-          costEl.textContent = Number.isFinite(unit) && unit > 0 ? `约 ${moneyFine(unit * 9)}（9 次生图）` : '—';
+          costEl.textContent = Number.isFinite(unit) && unit > 0 ? `约 ${moneyFine(unit * 12)}（12 次生图）` : '—';
         }
       }
     }

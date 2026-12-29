@@ -5,6 +5,7 @@ import test from 'node:test';
 import sharp from 'sharp';
 import { unzipSync } from 'fflate';
 import { ATLAS_GENERATED_ACTIONS } from '../src/pet/atlas/layout.ts';
+import { ATLAS_DRAFT_ITEMS } from '../src/pet/atlas/draft.ts';
 import {
   call,
   createCompletedOotdSet,
@@ -19,7 +20,7 @@ import {
 } from './pet-web-harness.ts';
 
 async function runDraftAll(ctx: Awaited<ReturnType<typeof startHosted>>, cookie: string, skinId: string) {
-  for (const key of ['base', ...ATLAS_GENERATED_ACTIONS]) {
+  for (const key of ATLAS_DRAFT_ITEMS) {
     const res = await call(ctx.port, 'POST', `/api/pet/skins/${skinId}/items/${key}`, { cookie });
     assert.equal(res.status, 200, `${key}: ${JSON.stringify(res.json)}`);
   }
@@ -193,8 +194,8 @@ test('hosted pet skins: generate from a completed shot, preview, bundle with coo
     );
     const plan = (await call(ctx.port, 'GET', '/api/pet/skins', { cookie: aliceCookie })).json.atlasPlan;
     assert.equal(plan.available, true);
-    assert.equal(plan.imageCalls, 9);
-    assert.equal(plan.maxImageCalls, 18);
+    assert.equal(plan.imageCalls, 12);
+    assert.equal(plan.maxImageCalls, 24);
     assert.equal(plan.maxBaseCalls, 2);
 
     const started = await call(ctx.port, 'POST', '/api/pet/skins', {
@@ -210,7 +211,7 @@ test('hosted pet skins: generate from a completed shot, preview, bundle with coo
     assert.equal(gen.executeActions.length, 0, '创建草稿不应调用生图');
 
     const done = await runDraftAll(ctx, aliceCookie, skinId);
-    assert.equal(gen.executeActions.length, 9);
+    assert.equal(gen.executeActions.length, 12);
     assert.equal(done.status, 'succeeded', JSON.stringify(done));
     assert.equal(done.error, undefined);
     assert.deepEqual(done.idleCycle, ['idle_0', 'idle_1', 'idle_2', 'idle_3', 'idle_4', 'idle_5', 'idle_6', 'idle_7']);
@@ -631,7 +632,7 @@ test('pet skins: generate from a history result and reject unusable run ids', as
 
     const done = await runDraftAll(ctx, aliceCookie, skinId);
     assert.equal(done.status, 'succeeded', JSON.stringify(done));
-    assert.equal(gen.executeActions.length, 9);
+    assert.equal(gen.executeActions.length, 12);
     assert.equal(gen.executeActions[0], 'base');
     assert.ok(sourceBytes.length > 0);
     assert.equal(done.sourceKind, 'history');

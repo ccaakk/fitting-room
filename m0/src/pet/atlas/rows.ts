@@ -9,14 +9,26 @@ import type { ProviderRunResult } from '../../types.ts';
 import { cutoutAtlasCell, sliceAtlasRowStrip } from './chroma.ts';
 import { buildAtlasBaseRequest, buildAtlasRowRequest } from './prompt.ts';
 import { PET_ATLAS_MAX_BASE_RETRIES, PET_ATLAS_MAX_ROW_RETRIES } from './plan.ts';
+import {
+  AtlasRowError,
+  type AtlasBaseImage,
+  type AtlasCostTracker,
+  type AtlasRowResult,
+  type AtlasRowTask,
+  type PetAtlasExecutor,
+  type PetMatteFn,
+} from './row-types.ts';
+import { generateRunningAtlasRow } from './running-row.ts';
 
-export type PetAtlasExecutor = (config: AppConfig, body: Record<string, unknown>) => Promise<ProviderRunResult>;
-export type PetMatteFn = (png: Buffer) => Promise<Buffer>;
-
-export interface AtlasCostTracker {
-  add(usage: unknown): void;
-  total(): number | undefined;
-}
+export {
+  AtlasRowError,
+  type AtlasBaseImage,
+  type AtlasCostTracker,
+  type AtlasRowResult,
+  type AtlasRowTask,
+  type PetAtlasExecutor,
+  type PetMatteFn,
+} from './row-types.ts';
 
 export function createCostTracker(): AtlasCostTracker {
   let total = 0;
@@ -92,11 +104,6 @@ export interface AtlasBaseInput {
   costs: AtlasCostTracker;
 }
 
-export interface AtlasBaseImage {
-  bytes: Buffer;
-  mime: string;
-}
-
 /** 生成并落盘标准底图；单次失败自动重试 PET_ATLAS_MAX_BASE_RETRIES 次，仍失败才抛错。 */
 export async function generateAtlasBase(input: AtlasBaseInput): Promise<AtlasBaseImage> {
   const dir = join(input.runDir, 'base');
@@ -122,37 +129,6 @@ export async function generateAtlasBase(input: AtlasBaseInput): Promise<AtlasBas
     }
   }
   throw new Error(`标准底图生成失败：${lastReason}（已尝试 ${maxAttempts} 次）`);
-}
-
-export interface AtlasRowTask {
-  action: string;
-  base: AtlasBaseImage;
-  config: AppConfig;
-  execute: PetAtlasExecutor;
-  matte: PetMatteFn;
-  runDir: string;
-  costs: AtlasCostTracker;
-  /** 视觉 QA 要求修补时，首次尝试就带上问题说明。 */
-  initialProblems?: readonly string[];
-}
-
-export interface AtlasRowResult {
-  action: string;
-  frames: Buffer[];
-  attempts: number;
-}
-
-/** 动作行重试耗尽后的错误，附带最后一次质检/生成问题清单。 */
-export class AtlasRowError extends Error {
-  readonly action: string;
-  readonly problems: string[];
-
-  constructor(message: string, action: string, problems: string[]) {
-    super(message);
-    this.name = 'AtlasRowError';
-    this.action = action;
-    this.problems = [...problems];
-  }
 }
 
 function rowPromptOptions(
@@ -196,6 +172,7 @@ async function cutoutAndCheck(
  */
 export async function generateAtlasActionRow(task: AtlasRowTask): Promise<AtlasRowResult> {
   const { action, config } = task;
+  if (action === 'running-right') return generateRunningAtlasRow(task);
   const dir = join(task.runDir, action);
   mkdirSync(dir, { recursive: true });
   const maxAttempts = 1 + PET_ATLAS_MAX_ROW_RETRIES;
