@@ -214,7 +214,7 @@ npm run pet-skin -- <精灵图.png> --slug my-look --out ./pet-skins/my-look --p
 托管版网页新增「桌宠」Tab：从该用户全部可用的历史结果（试衣结果图）和已完成的一套多拍造型图中选一张 → 生成 8 列×5 行的多动作动作表（待机 4 帧 + 挥手 / 跳跃 / 向左跑 / 向右跑 / 忙碌 / 等待 / 张望 / 沮丧 8 个 momoyu 标准动作共 36 帧，合计 40 帧，1 次生图请求）→ 服务器本地 `matte` 服务抠图并打包成 momoyu 皮肤 zip（`DATA_DIR/users/<uid>/pets/<skinId>/` + `bundle.zip`）。桌宠端在 momoyu 设置里填服务器地址和个人令牌（`/api/pet-tokens` 生成，明文只显示一次）后，可刷新列表、下载并换装；刷新/下载/离线播放不调用生图或视觉接口。
 
 - 服务端需要内部 `matte` 服务（`deploy/matte/`，compose 里只暴露 8790，不发布到宿主机），`app` 通过 `MATTE_URL=http://matte:8790` 调用；未配置时生成接口明确报错，不产出坏皮肤。
-- 部署与验证步骤见 [deploy/DEPLOY.md](deploy/DEPLOY.md)「桌宠皮肤与内部抠图服务（可选）」。
+- 部署与验证步骤见 [deploy/DEPLOY.md](m0/deploy/DEPLOY.md)「桌宠皮肤与内部抠图服务（可选）」。
 - 桌宠端用法见 momoyu 仓库 `README.md`「试衣间桌宠（可选）」。`GET /api/pet/skins` 的每套成品皮肤带 `previewUrl`（`/api/pet/skins/<id>/preview`，返回待机首帧 `idle_0.png` 全身图），momoyu 刷新列表时带同一个 Bearer 令牌读取并作为缩略图展示，方便换装前对照选择；另有 `thumbUrl`（`preview?w=320`）返回小尺寸 JPEG 缩略图并长缓存，试衣间网页皮肤卡片默认只加载它（点击「播放动作」才加载图集）。皮肤列表按 `createdAt` 倒序分页：`GET /api/pet/skins?limit=10&offset=0`，默认每页 10 条、单页最多 100 条，响应在 `skins` 之外带 `total` / `hasMore` / `offset`（`budget` / `atlasPlan` 不变），momoyu 需按 `hasMore` 逐页拉取才能拿到全部皮肤。
 
 ## 样图单元
