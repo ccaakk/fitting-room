@@ -10,7 +10,7 @@ import { PetHttpError } from './http-error.ts';
 const PET_SOURCE_HISTORY_PAGE = 200;
 const PET_SOURCE_HISTORY_MAX_PAGES = 1000;
 /** 桌宠来源接口的分页与搜索参数限制。 */
-const PET_SOURCE_PAGE_SIZE = 20;
+const PET_SOURCE_PAGE_SIZE = 10;
 const PET_SOURCE_MAX_LIMIT = 100;
 const PET_SOURCE_QUERY_MAX_LENGTH = 100;
 

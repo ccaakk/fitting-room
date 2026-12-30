@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/pet/pet.css" />
   <link rel="stylesheet" href="/pet/atlas-preview.css" />
   <link rel="stylesheet" href="/pet/pet-atlas-dialog.css" />
+  <link rel="stylesheet" href="/pet/pet-action-dialog.css" />
 </head>
 <body>
   <div class="app-header">
@@ -500,6 +501,9 @@
           <div id="pet-error" class="error" role="alert" hidden></div>
           <div id="pet-skins" class="pet-skins"></div>
           <div id="pet-skins-empty" class="hint" hidden>还没有生成过桌宠皮肤。</div>
+          <div class="pet-skins-foot">
+            <button type="button" id="pet-skins-more" class="ghost small" hidden>加载更多</button>
+          </div>
         </section>
       </div>
     </section>
@@ -1149,6 +1153,7 @@
   <script src="/pet/atlas-preview.js"></script>
   <script src="/pet/pet-draft-runner.js"></script>
   <script src="/pet/pet-atlas-dialog.js"></script>
+  <script src="/pet/pet-action-dialog.js"></script>
   <script src="/pet/pet.js"></script>
   <script src="/pet/pet-access.js"></script>
   <script src="/admin/admin-users.js"></script>

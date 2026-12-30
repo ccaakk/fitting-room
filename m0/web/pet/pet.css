@@ -155,6 +155,16 @@
   display: none;
 }
 
+.pet-skins-foot {
+  display: flex;
+  justify-content: center;
+  margin-top: 10px;
+}
+
+.pet-skins-foot:has(#pet-skins-more[hidden]) {
+  display: none;
+}
+
 .pet-shots:empty {
   display: none;
 }
@@ -403,6 +413,17 @@
 .pet-preview-frames {
   font-size: 11px;
   color: var(--muted);
+}
+
+.pet-skin-preview-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.pet-thumb-preview .pet-skin-preview-actions {
+  margin-top: 0;
+  align-items: flex-start;
 }
 
 @media (max-width: 640px) {

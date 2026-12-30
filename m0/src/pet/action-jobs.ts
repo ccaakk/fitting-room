@@ -112,6 +112,13 @@ export function hasActivePetActionJob(petsDir: string, skinId: string): boolean 
   return activeBySkin.has(skinKeyOf(petsDir, skinId));
 }
 
+/** 取该皮肤当前在途（排队/运行中）的追加动作任务快照；没有在途任务返回 undefined。 */
+export function activePetActionJob(petsDir: string, skinId: string): PetActionJobSnapshot | undefined {
+  const jobId = activeBySkin.get(skinKeyOf(petsDir, skinId));
+  const entry = jobId ? jobs.get(jobId) : undefined;
+  return entry ? cloneSnapshot(entry.snapshot) : undefined;
+}
+
 /** 创建并立即启动一个后台追加动作任务；同皮肤在途任务会返回 busy，同 requestId 返回 reused。 */
 export function startPetActionJob(input: StartPetActionJobInput): StartPetActionJobOutcome {
   const nowMs = Date.now();

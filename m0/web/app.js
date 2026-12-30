@@ -2206,7 +2206,7 @@
 
   // ---------- 衣柜 ----------
 
-  const WARDROBE_PAGE_SIZE = 20;
+  const WARDROBE_PAGE_SIZE = 10;
   let wardrobeSeq = 0;
   let wardrobeSearchTimer;
 
@@ -9991,7 +9991,7 @@
     restoreListState(historyEl, listState);
   }
 
-  const HISTORY_PAGE_SIZE = 20;
+  const HISTORY_PAGE_SIZE = 10;
   const HISTORY_BATCH_DELETE_MAX = 500;
   let historySeq = 0;
   let historySearchTimer;
@@ -11528,7 +11528,7 @@
 
   // ---------- 生图记录（管理员，仅托管模式） ----------
 
-  const ADMIN_RUNS_PAGE_SIZE = 20;
+  const ADMIN_RUNS_PAGE_SIZE = 10;
   const adminRunsModal = $('admin-runs-modal');
   let adminRunsSeq = 0;
   let adminRunsTimer;

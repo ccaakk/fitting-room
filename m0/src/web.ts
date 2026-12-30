@@ -375,11 +375,11 @@ export const LOOKSETS_DIR = join(ROOT, 'sets');
 /** 请求体上限：衣柜导入最多 6 张图，Base64 膨胀后留足余量。 */
 const MAX_BODY_BYTES = 30 * 1024 * 1024;
 /** 历史结果分页：默认每页条数、单页上限与模特关键词长度上限。 */
-const HISTORY_PAGE_SIZE = 20;
+const HISTORY_PAGE_SIZE = 10;
 const HISTORY_MAX_LIMIT = 100;
 const HISTORY_QUERY_MAX_LENGTH = 100;
 /** 衣柜分页：默认每页条数、单页上限与关键词长度上限。 */
-const WARDROBE_PAGE_SIZE = 20;
+const WARDROBE_PAGE_SIZE = 10;
 const WARDROBE_MAX_LIMIT = 100;
 const WARDROBE_QUERY_MAX_LENGTH = 100;
 
@@ -6278,7 +6278,7 @@ function parseAdminRunsFilter(url: URL): AdminRunFilter {
     throw new WebError('status 只允许 succeeded、failed 或 reserved');
   }
   const { limit, before } = parseKeysetQuery(url, {
-    defaultLimit: 20,
+    defaultLimit: 10,
     maxLimit: ADMIN_RUNS_MAX_LIMIT,
   });
   const filter: AdminRunFilter = { q, limit };

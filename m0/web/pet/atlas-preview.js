@@ -20,6 +20,9 @@
     waiting: '等待',
     running: '忙碌',
     review: '张望',
+    dance: '跳舞',
+    eat: '干饭',
+    sleep: '打盹',
   };
   var ACTION_ORDER = ['idle', 'running-right', 'running-left', 'waving', 'jumping', 'failed', 'waiting', 'running', 'review'];
 
@@ -93,6 +96,7 @@
         },
       };
       players.add(player);
+      wrap.petDestroy = player.destroy;
 
       var draw = function () {
         if (!ctx || !state.img || state.failed) return;

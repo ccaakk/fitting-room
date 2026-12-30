@@ -1,0 +1,92 @@
+/* 桌宠追加动作弹窗：复用 modal / modal-card / modal-head 基础样式，只补表单与进度区域。 */
+.pet-action-dialog-card {
+  max-width: 460px;
+  width: min(92vw, 460px);
+}
+
+.pet-action-dialog-summary {
+  margin: 0 0 12px;
+  line-height: 1.5;
+}
+
+.pet-action-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.pet-action-dialog-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid rgba(20, 19, 16, 0.18);
+  border-radius: 999px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.pet-action-dialog-option:has(input:checked) {
+  border-color: rgba(20, 19, 16, 0.6);
+  background: rgba(20, 19, 16, 0.06);
+}
+
+.pet-action-dialog-option input {
+  margin: 0;
+  accent-color: #141310;
+}
+
+.pet-action-dialog-option:has(input:disabled) {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.pet-action-dialog-prompt-label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  color: rgba(20, 19, 16, 0.72);
+}
+
+.pet-action-dialog-prompt {
+  width: 100%;
+  min-height: 56px;
+  resize: vertical;
+  padding: 8px 10px;
+  border: 1px solid rgba(20, 19, 16, 0.2);
+  border-radius: 8px;
+  font: inherit;
+  line-height: 1.5;
+  box-sizing: border-box;
+}
+
+.pet-action-dialog-progress {
+  margin: 12px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.pet-action-dialog-error {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.pet-action-dialog-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+@media (max-width: 560px) {
+  .pet-action-dialog-card {
+    width: 94vw;
+  }
+
+  .pet-action-dialog-actions {
+    gap: 6px;
+  }
+}

@@ -51,6 +51,10 @@ test('pet view assets are linked in order and pet.js loads without touching the 
   const api = sandbox.FittingRoomPet as { create?: unknown } | undefined;
   assert.ok(api, 'pet.js 应暴露 FittingRoomPet 命名空间');
   assert.equal(typeof api.create, 'function');
+  assert.match(html, /class="pet-skins-foot"[\s\S]*?id="pet-skins-more"/, '皮肤区应有加载更多按钮');
+  assert.match(petCss, /\.pet-skins-foot\b/);
+  assert.match(petJs, /PET_SKINS_PAGE_SIZE = 10/);
+  assert.match(petJs, /PET_SOURCE_PAGE_SIZE = 10/);
 
   const atlasJs = readFileSync(join(webDir, 'pet', 'atlas-preview.js'), 'utf8');
   const atlasSandbox: Record<string, unknown> = {};
@@ -77,6 +81,23 @@ test('pet view assets are linked in order and pet.js loads without touching the 
   assert.equal(typeof dialogApi.create, 'function');
   const dialogCss = readFileSync(join(webDir, 'pet', 'pet-atlas-dialog.css'), 'utf8');
   assert.match(dialogCss, /pet-atlas-dialog/);
+
+  const actionCssIndex = html.indexOf('href="/pet/pet-action-dialog.css"');
+  assert.ok(actionCssIndex > dialogCssIndex, 'pet-action-dialog.css 应在 pet-atlas-dialog.css 之后加载');
+  const actionDialogIndex = html.indexOf('src="/pet/pet-action-dialog.js"');
+  assert.ok(
+    actionDialogIndex > atlasDialogIndex && actionDialogIndex < petJsIndex,
+    'pet-action-dialog.js 应在 pet-atlas-dialog.js 之后、pet.js 之前加载',
+  );
+  const actionDialogJs = readFileSync(join(webDir, 'pet', 'pet-action-dialog.js'), 'utf8');
+  const actionSandbox: Record<string, unknown> = {};
+  vm.runInNewContext(actionDialogJs, actionSandbox, { filename: 'web/pet/pet-action-dialog.js' });
+  const actionApi = actionSandbox.FittingRoomPetActionDialog as { create?: unknown; isActiveJob?: unknown } | undefined;
+  assert.ok(actionApi, 'pet-action-dialog.js 应暴露 FittingRoomPetActionDialog 命名空间');
+  assert.equal(typeof actionApi.create, 'function');
+  assert.equal(typeof actionApi.isActiveJob, 'function');
+  const actionCss = readFileSync(join(webDir, 'pet', 'pet-action-dialog.css'), 'utf8');
+  assert.match(actionCss, /pet-action-dialog/);
 
   const petAccessIndex = html.indexOf('src="/pet/pet-access.js"');
   const adminUsersIndex = html.indexOf('src="/admin/admin-users.js"');

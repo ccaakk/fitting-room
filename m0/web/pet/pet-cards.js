@@ -15,6 +15,7 @@
     var players = deps.players;
     var onDelete = deps.onDelete;
     var onResume = deps.onResume;
+    var onAppendActions = deps.onAppendActions;
     var petIdleStepMs = deps.petIdleStepMs || 360;
     var atlasPreview = root.FittingRoomAtlasPreview && typeof root.FittingRoomAtlasPreview.create === 'function'
       ? root.FittingRoomAtlasPreview.create({ el: el, players: players })
@@ -62,6 +63,7 @@
         },
       };
       players.add(player);
+      wrap.petDestroy = player.destroy;
 
       var showFrame = function () {
         if (!current) return;
@@ -130,6 +132,60 @@
       return wrap;
     }
 
+    /**
+     * 成品皮肤默认只展示小缩略图（thumbUrl，小 JPEG 长缓存，慢网也能秒出）；
+     * 点「播放动作」才加载图集/逐帧并播放，点「收起」销毁播放器回到缩略图。
+     */
+    function buildSkinPreviewToggle(skin) {
+      function makePreview() {
+        var preview = atlasPreview && skin.render && skin.render.kind === 'atlas'
+          ? atlasPreview.buildPreview(skin)
+          : undefined;
+        return preview || buildPetPreview(skin);
+      }
+      var thumbSrc = skin.thumbUrl || skin.previewUrl;
+      if (!thumbSrc) return makePreview();
+      var root = el('div', 'pet-skin-preview');
+      var destroyInner = function () {};
+      function showPlay() {
+        var preview = makePreview();
+        if (!preview) return;
+        destroyInner();
+        destroyInner = function () {
+          if (typeof preview.petDestroy === 'function') preview.petDestroy();
+        };
+        root.textContent = '';
+        var actions = el('div', 'pet-skin-preview-actions');
+        var collapse = el('button', 'ghost small', '收起');
+        collapse.type = 'button';
+        collapse.addEventListener('click', showThumb);
+        actions.append(collapse);
+        root.append(preview, actions);
+      }
+      function showThumb() {
+        destroyInner();
+        destroyInner = function () {};
+        root.textContent = '';
+        var wrap = el('div', 'pet-preview pet-thumb-preview');
+        var stage = el('div', 'pet-preview-stage');
+        var img = el('img', 'pet-preview-frame pet-thumb-img');
+        img.alt = (skin.displayName || skin.id) + ' 缩略图';
+        img.loading = 'lazy';
+        img.decoding = 'async';
+        img.src = thumbSrc;
+        stage.append(img);
+        var actions = el('div', 'pet-skin-preview-actions');
+        var play = el('button', 'ghost small', '播放动作');
+        play.type = 'button';
+        play.addEventListener('click', showPlay);
+        actions.append(play);
+        wrap.append(stage, actions);
+        root.append(wrap);
+      }
+      showThumb();
+      return root;
+    }
+
     function buildPetSkinCard(skin) {
       var card = el('div', 'pet-skin-card');
       var head = el('div', 'pet-skin-head');
@@ -153,6 +209,17 @@
         download.setAttribute('download', 'fitting-' + skin.id + '.zip');
         actions.append(download);
       }
+      var appending = Boolean(skin.actionJob) && (skin.actionJob.status === 'queued' || skin.actionJob.status === 'running');
+      var appendable = Array.isArray(skin.appendableActions) ? skin.appendableActions : [];
+      var isAtlas = skin.renderKind === 'atlas' || Boolean(skin.render && skin.render.kind === 'atlas');
+      if (skin.status === 'succeeded' && isAtlas && (appendable.length > 0 || appending)) {
+        var appendBtn = el('button', 'ghost small', appending ? '追加中…' : '追加动作');
+        appendBtn.type = 'button';
+        appendBtn.addEventListener('click', function () {
+          if (typeof onAppendActions === 'function') onAppendActions(skin);
+        });
+        actions.append(appendBtn);
+      }
       var remove = el('button', 'ghost small danger', '删除');
       remove.type = 'button';
       remove.addEventListener('click', function () { onDelete(skin); });
@@ -174,6 +241,10 @@
         var rows = petSkinRows(skin);
         if (rows.length) {
           metaParts.push('动作：' + rows.map(function (row) { return row.label + ' ' + row.keys.length + ' 帧'; }).join(' / '));
+        }
+        if (appending) {
+          var jobProgress = skin.actionJob.progress || {};
+          metaParts.push('追加动作：生成中 ' + (Number(jobProgress.done) || 0) + ' / ' + (Number(jobProgress.total) || 0));
         }
         if (typeof skin.estimatedCostCny === 'number' || typeof skin.actualCostCny === 'number') {
           metaParts.push('费用：' + costLabel(skin.estimatedCostCny, skin.actualCostCny));
@@ -209,10 +280,7 @@
         return card;
       }
       if (skin.status === 'succeeded') {
-        var preview = atlasPreview && skin.render && skin.render.kind === 'atlas'
-          ? atlasPreview.buildPreview(skin)
-          : undefined;
-        if (!preview) preview = buildPetPreview(skin);
+        var preview = buildSkinPreviewToggle(skin);
         if (preview) card.append(preview);
         return card;
       }

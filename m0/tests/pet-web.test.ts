@@ -477,7 +477,7 @@ test('pet sources: returns all history results beyond the default run list limit
     }
     const first = await call(ctx.port, 'GET', '/api/pet/sources', { cookie: aliceCookie });
     assert.equal(first.status, 200, JSON.stringify(first.json));
-    assert.equal(first.json.sources.length, 20);
+    assert.equal(first.json.sources.length, 10);
     assert.equal(first.json.total, 65);
     assert.equal(first.json.hasMore, true);
     assert.equal(first.json.offset, 0);
@@ -486,7 +486,7 @@ test('pet sources: returns all history results beyond the default run list limit
     let offset = 0;
     let pages = 0;
     for (;;) {
-      const res = await call(ctx.port, 'GET', `/api/pet/sources?limit=20&offset=${offset}`, { cookie: aliceCookie });
+      const res = await call(ctx.port, 'GET', `/api/pet/sources?limit=10&offset=${offset}`, { cookie: aliceCookie });
       assert.equal(res.status, 200, JSON.stringify(res.json));
       assert.equal(res.json.offset, offset);
       assert.equal(res.json.total, 65);
@@ -498,7 +498,7 @@ test('pet sources: returns all history results beyond the default run list limit
       offset += ids.length;
       assert.ok(pages < 10);
     }
-    assert.equal(pages, 4);
+    assert.equal(pages, 7);
     assert.equal(seen.length, 65);
     assert.equal(new Set(seen).size, 65);
     assert.ok(seen.includes('run-bulk-00'));

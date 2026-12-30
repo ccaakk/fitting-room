@@ -7,7 +7,7 @@ import { assertPetAtlasReady } from './atlas/runtime.ts';
 import { ensureAtlasPreview, ensureAtlasWork, hasAtlasWork, loadAtlasBase } from './atlas/work.ts';
 import { PetHttpError } from './http-error.ts';
 import { newPetSkinId } from './ids.ts';
-import { petSkinPayload } from './presenter.ts';
+import { attachActionLiveState, petSkinPayload } from './presenter.ts';
 import type { PetHttpContext, PetServicePort } from './routes.ts';
 import {
   createPetSkin,
@@ -57,7 +57,8 @@ function mergeItem(lockKey: string, run: () => Promise<GenerateAtlasItemOutcome>
 /** 列表/详情输出：草稿或可续跑的旧失败皮肤附带 work 进度摘要。 */
 export function petSkinPayloadWithDraft(petsDir: string, record: PetSkinRecord): Record<string, unknown> {
   const needsDraft = record.status === 'preparing' || (record.status === 'failed' && record.retryable === true);
-  return petSkinPayload(record, needsDraft ? atlasDraftSummary(petSkinWorkDir(petsDir, record.id)) : undefined);
+  const payload = petSkinPayload(record, needsDraft ? atlasDraftSummary(petSkinWorkDir(petsDir, record.id)) : undefined);
+  return attachActionLiveState(payload, petsDir, record);
 }
 
 async function draftResponse(port: PetServicePort, petsDir: string, record: PetSkinRecord): Promise<Record<string, unknown>> {

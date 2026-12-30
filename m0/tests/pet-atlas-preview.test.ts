@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import { ROOT } from '../src/config.ts';
-import { PET_ATLAS_ACTIONS, petAtlasTracks } from '../src/pet/atlas/layout.ts';
+import { ATLAS_APPEND_ACTIONS, PET_ATLAS_ACTIONS, petAtlasTracks } from '../src/pet/atlas/layout.ts';
 import type { PetAtlasRenderDescriptor } from '../src/pet/atlas/types.ts';
 
 interface AtlasPreviewApi {
@@ -44,6 +44,30 @@ function sampleRender(): PetAtlasRenderDescriptor {
     tracks: petAtlasTracks(),
   };
 }
+
+test('图集预览：追加动作行（dance/eat/sleep）接在 9 行之后并显示中文标签', () => {
+  const api = loadApi();
+  const all = [...PET_ATLAS_ACTIONS, ...ATLAS_APPEND_ACTIONS];
+  const render: PetAtlasRenderDescriptor = {
+    kind: 'atlas',
+    version: 1,
+    manifest: 'atlas.json',
+    atlas: 'spritesheet.webp',
+    files: ['atlas.json', 'spritesheet.webp'],
+    actions: all.map((action) => action.name),
+    tracks: petAtlasTracks(all),
+  };
+  const list = api.trackList(render);
+  assert.equal(list.length, 12);
+  assert.deepEqual(
+    Array.from(list.slice(9), (item) => [item.name, item.row, item.label, item.loop]),
+    [
+      ['dance', 9, '跳舞', true],
+      ['eat', 10, '干饭', true],
+      ['sleep', 11, '打盹', true],
+    ],
+  );
+});
 
 test('图集预览：9 条动作轨道按行序和中文标签排列，单格 192×208', () => {
   const api = loadApi();

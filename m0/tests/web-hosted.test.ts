@@ -1843,9 +1843,9 @@ test('history paginates per user and old result images stay reachable past the f
     const aliceCookie = await login(ctx.port, 'alice', 'alice-password-1');
     const bobCookie = await login(ctx.port, 'bob', 'bob-password-1');
 
-    // bootstrap 只返回首页 20 条 + historyHasMore，总数是全量统计（含未加载的页）。
+    // bootstrap 只返回首页 10 条 + historyHasMore，总数是全量统计（含未加载的页）。
     const boot = await call(ctx.port, 'GET', '/api/bootstrap', { cookie: aliceCookie });
-    assert.equal(boot.json.history.length, 20);
+    assert.equal(boot.json.history.length, 10);
     assert.equal(boot.json.historyHasMore, true);
     assert.equal(boot.json.history.some((item: any) => item.runId === 'run-bob-1'), false);
     assert.deepEqual(boot.json.historyCounts, { all: 65, ok: 64, fail: 1 });
@@ -1879,7 +1879,7 @@ test('history paginates per user and old result images stay reachable past the f
 
     // 按模特模糊搜索：只在 summary_json 的 personName/personId 上过滤，总数随之变化。
     const byPerson = await call(ctx.port, 'GET', `/api/history?person=${encodeURIComponent('苏禾')}`, { cookie: aliceCookie });
-    assert.equal(byPerson.json.items.length, 20);
+    assert.equal(byPerson.json.items.length, 10);
     assert.equal(byPerson.json.hasMore, true);
     assert.deepEqual(byPerson.json.counts, { all: 32, ok: 32, fail: 0 });
     assert.equal(byPerson.json.items.every((item: any) => item.personName === '苏禾'), true);

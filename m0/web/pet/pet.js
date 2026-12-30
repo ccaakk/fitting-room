@@ -36,6 +36,8 @@
       failed: '沮丧',
     };
     const PET_IDLE_STEP_MS = 360;
+    const PET_SOURCE_PAGE_SIZE = 10;
+    const PET_SKINS_PAGE_SIZE = 10;
 
     const petState = {
       tokens: [],
@@ -43,6 +45,10 @@
       selectedShot: undefined,
       skins: [],
       skinsLoaded: false,
+      skinsTotal: 0,
+      skinsHasMore: false,
+      skinsLoading: false,
+      skinsSeq: 0,
       generating: false,
       sourcesQuery: '',
       sourcesOffset: 0,
@@ -58,6 +64,21 @@
     let petSourcesSearchTimer = 0;
     let active = false;
 
+    const petActionDialog = root.FittingRoomPetActionDialog.create({
+      el,
+      apiFetch,
+      onUpdate: (data) => {
+        applyPetData(data);
+        if (!data || !data.skin) void loadPetSkins({ silent: true, refreshLoaded: true });
+      },
+      onFinished: (skin) => {
+        const statusEl = $('pet-generate-status');
+        if (statusEl) statusEl.textContent = '新动作已追加到桌宠，卡片预览已更新。';
+        if (skin && skin.id) upsertPetSkin(skin);
+        void loadPetSkins({ silent: true, refreshLoaded: true });
+      },
+      onClosed: () => { if (active) void loadPetSkins({ silent: true, refreshLoaded: true }); },
+    });
     const petCards = root.FittingRoomPetCards.create({
       el,
       openLightbox,
@@ -69,6 +90,7 @@
       petIdleStepMs: PET_IDLE_STEP_MS,
       onDelete: (skin) => void deletePetSkin(skin),
       onResume: (skin) => resumePetSkin(skin),
+      onAppendActions: (skin) => petActionDialog.open(skin),
     });
     const petAtlasDialog = root.FittingRoomPetAtlasDialog.create({
       el,
@@ -78,9 +100,9 @@
         const statusEl = $('pet-generate-status');
         if (statusEl) statusEl.textContent = `桌宠「${skin.displayName || skin.id}」已生成完成，可在下方预览或下载。`;
         setFormError('pet-error', '');
-        void loadPetSkins({ silent: true });
+        void loadPetSkins({ silent: true, refreshLoaded: true });
       },
-      onClosed: () => { if (active) void loadPetSkins({ silent: true }); },
+      onClosed: () => { if (active) void loadPetSkins({ silent: true, refreshLoaded: true }); },
     });
 
     /** 停表、停动画：切走「桌宠」视图时调用，避免隐藏页签里持续跑定时器。 */
@@ -102,7 +124,14 @@
     }
 
     function petActionLabel(name) {
-      return PET_ACTION_LABELS[name] || name;
+      // 追加动作（dance/eat/sleep）的图集中文名统一放在 atlas-preview.js 的 ACTION_LABELS 里。
+      const atlasLabels = root.FittingRoomAtlasPreview && root.FittingRoomAtlasPreview.ACTION_LABELS;
+      return PET_ACTION_LABELS[name] || (atlasLabels && atlasLabels[name]) || name;
+    }
+
+    function isActionJobActive(skin) {
+      const job = skin && skin.actionJob;
+      return Boolean(job) && (job.status === 'queued' || job.status === 'running');
     }
 
     function petStatusLabel(status) {
@@ -119,11 +148,11 @@
         petPollTimer = 0;
       }
       if (!active) return;
-      if (!petState.skins.some((skin) => skin.status === 'running')) return;
+      if (!petState.skins.some((skin) => skin.status === 'running' || isActionJobActive(skin))) return;
       petPollTimer = window.setTimeout(async () => {
         petPollTimer = 0;
         if (!active) return;
-        await loadPetSkins({ silent: true });
+        await loadPetSkins({ silent: true, refreshLoaded: true });
       }, 1500);
     }
 
@@ -347,7 +376,7 @@
       petState.sourcesLoading = true;
       syncPetShotsFooter();
       try {
-        const params = new URLSearchParams({ limit: '20', offset: String(offset) });
+        const params = new URLSearchParams({ limit: String(PET_SOURCE_PAGE_SIZE), offset: String(offset) });
         if (query) params.set('q', query);
         const response = await apiFetch(`/api/pet/sources?${params.toString()}`);
         const data = await response.json().catch(() => ({}));
@@ -385,7 +414,9 @@
       if (index >= 0) petState.skins[index] = skin;
       else petState.skins.unshift(skin);
       petState.skinsLoaded = true;
+      petState.skinsTotal = Math.max(petState.skinsTotal, petState.skins.length);
       renderPetSkins();
+      syncPetSkinsFooter();
     }
 
     function applyPetData(data) {
@@ -400,29 +431,66 @@
       if (data.skin) upsertPetSkin(data.skin);
     }
 
+    function syncPetSkinsFooter() {
+      const more = $('pet-skins-more');
+      if (!more) return;
+      more.hidden = !petState.skinsHasMore;
+      more.disabled = petState.skinsLoading;
+      const remaining = Math.max(0, petState.skinsTotal - petState.skins.length);
+      more.textContent = petState.skinsLoading ? '加载中…' : `加载更多（剩余 ${remaining} 套）`;
+    }
+
+    /**
+     * 读取桌宠皮肤列表（分页）：默认重置第一页；append 追加下一页；
+     * refreshLoaded 按已加载数量刷新前几页（轮询/弹窗回调），不把用户展开的页数收回。
+     */
     async function loadPetSkins(options = {}) {
+      const append = Boolean(options.append);
+      const silent = Boolean(options.silent);
+      let limit = PET_SKINS_PAGE_SIZE;
+      if (!append && options.refreshLoaded) limit = Math.min(100, Math.max(PET_SKINS_PAGE_SIZE, petState.skins.length));
+      const offset = append ? petState.skins.length : 0;
+      const seq = ++petState.skinsSeq;
+      if (append) {
+        petState.skinsLoading = true;
+        syncPetSkinsFooter();
+      }
       try {
-        const response = await apiFetch('/api/pet/skins');
+        const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+        const response = await apiFetch(`/api/pet/skins?${params.toString()}`);
         const data = await response.json().catch(() => ({}));
+        if (seq !== petState.skinsSeq) return;
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
         if (data.budget) {
           state.budget = data.budget;
           renderHeader();
         }
         if (data.atlasPlan) petState.atlasPlan = data.atlasPlan;
-        const next = Array.isArray(data.skins) ? data.skins : [];
+        const raw = Array.isArray(data.skins) ? data.skins : [];
+        let next = raw;
+        if (append) {
+          const seen = new Set(petState.skins.map((item) => item.id));
+          next = [...petState.skins, ...raw.filter((item) => !seen.has(item.id))];
+        }
         const changed = !petState.skinsLoaded || JSON.stringify(next) !== JSON.stringify(petState.skins);
         petState.skins = next;
+        petState.skinsTotal = Number.isFinite(data.total) ? Number(data.total) : next.length;
+        petState.skinsHasMore = Boolean(data.hasMore);
+        petState.skinsLoading = false;
         if (changed) {
           petState.skinsLoaded = true;
           renderPetSkins();
         }
+        syncPetSkinsFooter();
         syncPetGenerateButton();
-        if (!options.silent) setFormError('pet-error', '');
+        if (!silent) setFormError('pet-error', '');
       } catch (error) {
-        if (!options.silent) setFormError('pet-error', `读取桌宠皮肤失败：${petErrorMessage(error)}`);
+        if (seq !== petState.skinsSeq) return;
+        petState.skinsLoading = false;
+        syncPetSkinsFooter();
+        if (!silent) setFormError('pet-error', `读取桌宠皮肤失败：${petErrorMessage(error)}`);
       } finally {
-        schedulePetPoll();
+        if (seq === petState.skinsSeq) schedulePetPoll();
       }
     }
 
@@ -468,16 +536,21 @@
       if (!window.confirm(`删除桌宠皮肤“${skin.displayName || skin.id}”？动作帧和 zip 会从服务器删除，已下载到桌宠的皮肤不受影响。`)) return;
       setFormError('pet-error', '');
       try {
-        const response = await apiFetch(`/api/pet/skins/${encodeURIComponent(skin.id)}`, { method: 'DELETE' });
+        const limit = Math.min(100, Math.max(PET_SKINS_PAGE_SIZE, petState.skins.length));
+        const response = await apiFetch(`/api/pet/skins/${encodeURIComponent(skin.id)}?limit=${limit}&offset=0`, { method: 'DELETE' });
         const data = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
         if (data.budget) {
           state.budget = data.budget;
           renderHeader();
         }
+        if (data.atlasPlan) petState.atlasPlan = data.atlasPlan;
         petState.skins = Array.isArray(data.skins) ? data.skins : petState.skins.filter((item) => item.id !== skin.id);
+        if (Number.isFinite(data.total)) petState.skinsTotal = Number(data.total);
+        if (typeof data.hasMore === 'boolean') petState.skinsHasMore = data.hasMore;
         petState.skinsLoaded = true;
         renderPetSkins();
+        syncPetSkinsFooter();
         schedulePetPoll();
       } catch (error) {
         setFormError('pet-error', `删除桌宠皮肤失败：${petErrorMessage(error)}`);
@@ -511,6 +584,7 @@
     function leavePetView() {
       active = false;
       petAtlasDialog.close();
+      petActionDialog.close();
       stopPetViewWork();
     }
 
@@ -542,6 +616,7 @@
     $('pet-token-copy').addEventListener('click', () => void copyPetToken());
     $('pet-shots-reload').addEventListener('click', triggerPetSourcesSearch);
     $('pet-shots-more').addEventListener('click', () => void loadPetShots({ append: true }));
+    $('pet-skins-more').addEventListener('click', () => void loadPetSkins({ append: true }));
     $('pet-skins-refresh').addEventListener('click', () => void loadPetSkins());
     $('pet-generate').addEventListener('click', () => void generatePetSkin());
 
