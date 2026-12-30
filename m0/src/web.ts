@@ -362,11 +362,12 @@ export const WEB_PORT = 5173;
 export const WEB_DIR = join(ROOT, 'web');
 
 /** 网页静态脚本/样式的精确白名单：URL 路径 → web/ 下固定相对路径，不做目录拼接。 */
-const WEB_STATIC_FILES: Readonly<Record<string, string>> = {
+export const WEB_STATIC_FILES: Readonly<Record<string, string>> = {
   '/app.js': 'app.js', '/layer-plan.js': 'layer-plan.js', '/style.css': 'style.css',
   '/pet/pet.js': 'pet/pet.js', '/pet/pet.css': 'pet/pet.css', '/pet/pet-cards.js': 'pet/pet-cards.js',
   '/pet/atlas-preview.js': 'pet/atlas-preview.js', '/pet/atlas-preview.css': 'pet/atlas-preview.css',
   '/pet/pet-draft-runner.js': 'pet/pet-draft-runner.js', '/pet/pet-atlas-dialog.js': 'pet/pet-atlas-dialog.js', '/pet/pet-atlas-dialog.css': 'pet/pet-atlas-dialog.css',
+  '/pet/pet-action-dialog.js': 'pet/pet-action-dialog.js', '/pet/pet-action-dialog.css': 'pet/pet-action-dialog.css',
   '/pet/pet-access.js': 'pet/pet-access.js', '/admin/admin-users.js': 'admin/admin-users.js',
 };
 export const UPLOADS_DIR = join(RUNS_DIR, 'uploads');

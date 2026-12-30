@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import { ROOT } from '../src/config.ts';
+import { WEB_STATIC_FILES } from '../src/web.ts';
 
 const webDir = join(ROOT, 'web');
 
@@ -128,4 +129,19 @@ test('pet view assets are linked in order and pet.js loads without touching the 
   assert.match(appJs, /petView\.leave\(\)/);
   assert.match(appJs, /globalThis\.FittingRoomPetAccess\.create\(\{/);
   assert.match(appJs, /globalThis\.FittingRoomAdminUsers\.create\(\{/);
+});
+
+test('every local script and stylesheet referenced by index.html is in the static allowlist', () => {
+  const html = readFileSync(join(webDir, 'index.html'), 'utf8');
+  const refs = new Set<string>();
+  const pattern = /<(?:script[^>]*\bsrc|link[^>]*\bhref)="(\/[^"]+\.(?:js|css))"/g;
+  for (const match of html.matchAll(pattern)) refs.add(match[1]!);
+  // 防止正则漏提取导致用例空转：至少应覆盖到上次漏登记的追加动作弹窗资源。
+  assert.ok(refs.has('/pet/pet-action-dialog.js'), '应提取到 /pet/pet-action-dialog.js');
+  assert.ok(refs.has('/pet/pet-action-dialog.css'), '应提取到 /pet/pet-action-dialog.css');
+  for (const ref of refs) {
+    const relative = WEB_STATIC_FILES[ref];
+    assert.ok(relative, `${ref} 缺少 WEB_STATIC_FILES 白名单条目，浏览器会拿到 404 并中断页面初始化`);
+    assert.ok(existsSync(join(webDir, relative)), `${ref} 映射的文件 web/${relative} 不存在`);
+  }
 });
